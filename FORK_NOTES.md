@@ -787,6 +787,7 @@ opening an upstream PR.
 - This keeps codex/DeepSeek reasoning replay and tool-call chains intact while removing the empty messages that trigger provider-side validation errors.
 - System messages are intentionally left untouched (provider behavior varies).
 - Messages that lack a `content` key entirely are also left untouched, so the API can reject them with its own error if necessary and we don't accidentally hide other bugs.
+- On the 0.21 line, redirecting a turn before any visible output keeps the hidden assistant row empty in history. Its `api_content` supplies the neutral placeholder before filtering, so the model can receive the correction and continue (Hermes-CN-Core#184).
 
 **Files touched**:
 - `agent/agent_runtime_helpers.py` — adds the empty-content filter inside `sanitize_api_messages`.

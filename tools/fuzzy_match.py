@@ -225,18 +225,8 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
             # If we write new_string verbatim, the file ends up with literal
             # backslash sequences where the surrounding code uses real tabs.
             #
-            # Strategy: only unescape when the matched region of the file
-            # *actually contains* the corresponding real control character.
-            # That mirrors the region-based heuristic in
-            # ``_detect_escape_drift`` and keeps legitimate writes of the
-            # literal two-character string ``"\t"`` (e.g. patching Python
-            # source that contains a tab string literal in source text)
-            # untouched — those files have a backslash+t in the matched
-            # region, not a real tab, so we leave new_string alone.
-            #
-            # ``\n`` is intentionally excluded: newlines serialize correctly
-            # through JSON, and rewriting backslash-n would mangle escape
-            # sequences in source code constants far more often than help.
+            # Recover escaped control characters only where the match and the
+            # replacement agree that they are indentation or a line ending.
             effective_new = _maybe_unescape_new_string(
                 new_string, content, matches,
             )
@@ -260,6 +250,29 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
 
     # No strategy found a match
     return content, 0, None, "Could not find a match for old_string in the file"
+
+
+def _detect_newline_literal_drift(content: str, matches: List[Tuple[int, int]],
+                                  old_string: str, new_string: str) -> Optional[str]:
+    """Compare each matched region separately so legitimate literal escapes in
+    the file or other replace_all matches cannot mask an extra escaped line break.
+    """
+    if "\\n" not in new_string:
+        return None
+    old_literals = old_string.count("\\n")
+    for start, end in matches:
+        region = content[start:end]
+        if "\n" in region and old_literals > region.count("\\n"):
+            return (
+                "Escape-drift detected: old_string contains more literal "
+                "'\\\\n' sequences than the matched region of the file, which "
+                "has real line breaks there instead. This is almost always a "
+                "tool-call serialization artifact where a line break got escaped "
+                "one extra time; new_string would write it as backslash + n. "
+                "Re-read the file with read_file and pass old_string/new_string "
+                "with actual line breaks, keeping only the '\\\\n' sequences "
+                "that appear literally in the file.")
+    return None
 
 
 def _detect_escape_drift(content: str, matches: List[Tuple[int, int]],
@@ -302,6 +315,10 @@ def _detect_escape_drift(content: str, matches: List[Tuple[int, int]],
                     f"read_file and pass old_string/new_string without "
                     f"backslash-escaping {plain!r} characters."
                 )
+
+    drift = _detect_newline_literal_drift(content, matches, old_string, new_string)
+    if drift:
+        return drift
 
     # Backslash-run doubling: the model sent old_string with 2x the
     # backslashes the file actually has (JSON string double-escaping —
@@ -458,49 +475,48 @@ def _reindent_replacement(file_region: str, old_string: str, new_string: str) ->
     return "\n".join(out_lines)
 
 
+_CR_ESCAPE_BEFORE_NEWLINE = re.compile(r"\\r(?=\n)")
+# A literal tab escape is only unambiguous when it occupies indentation. In
+# particular, do not rewrite the ``\t`` in a newly added Windows ``\test``
+# path merely because the replaced region uses tab-indented lines. Runs are
+# handled together so ``\\t\\t`` at a line start becomes two real tabs.
+_TAB_ESCAPE_INDENT = re.compile(r"(?m)(?:(?<=\\n)|^)((?:\\t)+)")
+
+
 def _maybe_unescape_new_string(new_string: str,
                                content: str,
                                matches: List[Tuple[int, int]]) -> str:
-    """Conditionally unescape ``\\t``/``\\r`` in new_string.
+    """Convert literal ``\\t``/``\\r`` in new_string to control chars, per sequence, only where
+    the file vouches for it: EVERY replaced region contains the real control char and NONE of
+    them holds the literal two-character escape. ``\\n`` is excluded: rewriting it would mangle
+    source escape literals.
 
-    LLMs frequently send the two-character sequences ``\\t`` (backslash + t)
-    and ``\\r`` (backslash + r) inside JSON tool-call arguments where they
-    meant a real tab or carriage-return byte. Writing the string verbatim
-    corrupts tab-indented files with literal backslash-letter pairs.
-
-    The unescape is only applied per-sequence when the *matched region of
-    the file* actually contains the corresponding control character — that
-    is, we only convert ``\\t`` -> tab when the file region we're replacing
-    contains a real tab byte. Files that legitimately contain the literal
-    two-character string ``"\\t"`` (e.g. a Python source line that defines
-    ``sep = "\\t"``) get a backslash+t in the matched region instead of a
-    tab, so we leave new_string alone.
-
-    ``\\n`` is intentionally excluded: newlines serialize correctly through
-    JSON and rewriting backslash-n would corrupt escape sequences in
-    string literals far more often than it would help.
+    The literal-absence half is what keeps content intact. A CRLF file puts a real CR in every
+    multiline region, so "the region has a CR" cannot mean "new_string's ``\\r`` meant a CR":
+    the file itself holds the backslash of ``tdx_local\\run_mainwave.bat``, and rewriting it
+    split the line while the tool reported success (issue #183). The same evidence test keeps
+    ``dir\\test\\file.txt`` off a region whose real tabs are indentation. A sequence the file
+    holds literally is left as sent: a literal escape in the diff is visible, a rewritten one
+    corrupts silently. ``\\t`` converts only in indentation (including after a literal ``\\n``
+    that this helper deliberately preserves); ``\\r`` converts only directly before a real line
+    break. Those positions distinguish control characters from the ``\\t``/``\\r`` of a path the
+    edit *adds* (not in that region yet). A trailing ``\\r`` stays as sent rather than doubling
+    the CR the file already has.
     """
-    # Cheap pre-check — bail out unless new_string actually contains one of
-    # the suspect sequences. Keeps the common case free.
     if "\\t" not in new_string and "\\r" not in new_string:
         return new_string
-
-    matched_regions = "".join(content[start:end] for start, end in matches)
-    out = new_string
-    # A literal backslash-t already present in the replaced text means the
-    # file really contains ``\\t`` text (e.g. ``dir\\test``), so new_string's
-    # copy is literal too -- even when the region also holds real tabs.
-    if ("\\t" in out and "\t" in matched_regions
-            and "\\t" not in matched_regions):
-        out = out.replace("\\t", "\t")
-    # A real CR in a text file is a line ending.  Only a ``\\r`` that sits
-    # where a line ending would (right before a newline) is a mis-sent CR;
-    # anything else (``tdx_local\\run.bat``) is path text.  The old
-    # "region contains a CR" test was always true for multi-line matches in
-    # CRLF files and corrupted every such path (Core #183).
-    if "\\r" in out and "\r" in matched_regions:
-        out = re.sub(r"\\r(?=\n|\\n|$)", "\r", out)
-    return out
+    regions = [content[start:end] for start, end in matches]
+    for literal, control in (("\\t", "\t"), ("\\r", "\r")):
+        if literal not in new_string or any(literal in region for region in regions):
+            continue
+        if not all(control in region for region in regions):
+            continue
+        if literal == "\\t":
+            new_string = _TAB_ESCAPE_INDENT.sub(
+                lambda match: control * (len(match.group(1)) // 2), new_string)
+        else:
+            new_string = _CR_ESCAPE_BEFORE_NEWLINE.sub(control, new_string)
+    return new_string
 
 
 def _preserve_unicode_in_replacement(

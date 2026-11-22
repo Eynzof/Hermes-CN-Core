@@ -397,6 +397,7 @@ cn-desktop = [
   "hermes-agent[web]", # dashboard: fastapi / uvicorn / starlette
   "hermes-agent[anthropic]",  # native Anthropic transport (MiniMax-CN etc.)
   "hermes-agent[mcp]", # native MCP client SDK (issue #16)
+  "hermes-agent[acp]", # packaged hermes acp cannot install its protocol SDK on demand
   "hermes-agent[computer-use]", # computer_use tool shim + MCP client; cua-driver stays post-install
   "hermes-agent[exa]", # bundled web provider (frozen runtime cannot lazy-install)
   "hermes-agent[firecrawl]",  # bundled web provider (frozen runtime cannot lazy-install)

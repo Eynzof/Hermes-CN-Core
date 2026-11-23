@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-084 | `hermes_cli/banner.py`、`hermes_cli/_startup_fast.py` | 打包版命令行引导用户到桌面「软件更新」或 CN-Core 发布页。 | 桌面 #583：源码检出的提交数缓存无法判断社区内核修订号。 | 社区内核 |
 | **P-066** | `gateway/config.py`、`hermes_cli/web_server.py`、运行时发布/安装工作流与相关回归测试 | Dashboard 用请求内的凭据作用域读取刚保存的磁盘凭据，中文 IM 渠道尊重显式禁用；冻结包补齐认证/图像插件源码并在真实可执行文件内验证注册；安装测试从 CN 仓选择 Runtime 标签；手工候选构建可在签名前固定产物标签。 | 引导后状态滞后、凭据误启用已关闭渠道，以及仅检查包元数据遗漏按目录加载的插件代码。 | IM 修复可上游化；冻结打包和 CN 标签选择为 fork 专属。 |
 | **P-060** | `scripts/sign_macos_runtime_payload.sh`、`scripts/macos-runtime.entitlements.plist`、runtime 发版回归测试 | 仅给 macOS PyInstaller 主程序签入最小的 `com.apple.security.cs.allow-unsigned-executable-memory` hardened-runtime 例外，并在签名后校验 entitlement 确实嵌入；内置 dylib/framework 会被签名，但不附加可执行内存权限。 | Python 3.14 的 `_ctypes`/系统 libffi 在 macOS 13 上分配闭包跳板时，若 hardened 主程序没有可执行内存权限会无限循环。因此 `runtime-v0.19.0-cn.7` 在 Desktop 安装阶段执行 `dashboard --help` 时超过 60 秒，而较新的 macOS CI runner 没有复现。 | 仅 CN runtime 发版打包链路；上游不发布这套签名 PyInstaller 产物。 |
 | **P-059** | `hermes_cli/web_server.py`、`tests/hermes_cli/test_web_server.py` | 将已认证 `GET /api/media` 的 data URL 响应从图片扩展到常见视频（MP4、WebM、MOV、MKV、AVI、M4V、MPEG、OGV），视频使用独立 25 MiB 回退上限；新增支持单段 Range、最大 4 GiB 的 `GET /api/media/file` 流式接口。档案媒体根内路径继续直接信任；只有 Desktop-managed 后端收到本机请求时才可转发根外路径，且仍必须通过共享的网关媒体投递 denylist/strict-mode 策略。远程与 OAuth dashboard 仍严格限制在媒体根内。 | Desktop 回复可以引用用户桌面上的图片或视频 `MEDIA:<path>`，但 Core 过去拒绝所有视频扩展名和 Hermes 媒体根外路径；大视频若继续走 JSON/base64 + Tauri 字符串 IPC 还会放大内存且无法拖动进度，因此需要受控直流式传输。 | 通用远程媒体能力，适合上游化。 |

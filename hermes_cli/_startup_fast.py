@@ -234,6 +234,7 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
     try:
         from hermes_cli.banner import UPDATE_AVAILABLE_NO_COUNT, check_for_updates
         from hermes_cli.config import recommended_update_command
+        from tools.runtime_compat import is_frozen_runtime
 
         behind = check_for_updates()
         if behind == UPDATE_AVAILABLE_NO_COUNT:
@@ -246,6 +247,8 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
             )
         elif behind == 0:
             print("Up to date")
+        elif is_frozen_runtime():
+            print("社区内核更新请在桌面端「软件更新」中检查。独立下载请查看 https://github.com/Eynzof/Hermes-CN-Core/releases")
     except Exception:
         pass
 

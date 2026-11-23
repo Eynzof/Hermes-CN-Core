@@ -423,6 +423,13 @@ def check_for_updates() -> Optional[int]:
     if behind but the count is unknown, ``0`` if up-to-date, or ``None`` if
     the check failed or doesn't apply. Cached for 6 hours.
     """
+    from tools.runtime_compat import is_frozen_runtime
+
+    # Desktop checks signed CN runtime manifests. Its executable can share a
+    # profile with a source checkout whose cached commit count is unrelated.
+    if is_frozen_runtime():
+        return None
+
     hermes_home = get_hermes_home()
     cache_file = hermes_home / ".update_check"
     embedded_rev = os.environ.get("HERMES_REVISION") or None

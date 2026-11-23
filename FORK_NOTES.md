@@ -6,6 +6,7 @@ This document explains the fork-specific changes on `main` that diverge from ups
 
 | ID | Target file | What it does | Why we need it | Upstream status |
 |---|---|---|---|---|
+| P-084 | `hermes_cli/banner.py`, `hermes_cli/_startup_fast.py` | Direct packaged CLI users to Desktop Software Update or CN-Core releases. | Desktop #583: a cached source-checkout commit count cannot identify a CN runtime revision. | CN runtime |
 | P-067 | .github/workflows/release-runtime.yml, scripts/smoke_runtime_tools.py | Stage all built-in tool sources and verify the frozen AST discovery index. | Desktop #596 / #429 and Core #174: bytecode-only tools are invisible to disk discovery. | Fork packaging |
 | P-068 | .github/workflows/release-runtime.yml, scripts/smoke_runtime_windows_pty.py | Bundle pywinpty OpenConsole.exe and winpty-agent.exe; execute Node through the frozen Windows PTY in release smoke. | Desktop #563: DLL-only collection starts a broken console host and immediately kills the child. | Fork packaging |
 | P-069 | cron/scheduler.py, hermes_cli/main.py | Run frozen Python cron scripts through the hidden `__run-script` subprocess; terminate its process tree on timeout, preserve gateway streams/argv, and honor the selected working directory. | Desktop #520 / Core #161; the in-process workaround left timed-out scripts running and changed shared process state. Adapted narrowly from the local 0.9 acceptance work. | Fork runtime integration |

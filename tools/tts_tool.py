@@ -55,6 +55,8 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE
 from typing import Callable, Dict, Any, Iterator, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
@@ -210,7 +212,7 @@ def _import_piper():
 # Defaults
 # ===========================================================================
 DEFAULT_PROVIDER = "edge"
-DEFAULT_EDGE_VOICE = "en-US-AriaNeural"
+
 DEFAULT_ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"  # Adam
 DEFAULT_ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
 DEFAULT_ELEVENLABS_STREAMING_MODEL_ID = "eleven_flash_v2_5"
@@ -1747,8 +1749,21 @@ async def _generate_edge_tts(text: str, output_path: str, tts_config: Dict[str, 
         pct = round((speed - 1.0) * 100)
         kwargs["rate"] = f"{pct:+d}%"
 
-    communicate = _edge_tts.Communicate(text, **kwargs)
-    await communicate.save(output_path)
+    # Edge creates the file before receiving audio. Publish only a complete result.
+    target = Path(output_path)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as tmp:
+        pending = Path(tmp.name)
+    hint = "Edge 未返回音频，请检查音色是否支持当前文本语言。"
+    try:
+        try:
+            await _edge_tts.Communicate(text, **kwargs).save(str(pending))
+        except _edge_tts.exceptions.NoAudioReceived as exc:
+            raise ValueError(hint) from exc
+        if not pending.stat().st_size:
+            raise ValueError(hint)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
     return output_path
 
 
@@ -3712,6 +3727,9 @@ def text_to_speech_tool(
                 chunk_path = base_path.with_name(
                     f"{base_path.stem}.chunk{index:03d}{base_path.suffix}"
                 )
+            if os.path.lexists(chunk_path):
+                # Keep existing files intact until delivery can replace them with completed audio.
+                chunk_path = chunk_path.with_name(f".{chunk_path.stem}.{uuid.uuid4().hex}{chunk_path.suffix}")
             generated_artifacts.add(str(chunk_path))
             raw_result = _text_to_speech_single(
                 text=chunk,

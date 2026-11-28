@@ -4,6 +4,8 @@ Pure-data leaf module: DEFAULT_CONFIG and OPTIONAL_ENV_VARS, extracted
 verbatim from hermes_cli/config.py. Must not import from hermes_cli.config.
 """
 
+from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE
+
 DEFAULT_CONFIG = {
     "model": "",
     # CN fork (P-041/P-023 family): compact-reminder — injects a lightweight
@@ -1842,7 +1844,7 @@ DEFAULT_CONFIG = {
         # "edge" (free) | "elevenlabs" (premium) | "openai" | "xai" | "minimax" | "mistral" | "gemini" | "deepinfra" | "neutts" (local) | "kittentts" (local) | "piper" (local)
         "provider": "edge",
         "edge": {
-            "voice": "en-US-AriaNeural",
+            "voice": DEFAULT_EDGE_VOICE,
             # Popular: AriaNeural, JennyNeural, AndrewNeural, BrianNeural, SoniaNeural
         },
         "elevenlabs": {

@@ -418,7 +418,6 @@ cn-desktop = [
   "aiohttp==3.14.3",
   "qrcode==7.4.2",
   "cryptography==50.0.0",
-  "hermes-agent[hindsight]",  # long-term memory: hindsight-client (frozen runtime cannot lazy-install)
   "hermes-agent[supermemory]", # long-term memory: supermemory SDK (frozen runtime cannot lazy-install)
   "hermes-agent[mem0]", # long-term memory: mem0ai SDK (frozen runtime cannot lazy-install)
 ]

@@ -1376,6 +1376,10 @@ def run_doctor(args):
         check_warn(f"MCP security check failed: {e}")
     
     _section("Python Environment")
+    if getattr(sys, "frozen", False):
+        from tools.frozen_speech import provider_location
+        check_ok(f"Edge 朗读：{provider_location()}")
+
     py_version = sys.version_info
     if py_version >= (3, 11):
         check_ok(f"Python {py_version.major}.{py_version.minor}.{py_version.micro}")

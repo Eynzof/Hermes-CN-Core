@@ -346,7 +346,7 @@ jobs:
           for m in ("mcp", "lark_oapi", "dingtalk_stream", "alibabacloud_dingtalk",
                     "alibabacloud_tea_openapi", "alibabacloud_tea_util",
                     "aiohttp", "qrcode", "defusedxml", "certifi", "typer",
-                    "hindsight_client", "hindsight_client_api", "aiohttp_retry",
+                    "edge_tts", "pydantic", "dateutil", "typing_extensions", "urllib3",
                     "supermemory", "mem0", "ddgs", "exa_py", "firecrawl", "parallel"):
               try:
                   importlib.import_module(m)
@@ -437,6 +437,10 @@ jobs:
             --noupx \
             ${VERSION_FILE_ARG:-} \
             --collect-all edge_tts \
+            --additional-hooks-dir scripts/pyinstaller_hooks \
+            --runtime-hook scripts/pyinstaller_hooks/runtime-components.py \
+            --add-data "tools/hindsight-wheels.json:tools" \
+            --add-data "packaging/edge-tts:legal/edge-tts" \
             --collect-all faster_whisper \
             --collect-all ctranslate2 \
             --collect-all onnxruntime \
@@ -489,9 +493,9 @@ jobs:
             --collect-submodules cryptography \
             --collect-submodules certifi \
             --collect-submodules typer \
-            --collect-submodules hindsight_client \
-            --collect-submodules hindsight_client_api \
-            --collect-submodules aiohttp_retry \
+            --exclude-module hindsight_client \
+            --exclude-module hindsight_client_api \
+            --exclude-module aiohttp_retry \
             --hidden-import tools.lazy_deps \
             --collect-submodules supermemory \
             --collect-submodules mem0 \
@@ -516,8 +520,6 @@ jobs:
             --copy-metadata firecrawl-py \
             --copy-metadata parallel-web \
             --copy-metadata typer \
-            --copy-metadata hindsight-client \
-            --copy-metadata aiohttp-retry \
             --copy-metadata supermemory \
             --copy-metadata mem0ai \
             --copy-metadata lark_oapi \
@@ -719,7 +721,6 @@ jobs:
                      alibabacloud_tea darabonba_core requests_toolbelt \
                      aiohttp websockets apscheduler aiofiles qrcode pypng \
                      defusedxml cryptography pycryptodome certifi \
-                     hindsight_client aiohttp_retry \
                      supermemory mem0ai ddgs exa_py firecrawl_py \
                      parallel_web; do
             if [[ -z "$(find "$internal" -maxdepth 1 -type d -name "${pkg}-*.dist-info" -print -quit)" ]]; then
@@ -811,6 +812,8 @@ jobs:
           binary="./dist/$NAME/$NAME${{ matrix.ext }}"
           smoke_home="$RUNNER_TEMP/hermes-memory-provider-smoke"
           mkdir -p "$smoke_home"
+
+          HERMES_HOME="$smoke_home" "$binary" __run-script scripts/verify_optional_desktop_components.py
 
           for provider in openviking hindsight; do
             printf 'memory:\n  provider: %s\n' "$provider" > "$smoke_home/config.yaml"

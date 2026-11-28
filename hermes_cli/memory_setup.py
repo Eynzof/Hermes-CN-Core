@@ -137,6 +137,12 @@ def _install_dependencies(provider_name: str, *, force: bool = False) -> None:
     if not pip_deps:
         return
 
+    if provider_name == "hindsight" and getattr(sys, "frozen", False):
+        from tools.frozen_hindsight import INSTALL_HINT, activate
+        if not activate():
+            print(INSTALL_HINT)
+        return
+
     # pip name → import name mapping for packages where they differ
     _IMPORT_NAMES = {
         "honcho-ai": "honcho",
@@ -506,6 +512,10 @@ def cmd_status(args) -> None:
     print(f"    User profile:       {user_mark}")
     print(f"    Memory tool:        {tool_mark}")
     print(f"  Provider:  {provider_name or '(none — built-in only)'}")
+    if provider_name == "hindsight" and getattr(sys, "frozen", False):
+        from tools.frozen_hindsight import INSTALL_HINT, activate
+        if not activate():
+            print(f"  {INSTALL_HINT}")
 
     providers = _get_available_providers()
     provider = None
@@ -582,6 +592,17 @@ def memory_command(args) -> None:
             cmd_setup_provider(provider)
         else:
             cmd_setup(args)
+    elif sub == "install":
+        from tools.runtime_compat import is_frozen_runtime
+        if is_frozen_runtime():
+            from tools.frozen_hindsight import install
+            try:
+                install()
+            except (OSError, ValueError, TimeoutError) as exc:
+                raise SystemExit(f"Hindsight 安装失败：{exc}") from exc
+            print("外部记忆组件已安装，请重启 Hermes。")
+        else:
+            _install_dependencies(args.provider)
     elif sub == "status":
         cmd_status(args)
     else:

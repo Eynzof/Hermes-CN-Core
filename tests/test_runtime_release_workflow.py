@@ -2,9 +2,9 @@
 
 The desktop runtime is a frozen PyInstaller executable, so it CANNOT
 lazy-install dependencies at first use (no working pip inside the binary).
-Every backend the desktop exposes must therefore be pre-baked via the
+Default desktop backends must therefore be bundled via the
 ``cn-desktop`` aggregate extra and collected by PyInstaller. These tests pin
-that contract so a backend can't silently drop out of the build again — the
+that contract and the optional Hindsight wheel installation so a backend can't silently drop out of the build again — the
 failure mode behind issue #16 (MCP) and the 飞书/钉钉/企微/微信 desktop reports.
 """
 
@@ -406,138 +406,32 @@ def test_runtime_workflow_bundles_openviking_provider_without_server_sdk():
     assert "--copy-metadata openviking" not in workflow
 
 
-def test_runtime_workflow_freezes_hindsight_client_for_long_term_memory():
-    """The CN desktop frozen runtime pre-bakes the Hindsight memory client.
-
-    mirrors test_runtime_workflow_freezes_native_mcp_client: cn-desktop extra
-    pulls in [hindsight], the PyInstaller build collects hindsight_client and
-    copies its dist metadata, and the frozen-output verify step asserts the
-    hindsight_client-*.dist-info directory is present. A missing piece here
-    means hermes_recall/reflect/retain fail with ``ModuleNotFoundError`` inside
-    the frozen binary (issue: hindsight-client not in PyInstaller bundle).
-    """
+def test_runtime_workflow_keeps_hindsight_optional():
     workflow = _workflow_text()
-    extra = _cn_desktop_extra()
-
-    # 1. cn-desktop must transitively pull in the [hindsight] sub-extra.
-    assert any("[hindsight]" in e for e in extra), (
-        "cn-desktop extra is missing hermes-agent[hindsight] "
-        "(frozen runtime cannot lazy-install hindsight-client)"
-    )
-
-    # 2. Build-env import smoke test must include hindsight_client.
-    #    Re-parse the same for-tuple the existing helper does, so a future
-    #    re-shuffle of the import list still keeps this assertion honest.
-    text = workflow
-    start = text.index("for m in (") + len("for m in (")
-    body = text[start : text.index("):", start)]
-    import_list = body.replace("\n", " ").replace('"', " ").split()
-    assert "hindsight_client" in import_list, (
-        "release-runtime.yml build-env import smoke test does not "
-        "check hindsight_client; PyInstaller may bundle a missing SDK."
-    )
-
-    # 3. PyInstaller collect / metadata lines.
-    assert "--collect-submodules hindsight_client" in workflow, (
-        "PyInstaller invocation missing --collect-submodules hindsight_client"
-    )
-    assert "--copy-metadata hindsight-client" in workflow, (
-        "PyInstaller invocation missing --copy-metadata hindsight-client "
-        "(pip distribution name with hyphen, not the underscored module name)"
-    )
-
-    # 4. Frozen-output verify list must assert the dist-info directory.
-    verified = _frozen_verify_packages()
-    assert "hindsight_client" in verified, (
-        "frozen-output verify list does not assert hindsight_client dist-info"
-    )
+    assert not any("[hindsight]" in extra for extra in _cn_desktop_extra())
+    for module in ("hindsight_client", "hindsight_client_api", "aiohttp_retry"):
+        assert f"--exclude-module {module} " in workflow
+        assert f"--collect-submodules {module} " not in workflow
+    for dist in ("hindsight-client", "aiohttp-retry"):
+        assert f"--copy-metadata {dist}" not in workflow
+        assert dist.replace("-", "_") not in _frozen_verify_packages()
+    assert "scripts/verify_optional_desktop_components.py" in workflow
 
 
-def test_runtime_workflow_freezes_hindsight_client_api_and_aiohttp_retry():
-    """hindsight-client==0.6.1 ships hindsight_client_api as a bundled top-level
-    package and depends on aiohttp-retry as an independent distribution. The
-    previous PR (#39 round 1) only collected hindsight_client itself, which
-    proved insufficient in a real frozen runtime smoke test: the recall tool
-    returned HTTP 500 with
-        No module named 'hindsight_client_api'
-    after the first round, and
-        No module named 'aiohttp_retry'
-    after the second round. Both transitive pieces must be explicitly
-    collected and the independent aiohttp-retry dist-info must be copied.
-    """
-    workflow = _workflow_text()
-    extra = _cn_desktop_extra()
-
-    # 1. cn-desktop extra still pulls in [hindsight] (round 1 contract).
-    assert any("[hindsight]" in e for e in extra)
-
-    # 2. Build-env import smoke test must cover all three modules.
-    text = workflow
-    start = text.index("for m in (") + len("for m in (")
-    body = text[start : text.index("):", start)]
-    import_list = body.replace("\n", " ").replace('"', " ").split()
-    for mod in ("hindsight_client", "hindsight_client_api", "aiohttp_retry"):
-        assert mod in import_list, (
-            f"release-runtime.yml build-env import smoke test does not "
-            f"check {mod}; PyInstaller may bundle a missing dependency."
-        )
-
-    # 3. PyInstaller must collect all three submodules.
-    #    hindsight_client_api is bundled inside the same wheel as
-    #    hindsight_client (verified by importlib.metadata.packages_distributions()
-    #    mapping both modules to the same "hindsight-client" distribution) but
-    #    PyInstaller static analysis does not automatically pick up sibling
-    #    top-level packages, so it must be named explicitly.
-    for mod in ("hindsight_client", "hindsight_client_api", "aiohttp_retry"):
-        assert f"--collect-submodules {mod}" in workflow, (
-            f"PyInstaller invocation missing --collect-submodules {mod}"
-        )
-
-    # 4. PyInstaller must copy the independent dist-info.
-    #    - hindsight-client: required (covers hindsight_client + hindsight_client_api)
-    #    - aiohttp-retry: required (independent distribution)
-    #    - hindsight-client-api: NOT a real distribution, must NOT be added
-    assert "--copy-metadata hindsight-client" in workflow, (
-        "PyInstaller invocation missing --copy-metadata hindsight-client"
-    )
-    assert "--copy-metadata aiohttp-retry" in workflow, (
-        "PyInstaller invocation missing --copy-metadata aiohttp-retry "
-        "(aiohttp-retry is an independent distribution, not bundled inside "
-        "hindsight-client)"
-    )
-    assert "--copy-metadata hindsight-client-api" not in workflow, (
-        "release-runtime.yml must NOT pass --copy-metadata hindsight-client-api: "
-        "hindsight_client_api has no independent distribution metadata; it "
-        "shares hindsight_client-*.dist-info with the main hindsight_client "
-        "package (verified via importlib.metadata.packages_distributions()). "
-        "Adding a non-existent --copy-metadata is a build-time typo."
-    )
-
-    # 5. Frozen-output verify list must assert the dist-info directory of
-    #    every independent distribution. aiohttp_retry is independent, so
-    #    its aiohttp_retry-*.dist-info must be asserted; hindsight_client_api
-    #    shares the hindsight_client-*.dist-info, so the single hindsight_client
-    #    entry already covers it.
-    # Frozen-output verify list asserts dist-info directories of INDEPENDENT
-    # distributions only. hindsight_client_api has no independent distribution;
-    # it shares hindsight_client-*.dist-info with the main hindsight_client
-    # package (verified by importlib.metadata.packages_distributions()), so
-    # putting "hindsight_client_api" in the verify list would either be a
-    # silent no-op (find would not match anything) or, worse, mask a real
-    # build break. Only hindsight_client and aiohttp_retry are asserted here.
-    verified = _frozen_verify_packages()
-    for pkg in ("hindsight_client", "aiohttp_retry"):
-        assert pkg in verified, (
-            f"frozen-output verify list does not assert {pkg} dist-info"
-        )
-    assert "hindsight_client_api" not in verified, (
-        "frozen-output verify list must NOT contain hindsight_client_api: "
-        "it has no independent distribution metadata. Listing it here is "
-        "either a silent no-op (the find pattern would never match) or a "
-        "future regression hiding the real dist-info directory. The "
-        "hindsight_client entry already covers it because both modules share "
-        "hindsight_client-*.dist-info."
-    )
+def test_hindsight_extension_wheels_match_stable_lock():
+    root = _repo_root()
+    pins = json.loads((root / "tools/hindsight-wheels.json").read_text())
+    packages = tomllib.loads((root / "uv.lock").read_text())["package"]
+    expected = {}
+    for package in packages:
+        if package["name"] in {"aiohttp-retry", "hindsight-client"}:
+            wheel, = package["wheels"]
+            expected[wheel["url"].rsplit("/", 1)[-1]] = {
+                "url": wheel["url"], "size": wheel["size"],
+                "sha256": wheel["hash"].removeprefix("sha256:"),
+            }
+    assert len(expected) == 2
+    assert pins == expected
 
 
 def test_runtime_workflow_freezes_cloud_memory_provider_sdks():

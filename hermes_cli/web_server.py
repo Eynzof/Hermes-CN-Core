@@ -7229,6 +7229,9 @@ def _memory_provider_dependencies_installed(setup: Dict[str, Any]) -> bool:
     external_dependencies = setup.get("external_dependencies") or []
 
     pip_ok = all(_dependency_importable(dep) for dep in pip_dependencies)
+    if getattr(sys, "frozen", False) and any(_memory_provider_dependency_package(dep) == "hindsight-client" for dep in pip_dependencies):
+        from tools.frozen_hindsight import activate
+        pip_ok = activate()
     external_ok = True
     for dep in external_dependencies:
         if not isinstance(dep, dict):
@@ -7452,7 +7455,17 @@ def _install_memory_provider_setup(name: str) -> Dict[str, Any]:
 
     setup = _memory_provider_setup_manifest(name)
     results = []
-    results.extend(_install_memory_provider_pip_dependencies(setup["pip_dependencies"]))
+    if name == "hindsight" and getattr(sys, "frozen", False):
+        from tools.frozen_hindsight import activate, install
+        try:
+            install()
+            if not activate():
+                raise ValueError("Hindsight 扩展未通过校验")
+            results.append(_command_result(kind="pip", name=name, status="restart_required"))
+        except (OSError, ValueError, TimeoutError) as exc:
+            results.append(_command_result(kind="pip", name=name, status="failed", error=str(exc)))
+    else:
+        results.extend(_install_memory_provider_pip_dependencies(setup["pip_dependencies"]))
     results.extend(
         _install_memory_provider_external_dependencies(setup["external_dependencies"])
     )

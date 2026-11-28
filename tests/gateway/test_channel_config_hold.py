@@ -68,3 +68,17 @@ def test_runtime_hold_flag_clears_on_shutdown(files):
     assert read_runtime_status()["channel_start_held"] is True
     write_runtime_status(gateway_state="stopped")
     assert read_runtime_status()["channel_start_held"] is False
+
+
+def test_legacy_windows_comments_preserve_user_and_managed_values(files):
+    from hermes_cli.managed_scope import apply_managed_overlay
+    home, user, managed = files
+    user.write_bytes("# 工作配置\nplatforms: {signal: {enabled: false}}\nstreaming: {cursor: user}\n".encode("gbk"))
+    assert load_gateway_config().streaming.cursor == "user"
+    assert not load_gateway_config().platforms[Platform.SIGNAL].enabled
+    managed.write_bytes("# 管理员配置\nplatforms: {signal: {enabled: true}}\nstreaming: {cursor: admin}\n".encode("gbk"))
+    assert apply_managed_overlay({})["streaming"]["cursor"] == "admin"
+    candidate = load_gateway_config(strict=True)
+    assert candidate.streaming.cursor == "admin"
+    assert candidate.platforms[Platform.SIGNAL].enabled
+    assert channel_config_notice(home) is None

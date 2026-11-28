@@ -105,7 +105,8 @@ def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = F
         if hit is not None and hit[:-1] == key:
             return copy.deepcopy(hit[-1])
     try:
-        with open(path, encoding="utf-8-sig", errors="replace" if cache is _ENV_CACHE else "strict") as f:
+        # Stable accepts legacy Windows comments. Strict controls I/O and YAML errors.
+        with open(path, encoding="utf-8", errors="replace") as f:
             parsed = parse(f)
     except Exception as exc:
         if strict:

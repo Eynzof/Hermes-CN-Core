@@ -8,7 +8,7 @@ RESTART = "渠道配置已可读取。请重启网关以启用之前暂停的渠
 
 def _read_user(home: Path):
     import yaml
-    with (home / "config.yaml").open(encoding="utf-8-sig") as stream:
+    with (home / "config.yaml").open(encoding="utf-8", errors="replace") as stream:
         return yaml.safe_load(stream)
 
 

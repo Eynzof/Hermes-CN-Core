@@ -1033,6 +1033,7 @@ class GatewayConfig:
     # different profiles. See gateway/profile_routing.py. Each entry is a
     # dict with: name, platform, profile, and optional guild_id/chat_id/thread_id.
     profile_routes: list = field(default_factory=list)
+    channel_config_notice: Optional[str] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.multiplex_profile_allowlist = _normalize_multiplex_profile_allowlist(
@@ -1380,7 +1381,7 @@ class GatewayConfig:
         return "public"
 
 
-def load_gateway_config() -> GatewayConfig:
+def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     """
     Load gateway configuration from multiple sources.
 
@@ -1407,22 +1408,22 @@ def load_gateway_config() -> GatewayConfig:
         except Exception as e:
             logger.warning("Failed to load %s: %s", gateway_json_path, e)
 
-    # Primary source: config.yaml
+    from gateway.channel_config import (
+        UNREADABLE, invalid_channel_blocks, isolate_invalid_blocks, partial_notice, read_channel_layers,
+    )
+    from hermes_cli.config import _deep_merge
+    notice = None
+    bad = set()
     try:
-        import yaml
-        config_yaml_path = _home / "config.yaml"
-        if config_yaml_path.exists():
-            with open(config_yaml_path, encoding="utf-8", errors="replace") as f:
-                yaml_cfg = yaml.safe_load(f) or {}
-
-            # Managed scope: overlay administrator-pinned values so the gateway
-            # honors them too. This loader builds its own dict instead of going
-            # through hermes_cli.config.load_config, so without this a managed
-            # session_reset / quick_commands / stt / model would be ignored by
-            # the messaging gateway. Fail-open via the shared helper.
-            from hermes_cli import managed_scope
-            yaml_cfg = managed_scope.apply_managed_overlay(yaml_cfg)
-
+        user, managed = read_channel_layers(_home)
+        yaml_cfg = _deep_merge(user, managed) if managed else user
+        bad = invalid_channel_blocks(yaml_cfg)
+        isolate_invalid_blocks(yaml_cfg, bad)
+        if bad:
+            if strict:
+                raise TypeError("Invalid channel configuration block")
+            notice = partial_notice(bad)
+        if yaml_cfg or (_home / "config.yaml").exists():
             # Shared nested-fallback source: settings meant to be top-level
             # keys are also accepted when a user nests them under `gateway:`
             # (e.g. via `hermes config set gateway.<key> ...`, which naturally
@@ -1899,19 +1900,20 @@ def load_gateway_config() -> GatewayConfig:
             # apply_yaml_config_fn hook (plugins/platforms/feishu/adapter.py).
             # #41112 / #3823.
 
-    except Exception as e:
-        logger.warning(
-            "Failed to process config.yaml — falling back to .env / gateway.json values. "
-            "Check %s for syntax errors. Error: %s",
-            _home / "config.yaml",
-            e,
-        )
+    except Exception:
+        if strict:
+            raise
+        notice = UNREADABLE
 
     config = GatewayConfig.from_dict(gw_data)
-
-    # Override with environment variables
     _apply_env_overrides(config)
-    
+    if notice:
+        logger.warning("%s", notice)
+        config.channel_config_notice = notice
+        for platform, settings in config.platforms.items():
+            if platform.value in bad or (notice == UNREADABLE and platform not in {Platform.LOCAL, Platform.API_SERVER}):
+                settings.enabled = False
+
     # --- Validate loaded values ---
     _validate_gateway_config(config)
 

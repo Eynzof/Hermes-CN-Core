@@ -4431,7 +4431,7 @@ def _merge_profile_gateway_platforms(
 
 
 @app.get("/api/status")
-async def get_status(profile: Optional[str] = None):
+async def get_status(profile: Optional[str] = None, request: Request = None):
     status_scope = None
     requested_profile = (profile or "").strip()
     # Plain /api/status stays the machine-level public liveness probe. The
@@ -4825,6 +4825,13 @@ async def get_status(profile: Optional[str] = None):
         # / ``--insecure`` bind, where the dashboard is local-only and the
         # caller is already inside the trust envelope — the same loopback/gated
         # split ``should_require_auth`` draws.
+        from hermes_cli.dashboard_auth.middleware import has_verified_status_session
+        if not auth_required or (request is not None and await run_in_threadpool(has_verified_status_session, request)):
+            from gateway.channel_config import channel_config_notice
+            home = get_hermes_home()
+            record = runtime or {}
+            owner_held = gateway_running and record.get("channel_start_held") and record.get("hermes_home") == str(home.resolve())
+            status["gateway_channel_notice"] = await run_in_threadpool(channel_config_notice, home, bool(owner_held))
         if not auth_required:
             status.update({
                 "hermes_home": str(get_hermes_home()),

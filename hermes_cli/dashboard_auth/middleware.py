@@ -320,6 +320,19 @@ def _verify_bearer(request: Request, *, access_token: str):
     return None
 
 
+def has_verified_status_session(request: Request) -> bool:
+    """Check an existing credential on the public status route without rotating a session."""
+    if getattr(request.state, "session", None) is not None:
+        return True
+    token = _extract_bearer(request) or read_session_cookies(request)[0]
+    if not token:
+        return False
+    try:
+        return _verify_bearer(request, access_token=token) is not None
+    except ProviderError:
+        return False
+
+
 async def gated_auth_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],

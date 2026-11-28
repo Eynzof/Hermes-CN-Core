@@ -1201,6 +1201,7 @@ def write_runtime_status(
     *,
     gateway_state: Any = _UNSET,
     exit_reason: Any = _UNSET,
+    channel_start_held: Any = _UNSET,
     restart_requested: Any = _UNSET,
     active_agents: Any = _UNSET,
     platform: Any = _UNSET,
@@ -1244,10 +1245,14 @@ def write_runtime_status(
     # CURRENT writer's code (per-process cached, so this is a dict copy).
     payload.update(_get_code_identity_fields())
 
+    if gateway_state in ("stopped", "startup_failed"):
+        channel_start_held = False
     if gateway_state is not _UNSET:
         payload["gateway_state"] = gateway_state
     if exit_reason is not _UNSET:
         payload["exit_reason"] = exit_reason
+    if channel_start_held is not _UNSET:
+        payload["channel_start_held"] = bool(channel_start_held)
     if restart_requested is not _UNSET:
         payload["restart_requested"] = bool(restart_requested)
     if active_agents is not _UNSET:

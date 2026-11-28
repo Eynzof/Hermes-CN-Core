@@ -299,6 +299,193 @@ def _custom_provider_runtime_ids(value: Any) -> set[str]:
     return {normalized, f"custom:{normalized}"}
 
 
+def _scope_context_length_to_default_runtime(
+    agent, _agent_cfg, _model_cfg, _custom_providers, _config_context_length, base_url
+):
+    """Return the default window only for the model and route that own it."""
+    _default = _model_cfg.get("default")
+    if isinstance(_default, dict):
+        from hermes_cli.config import split_model_config_default
+        _default, _ = split_model_config_default(_default)
+    _configured_default_model = str(_default or "").strip()
+    _configured_default_runtime_model = _configured_default_model
+    _active_runtime_model = agent.model
+    if _configured_default_model:
+        try:
+            from hermes_cli.model_normalize import normalize_model_for_provider
+
+            _configured_default_runtime_model = normalize_model_for_provider(
+                _configured_default_model, agent.provider
+            )
+            _active_runtime_model = normalize_model_for_provider(
+                agent.model, agent.provider
+            )
+        except Exception:
+            pass
+    _configured_provider = str(_model_cfg.get("provider") or "").strip()
+    _configured_base_url = _normalize_route_base_url(
+        _model_cfg.get("base_url")
+    )
+    _configured_provider_norm = _normalize_custom_provider_name(
+        _configured_provider
+    )
+    _custom_provider_candidate = bool(_configured_provider_norm)
+    _runtime_first_provider_ids = {
+        "auto",
+        "moa",
+        "vertex",
+        "google-vertex",
+        "vertex-ai",
+        "gcp-vertex",
+        "vertexai",
+    }
+    if _configured_provider_norm in _runtime_first_provider_ids:
+        _custom_provider_candidate = False
+    elif (
+        _custom_provider_candidate
+        and _configured_provider_norm != "custom"
+        and not _configured_provider_norm.startswith("custom:")
+    ):
+        try:
+            from hermes_cli.auth import resolve_provider as resolve_auth_provider
+
+            _resolved_auth_provider = resolve_auth_provider(
+                _configured_provider_norm
+            )
+            _custom_provider_candidate = (
+                str(_resolved_auth_provider or "").strip().lower()
+                != _configured_provider_norm
+            )
+        except Exception:
+            pass
+    if not _configured_base_url and _custom_provider_candidate:
+        _configured_custom_provider = _normalize_custom_provider_name(
+            _configured_provider
+        )
+        _user_providers = _agent_cfg.get("providers")
+        _disabled_custom_provider_ids: set[str] = set()
+        if isinstance(_user_providers, dict):
+            from hermes_cli.config import is_provider_enabled
+
+            for _provider_key, _provider_entry in _user_providers.items():
+                if not isinstance(_provider_entry, dict):
+                    continue
+                _entry_name = str(
+                    _provider_entry.get("name") or ""
+                ).strip()
+                _entry_provider_ids = _custom_provider_runtime_ids(
+                    _provider_key
+                ) | _custom_provider_runtime_ids(_entry_name)
+                if not is_provider_enabled(_provider_entry):
+                    _disabled_custom_provider_ids.update(
+                        provider_id
+                        for provider_id in _entry_provider_ids
+                        if provider_id
+                    )
+                    continue
+                if _configured_custom_provider not in _entry_provider_ids:
+                    continue
+                _configured_base_url = _normalize_route_base_url(
+                    _provider_entry.get("api")
+                    or _provider_entry.get("url")
+                    or _provider_entry.get("base_url")
+                )
+                if _configured_base_url:
+                    break
+        if not _configured_base_url:
+            for _provider_entry in _custom_providers:
+                if not isinstance(_provider_entry, dict):
+                    continue
+                _entry_name = str(
+                    _provider_entry.get("name") or ""
+                ).strip()
+                _entry_provider_key = str(
+                    _provider_entry.get("provider_key") or ""
+                ).strip().lower()
+                _entry_provider_ids = _custom_provider_runtime_ids(
+                    _entry_name
+                ) | _custom_provider_runtime_ids(_entry_provider_key)
+                if (
+                    _entry_provider_key
+                    and _custom_provider_runtime_ids(_entry_provider_key)
+                    & _disabled_custom_provider_ids
+                ):
+                    continue
+                if _configured_custom_provider not in _entry_provider_ids:
+                    continue
+                _configured_base_url = _normalize_route_base_url(
+                    _provider_entry.get("base_url")
+                )
+                if _configured_base_url:
+                    break
+    _active_route_url = str(agent.base_url or "")
+    _requested_route_url = str(base_url or "")
+    if "?" in _requested_route_url.split("#", 1)[0]:
+        try:
+            _requested_parts = urlparse(_requested_route_url)
+            _requested_without_query = urlunparse(
+                _requested_parts._replace(query="")
+            )
+            if _normalize_route_base_url(
+                _requested_without_query
+            ) == _normalize_route_base_url(_active_route_url):
+                _active_route_url = _requested_route_url
+        except (TypeError, ValueError):
+            pass
+    _active_base_url = _normalize_route_base_url(_active_route_url)
+    _route_mismatch = _context_route_mismatch(
+        _configured_base_url,
+        _active_base_url,
+        _configured_provider,
+        agent.provider,
+        already_normalized=True,
+    )
+    _model_mismatch = bool(
+        _configured_default_runtime_model
+        and _configured_default_runtime_model != _active_runtime_model
+    )
+    if _model_mismatch or _route_mismatch:
+        _ra().logger.debug(
+            "Ignoring model.context_length=%s for runtime %s at %s "
+            "(configured default is %s at %s)",
+            _config_context_length,
+            agent.model,
+            _active_base_url or agent.provider,
+            _configured_default_model,
+            _configured_base_url or _model_cfg.get("provider"),
+        )
+        return None
+    return _config_context_length
+
+
+def config_context_length_for_runtime(
+    agent, config, custom_providers, base_url, *, warn_user=False
+):
+    """Read a positive window for the active route. Only startup prints config warnings."""
+    model_config = config.get("model")
+    if not isinstance(model_config, dict):
+        return None
+    raw = model_config.get("context_length")
+    if raw is None:
+        return None
+    try:
+        pin = int(raw)
+        if isinstance(raw, bool) or pin <= 0:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        message = (
+            f"Invalid model.context_length in config.yaml: {raw!r}. "
+            "Expected a positive integer (e.g. 256000). Falling back to auto-detection."
+        )
+        _ra().logger.warning("%s", message)
+        if warn_user:
+            print(f"\n⚠ {message}\n", file=sys.stderr)
+        return None
+    return _scope_context_length_to_default_runtime(
+        agent, config, model_config, custom_providers, pin, base_url
+    )
+
+
 def _build_codex_gpt5_autoraise_notice(
     autoraise: Dict[str, Any], context_length: Optional[int] = None
 ) -> str:
@@ -2629,29 +2816,6 @@ def init_agent(
                 )
     agent._session_init_model_config["max_tokens"] = agent.max_tokens
 
-    # Read explicit context_length override from model config
-    if isinstance(_model_cfg, dict):
-        _config_context_length = _model_cfg.get("context_length")
-    else:
-        _config_context_length = None
-    if _config_context_length is not None:
-        try:
-            _config_context_length = int(_config_context_length)
-        except (TypeError, ValueError):
-            _ra().logger.warning(
-                "Invalid model.context_length in config.yaml: %r — "
-                "must be a plain integer (e.g. 256000, not '256K'). "
-                "Falling back to auto-detection.",
-                _config_context_length,
-            )
-            print(
-                f"\n⚠ Invalid model.context_length in config.yaml: {_config_context_length!r}\n"
-                f"  Must be a plain integer (e.g. 256000, not '256K').\n"
-                f"  Falling back to auto-detected context window.\n",
-                file=sys.stderr,
-            )
-            _config_context_length = None
-
     # Resolve custom_providers once before route-scoping a global context pin:
     # a named custom provider may keep its base URL only in this list rather
     # than repeating it under ``model``.
@@ -2664,166 +2828,9 @@ def init_agent(
         if not isinstance(_custom_providers, list):
             _custom_providers = []
 
-    # ``model.context_length`` describes the configured default model. A
-    # process launched directly with ``--model`` / ``-m`` has already replaced
-    # ``agent.model`` before this initializer loads config, so carrying the
-    # default model's explicit window into that different runtime is stale. The
-    # live switch/fallback paths already clear this override; keep direct-start
-    # overrides consistent with them and let provider metadata resolve the
-    # active model's window instead.
-    if _config_context_length is not None and isinstance(_model_cfg, dict):
-        _default = _model_cfg.get("default")
-        if isinstance(_default, dict):
-            from hermes_cli.config import split_model_config_default
-            _default, _ = split_model_config_default(_default)
-        _configured_default_model = str(_default or "").strip()
-        _configured_default_runtime_model = _configured_default_model
-        _active_runtime_model = agent.model
-        if _configured_default_model:
-            try:
-                from hermes_cli.model_normalize import normalize_model_for_provider
-
-                _configured_default_runtime_model = normalize_model_for_provider(
-                    _configured_default_model, agent.provider
-                )
-                _active_runtime_model = normalize_model_for_provider(
-                    agent.model, agent.provider
-                )
-            except Exception:
-                pass
-        _configured_provider = str(_model_cfg.get("provider") or "").strip()
-        _configured_base_url = _normalize_route_base_url(
-            _model_cfg.get("base_url")
-        )
-        _configured_provider_norm = _normalize_custom_provider_name(
-            _configured_provider
-        )
-        _custom_provider_candidate = bool(_configured_provider_norm)
-        _runtime_first_provider_ids = {
-            "auto",
-            "moa",
-            "vertex",
-            "google-vertex",
-            "vertex-ai",
-            "gcp-vertex",
-            "vertexai",
-        }
-        if _configured_provider_norm in _runtime_first_provider_ids:
-            _custom_provider_candidate = False
-        elif (
-            _custom_provider_candidate
-            and _configured_provider_norm != "custom"
-            and not _configured_provider_norm.startswith("custom:")
-        ):
-            try:
-                from hermes_cli.auth import resolve_provider as resolve_auth_provider
-
-                _resolved_auth_provider = resolve_auth_provider(
-                    _configured_provider_norm
-                )
-                _custom_provider_candidate = (
-                    str(_resolved_auth_provider or "").strip().lower()
-                    != _configured_provider_norm
-                )
-            except Exception:
-                pass
-        if not _configured_base_url and _custom_provider_candidate:
-            _configured_custom_provider = _normalize_custom_provider_name(
-                _configured_provider
-            )
-            _user_providers = _agent_cfg.get("providers")
-            _disabled_custom_provider_ids: set[str] = set()
-            if isinstance(_user_providers, dict):
-                from hermes_cli.config import is_provider_enabled
-
-                for _provider_key, _provider_entry in _user_providers.items():
-                    if not isinstance(_provider_entry, dict):
-                        continue
-                    _entry_name = str(
-                        _provider_entry.get("name") or ""
-                    ).strip()
-                    _entry_provider_ids = _custom_provider_runtime_ids(
-                        _provider_key
-                    ) | _custom_provider_runtime_ids(_entry_name)
-                    if not is_provider_enabled(_provider_entry):
-                        _disabled_custom_provider_ids.update(
-                            provider_id
-                            for provider_id in _entry_provider_ids
-                            if provider_id
-                        )
-                        continue
-                    if _configured_custom_provider not in _entry_provider_ids:
-                        continue
-                    _configured_base_url = _normalize_route_base_url(
-                        _provider_entry.get("api")
-                        or _provider_entry.get("url")
-                        or _provider_entry.get("base_url")
-                    )
-                    if _configured_base_url:
-                        break
-            if not _configured_base_url:
-                for _provider_entry in _custom_providers:
-                    if not isinstance(_provider_entry, dict):
-                        continue
-                    _entry_name = str(
-                        _provider_entry.get("name") or ""
-                    ).strip()
-                    _entry_provider_key = str(
-                        _provider_entry.get("provider_key") or ""
-                    ).strip().lower()
-                    _entry_provider_ids = _custom_provider_runtime_ids(
-                        _entry_name
-                    ) | _custom_provider_runtime_ids(_entry_provider_key)
-                    if (
-                        _entry_provider_key
-                        and _custom_provider_runtime_ids(_entry_provider_key)
-                        & _disabled_custom_provider_ids
-                    ):
-                        continue
-                    if _configured_custom_provider not in _entry_provider_ids:
-                        continue
-                    _configured_base_url = _normalize_route_base_url(
-                        _provider_entry.get("base_url")
-                    )
-                    if _configured_base_url:
-                        break
-        _active_route_url = str(agent.base_url or "")
-        _requested_route_url = str(base_url or "")
-        if "?" in _requested_route_url.split("#", 1)[0]:
-            try:
-                _requested_parts = urlparse(_requested_route_url)
-                _requested_without_query = urlunparse(
-                    _requested_parts._replace(query="")
-                )
-                if _normalize_route_base_url(
-                    _requested_without_query
-                ) == _normalize_route_base_url(_active_route_url):
-                    _active_route_url = _requested_route_url
-            except (TypeError, ValueError):
-                pass
-        _active_base_url = _normalize_route_base_url(_active_route_url)
-        _route_mismatch = _context_route_mismatch(
-            _configured_base_url,
-            _active_base_url,
-            _configured_provider,
-            agent.provider,
-            already_normalized=True,
-        )
-        _model_mismatch = bool(
-            _configured_default_runtime_model
-            and _configured_default_runtime_model != _active_runtime_model
-        )
-        if _model_mismatch or _route_mismatch:
-            _ra().logger.debug(
-                "Ignoring model.context_length=%s for startup runtime %s at %s "
-                "(configured default is %s at %s)",
-                _config_context_length,
-                agent.model,
-                _active_base_url or agent.provider,
-                _configured_default_model,
-                _configured_base_url or _model_cfg.get("provider"),
-            )
-            _config_context_length = None
+    _config_context_length = config_context_length_for_runtime(
+        agent, _agent_cfg, _custom_providers, base_url, warn_user=True
+    )
 
     # Store for reuse by _check_compression_model_feasibility (auxiliary
     # compression model context-length detection needs the same list).

@@ -3267,13 +3267,19 @@ def switch_model(
             load_config,
         )
 
+        from agent.agent_init import config_context_length_for_runtime
+
         _sm_cfg = load_config()
         _sm_custom_providers = get_compatible_custom_providers(_sm_cfg)
-        _destination_context_intent = get_custom_provider_context_length(
-            model=agent.model,
-            base_url=agent.base_url,
-            custom_providers=_sm_custom_providers,
+        _destination_context_intent = config_context_length_for_runtime(
+            agent, _sm_cfg, _sm_custom_providers, agent.base_url
         )
+        if _destination_context_intent is None:
+            _destination_context_intent = get_custom_provider_context_length(
+                model=agent.model,
+                base_url=agent.base_url,
+                custom_providers=_sm_custom_providers,
+            )
     except Exception:
         _destination_context_intent = None
     agent._config_context_length = _destination_context_intent
@@ -3353,6 +3359,7 @@ def switch_model(
                 provider=agent.provider,
                 api_mode=agent.api_mode,
             )
+            agent.context_compressor._config_context_length = _destination_context_intent
         except Exception:
             _restore_snapshot()
             raise

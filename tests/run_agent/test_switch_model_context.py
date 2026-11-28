@@ -119,6 +119,54 @@ def test_switch_model_clears_previous_config_context_length(mock_ctx_len):
     assert agent.context_compressor.context_length == 131_072
 
 
+@pytest.mark.parametrize("catalog_window", [131_072, 1_000_000])
+def test_reselect_uses_configured_window_only_on_its_own_route(catalog_window):
+    agent = _make_agent_with_compressor(config_context_length=900_000)
+    url = agent.base_url
+    config = {
+        "model": {"default": agent.model, "provider": agent.provider,
+                  "base_url": url, "context_length": 900_000},
+        "custom_providers": [{"name": "small", "base_url": url,
+                              "models": {"small-model": {"context_length": 65_536}}}],
+    }
+
+    def resolve(model, *, config_context_length, **kwargs):
+        return config_context_length or catalog_window
+
+    with (
+        patch("hermes_cli.config.load_config", return_value=config),
+        patch("agent.model_metadata.get_model_context_length", side_effect=resolve),
+    ):
+        for model, endpoint, pin in (
+            ("primary-model", url, 900_000),
+            ("small-model", url, 65_536),
+            ("primary-model", "https://other.example/v1", None),
+            ("primary-model", url, 900_000),
+        ):
+            agent.switch_model(model, "openrouter", api_key="test", base_url=endpoint)
+            compressor = agent.context_compressor
+            assert agent._config_context_length == compressor._config_context_length == pin
+            assert compressor.context_length == (pin or catalog_window)
+            if pin == 900_000:
+                assert compressor.threshold_tokens == 450_000
+
+
+@pytest.mark.parametrize("invalid_pin", [True, 0, -1, "not-a-size"])
+def test_invalid_default_pin_does_not_mask_per_model_window(invalid_pin):
+    agent = _make_agent_with_compressor(config_context_length=900_000)
+    cfg = {
+        "model": {"default": agent.model, "provider": agent.provider,
+                  "base_url": agent.base_url, "context_length": invalid_pin},
+        "custom_providers": [{"name": "local", "base_url": agent.base_url,
+                              "models": {agent.model: {"context_length": 262_144}}}],
+    }
+    with patch("hermes_cli.config.load_config", return_value=cfg):
+        agent.switch_model(agent.model, agent.provider, api_key="test", base_url=agent.base_url)
+    assert agent._config_context_length == 262_144
+    assert agent.context_compressor._config_context_length == 262_144
+    assert agent.context_compressor.context_length == 262_144
+
+
 def test_switch_model_without_config_context_length():
     """When switching models without config override, config_context_length should be None."""
     agent = _make_agent_with_compressor(config_context_length=None)

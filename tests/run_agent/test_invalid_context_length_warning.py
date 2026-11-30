@@ -55,7 +55,7 @@ def test_string_k_suffix_context_length_warns():
     warning_calls = [c for c in mock_logger.warning.call_args_list
                      if "Invalid" in str(c) and "256K" in str(c)]
     assert len(warning_calls) == 1
-    assert "plain integer" in str(warning_calls[0])
+    assert "positive integer" in str(warning_calls[0])
 
 
 

@@ -2602,6 +2602,10 @@ def load_gateway_config_for_runner() -> "GatewayConfig":
     unscoped load and are unaffected.
     """
     cfg = load_gateway_config()
+    from gateway.channel_config import UNREADABLE
+    if cfg.channel_config_notice == UNREADABLE:
+        cfg.multiplex_profiles = False
+        return cfg
     if not getattr(cfg, "multiplex_profiles", False):
         return cfg
     try:
@@ -9821,6 +9825,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             write_runtime_status(
                 gateway_state=gateway_state,
                 exit_reason=exit_reason,
+                channel_start_held=bool(self._running and self.config.channel_config_notice),
                 restart_requested=self._restart_requested,
                 active_agents=self._active_work_count(),
             )
@@ -17423,6 +17428,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         Checks the platform_registry first (plugin adapters), then falls
         through to the built-in if/elif chain for core platforms.
         """
+        from gateway.channel_config import channel_is_held
+        from hermes_constants import get_hermes_home
+        if channel_is_held(get_hermes_home(), platform.value):
+            return None
+
         if hasattr(config, "extra") and isinstance(config.extra, dict):
             config.extra.setdefault(
                 "group_sessions_per_user",

@@ -922,6 +922,10 @@ class HindsightMemoryProvider(MemoryProvider):
         try:
             cfg = _load_config()
             mode = cfg.get("mode", "cloud")
+            if getattr(sys, "frozen", False):
+                from tools.frozen_hindsight import activate
+                if mode in {"local", "local_embedded"} or not activate():
+                    return False
             if mode in {"local", "local_embedded"}:
                 available, _ = _check_local_runtime()
                 return available
@@ -935,22 +939,7 @@ class HindsightMemoryProvider(MemoryProvider):
             has_url = bool(cfg.get("api_url") or os.environ.get("HINDSIGHT_API_URL", ""))
             has_config = has_key or has_url
 
-            if not has_config:
-                return False
-
-            # In a normal Python env with lazy_deps available, config-only check
-            # is correct because ensure() can install the SDK on demand later.
-            # But in the PyInstaller frozen runtime (CN Desktop), lazy_deps is
-            # not available and the SDK must be pre-baked — fall back to checking
-            # actual SDK importability to avoid a false green light. See P-040.
-            try:
-                from tools.lazy_deps import ensure as _lazy_ensure
-                return True
-            except ImportError:
-                # Frozen runtime: tools.lazy_deps is not bundled.
-                import importlib.util
-                return importlib.util.find_spec("hindsight") is not None \
-                       or importlib.util.find_spec("hindsight_client") is not None
+            return has_config
         except Exception:
             return False
 
@@ -988,7 +977,7 @@ class HindsightMemoryProvider(MemoryProvider):
             "endpoint": api_url,
             "console_url": dashboard_url,
             "version": "",
-            "error": "Hindsight is not configured." if not configured else "",
+            "error": (self.unavailable_reason() or "Hindsight is not configured.") if not configured else "",
             "details": {
                 "kind": "hindsight",
                 "mode": mode,
@@ -1110,6 +1099,11 @@ class HindsightMemoryProvider(MemoryProvider):
             mode = cfg.get("mode", "cloud")
         except Exception:
             return ""
+        if getattr(sys, "frozen", False):
+            from tools.frozen_hindsight import INSTALL_HINT, activate
+            if mode in {"local", "local_embedded"}:
+                return "桌面版支持连接外部运行的 Hindsight 服务，请选择自托管模式。"
+            return "" if activate() else INSTALL_HINT
         if mode not in {"local", "local_embedded"}:
             return ""
         available, reason = _check_local_runtime()
@@ -1210,7 +1204,9 @@ class HindsightMemoryProvider(MemoryProvider):
         from tools.runtime_compat import is_frozen_runtime
 
         if is_frozen_runtime():
-            print("  ℹ Dependencies are pre-baked in the portable runtime; nothing to install.")
+            from tools.frozen_hindsight import INSTALL_HINT, activate
+            if not activate():
+                print(INSTALL_HINT)
         else:
             # Environment-aware install: sealed hosted venvs redirect to the durable
             # data-volume target instead of writing to /opt/hermes (NS-605).
@@ -1434,6 +1430,8 @@ class HindsightMemoryProvider(MemoryProvider):
     def _get_client(self):
         """Return the cached Hindsight client (created once, reused)."""
         if self._client is None:
+            if getattr(sys, "frozen", False) and self._mode in {"local", "local_embedded"}:
+                raise RuntimeError("桌面版支持连接外部运行的 Hindsight 服务，请选择自托管模式。")
             if self._mode == "local_embedded":
                 available, reason = _check_local_runtime()
                 if not available:

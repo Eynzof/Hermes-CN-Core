@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MANAGED_DIR = Path("/etc/hermes")
 
 _CACHE_LOCK = threading.Lock()
-# path_key -> (mtime_ns, size, parsed)
+# path_key -> (mtime_ns, size, ctime_ns, inode, parsed)
 _CONFIG_CACHE: Dict[str, tuple] = {}
 _ENV_CACHE: Dict[str, tuple] = {}
 
@@ -62,13 +62,15 @@ def get_managed_dir() -> Optional[Path]:
     A non-existent directory at either tier resolves to None (no managed scope),
     which is the common case and must be cheap + side-effect-free.
     """
+    directory = _managed_location()
+    return directory if directory is not None and directory.is_dir() else None
+
+
+def _managed_location() -> Optional[Path]:
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
-        p = Path(override)
-        return p if p.is_dir() else None
-    if _under_pytest():
-        return None
-    return _DEFAULT_MANAGED_DIR if _DEFAULT_MANAGED_DIR.is_dir() else None
+        return Path(override)
+    return None if _under_pytest() else _DEFAULT_MANAGED_DIR
 
 
 def invalidate_managed_cache() -> None:
@@ -78,7 +80,7 @@ def invalidate_managed_cache() -> None:
         _ENV_CACHE.clear()
 
 
-def _cached_read(path: Path, cache: Dict[str, tuple], parse):
+def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = False):
     """Shared (mtime_ns, size)-keyed read. Returns a deepcopy of the parsed value.
 
     Returns ``None`` when the file is absent or fails to parse (fail-open). A
@@ -88,18 +90,27 @@ def _cached_read(path: Path, cache: Dict[str, tuple], parse):
     """
     try:
         st = path.stat()
+    except FileNotFoundError:
+        if strict and path.is_symlink():
+            raise
+        return None
     except OSError:
-        return None  # absent
-    key = (st.st_mtime_ns, st.st_size)
+        if strict:
+            raise
+        return None
+    key = (st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
     path_key = str(path)
     with _CACHE_LOCK:
         hit = cache.get(path_key)
-        if hit is not None and hit[:2] == key:
-            return copy.deepcopy(hit[2])
+        if hit is not None and hit[:-1] == key:
+            return copy.deepcopy(hit[-1])
     try:
+        # Stable accepts legacy Windows comments. Strict controls I/O and YAML errors.
         with open(path, encoding="utf-8", errors="replace") as f:
             parsed = parse(f)
-    except Exception as exc:  # noqa: BLE001 — fail-open, but LOUD
+    except Exception as exc:
+        if strict:
+            raise
         logger.warning(
             "managed scope: failed to parse %s: %s — IGNORING this managed file. "
             "Admin policy from this file is NOT being applied. Fix and restart.",
@@ -108,20 +119,23 @@ def _cached_read(path: Path, cache: Dict[str, tuple], parse):
         )
         return None
     with _CACHE_LOCK:
-        cache[path_key] = (key[0], key[1], copy.deepcopy(parsed))
+        cache[path_key] = (*key, copy.deepcopy(parsed))
     return parsed
 
 
-def load_managed_config() -> dict:
+def load_managed_config(*, strict: bool = False) -> dict:
     """Parsed managed config.yaml, or {} when absent/malformed (fail-open)."""
-    managed_dir = get_managed_dir()
+    managed_dir = _managed_location() if strict else get_managed_dir()
     if managed_dir is None:
         return {}
     parsed = _cached_read(
         managed_dir / "config.yaml",
         _CONFIG_CACHE,
-        lambda f: yaml.safe_load(f) or {},
+        yaml.safe_load,
+        strict=strict,
     )
+    if strict and parsed is not None and not isinstance(parsed, dict):
+        raise ValueError("Managed config.yaml must contain a mapping")
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -134,7 +148,7 @@ def load_managed_env() -> Dict[str, str]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def apply_managed_overlay(config: dict) -> dict:
+def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
     """Overlay administrator-pinned config values on top of an already-built dict.
 
     The single, shared way for any config loader that builds its own dict
@@ -155,7 +169,7 @@ def apply_managed_overlay(config: dict) -> dict:
     returns ``config`` (callers pass a dict they own).
     """
     try:
-        managed = load_managed_config()
+        managed = load_managed_config(strict=True) if strict else load_managed_config()
         if not managed:
             return config
         # Imported lazily to avoid an import cycle (config imports managed_scope).
@@ -172,7 +186,9 @@ def apply_managed_overlay(config: dict) -> dict:
             managed_expanded = dict(managed_expanded)
             managed_expanded["model"] = {"default": managed_expanded["model"]}
         return _deep_merge(config, managed_expanded)
-    except Exception:  # noqa: BLE001 — overlay must never break a caller
+    except Exception:
+        if strict:
+            raise
         logger.warning("managed scope: failed to apply config overlay", exc_info=True)
         return config
 

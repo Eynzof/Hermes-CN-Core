@@ -3854,6 +3854,11 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 target_errors.append(msg)
                 delivery_errors.extend(target_errors)
                 continue
+            from gateway.channel_config import channel_is_held
+            from hermes_constants import get_hermes_home as current_profile_home
+            if channel_is_held(current_profile_home(), platform.value):
+                delivery_errors.append("渠道配置不可用，已暂停新连接。")
+                continue
             # Standalone path: run the async send in a fresh event loop (safe from any thread)
             coro = _send_to_platform(platform, pconfig, chat_id, cleaned_delivery_content, thread_id=thread_id, media_files=media_files)
             try:

@@ -41,6 +41,10 @@ def relay_url() -> Optional[str]:
     ``gateway.relay_url`` in config.yaml. A non-empty value activates the relay
     platform; absence means a normal direct/single-tenant gateway.
     """
+    from gateway.channel_config import channel_is_held
+    from hermes_constants import get_hermes_home
+    if channel_is_held(get_hermes_home(), "relay"):
+        return None
     url = os.environ.get("GATEWAY_RELAY_URL", "").strip()
     if url:
         return url.rstrip("/")
@@ -906,6 +910,11 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
     the ``RelayAdapter`` negotiates the real ``CapabilityDescriptor`` at
     ``connect()`` time via ``transport.handshake()``.
     """
+    if force or url is not None:
+        from gateway.channel_config import channel_is_held
+        from hermes_constants import get_hermes_home
+        if channel_is_held(get_hermes_home(), "relay"):
+            return False
     resolved_url = url if url is not None else relay_url()
     if not (force or resolved_url):
         return False

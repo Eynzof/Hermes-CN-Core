@@ -330,6 +330,8 @@ def _iter_external_files(base: Path) -> List[Path]:
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
     parts = rel_path.parts
+    if parts and parts[0] in {"overrides", "extensions"}:
+        return True
 
     for part in parts:
         if part not in _EXCLUDED_DIRS:

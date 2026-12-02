@@ -51,6 +51,12 @@ on:
         description: "Recover runtime-v<version> into a draft; enter the exact 40-character commit SHA of the existing tag"
         required: false
         type: string
+      darwin_arm64_runner:
+        description: "Runner for the macOS arm64 build; hermes-release-arm64 is the maintainer's single-use self-hosted Mac"
+        required: false
+        default: macos-15
+        type: choice
+        options: [macos-15, hermes-release-arm64]
 
 permissions:
   contents: write  # needed to create the Release + upload assets
@@ -79,7 +85,7 @@ jobs:
             arch: x64
             ext: .exe
           # Target macOS 14 when selecting wheels on the supported hosted runner.
-          - runner: macos-15
+          - runner: ${{ inputs.darwin_arm64_runner || 'macos-15' }}
             platform: darwin
             arch: arm64
             ext: ""
@@ -902,6 +908,34 @@ jobs:
           name: diagnostics-runtime-darwin-${{ matrix.arch }}
           path: diagnostics/
           if-no-files-found: ignore
+
+      # A self-hosted Mac keeps its user keychain list between jobs: always
+      # drop the temporary signing keychain and certificate, even on failure.
+      - name: Remove macOS signing keychain
+        if: always() && matrix.platform == 'darwin'
+        shell: bash
+        run: |
+          signing_keychain="$RUNNER_TEMP/hermes-runtime-signing.keychain-db"
+          remaining=()
+          while IFS= read -r keychain; do
+            keychain="${keychain#"${keychain%%[![:space:]]*}"}"
+            keychain="${keychain#\"}"
+            keychain="${keychain%\"}"
+            if [[ -n "$keychain" && "$keychain" != *hermes-runtime-signing.keychain-db ]]; then
+              remaining+=("$keychain")
+            fi
+          done < <(security list-keychains -d user)
+          if (( ${#remaining[@]} )); then
+            security list-keychains -d user -s "${remaining[@]}"
+          fi
+          if [[ -e "$signing_keychain" ]]; then
+            security delete-keychain "$signing_keychain"
+          fi
+          rm -f "$RUNNER_TEMP/hermes-runtime-apple-certificate.p12"
+          if security list-keychains -d user | grep -F hermes-runtime-signing.keychain-db; then
+            echo "::error::temporary signing keychain is still in the user keychain list"
+            exit 1
+          fi
 
   release:
     needs: build

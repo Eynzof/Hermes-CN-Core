@@ -232,7 +232,7 @@ class TestWhereGitExecutables:
                 stderr="",
             )
 
-        monkeypatch.setattr(local_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(local_mod, "bounded_probe_run", fake_run)
         assert _where_git_executables() == [
             r"C:\Program Files\Git\cmd\git.exe",
             r"D:\scoop\apps\git\cmd\git.exe",
@@ -241,17 +241,17 @@ class TestWhereGitExecutables:
 
     def test_nonzero_returns_empty(self, monkeypatch):
         monkeypatch.setattr(
-            local_mod.subprocess,
-            "run",
+            local_mod,
+            "bounded_probe_run",
             lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, stdout="", stderr=""),
         )
         assert _where_git_executables() == []
 
     def test_oserror_returns_empty(self, monkeypatch):
         def raise_oserror(argv, **kwargs):
-            raise OSError("where.exe not found")
+            return None
 
-        monkeypatch.setattr(local_mod.subprocess, "run", raise_oserror)
+        monkeypatch.setattr(local_mod, "bounded_probe_run", raise_oserror)
         assert _where_git_executables() == []
 
 
@@ -268,7 +268,7 @@ class TestGitExecPath:
                 stderr="",
             )
 
-        monkeypatch.setattr(local_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(local_mod, "bounded_probe_run", fake_run)
         assert (
             _git_exec_path(r"C:\Program Files\Git\cmd\git.exe")
             == r"C:\Program Files\Git\mingw64\libexec\git-core"
@@ -276,24 +276,24 @@ class TestGitExecPath:
 
     def test_timeout_returns_none(self, monkeypatch):
         def raise_timeout(argv, **kwargs):
-            raise subprocess.TimeoutExpired(argv, 5)
+            return None
 
-        monkeypatch.setattr(local_mod.subprocess, "run", raise_timeout)
+        monkeypatch.setattr(local_mod, "bounded_probe_run", raise_timeout)
         assert _git_exec_path(r"C:\Git\cmd\git.exe") is None
 
     def test_nonzero_returns_none(self, monkeypatch):
         monkeypatch.setattr(
-            local_mod.subprocess,
-            "run",
+            local_mod,
+            "bounded_probe_run",
             lambda argv, **kwargs: subprocess.CompletedProcess(argv, 128, stdout="", stderr=""),
         )
         assert _git_exec_path(r"C:\Git\cmd\git.exe") is None
 
     def test_oserror_returns_none(self, monkeypatch):
         def raise_oserror(argv, **kwargs):
-            raise OSError("git cannot run")
+            return None
 
-        monkeypatch.setattr(local_mod.subprocess, "run", raise_oserror)
+        monkeypatch.setattr(local_mod, "bounded_probe_run", raise_oserror)
         assert _git_exec_path(r"C:\Git\cmd\git.exe") is None
 
 
@@ -357,6 +357,25 @@ class TestFindBashUsesGitExeChain:
         )
 
         assert _find_bash() == str(bash_exe)
+
+    def test_git_discovery_skipped_when_earlier_candidate_starts(
+        self, tmp_path, monkeypatch
+    ):
+        """#188: where.exe / ``git --exec-path`` are the last resort; they
+        must not run when a cheaper candidate already starts."""
+        self._clear_win_env(monkeypatch, tmp_path)
+        custom = tmp_path / "custom" / "bash.exe"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("", encoding="utf-8")
+        monkeypatch.setenv("HERMES_GIT_BASH_PATH", str(custom))
+
+        def _boom():
+            raise AssertionError("git discovery must not run")
+
+        monkeypatch.setattr(local_mod, "_where_git_executables", _boom)
+        monkeypatch.setattr(local_mod, "_bash_starts", lambda p: p == str(custom))
+
+        assert _find_bash() == str(custom)
 
     def test_no_candidates_raises_helpful_error(self, tmp_path, monkeypatch):
         self._clear_win_env(monkeypatch, tmp_path)

@@ -1031,40 +1031,54 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     # continuation. Fix for #20001.
     if _desktop_automatic_cleanup and not session_id:
         _release_active_session_slot(session)
-    _lifecycle_guard = (
-        _other_runtime_lease_guard(session_id, session)
-        if _desktop_automatic_cleanup and session_id
-        else contextlib.nullcontext(False)
-    )
-    with _lifecycle_guard as _other_runtime_owns_lifecycle:
-        _tui_owns_lifecycle = not _other_runtime_owns_lifecycle
-        if _other_runtime_owns_lifecycle:
-            logger.info(
-                "Preserving session %s during %s: another backend owns an active lease",
-                session_id,
-                end_reason,
-            )
+    # Open the session's state.db and read its source BEFORE taking the
+    # active-session registry lock.  Opening a profile SessionDB runs the full
+    # schema init (and may wait out write contention); holding the
+    # cross-process registry lock across that froze every other lease
+    # operation -- new sessions, the idle reaper, status snapshots -- behind
+    # one slow database.  Only the ownership check and the end_session write
+    # need to sit under the lock.
+    with contextlib.ExitStack() as _db_stack:
+        db = None
+        source = ""
         if session_id:
             try:
                 # End the row in the *session's* profile state.db (app-global
                 # remote mode), not the launch profile's shared handle.
-                with _session_db(session) as db:
-                    if db is not None:
-                        # Don't end gateway-originated sessions — the gateway owns
-                        # their lifecycle.  The TUI is a viewer, not the owner.
-                        # Ending a gateway session in state.db triggers a Groundhog
-                        # Day routing loop: the gateway's #54878 self-heal detects
-                        # the stale entry, recovers to the parent session, context
-                        # compression splits back to the reaped child, and the cycle
-                        # repeats on every inbound message.  (#60609)
-                        row = db.get_session(session_id)
-                        source = (row or {}).get("source", "")
-                        if _is_gateway_owned_source(source):
-                            _tui_owns_lifecycle = False
-                        elif _tui_owns_lifecycle:
-                            db.end_session(session_id, end_reason)
+                db = _db_stack.enter_context(_session_db(session))
+                if db is not None:
+                    # Don't end gateway-originated sessions — the gateway owns
+                    # their lifecycle.  The TUI is a viewer, not the owner.
+                    # Ending a gateway session in state.db triggers a Groundhog
+                    # Day routing loop: the gateway's #54878 self-heal detects
+                    # the stale entry, recovers to the parent session, context
+                    # compression splits back to the reaped child, and the cycle
+                    # repeats on every inbound message.  (#60609)
+                    row = db.get_session(session_id)
+                    source = (row or {}).get("source", "")
             except Exception:
-                pass
+                db = None
+        _lifecycle_guard = (
+            _other_runtime_lease_guard(session_id, session)
+            if _desktop_automatic_cleanup and session_id
+            else contextlib.nullcontext(False)
+        )
+        with _lifecycle_guard as _other_runtime_owns_lifecycle:
+            _tui_owns_lifecycle = not _other_runtime_owns_lifecycle
+            if _other_runtime_owns_lifecycle:
+                logger.info(
+                    "Preserving session %s during %s: another backend owns an active lease",
+                    session_id,
+                    end_reason,
+                )
+            if db is not None:
+                if _is_gateway_owned_source(source):
+                    _tui_owns_lifecycle = False
+                elif _tui_owns_lifecycle:
+                    try:
+                        db.end_session(session_id, end_reason)
+                    except Exception:
+                        pass
 
     # A session's in-flight async delegations end WITH the session (#55578):
     # once nobody owns the return address, a still-running background subagent

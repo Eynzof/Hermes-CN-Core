@@ -515,9 +515,10 @@ def _apply_active_turn_redirect(agent: Any, messages: List[Dict[str, Any]], text
             # canonical neutral interruption placeholder, never
             # _INTERRUPT_SCAFFOLD_MARKER: replaying the scaffold as assistant
             # text made the model echo it and self-replicate ghost rows
-            # (#81841).
-            from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER
-
+            # (#81841).  Uses the module-level import: a function-local
+            # ``from ... import _INTERRUPTED_PLACEHOLDER`` here made the name
+            # local to the whole function, so the ``content`` line above
+            # raised UnboundLocalError on every hidden redirect (Core #184).
             placeholder["api_content"] = _INTERRUPTED_PLACEHOLDER
         append_message(messages, placeholder)
         append_message(

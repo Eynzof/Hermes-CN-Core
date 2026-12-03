@@ -1698,6 +1698,14 @@ def _wal_reset_repair_hint() -> str:
     Uses the codebase's install-type detection so the hint matches what
     ``hermes update`` can actually do for this install (#75153).
     """
+    if getattr(sys, "frozen", False):
+        # The CN Desktop runtime is a frozen executable: there is no
+        # ``hermes`` on PATH and ``hermes update`` cannot replace the
+        # bundled SQLite.  The only real fix is a newer runtime (Core #181).
+        return (
+            "update Hermes CN Desktop to a version whose runtime bundles "
+            "SQLite 3.51.3+"
+        )
     try:
         from hermes_cli.config import (
             detect_install_method,

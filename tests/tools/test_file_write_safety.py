@@ -681,6 +681,43 @@ class TestProtectedInstructionFiles:
 
     # ---- gateway round-trip ----------------------------------------------
 
+    def test_gateway_desktop_approve_choice_allows(self, tmp_path):
+        """Core #190: the Desktop approval card answers ``approve``."""
+        import tools.approval as A
+        session_key = "protected-files-desktop-approve"
+        token = A.set_current_session_key(session_key)
+        try:
+            def notify(approval_data):
+                A.resolve_gateway_approval(session_key, "approve")
+
+            A.register_gateway_notify(session_key, notify)
+            try:
+                res = self._write(tmp_path / "AGENTS.md", "desktop approved")
+                assert not res.get("error"), res
+                assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "desktop approved"
+            finally:
+                A.unregister_gateway_notify(session_key)
+        finally:
+            A.reset_current_session_key(token)
+
+    def test_gateway_unknown_choice_blocks_as_protocol_error(self, tmp_path):
+        import tools.approval as A
+        session_key = "protected-files-unknown-choice"
+        token = A.set_current_session_key(session_key)
+        try:
+            def notify(approval_data):
+                A.resolve_gateway_approval(session_key, "maybe")
+
+            A.register_gateway_notify(session_key, notify)
+            try:
+                res = self._write(tmp_path / "AGENTS.md", "nope")
+                assert "unrecognised approval choice" in str(res.get("error"))
+                assert not (tmp_path / "AGENTS.md").exists()
+            finally:
+                A.unregister_gateway_notify(session_key)
+        finally:
+            A.reset_current_session_key(token)
+
     def test_gateway_notify_resolve_once_allows(self, tmp_path):
         import tools.approval as A
         session_key = "protected-files-test-session"

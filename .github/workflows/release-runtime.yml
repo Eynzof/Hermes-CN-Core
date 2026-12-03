@@ -197,6 +197,18 @@ jobs:
           echo "OPENSSL_DIR=$RUNNER_TEMP/hermes-openssl14" >> "$GITHUB_ENV"
           echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
 
+      - name: Build pinned SQLite for Linux
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          # ubuntu-22.04 ships SQLite 3.37.2, which has the WAL-reset
+          # corruption bug (Core #181). Build a pinned, hash-checked release
+          # and put it first on the loader path so PyInstaller bundles it.
+          bash scripts/build_linux_sqlite.sh "$RUNNER_TEMP/hermes-sqlite"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/hermes-sqlite${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          mkdir -p diagnostics
+          cp "$RUNNER_TEMP/hermes-sqlite/build-record.json" diagnostics/sqlite-linux-build-record.json
+
       - name: Install build deps + agent
         shell: bash
         run: |
@@ -786,6 +798,14 @@ jobs:
               exit "$status_code"
             fi
           fi
+
+      - name: Verify frozen runtime SQLite
+        shell: bash
+        run: |
+          # Core #181: refuse to ship a SQLite with the WAL-reset corruption
+          # bug or without the FTS/RTREE/math options existing state.db needs.
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          HERMES_HOME="$RUNNER_TEMP/hermes-sqlite-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_sqlite.py
 
       - name: Verify frozen local speech dependencies
         shell: bash

@@ -608,3 +608,50 @@ class TestContextAwareCorrectness:
         # Was ~5.5s before anchoring; generous ceiling to avoid CI flake.
         assert elapsed < 2.0, f"context_aware no-match took {elapsed:.2f}s"
 
+
+
+
+class TestUnescapeKeepsWindowsPaths:
+    """Core #183: a multi-line match in a CRLF file always contains a real CR,
+    which used to turn every ``\r`` in new_string -- including the one in
+    ``tdx_local\run_mainwave.bat`` -- into a carriage return."""
+
+    def test_crlf_multiline_replace_keeps_backslash_r_path(self):
+        content = (
+            "| a | closing\\run_closing.bat | x |\r\n"
+            "| b | tdx_local\\run_mainwave.bat | y |\r\n"
+            "| c | closing\\run_s2_pick.bat | z |\r\n"
+        )
+        old = (
+            "| b | tdx_local\\run_mainwave.bat | y |\r\n"
+            "| c | closing\\run_s2_pick.bat | z |"
+        )
+        new = "| b | tdx_local\\run_mainwave.bat | y |"
+        out, count, _, err = fuzzy_find_and_replace(content, old, new)
+        assert err is None and count == 1
+        assert "tdx_local\\run_mainwave.bat" in out
+        assert out.count("\r") == content.count("\r") - 1
+
+    def test_misescaped_crlf_line_ending_is_still_fixed(self):
+        content = "one\r\ntwo\r\nthree\r\n"
+        out, count, _, err = fuzzy_find_and_replace(
+            content, "one\r\ntwo", "ONE\\r\nTWO"
+        )
+        assert err is None and count == 1
+        assert out == "ONE\r\nTWO\r\nthree\r\n"
+
+    def test_tab_file_keeps_literal_backslash_t_path(self):
+        content = "\tpath = dir\\test\\file.txt\n\tnext = 1\n"
+        old = "\tpath = dir\\test\\file.txt\n\tnext = 1"
+        new = "\tpath = dir\\test\\other.txt\n\tnext = 2"
+        out, count, _, err = fuzzy_find_and_replace(content, old, new)
+        assert err is None and count == 1
+        assert "dir\\test\\other.txt" in out
+
+    def test_misescaped_tab_indent_is_still_fixed(self):
+        content = "def f():\n\treturn 1\n"
+        out, count, _, err = fuzzy_find_and_replace(
+            content, "\treturn 1", "\\treturn 2"
+        )
+        assert err is None and count == 1
+        assert out == "def f():\n\treturn 2\n"

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -243,6 +244,20 @@ def test_agent_provider_timeout_delivery_keeps_fallback_guidance(hermes_env, mon
 # ---------------------------------------------------------------------------
 # _run_job_script: shell-script support
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Bash resolution")
+def test_unusable_windows_bash_returns_setup_guidance(hermes_env, monkeypatch):
+    from cron import scheduler
+    from tools.environments import local
+
+    (hermes_env / "scripts" / "job.sh").write_text("echo hello", encoding="utf-8")
+    monkeypatch.setattr(local, "_find_bash", lambda *, raise_if_missing: None)
+    ok, output = scheduler._run_job_script("job.sh")
+
+    assert not ok
+    assert "Git for Windows" in output
+    assert "job.sh" in output
 
 
 def test_run_job_script_path_traversal_still_blocked(hermes_env):

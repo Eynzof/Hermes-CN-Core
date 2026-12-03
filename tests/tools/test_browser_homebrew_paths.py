@@ -221,13 +221,14 @@ class TestFindAgentBrowser:
         with patch("shutil.which", side_effect=mock_which), \
              patch("os.path.isdir", return_value=False), \
              patch.object(Path, "exists", mock_path_exists), \
-             patch("tools.browser_tool.node_tool_runnable", return_value=True), \
+             patch("tools.browser_tool.node_tool_runnable") as probe, \
              patch(
                  "tools.browser_tool._discover_homebrew_node_dirs",
                  return_value=[],
              ):
             result = _find_agent_browser(validate=False)
 
+        probe.assert_not_called()
         assert result == "npx agent-browser"
 
 

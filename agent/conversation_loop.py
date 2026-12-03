@@ -496,13 +496,7 @@ def _apply_active_turn_redirect(agent: Any, messages: List[Dict[str, Any]], text
         # then echoes (#81841 / incomplete #73146 else branch).
         placeholder: Dict[str, Any] = {
             "role": "assistant",
-            # Nothing reached the screen: carry the same neutral interrupted
-            # marker the upstream heal pass uses ("[response interrupted]") so
-            # the row stays non-empty on the wire — the fork's P-024 fused
-            # sanitizer DROPS empty-content assistant turns, which would
-            # otherwise remove the alternation placeholder and leave a
-            # user→user tail.  The scaffold itself never lands here (#81841).
-            "content": visible or _INTERRUPTED_PLACEHOLDER,
+            "content": visible,
         }
         if not visible:
             placeholder["display_kind"] = "hidden"

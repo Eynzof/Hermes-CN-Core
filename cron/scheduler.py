@@ -4420,16 +4420,16 @@ def _run_job_script(
     # choice explicit here keeps the allowed surface small and auditable.
     suffix = path.suffix.lower()
     if suffix in {".sh", ".bash"}:
-        # Resolve bash dynamically so Linux/macOS work.  On Windows
-        # there is no bash — return a clear error telling users to use
-        # .py scripts instead.
-        _bash = shutil.which("bash") or (
-            "/bin/bash" if os.path.isfile("/bin/bash") else None
-        )
+        if sys.platform == "win32":
+            from tools.environments.local import _find_bash
+
+            _bash = _find_bash(raise_if_missing=False)
+        else:
+            _bash = shutil.which("bash") or ("/bin/bash" if os.path.isfile("/bin/bash") else None)
         if _bash is None:
             return False, (
-                f"Cannot run .sh/.bash script {path.name!r}: bash not found on PATH. "
-                "On Windows, rewrite the script as Python (.py)."
+                f"Cannot run .sh/.bash script {path.name!r}: bash not found or could not start. "
+                "On Windows, install Git for Windows or use a Python (.py) script."
             )
         argv = [_bash, str(path)]
         env_overlay: dict[str, str] = {}

@@ -12,6 +12,29 @@ import pytest
 
 
 
+@pytest.mark.parametrize("behind", [0, 3])
+def test_frozen_cli_uses_desktop_update_source(tmp_path, monkeypatch, capsys, behind):
+    import sys
+
+    from hermes_cli import __version__
+    from hermes_cli._startup_fast import print_fast_version_info
+    from hermes_cli.banner import check_for_updates
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cache = tmp_path / ".update_check"
+    source_status = json.dumps({"ts": time.time(), "behind": behind, "ver": __version__})
+    cache.write_text(source_status)
+
+    assert check_for_updates() is None
+    print_fast_version_info()
+    output = capsys.readouterr().out
+    assert "桌面端「软件更新」" in output
+    assert "Up to date" not in output
+    assert "commits behind" not in output
+    assert cache.read_text() == source_status
+
+
 def test_check_for_updates_uses_cache(tmp_path, monkeypatch):
     """When cache is fresh, check_for_updates should return cached value without calling git."""
     from hermes_cli.banner import check_for_updates

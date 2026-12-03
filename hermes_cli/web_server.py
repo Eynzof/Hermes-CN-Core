@@ -5600,6 +5600,29 @@ def _validate_messaging_env_value(platform_id: str, key: str, value: str) -> Non
             )
 
 
+def _restart_child_is_serving(proc, command) -> bool:
+    """A manual restart child can become the gateway and stay alive indefinitely."""
+    if not command:
+        return False
+    from gateway.status import get_runtime_status_running_pid, read_runtime_status
+
+    # A managed runtime writes its state in its own runtime directory, including
+    # when a profile was selected. Plain named profiles write in their own home.
+    home = None
+    path = None
+    if command[0] == "-p":
+        from hermes_cli.profiles import get_profile_dir
+
+        home = get_profile_dir(command[1])
+        if not os.environ.get("HERMES_GATEWAY_RUNTIME_DIR"):
+            path = home / "gateway_state.json"
+    state = read_runtime_status(path)
+    return bool(
+        state and state.get("gateway_state") == "running" and state.get("pid") == proc.pid
+        and get_runtime_status_running_pid(state, expected_home=home) == proc.pid
+    )
+
+
 def _spawn_gateway_restart(
     profile: Optional[str] = None,
     extra_env: Optional[Dict[str, str]] = None,
@@ -5638,10 +5661,10 @@ def _spawn_gateway_restart(
 
     subcommand = _gateway_subcommand(profile, "restart")
     existing = _ACTION_PROCS.get("gateway-restart")
-    if existing is not None and existing.poll() is None:
+    existing_command = _ACTION_COMMANDS.get("gateway-restart")
+    if existing is not None and existing.poll() is None and not _restart_child_is_serving(existing, existing_command):
         if extra_env:
             raise RuntimeError("gateway restart already in progress")
-        existing_command = _ACTION_COMMANDS.get("gateway-restart")
         if existing_command is None or existing_command == tuple(subcommand):
             return existing, True
         raise RuntimeError("gateway restart already in progress for another profile")

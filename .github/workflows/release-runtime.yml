@@ -365,7 +365,7 @@ jobs:
                     "alibabacloud_tea_openapi", "alibabacloud_tea_util",
                     "aiohttp", "qrcode", "defusedxml", "certifi", "typer",
                     "edge_tts", "pydantic", "dateutil", "typing_extensions", "urllib3",
-                    "supermemory", "mem0", "ddgs", "exa_py", "firecrawl", "parallel"):
+                    "supermemory", "mem0", "ddgs", "exa_py", "firecrawl", "parallel", "acp"):
               try:
                   importlib.import_module(m)
               except Exception as e:
@@ -471,6 +471,9 @@ jobs:
             --hidden-import smtplib \
             --hidden-import filecmp \
             --add-data "optional-mcps:optional-mcps" \
+            --collect-submodules acp_adapter \
+            --collect-submodules acp \
+            --copy-metadata agent-client-protocol \
             --collect-submodules hermes_cli \
             --collect-submodules tui_gateway \
             --collect-submodules fastapi \
@@ -658,6 +661,7 @@ jobs:
             test -f "$internal/plugins/web/$p/plugin.yaml" || { echo "::error::missing web plugin $p plugin.yaml" >&2; exit 1; }
           done
 
+          HERMES_HOME="$RUNNER_TEMP/hermes-acp-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" acp --check
           HERMES_HOME="$RUNNER_TEMP/hermes-tools-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_tools.py
 
       - name: Normalize macOS framework layout
@@ -740,7 +744,7 @@ jobs:
                      aiohttp websockets apscheduler aiofiles qrcode pypng \
                      defusedxml cryptography pycryptodome certifi \
                      supermemory mem0ai ddgs exa_py firecrawl_py \
-                     parallel_web; do
+                     parallel_web agent_client_protocol; do
             if [[ -z "$(find "$internal" -maxdepth 1 -type d -name "${pkg}-*.dist-info" -print -quit)" ]]; then
               echo "::error::Frozen runtime is missing ${pkg} package metadata" >&2
               find "dist/$NAME" -maxdepth 3 -type d -iname "${pkg}*" -print >&2

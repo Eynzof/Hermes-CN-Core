@@ -449,148 +449,6 @@ class TestActiveTurnRedirectCheckpoint:
         )
 
 
-    def test_redirect_during_tool_execution_uses_safe_steer_boundary(self):
-        agent = _bare_agent()
-        agent._executing_tools = True
-
-        assert agent.redirect("also check migrations") is True
-        assert agent._pending_redirect is None
-        assert agent._pending_steer == "also check migrations"
-        assert agent._interrupt_requested is False
-
-
-class TestActiveTurnRedirectCheckpoint:
-    def test_assistant_tail_puts_correction_last(self):
-        from agent.conversation_loop import _apply_active_turn_redirect
-
-        agent = _bare_agent()
-        agent._current_streamed_assistant_text = "Visible draft."
-        messages = [
-            {"role": "user", "content": "start"},
-            {"role": "assistant", "content": "committed assistant item"},
-        ]
-
-        _apply_active_turn_redirect(agent, messages, "Use Postgres instead.")
-
-        assert [m["role"] for m in messages] == ["user", "assistant", "user"]
-        assert messages[-1]["role"] == "user"
-        assert messages[-1]["content"] == "Use Postgres instead."
-        assert sum(1 for m in messages if m["role"] == "assistant") == 1
-        # Scaffolding is provider-replay text, carried in the sidecar so the
-        # model still sees the interrupted context — never in the transcript.
-        replayed = messages[-1]["api_content"]
-        assert "Visible draft." in replayed
-        assert "Context from the interrupted assistant response" in replayed
-        assert replayed.endswith("Use Postgres instead.")
-
-    def test_scaffolding_never_lands_in_transcript_content(self):
-        """The checkpoint machinery is for the MODEL, not the transcript.
-
-        Persisting ``[This response was interrupted by a user correction.]``
-        into ``content`` painted raw scaffolding as an assistant bubble on
-        every reload. It must ride in ``api_content`` (replayed to the
-        provider) while ``content`` stays clean, or be marked
-        ``display_kind="hidden"`` when there is no clean form at all.
-        """
-        from agent.conversation_loop import _apply_active_turn_redirect
-
-        scaffolding = (
-            "[This response was interrupted by a user correction.]",
-            "Visible response before the interruption:",
-            "[Context from the interrupted assistant response]",
-        )
-
-        for tail_role in ("tool", "assistant"):
-            for streamed in ("Partial reply on screen.", ""):
-                agent = _bare_agent()
-                agent._current_streamed_assistant_text = streamed
-                messages = [{"role": "user", "content": "start"}]
-                if tail_role == "assistant":
-                    messages.append({"role": "assistant", "content": "committed"})
-                else:
-                    messages.append(
-                        {"role": "assistant", "tool_calls": [{"id": "a"}]}
-                    )
-                    messages.append(
-                        {"role": "tool", "content": "out", "tool_call_id": "a"}
-                    )
-
-                _apply_active_turn_redirect(agent, messages, "New direction.")
-
-                for msg in messages:
-                    if msg.get("display_kind") == "hidden":
-                        continue  # dropped by every transcript surface
-                    content = str(msg.get("content", ""))
-                    for marker in scaffolding:
-                        assert marker not in content, (
-                            f"scaffolding leaked into visible content "
-                            f"(tail={tail_role}, streamed={bool(streamed)}): {content!r}"
-                        )
-
-                # The user's correction is always shown verbatim.
-                assert messages[-1]["content"] == "New direction."
-                # ...and the model still receives the interrupted context.
-                replayed = "".join(
-                    str(m.get("api_content") or m.get("content", "")) for m in messages
-                )
-                assert "[This response was interrupted by a user correction.]" in replayed
-                if streamed:
-                    assert streamed in replayed
-
-    def test_checkpoint_never_replays_chain_of_thought(self):
-        """Raw CoT serialized into checkpoint content reads to Anthropic's
-        output classifier as reasoning-injection; because the checkpoint is
-        persisted and replayed on every later call, one redirect during a
-        thinking phase permanently bricked sessions with deterministic
-        empty-response storms (July 2026). Reasoning must never appear in
-        replayable content — in either the assistant-checkpoint or the
-        merged-user-correction shape."""
-        from agent.conversation_loop import _apply_active_turn_redirect
-
-        for tail_role in ("user", "assistant"):
-            agent = _bare_agent()
-            # Simulate a surface having displayed reasoning this turn.
-            agent._current_streamed_reasoning_text = "SECRET chain of thought."
-            agent._current_streamed_assistant_text = "Visible draft."
-            messages = [{"role": "user", "content": "start"}]
-            if tail_role == "assistant":
-                messages.append({"role": "assistant", "content": "committed"})
-
-            _apply_active_turn_redirect(agent, messages, "Change course.")
-
-            # Check BOTH the transcript content and the replayed sidecar —
-            # the sidecar is what actually reaches the provider.
-            serialized = "".join(
-                str(m.get("content", "")) + str(m.get("api_content") or "")
-                for m in messages
-            )
-            assert "SECRET chain of thought." not in serialized
-            assert "Reasoning shown before the interruption" not in serialized
-            assert "Visible draft." in serialized
-
-    def test_checkpoint_omits_reasoning_label_when_nothing_visible(self):
-        from agent.conversation_loop import _apply_active_turn_redirect
-
-        agent = _bare_agent()
-        agent._current_streamed_reasoning_text = "thinking only, no text yet"
-        messages = [{"role": "user", "content": "start"}]
-
-        _apply_active_turn_redirect(agent, messages, "New direction.")
-
-        checkpoint_row = messages[-2]
-        correction = messages[-1]
-        # Nothing was on screen, so the row exists only for the model: hidden
-        # from every transcript surface.
-        assert checkpoint_row["display_kind"] == "hidden"
-        # Upstream #81841: the scaffold is replayed via the CORRECTION's
-        # api_content sidecar — never on the placeholder assistant row (an
-        # assistant row inlining the scaffold makes the model echo it).
-        assert "api_content" not in checkpoint_row
-        assert (
-            "This response was interrupted by a user correction."
-            not in (checkpoint_row.get("content") or "")
-        )
-        assert correction["content"] == "New direction."
 class TestEmptyHiddenAssistantRehealRegression:
     """#88955: a no-visible-text redirect persisted an empty
     ``display_kind="hidden"`` assistant placeholder that the pre-call sanitizer
@@ -1017,9 +875,9 @@ class TestLegacyHiddenPlaceholderWireSubstitution:
             _mock_response(content="ok", finish_reason="stop"),
         ]
         sanitizer_inputs = []
-        _real_repair = _arh.repair_empty_non_final_messages
+        real_sanitize = _arh.sanitize_api_messages
 
-        def _spy_repair(messages, *a, **k):
+        def capture_sanitizer_input(messages):
             sanitizer_inputs.append(
                 [
                     (m.get("role"), m.get("content"))
@@ -1027,7 +885,7 @@ class TestLegacyHiddenPlaceholderWireSubstitution:
                     if isinstance(m, dict)
                 ]
             )
-            return _real_repair(messages, *a, **k)
+            return real_sanitize(messages)
         # Legacy pre-fix row: no api_content sidecar.
         history = [
             {"role": "user", "content": "start"},
@@ -1042,7 +900,7 @@ class TestLegacyHiddenPlaceholderWireSubstitution:
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
             patch.object(
-                _arh, "repair_empty_non_final_messages", side_effect=_spy_repair
+                _arh, "sanitize_api_messages", side_effect=capture_sanitizer_input
             ),
         ):
             agent.run_conversation("next question", conversation_history=history)
@@ -1050,7 +908,7 @@ class TestLegacyHiddenPlaceholderWireSubstitution:
         # Precondition: the sanitizer actually ran on this call path.
         assert sanitizer_inputs, "sanitizer was never invoked — test is vacuous"
         # The projection already filled the legacy row BEFORE sanitization:
-        # every assistant row the sanitizer saw carried payload, so it healed 0.
+        # every assistant row the sanitizer saw already carried a payload.
         for snapshot in sanitizer_inputs:
             for role, content in snapshot:
                 if role == "assistant":

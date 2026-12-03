@@ -139,16 +139,11 @@ class TestXiaomiModelCatalog:
         from agent.models_dev import PROVIDER_TO_MODELS_DEV
         assert PROVIDER_TO_MODELS_DEV["xiaomi"] == "xiaomi"
 
-    def test_static_model_list_fallback(self):
-        """Static _PROVIDER_MODELS fallback must exist for model picker.
+    def test_static_model_list_fallback(self, monkeypatch):
+        from hermes_cli import auth, models
 
-        We only assert the provider key is present — the specific model
-        names are data that changes with upstream releases and doesn't
-        belong in tests.
-        """
-        from hermes_cli.models import _PROVIDER_MODELS
-        assert "xiaomi" in _PROVIDER_MODELS
-        assert len(_PROVIDER_MODELS["xiaomi"]) >= 1
+        monkeypatch.setattr(auth, "resolve_api_key_provider_credentials", lambda provider: {})
+        assert models.provider_model_ids("mimo") == ["mimo-v2.6-pro", "mimo-v2.6-flash"]
 
     def test_list_agentic_models_mock(self, monkeypatch):
         """When models.dev returns Xiaomi data, list_agentic_models should return models."""

@@ -1594,6 +1594,7 @@ bedrock = [
     { name = "boto3" },
 ]
 cn-desktop = [
+    { name = "agent-client-protocol" },
     { name = "aiohttp" },
     { name = "alibabacloud-dingtalk" },
     { name = "anthropic" },
@@ -1832,6 +1833,7 @@ requires-dist = [
     { name = "google-auth-httplib2", marker = "extra == 'google'", specifier = "==0.3.1" },
     { name = "google-auth-oauthlib", marker = "extra == 'google'", specifier = "==1.3.1" },
     { name = "hermes-agent", extras = ["acp"], marker = "extra == 'all'" },
+    { name = "hermes-agent", extras = ["acp"], marker = "extra == 'cn-desktop'" },
     { name = "hermes-agent", extras = ["acp"], marker = "extra == 'termux'" },
     { name = "hermes-agent", extras = ["anthropic"], marker = "extra == 'cn-desktop'" },
     { name = "hermes-agent", extras = ["computer-use"], marker = "extra == 'cn-desktop'" },

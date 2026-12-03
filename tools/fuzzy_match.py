@@ -487,10 +487,19 @@ def _maybe_unescape_new_string(new_string: str,
 
     matched_regions = "".join(content[start:end] for start, end in matches)
     out = new_string
-    if "\\t" in out and "\t" in matched_regions:
+    # A literal backslash-t already present in the replaced text means the
+    # file really contains ``\\t`` text (e.g. ``dir\\test``), so new_string's
+    # copy is literal too -- even when the region also holds real tabs.
+    if ("\\t" in out and "\t" in matched_regions
+            and "\\t" not in matched_regions):
         out = out.replace("\\t", "\t")
+    # A real CR in a text file is a line ending.  Only a ``\\r`` that sits
+    # where a line ending would (right before a newline) is a mis-sent CR;
+    # anything else (``tdx_local\\run.bat``) is path text.  The old
+    # "region contains a CR" test was always true for multi-line matches in
+    # CRLF files and corrupted every such path (Core #183).
     if "\\r" in out and "\r" in matched_regions:
-        out = out.replace("\\r", "\r")
+        out = re.sub(r"\\r(?=\n|\\n|$)", "\r", out)
     return out
 
 

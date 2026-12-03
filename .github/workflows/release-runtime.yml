@@ -209,6 +209,16 @@ jobs:
           mkdir -p diagnostics
           cp "$RUNNER_TEMP/hermes-sqlite/build-record.json" diagnostics/sqlite-linux-build-record.json
 
+      - name: Pin SQLite DLL for Windows
+        if: matrix.platform == 'win32'
+        shell: bash
+        run: |
+          # setup-python's CPython 3.14 for Windows ships SQLite 3.50.4 in
+          # DLLs\sqlite3.dll, which has the WAL-reset corruption bug (Core #181).
+          # Replace it with the official hash-checked release before the venv
+          # and PyInstaller pick it up.
+          python scripts/pin_windows_sqlite.py --record diagnostics/sqlite-windows-build-record.json
+
       - name: Install build deps + agent
         shell: bash
         run: |
@@ -229,6 +239,11 @@ jobs:
             sync_args+=(--python-platform aarch64-apple-darwin)
           fi
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "darwin-x64" ]]; then
+            # setup-python's macOS CPython links SQLite 3.50.4 statically, which
+            # has the WAL-reset corruption bug (Core #181). The standalone
+            # interpreter used for arm64 bundles a fixed SQLite.
+            uv python install 3.14.7
+            build_python=$(uv python find --managed-python 3.14.7)
             # PyPI has no ORT cp314 Intel macOS wheel. Keep the same locked
             # dependency graph; install our pinned-source wheel immediately
             # below instead of dropping local speech recognition.

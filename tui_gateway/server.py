@@ -6086,9 +6086,23 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     app". See the surface-capability rule in AGENTS.md.
     """
     surfaces = {"project"}
-    if platform == "desktop":
+    if platform == "desktop" and _desktop_ui_tools_enabled():
         surfaces.add("desktop_ui")
     return surfaces
+
+
+def _desktop_ui_tools_enabled() -> bool:
+    """CN fork: the ``desktop_ui`` toolset is opt-in.
+
+    Those tools talk to upstream's Electron renderer (preview pane, in-app
+    terminal, window enumeration, MCP consent card, tours).  Hermes CN
+    Desktop answers none of their requests, so offering them made every
+    ``desktop_preview`` read / ``read_terminal`` / ``drive_preview`` call wait
+    out its 30-45 s bridge timeout, and the "open/focus" ones reported success
+    while nothing appeared (Core #195).  A client that implements the bridge
+    can turn them back on with ``HERMES_DESKTOP_UI_TOOLS=1``.
+    """
+    return is_truthy_value(os.environ.get("HERMES_DESKTOP_UI_TOOLS"))
 
 
 def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:

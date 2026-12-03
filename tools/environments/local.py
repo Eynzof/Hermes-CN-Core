@@ -19,7 +19,7 @@ from pathlib import Path
 
 from hermes_constants import get_process_hermes_home
 from tools.environments.base import BaseEnvironment, _pipe_stdin
-from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._subprocess_compat import bounded_probe_run, windows_hide_flags
 from tools.environments._process_bash_command import _prepare_bash_cmd
 from tools.environments.bash_fix import fix_bash_command
 from tools.environments.process_pwsh import pwsh_transform
@@ -1157,21 +1157,13 @@ def _where_git_executables() -> list[str]:
     nature (``where.exe`` is a cmd.exe builtin); returns ``[]`` on any error
     or when ``where.exe`` is unavailable.
     """
-    try:
-        result = subprocess.run(
-            ["where.exe", "git"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
-        )
-    except OSError:
+    # bounded_probe_run, not subprocess.run: on Windows run()'s timeout cleanup
+    # drains the pipes with no timeout, and a descendant holding them hangs
+    # session creation forever (#188).
+    result = bounded_probe_run(["where.exe", "git"], timeout=5)
+    if result is None or result.returncode != 0:
         return []
-    if result.returncode != 0:
-        return []
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
 
 
 def _git_bash_candidate_from_git_path(git_path: str) -> Path:
@@ -1186,22 +1178,15 @@ def _git_bash_candidate_from_git_path(git_path: str) -> Path:
 
 def _git_exec_path(git_path: str) -> str | None:
     """Run ``git --exec-path`` and return the first non-empty line."""
-    try:
-        result = subprocess.run(
-            [git_path, "--exec-path"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5,
-            creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    # ``cmd\git.exe`` is a launcher that spawns the real mingw git.  With
+    # subprocess.run(timeout=5) a timeout killed only the launcher, then
+    # CPython's Windows cleanup waited on the pipes with no timeout while the
+    # surviving git kept them open, so ``session/new`` never returned (#188).
+    # bounded_probe_run kills the whole tree and bounds the drain.
+    result = bounded_probe_run([git_path, "--exec-path"], timeout=5)
+    if result is None or result.returncode != 0:
         return None
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
+    for line in (result.stdout or "").splitlines():
         exec_path = line.strip()
         if exec_path:
             return exec_path
@@ -1383,15 +1368,10 @@ def _find_bash(raise_if_missing: bool = True) -> str | None:
     # the Hermes-managed portable Git and standard install locations keep their
     # existing priority, and a plain ``bash`` on PATH is preferred over shelling
     # out to ``where.exe``/``git``.
-    for git_path in _where_git_executables():
-        candidate = _git_bash_candidate_from_git_path(git_path)
-        if candidate.is_file() and str(candidate) not in candidates:
-            candidates.append(str(candidate))
-        git_exec_path = _git_exec_path(git_path)
-        if git_exec_path:
-            for candidate in _git_bash_candidates_from_exec_path(git_exec_path):
-                if candidate.is_file() and str(candidate) not in candidates:
-                    candidates.append(str(candidate))
+    #
+    # It only runs when none of the candidates above starts: spawning
+    # ``where.exe`` and ``git --exec-path`` for every git on PATH is the
+    # slowest source, and on some machines the git probe used to hang (#188).
 
     # Windows' bash.exe launcher starts WSL and accepts Linux /mnt/c paths,
     # not the Git Bash /c paths used by this native Windows environment.
@@ -1401,20 +1381,45 @@ def _find_bash(raise_if_missing: bool = True) -> str | None:
         ntpath.normcase(ntpath.join(windows_root, subdir))
         for subdir in ("System32", "Sysnative", "SysWOW64")
     }
-    candidates = [
-        candidate for candidate in candidates
-        if ntpath.normcase(ntpath.dirname(candidate)) not in wsl_launcher_dirs
-    ]
 
-    for candidate in candidates:
-        if _bash_starts(candidate):
-            if candidate != custom and custom and os.path.isfile(custom):
-                logger.warning(
-                    "HERMES_GIT_BASH_PATH=%s fails to start; using %s instead",
-                    custom,
-                    candidate,
-                )
-            return candidate
+    def _usable(paths: list[str]) -> list[str]:
+        return [
+            candidate for candidate in paths
+            if ntpath.normcase(ntpath.dirname(candidate)) not in wsl_launcher_dirs
+        ]
+
+    def _first_starting(paths: list[str]) -> str | None:
+        for candidate in paths:
+            if _bash_starts(candidate):
+                if candidate != custom and custom and os.path.isfile(custom):
+                    logger.warning(
+                        "HERMES_GIT_BASH_PATH=%s fails to start; using %s instead",
+                        custom,
+                        candidate,
+                    )
+                return candidate
+        return None
+
+    candidates = _usable(candidates)
+    started = _first_starting(candidates)
+    if started:
+        return started
+
+    git_candidates: list[str] = []
+    for git_path in _where_git_executables():
+        candidate = _git_bash_candidate_from_git_path(git_path)
+        if candidate.is_file() and str(candidate) not in candidates + git_candidates:
+            git_candidates.append(str(candidate))
+        git_exec_path = _git_exec_path(git_path)
+        if git_exec_path:
+            for candidate in _git_bash_candidates_from_exec_path(git_exec_path):
+                if candidate.is_file() and str(candidate) not in candidates + git_candidates:
+                    git_candidates.append(str(candidate))
+    git_candidates = _usable(git_candidates)
+    started = _first_starting(git_candidates)
+    if started:
+        return started
+    candidates = candidates + git_candidates
 
     if candidates:
         probe_details = "\n".join(

@@ -852,6 +852,12 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     return None
 
 
+# Approval choices that grant a single protected-instruction write.  The
+# gateway/TUI prompts answer once/session/always; the Desktop approval card
+# answers approve/deny.
+_PROTECTED_WRITE_GRANT_CHOICES = frozenset({"once", "session", "always", "approve"})
+
+
 def _request_protected_instruction_approval(
         reasons: list[str], task_id: str = "default") -> str | None:
     """Ask the human to approve a write to protected instruction file(s).
@@ -910,14 +916,24 @@ def _request_protected_instruction_approval(
                 why="requires approval but the approval request could not "
                     "be delivered.")
         choice = decision.get("choice")
-        if decision.get("resolved") and choice in {"once", "session", "always"}:
+        if decision.get("resolved") and choice in _PROTECTED_WRITE_GRANT_CHOICES:
             # One-operation grant regardless of the tapped scope — nothing
-            # is persisted for this gate.
+            # is persisted for this gate.  ``approve`` is what the Desktop
+            # approval card sends (Core #190 / Desktop #633).
             return None
         if not decision.get("resolved"):
             return blocked.format(
                 why="approval prompt timed out without a user response. "
                     "Silence is not consent.")
+        if choice != "deny":
+            logger.warning(
+                "Protected instruction write: unrecognised approval choice %r; "
+                "treating it as a denial",
+                choice,
+            )
+            return blocked.format(
+                why=f"received an unrecognised approval choice ({choice!r}); "
+                    "treated as not approved.")
         return blocked.format(why="was denied by the user.")
 
     # CLI surface: per-thread approval callback (prompt_toolkit panel).

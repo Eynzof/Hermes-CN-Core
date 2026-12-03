@@ -201,6 +201,11 @@ def _get_scoped_secret(name, default=None):
 
 logger = logging.getLogger(__name__)
 
+from hermes_cli.update_activity import UpdateInProgress
+
+# Desktop update windows are short (the gate expires after five minutes).
+UPDATE_RETRY_AFTER_SECONDS = 60
+
 
 def _browser_controller_ws_sender(ws, loop, *, wait_timeout: float = 10.0):
     """Return a loop-aware broker sender for one aiohttp controller socket.
@@ -5366,6 +5371,17 @@ class APIServerAdapter(BasePlatformAdapter):
         # Hard-fail path: no usable assistant text AND a real failure → 5xx
         # with OpenAI-style error envelope so SDK clients raise instead of
         # silently rendering the internal failure string as message.content.
+        if result.get("update_in_progress"):
+            response_headers["Retry-After"] = str(UPDATE_RETRY_AFTER_SECONDS)
+            return web.json_response(
+                _openai_error(
+                    err_msg or "Hermes runtime update in progress; retry shortly.",
+                    err_type="server_error",
+                    code="update_in_progress",
+                ),
+                status=503,
+                headers=response_headers,
+            )
         if not final_response and (is_failed or is_partial):
             err_body = _openai_error(
                 err_msg or "Agent run did not produce a response.",
@@ -7449,6 +7465,24 @@ class APIServerAdapter(BasePlatformAdapter):
                             result["runtime"] = runtime
                         usage["runtime"] = runtime
                     return result, usage
+                except UpdateInProgress as exc:
+                    # Desktop runtime update gate (#208): the turn never
+                    # started. Callers map this to HTTP 503 + Retry-After.
+                    logger.info("API turn refused for session=%s: runtime update in progress",
+                                session_id or "")
+                    return (
+                        {
+                            "final_response": "",
+                            "messages": [],
+                            "api_calls": 0,
+                            "tools": [],
+                            "failed": True,
+                            "completed": False,
+                            "update_in_progress": True,
+                            "error": str(exc),
+                        },
+                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                    )
                 except _ProviderAuthResolutionError as exc:
                     # Only _ProviderAuthResolutionError — raised exclusively
                     # where _resolve_runtime_agent_kwargs() is called inside

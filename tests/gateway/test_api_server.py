@@ -3085,3 +3085,44 @@ class TestCreateAgentModelRecovery:
         )
         adapter._create_agent(session_id="s2", gateway_session_key="ch")
         assert captured[1]["model"] == "anthropic/claude-opus-4.6"
+
+
+class TestUpdateInProgress:
+    """#208: a desktop runtime update gate must surface as 503, not 502."""
+
+    @pytest.mark.asyncio
+    async def test_run_agent_marks_update_gate(self, adapter):
+        from hermes_cli.update_activity import UpdateInProgress
+
+        mock_agent = MagicMock()
+        mock_agent.run_conversation.side_effect = UpdateInProgress("软件更新正在生效，请稍后再开始任务。")
+        with patch.object(adapter, "_create_agent", return_value=mock_agent):
+            result, usage = await adapter._run_agent(
+                user_message="hello", conversation_history=[], session_id="s-208",
+            )
+        assert result["update_in_progress"] is True
+        assert result["failed"] is True
+        assert usage["total_tokens"] == 0
+
+    @pytest.mark.asyncio
+    async def test_chat_completions_returns_503_with_retry_after(self, adapter):
+        async def _gated(**kwargs):
+            return (
+                {"final_response": "", "messages": [], "api_calls": 0, "failed": True,
+                 "completed": False, "update_in_progress": True,
+                 "error": "软件更新正在生效，请稍后再开始任务。"},
+                {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            )
+
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_run_agent", side_effect=_gated):
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert resp.status == 503
+                assert resp.headers["Retry-After"] == "60"
+                data = await resp.json()
+        assert data["error"]["code"] == "update_in_progress"
+

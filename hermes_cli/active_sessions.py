@@ -11,6 +11,7 @@ import orjson
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -146,13 +147,41 @@ def _lease_paths(
     return _state_path(home), _lock_path(home)
 
 
+# Bound on how long one acquisition waits for another holder.  Windows'
+# ``msvcrt.locking(LK_LOCK)`` already gives up after ~10 s; POSIX ``flock`` has
+# no timeout of its own, so a stuck holder used to freeze every caller (new
+# session, idle reaper, status snapshot) for good.
+_FILE_LOCK_TIMEOUT_S = 30.0
+_FILE_LOCK_POLL_S = 0.05
+
+# Registry lock paths held by the current thread.  The lock is not re-entrant:
+# a second acquisition on the same thread opens a new handle and waits on
+# itself.  Detect that and fail fast instead of hanging.
+_held_locks = threading.local()
+
+
+def _held_lock_paths() -> set[str]:
+    held = getattr(_held_locks, "paths", None)
+    if held is None:
+        held = set()
+        _held_locks.paths = held
+    return held
+
+
 class _FileLock:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, timeout: float | None = None):
         self.path = path
+        self.timeout = _FILE_LOCK_TIMEOUT_S if timeout is None else timeout
         self._fh = None
+        self._key: str | None = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = os.path.abspath(str(self.path))
+        if key in _held_lock_paths():
+            raise RuntimeError(
+                f"active session file lock re-entered on the same thread: {self.path}"
+            )
         self._fh = open(self.path, "a+b")
         if os.name == "nt":
             try:
@@ -168,14 +197,29 @@ class _FileLock:
             try:
                 import fcntl
 
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    try:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"timed out after {self.timeout:g}s waiting for {self.path}"
+                            ) from None
+                        time.sleep(_FILE_LOCK_POLL_S)
             except Exception as exc:
                 self._fh.close()
                 self._fh = None
                 raise RuntimeError("active session file lock unavailable") from exc
+        self._key = key
+        _held_lock_paths().add(key)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self._key is not None:
+            _held_lock_paths().discard(self._key)
+            self._key = None
         if self._fh is None:
             return
         if os.name == "nt":

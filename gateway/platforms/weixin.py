@@ -111,6 +111,8 @@ MAX_CONSECUTIVE_FAILURES = 3
 RETRY_DELAY_SECONDS = 2
 BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
+SESSION_EXPIRED_BASE_BACKOFF_SECONDS = 5
+SESSION_EXPIRED_MAX_BACKOFF_SECONDS = 300
 RATE_LIMIT_ERRCODE = -2  # iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
 
@@ -1375,6 +1377,7 @@ class WeixinAdapter(BasePlatformAdapter):
         sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
         timeout_ms = LONG_POLL_TIMEOUT_MS
         consecutive_failures = 0
+        expired_streak = 0
 
         while self._running:
             try:
@@ -1394,8 +1397,19 @@ class WeixinAdapter(BasePlatformAdapter):
                 if ret not in {0, None} or errcode not in {0, None}:
                     if (ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, response.get("errmsg"))):
-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
-                        await asyncio.sleep(600)
+                        # Back off 5s, 10s, 20s ... capped at 5 minutes instead
+                        # of a flat 10-minute sleep: every user message waited
+                        # out the whole pause even when the session came back
+                        # within seconds (Core #137).
+                        delay = min(
+                            SESSION_EXPIRED_MAX_BACKOFF_SECONDS,
+                            SESSION_EXPIRED_BASE_BACKOFF_SECONDS * (2 ** expired_streak),
+                        )
+                        expired_streak += 1
+                        logger.error(
+                            "[%s] Session expired; retrying in %ss", self.name, delay
+                        )
+                        await asyncio.sleep(delay)
                         consecutive_failures = 0
                         continue
                     consecutive_failures += 1
@@ -1414,6 +1428,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     continue
 
                 consecutive_failures = 0
+                expired_streak = 0
                 new_sync_buf = str(response.get("get_updates_buf") or "")
                 if new_sync_buf:
                     sync_buf = new_sync_buf

@@ -862,3 +862,38 @@ class TestWeixinVoiceGatewayHandoff:
             "VOICE event body leaked Tencent's STT text — runner would trust "
             "the wrong transcript instead of re-transcribing (#27300)."
         )
+
+
+
+class TestWeixinSessionExpiredBackoff:
+    """Core #137: an expired session used to sleep a flat 10 minutes."""
+
+    def test_expired_session_backs_off_from_seconds_and_resets(self, monkeypatch):
+        adapter = _make_adapter()
+        adapter._poll_session = object()
+        adapter._running = True
+        responses = [
+            {"ret": weixin.SESSION_EXPIRED_ERRCODE},
+            {"ret": weixin.SESSION_EXPIRED_ERRCODE},
+            {"ret": 0, "msgs": []},
+            {"ret": weixin.SESSION_EXPIRED_ERRCODE},
+        ]
+        sleeps = []
+
+        async def fake_get_updates(*args, **kwargs):
+            if not responses:
+                adapter._running = False
+                return {"ret": 0, "msgs": []}
+            return responses.pop(0)
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        monkeypatch.setattr(weixin, "_get_updates", fake_get_updates)
+        monkeypatch.setattr(weixin, "_load_sync_buf", lambda *a, **k: "")
+        monkeypatch.setattr(weixin.asyncio, "sleep", fake_sleep)
+
+        asyncio.run(adapter._poll_loop())
+
+        assert sleeps == [5, 10, 5]
+        assert max(sleeps) <= weixin.SESSION_EXPIRED_MAX_BACKOFF_SECONDS

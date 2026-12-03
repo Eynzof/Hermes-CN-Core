@@ -434,6 +434,57 @@ def _file_mtime_key(host_path: str) -> tuple[float, int] | None:
 # ---------------------------------------------------------------------------
 
 
+def _cancel_blocked_pipe_read(thread: threading.Thread) -> bool:
+    """Windows: wake a drain thread stuck in a blocking pipe ``os.read``.
+
+    A command can exit while leaving a detached process behind that inherited
+    our stdout pipe (``adb`` starting its ``adb server`` is the classic case).
+    The pipe then never reaches EOF, so the drain thread stays blocked in
+    ``ReadFile``.  The CRT holds the fd lock for the whole read, so
+    ``proc.stdout.close()`` on that fd blocks too -- until the leftover
+    process exits, which for a daemon is never (Desktop #574).
+
+    ``CancelSynchronousIo`` aborts the pending read: ``os.read`` raises
+    ``OSError``, the drain loop exits and releases the fd.  Returns True once
+    the thread has stopped.  POSIX never needs this (the drain there polls
+    with ``select`` and gives up shortly after the shell exits).
+    """
+    if not thread.is_alive():
+        return True
+    if os.name != "nt":
+        return False
+    native_id = getattr(thread, "native_id", None)
+    if not native_id:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenThread.restype = wintypes.HANDLE
+        kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+        kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        THREAD_TERMINATE = 0x0001  # access right CancelSynchronousIo needs
+        handle = kernel32.OpenThread(THREAD_TERMINATE, False, native_id)
+        if not handle:
+            return False
+        try:
+            # Retry briefly: between two reads there is no pending I/O to
+            # cancel (ERROR_NOT_FOUND), and the next read would block again.
+            for _ in range(20):
+                kernel32.CancelSynchronousIo(handle)
+                thread.join(0.05)
+                if not thread.is_alive():
+                    return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        logger.debug("CancelSynchronousIo on drain thread failed", exc_info=True)
+    return not thread.is_alive()
+
+
 class ProcessHandle(Protocol):
     """Duck type that every backend's _run_bash() must return.
 
@@ -1303,6 +1354,7 @@ class BaseEnvironment(ABC):
                         )
                     self._kill_process(proc)
                     drain_thread.join(timeout=2)
+                    _cancel_blocked_pipe_read(drain_thread)
                     return self._finalize_wait_result(
                         output,
                         output.render(suffix="\n[Command interrupted]"),
@@ -1366,6 +1418,7 @@ class BaseEnvironment(ABC):
                         )
                     self._kill_process(proc)
                     drain_thread.join(timeout=2)
+                    _cancel_blocked_pipe_read(drain_thread)
                     timeout_msg = f"\n[Command timed out after {timeout}s]"
                     return self._finalize_wait_result(
                         output,
@@ -1425,6 +1478,7 @@ class BaseEnvironment(ABC):
             try:
                 self._kill_process(proc)
                 drain_thread.join(timeout=2)
+                _cancel_blocked_pipe_read(drain_thread)
             except Exception:
                 pass  # cleanup is best-effort
             raise
@@ -1434,10 +1488,21 @@ class BaseEnvironment(ABC):
         # it means the non-blocking loop itself stopped cooperating.
         drain_thread.join(timeout=2)
 
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
+        # Closing stdout while the drain thread is still blocked in a read
+        # would block this thread on the CRT fd lock until whatever still
+        # holds the pipe exits (Windows; Desktop #574).  Cancel the read
+        # first; if that fails, leave the fd to the daemon drain thread
+        # rather than hang the tool call.
+        if _cancel_blocked_pipe_read(drain_thread):
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        else:
+            logger.warning(
+                "terminal: stdout pipe still held by a leftover process "
+                "(pid=%s); not closing it to avoid blocking", _pid,
+            )
 
         if _DEBUG_INTERRUPT:
             logger.info(

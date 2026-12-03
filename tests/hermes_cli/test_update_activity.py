@@ -84,3 +84,16 @@ def test_tick_does_not_claim_or_advance_jobs_during_update(registry, monkeypatch
     registry.write_text(json.dumps({"entries": [], "maintenance": {"pid": os.getpid(), "started": None, "expires": time.time() + 60}}))
     monkeypatch.setattr(scheduler, "get_due_jobs", lambda: pytest.fail("must not claim due jobs"))
     assert scheduler.tick() == 0
+
+
+@pytest.mark.parametrize("content", ["", "{not json", "[]", '{"entries": 5, "maintenance": "x"}', "\udcff"])
+def test_damaged_registry_does_not_block_work(registry, content):
+    # #187: a truncated or malformed activity.json used to raise and fail the turn.
+    if content == "\udcff":
+        registry.write_bytes(b"\xff\xfe\x00garbage")
+    else:
+        registry.write_text(content)
+    with UpdateActivity("conversation", "session-a"):
+        assert [e["kind"] for e in json.loads(registry.read_text())["entries"]] == ["conversation"]
+    assert json.loads(registry.read_text()) == {"entries": [], "maintenance": None}
+

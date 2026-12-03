@@ -414,3 +414,70 @@ def test_automatic_desktop_cleanup_preserves_sibling_and_ends_sole_owner(
         assert ended == [(session_id, reason) for reason in reasons]
     finally:
         _stop_child(child, release_file)
+
+
+
+def test_finalize_opens_session_db_outside_registry_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opening a profile SessionDB can take seconds on a large legacy DB.
+    It must happen before the registry lock is taken; only end_session runs
+    under the lock."""
+    from hermes_cli import active_sessions
+
+    profile_home = tmp_path / "profile-home"
+    session_id = "lock-scope-session"
+    events: list[tuple[str, bool]] = []
+
+    def _lock_held() -> bool:
+        return bool(active_sessions._held_lock_paths())
+
+    class _FakeDB:
+        def get_session(self, target: str) -> dict[str, str]:
+            events.append(("get_session", _lock_held()))
+            return {"id": target, "source": "desktop"}
+
+        def end_session(self, target: str, reason: str) -> None:
+            events.append(("end_session", _lock_held()))
+
+    @contextlib.contextmanager
+    def _profile_db(_session: dict):
+        events.append(("open", _lock_held()))
+        yield _FakeDB()
+
+    monkeypatch.setattr(server, "_load_cfg", lambda: {})
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    monkeypatch.setattr(server, "_session_db", _profile_db)
+    monkeypatch.setattr(
+        server, "_notify_session_boundary", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "tools.async_delegation.interrupt_for_session", lambda *args, **kwargs: None
+    )
+
+    lease, message = server._claim_active_session_slot(
+        session_id,
+        live_session_id="lock-scope-runtime",
+        surface="desktop",
+        profile_home=profile_home,
+    )
+    assert lease is not None and message is None
+    server._finalize_session(
+        {
+            "active_session_lease": lease,
+            "agent": None,
+            "history": [],
+            "history_lock": threading.Lock(),
+            "profile_home": str(profile_home),
+            "session_key": session_id,
+            "slash_worker": None,
+            "source": "desktop",
+        },
+        end_reason="idle_timeout",
+    )
+
+    assert events == [
+        ("open", False),
+        ("get_session", False),
+        ("end_session", True),
+    ]

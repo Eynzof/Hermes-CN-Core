@@ -21,10 +21,10 @@ class TestAppendModelSwitchMarkerRole:
 
     def test_marker_uses_user_role(self) -> None:
         """The history entry must be role='user', not role='system'."""
-        session: dict = {"session_key": "test-session", "history": []}
+        session: dict = {"session_key": "test-session", "history": _exchange()}
         _append_model_switch_marker(session, model="gpt-4o", provider="openai")
-        assert len(session["history"]) == 1
-        entry = session["history"][0]
+        assert len(session["history"]) == 3
+        entry = session["history"][-1]
         assert entry["role"] == "user", (
             f"Expected role='user' but got role='{entry['role']}'. "
             "Strict providers (vLLM, Qwen) reject mid-conversation system messages."
@@ -47,7 +47,7 @@ class TestModelSwitchMarkerDedup:
         return [h for h in session["history"] if _is_model_switch_marker(h)]
 
     def test_second_switch_replaces_first_marker(self) -> None:
-        session: dict = {"session_key": "s", "history": []}
+        session: dict = {"session_key": "s", "history": _exchange()}
         _append_model_switch_marker(session, model="model-a", provider="p")
         _append_model_switch_marker(session, model="model-b", provider="p")
         markers = self._markers(session)
@@ -59,7 +59,7 @@ class TestModelSwitchMarkerDedup:
 
     def test_five_switches_leave_one_marker(self) -> None:
         # Mirrors the issue's screenshot: 5 consecutive MoA preset switches.
-        session: dict = {"session_key": "s", "history": []}
+        session: dict = {"session_key": "s", "history": _exchange()}
         for name in ("质量-非高峰", "省钱-非高峰", "代码编程-非高峰", "日常对话-非高峰", "智能-高峰"):
             _append_model_switch_marker(session, model=name, provider="moa")
         markers = self._markers(session)
@@ -101,10 +101,19 @@ class TestModelSwitchMarkerDedup:
         assert [h["content"] for h in session["history"] if not _is_marker(h)] == ["q1", "a1"]
 
     def test_history_version_increments_once_on_replace(self) -> None:
-        session: dict = {"session_key": "s", "history": [], "history_version": 0}
+        session: dict = {"session_key": "s", "history": _exchange(), "history_version": 0}
         _append_model_switch_marker(session, model="model-a", provider="p")
         _append_model_switch_marker(session, model="model-b", provider="p")
         assert session["history_version"] == 2  # one increment per switch
+
+
+def _exchange() -> list:
+    """A finished exchange: a switch before any assistant turn writes no
+    marker (P-088), so the dedup tests start mid-conversation."""
+    return [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
 
 
 def _make_marker_entry(model: str) -> dict:

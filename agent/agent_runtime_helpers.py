@@ -542,6 +542,12 @@ def note_turn_persisted(agent):
     agent._inflight_turn_session_id = None
 
 
+# Timeline pivot markers the gateway splices into the live history as
+# ``role=user`` rows (tui_gateway.server._is_pivot_marker). Kept as separate
+# durable messages by repair_message_sequence's user/user merge (P-088).
+_PIVOT_MARKER_DISPLAY_KINDS = frozenset({"model_switch", "personality_switch"})
+
+
 def repair_message_sequence(agent, messages: List[Dict]) -> int:
     """Collapse malformed role-alternation left in the live history.
 
@@ -884,6 +890,20 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
 
             handoff, _ = split_user_originated_turn(prev)
             if handoff is not None:
+                merged.append(msg)
+                continue
+            # CN fork (P-088): same rule for gateway pivot markers (model or
+            # personality switch). Each is its own durable row; absorbing the
+            # next user ask into the marker dict (or the marker into the ask)
+            # left one in-memory message with the marker's display_kind, the
+            # wrong timestamp and both texts. Compaction then persisted that
+            # hybrid as a new row, so the user's first message came back as
+            # "[System: The active model …]" with the compaction time and the
+            # marker text was replayed on every later turn. The per-call wire
+            # copy still merges the pair (drop_thinking_only_and_merge_users).
+            if prev.get("display_kind") in _PIVOT_MARKER_DISPLAY_KINDS or (
+                msg.get("display_kind") in _PIVOT_MARKER_DISPLAY_KINDS
+            ):
                 merged.append(msg)
                 continue
 

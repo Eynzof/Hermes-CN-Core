@@ -19,6 +19,19 @@ Selection precedence (first hit wins):
 2. ``image_gen.openai.model`` in ``config.yaml``
 3. ``image_gen.model`` in ``config.yaml`` (when it's one of our tier IDs)
 4. :data:`DEFAULT_MODEL` — ``gpt-image-2-medium``
+
+A model id outside the catalog, set via ``OPENAI_IMAGE_MODEL`` or
+``image_gen.openai.model``, is sent verbatim with no ``quality`` (OpenAI-compatible
+gateways / 中转站 serve their own image model names). The shared top-level
+``image_gen.model`` never passes through — it may hold another provider's id.
+
+Endpoint (first hit wins): ``image_gen.openai.base_url`` → the ``base_url`` of the
+custom endpoint named by ``image_gen.openai.provider`` (a ``providers:`` /
+``custom_providers:`` entry, e.g. the one the chat model already uses) →
+``OPENAI_BASE_URL`` → SDK default. Key: the env var named by
+``image_gen.openai.key_env`` → the named endpoint's credential → ``OPENAI_API_KEY``.
+
+Backport of upstream 3fa2c45bd8 + fc08fdb171 (CN fork note P-085).
 """
 from __future__ import annotations
 
@@ -95,28 +108,93 @@ def _load_openai_config() -> Dict[str, Any]:
         return {}
 
 
+def _openai_section(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cfg = _load_openai_config() if cfg is None else cfg
+    section = cfg.get("openai")
+    return section if isinstance(section, dict) else {}
+
+
 def _resolve_model() -> Tuple[str, Dict[str, Any]]:
-    """Decide which tier to use and return ``(model_id, meta)``."""
-    env_override = os.environ.get("OPENAI_IMAGE_MODEL")
+    """Decide which tier to use and return ``(model_id, meta)``.
+
+    ``meta["api_model"]`` is what gets sent; a custom (non-catalog) id carries
+    ``quality=None`` so no quality tier is sent for it.
+    """
+    env_override = (os.environ.get("OPENAI_IMAGE_MODEL") or "").strip()
     if env_override and env_override in _MODELS:
         return env_override, _MODELS[env_override]
 
     cfg = _load_openai_config()
-    openai_cfg = cfg.get("openai") if isinstance(cfg.get("openai"), dict) else {}
-    candidate: Optional[str] = None
-    if isinstance(openai_cfg, dict):
-        value = openai_cfg.get("model")
-        if isinstance(value, str) and value in _MODELS:
-            candidate = value
-    if candidate is None:
-        top = cfg.get("model")
-        if isinstance(top, str) and top in _MODELS:
-            candidate = top
+    scoped = _openai_section(cfg).get("model")
+    scoped = scoped.strip() if isinstance(scoped, str) else ""
+    if scoped in _MODELS:
+        return scoped, _MODELS[scoped]
+    top = cfg.get("model")
+    if not scoped and isinstance(top, str) and top in _MODELS:
+        return top, _MODELS[top]
 
-    if candidate is not None:
-        return candidate, _MODELS[candidate]
-
+    custom = env_override or scoped
+    if custom:
+        return custom, {"display": custom, "api_model": custom, "quality": None}
+    if isinstance(top, str) and top in _MODELS:
+        return top, _MODELS[top]
     return DEFAULT_MODEL, _MODELS[DEFAULT_MODEL]
+
+
+def _named_endpoint(name: str) -> Tuple[str, str]:
+    """``(base_url, api_key)`` of the user-declared custom endpoint *name*.
+
+    Lets image generation reuse a chat endpoint's URL and credential (e.g. a
+    中转站 the Desktop saved under ``providers:``) without duplicating the key
+    into OpenAI variables. Unknown name → ``("", "")`` with a warning.
+    """
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+
+    entry = _get_named_custom_provider(name)
+    if not entry:
+        logger.warning("image_gen.openai.provider %r matches no custom endpoint in providers:", name)
+        return "", ""
+    key_env = str(entry.get("key_env") or "").strip()
+    api_key = str(entry.get("api_key") or "").strip() or (get_secret(key_env) if key_env else None) or ""
+    return str(entry.get("base_url") or "").strip().rstrip("/"), api_key
+
+
+def _resolve_endpoint() -> Tuple[str, str]:
+    """``(base_url, api_key)`` shared by ``is_available()`` and ``generate()``.
+
+    Only an env var NAME (``key_env``) or a provider name lives under
+    ``image_gen.openai``; ``""`` base_url means the SDK default.
+    """
+    cfg = _openai_section()
+    named = str(cfg.get("provider") or "").strip()
+    named_base, named_key = _named_endpoint(named) if named else ("", "")
+    base_url = (
+        str(cfg.get("base_url") or "").strip().rstrip("/")
+        or named_base
+        or (get_secret("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    )
+    key_env = str(cfg.get("key_env") or "").strip()
+    api_key = (get_secret(key_env) if key_env else None) or named_key or get_secret("OPENAI_API_KEY") or ""
+    return base_url, api_key
+
+
+def _build_client(openai: Any, base_url: str, api_key: str) -> Any:
+    """``openai.OpenAI`` on Hermes' env-only-proxy httpx client.
+
+    A local/custom endpoint never routes through a macOS system proxy whose
+    ExceptionsList httpx cannot see. The project header is blanked: an
+    ``OPENAI_PROJECT_ID`` set for chat makes ``/images/generations`` 403 on
+    projects with a model allow-list, and the key already carries the project.
+    """
+    from agent.process_bootstrap import build_keepalive_http_client
+
+    kwargs: Dict[str, Any] = {"api_key": api_key, "default_headers": {"OpenAI-Project": ""}}
+    if base_url:
+        kwargs["base_url"] = base_url
+    http_client = build_keepalive_http_client(base_url)
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    return openai.OpenAI(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +251,7 @@ class OpenAIImageGenProvider(ImageGenProvider):
         return "OpenAI"
 
     def is_available(self) -> bool:
-        if not get_secret("OPENAI_API_KEY"):
+        if not _resolve_endpoint()[1]:
             return False
         try:
             import openai  # noqa: F401
@@ -235,11 +313,12 @@ class OpenAIImageGenProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
-        api_key = get_secret("OPENAI_API_KEY")
+        base_url, api_key = _resolve_endpoint()
         if not api_key:
             return error_response(
                 error=(
-                    "OPENAI_API_KEY not set. Run `hermes tools` → Image "
+                    "OPENAI_API_KEY not set (or the endpoint named by "
+                    "image_gen.openai.provider / key_env has no key). Run `hermes tools` → Image "
                     "Generation → OpenAI to configure, or `hermes setup` "
                     "to add the key."
                 ),
@@ -271,7 +350,11 @@ class OpenAIImageGenProvider(ImageGenProvider):
         is_edit = bool(sources)
         modality = "image" if is_edit else "text"
 
-        client = openai.OpenAI(api_key=api_key)
+        client = _build_client(openai, base_url, api_key)
+        api_model = meta.get("api_model", API_MODEL)
+        # A custom (non-catalog) model id carries no quality tier: gateways
+        # reject enum values they do not know.
+        quality_kw: Dict[str, Any] = {} if meta.get("quality") is None else {"quality": meta["quality"]}
 
         if is_edit:
             # images.edit() expects file-like objects. Download/read each
@@ -297,12 +380,12 @@ class OpenAIImageGenProvider(ImageGenProvider):
 
             try:
                 response = client.images.edit(
-                    model=API_MODEL,
+                    model=api_model,
                     image=files if len(files) > 1 else files[0],
                     prompt=prompt,
                     size=size,  # type: ignore[arg-type]  # _SIZES values are valid gpt-image sizes
-                    quality=meta["quality"],
                     n=1,
+                    **quality_kw,
                 )
             except Exception as exc:
                 logger.debug("OpenAI image edit failed", exc_info=True)
@@ -318,11 +401,11 @@ class OpenAIImageGenProvider(ImageGenProvider):
             # gpt-image-2 returns b64_json unconditionally and REJECTS
             # ``response_format`` as an unknown parameter. Don't send it.
             payload: Dict[str, Any] = {
-                "model": API_MODEL,
+                "model": api_model,
                 "prompt": prompt,
                 "size": size,
                 "n": 1,
-                "quality": meta["quality"],
+                **quality_kw,
             }
 
             try:
@@ -393,7 +476,9 @@ class OpenAIImageGenProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
-        extra: Dict[str, Any] = {"size": size, "quality": meta["quality"]}
+        extra: Dict[str, Any] = {"size": size}
+        if meta.get("quality") is not None:
+            extra["quality"] = meta["quality"]
         if revised_prompt:
             extra["revised_prompt"] = revised_prompt
 

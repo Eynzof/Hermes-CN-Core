@@ -21,6 +21,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "clamp-test-token")
     from hermes_cli import web_server
 
+    # The env var is only read when web_server is first imported; in a full
+    # run an earlier test has already imported it with a random token.
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", "clamp-test-token")
+
     with TestClient(web_server.app, raise_server_exceptions=False) as c:
         c.headers["Authorization"] = "Bearer clamp-test-token"
         yield c

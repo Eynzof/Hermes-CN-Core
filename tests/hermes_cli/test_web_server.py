@@ -148,6 +148,9 @@ def _install_example_plugin(_isolate_hermes_home):
     #      and start serving requests against a torn-down HERMES_HOME.
     app = web_server.app
     original_routes = list(app.router.routes)
+    # ``include_router`` also wraps ``app.router.lifespan_context`` with the
+    # plugin router's lifespan; restore it too so mounts don't stack up.
+    original_lifespan = app.router.lifespan_context
 
     # Bust the module-level cache and re-discover so the example plugin
     # shows up in `_get_dashboard_plugins()`. `_mount_plugin_api_routes`
@@ -183,6 +186,7 @@ def _install_example_plugin(_isolate_hermes_home):
         # routes so the next test sees a clean app — and clear the
         # cache for the same reason.
         app.router.routes[:] = original_routes
+        app.router.lifespan_context = original_lifespan
         web_server._dashboard_plugins_cache = None
 
 

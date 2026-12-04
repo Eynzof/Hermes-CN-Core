@@ -519,6 +519,11 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
 _CHECK_FN_CACHE_MAX = 512
 _check_fn_cache: Dict[tuple[Callable, Optional[str]], tuple[float, bool]] = {}
 _check_fn_last_good: Dict[tuple[Callable, Optional[str]], float] = {}
+# Checks already reported unavailable at WARNING. A check that stays False
+# (no browser, no computer-use backend on this OS) is re-probed every TTL;
+# repeating the same warning each time buried real errors in errors.log.
+# Cleared when the check passes again or the cache is invalidated.
+_check_fn_reported_unavailable: Dict[tuple[Callable, Optional[str]], None] = {}
 _check_fn_cache_lock = threading.Lock()
 CHECK_FN_CACHE_BYPASS = ""
 _NO_CACHE_CHECK_FNS: Set[Callable] = set()
@@ -635,6 +640,7 @@ def _check_fn_cached(fn: Callable) -> bool:
         if value:
             _check_fn_last_good[cache_key] = now
             _check_fn_cache[cache_key] = (now, True)
+            _check_fn_reported_unavailable.pop(cache_key, None)
             return True
 
         last_good = _check_fn_last_good.get(cache_key)
@@ -652,11 +658,19 @@ def _check_fn_cached(fn: Callable) -> bool:
             return True
 
         # No recent success (or grace expired) — honor the failure. Log it so
-        # silent tool loss in quiet mode (subagents) is diagnosable.
-        logger.warning(
-            "check_fn %s %s; dependent tools will be unavailable this turn",
+        # silent tool loss in quiet mode (subagents) is diagnosable: WARNING
+        # the first time, DEBUG while the same check keeps failing.
+        repeat = cache_key in _check_fn_reported_unavailable
+        if not repeat:
+            while len(_check_fn_reported_unavailable) >= _CHECK_FN_CACHE_MAX:
+                _check_fn_reported_unavailable.pop(next(iter(_check_fn_reported_unavailable)))
+            _check_fn_reported_unavailable[cache_key] = None
+        logger.log(
+            logging.DEBUG if repeat else logging.WARNING,
+            "check_fn %s %s; dependent tools will be unavailable%s",
             getattr(fn, "__qualname__", fn),
             "raised" if raised else "returned False",
+            " (unchanged)" if repeat else " until it passes (logged once)",
         )
         _check_fn_cache[cache_key] = (now, False)
         return False
@@ -668,6 +682,7 @@ def invalidate_check_fn_cache() -> None:
     with _check_fn_cache_lock:
         _check_fn_cache.clear()
         _check_fn_last_good.clear()
+        _check_fn_reported_unavailable.clear()
 
 
 def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:

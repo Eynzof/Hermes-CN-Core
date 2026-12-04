@@ -3066,6 +3066,25 @@ from gateway.whatsapp_identity import (
 logger = logging.getLogger(__name__)
 
 
+UPDATE_IN_PROGRESS_REPLY = "⏳ Hermes 内核正在更新，这条消息还没有处理。请一两分钟后重新发送。"
+
+
+def _is_update_in_progress(exc: BaseException) -> bool:
+    """True when ``exc`` (or anything it wraps) is the desktop update gate."""
+    try:
+        from hermes_cli.update_activity import UpdateInProgress
+    except Exception:
+        return False
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, UpdateInProgress):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 _OWN_POLICY_OPEN_ENV = {
     Platform.WECOM: ("WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOW_ALL_USERS"),
     Platform.WEIXIN: ("WEIXIN_DM_POLICY", "WEIXIN_GROUP_POLICY", "WEIXIN_ALLOW_ALL_USERS"),
@@ -22902,6 +22921,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     await _err_adapter.stop_typing(source.chat_id)
             except Exception:
                 pass
+            if _is_update_in_progress(e):
+                # The desktop is activating a runtime update (#208). The turn
+                # never started, so nothing is persisted; tell the user when to
+                # resend instead of suggesting /retry or /reset.
+                logger.info("Turn refused for session %s: runtime update in progress", session_key)
+                return UPDATE_IN_PROGRESS_REPLY
             logger.exception("Agent error in session %s", session_key)
             # Crash-resilience for failures that happen before AIAgent enters
             # run_conversation() (for example: provider/httpx client init

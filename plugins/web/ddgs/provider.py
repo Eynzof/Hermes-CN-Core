@@ -183,8 +183,19 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
         # Own session so a hung primp/libcurl grandchild can be reaped with the worker.
         extra_kwargs["start_new_session"] = True
 
+    # PyInstaller-frozen runtime (CN desktop): sys.executable is the Hermes CLI
+    # binary, so ``[sys.executable, worker.py]`` ran ``hermes worker.py`` and
+    # argparse exited with code 2 (#620). Use the hidden ``__run-script``
+    # entry, which cron already relies on, to run the worker in a child.
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+
+    worker_argv = (
+        hermes_cli_argv("__run-script", worker_path)
+        if is_frozen_runtime()
+        else [sys.executable, worker_path]
+    )
     proc = subprocess.Popen(
-        [sys.executable, worker_path],
+        worker_argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         # DEVNULL avoids the classic deadlock where a chatty child fills the
@@ -249,9 +260,14 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"DDGS worker returned invalid JSON: {raw[:200]!r}"
-        ) from exc
+        # The worker writes its envelope last; anything a frozen CLI startup
+        # printed before it must not hide the result.
+        try:
+            envelope = json.loads(raw.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            raise RuntimeError(
+                f"DDGS worker returned invalid JSON: {raw[:200]!r}"
+            ) from exc
 
     if not isinstance(envelope, dict):
         raise RuntimeError(f"DDGS worker returned an invalid envelope: {envelope!r}")

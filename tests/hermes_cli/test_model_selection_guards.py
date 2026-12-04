@@ -101,3 +101,29 @@ def test_cost_guard_still_fires_through_registry():
         "pricey/model", provider="anthropic", model_info=info
     )
     assert any(w.kind == "cost" for w in warnings)
+
+
+def test_offline_switch_surfaces_still_run_the_cost_guard():
+    """CN P-028: switch surfaces pass allow_network=False.
+
+    The keyword used to raise TypeError, which every surface swallowed, so the
+    expensive-model confirm never fired on Desktop, CLI, dashboard or /model.
+    """
+    from agent.models_dev import ModelInfo
+
+    info = ModelInfo(
+        id="pricey", name="pricey", family="", provider_id="openrouter",
+        cost_input=150.0, cost_output=600.0,
+    )
+    from hermes_cli import model_cost_guard
+
+    with patch.object(
+        model_cost_guard,
+        "expensive_model_warning",
+        wraps=model_cost_guard.expensive_model_warning,
+    ) as spy:
+        warning = combined_selection_warning(
+            "pricey", provider="openrouter", model_info=info, allow_network=False,
+        )
+    assert warning is not None and warning.kind == "cost"
+    assert spy.call_args.kwargs["allow_network"] is False

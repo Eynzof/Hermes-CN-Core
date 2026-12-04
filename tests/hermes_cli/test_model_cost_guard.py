@@ -189,13 +189,13 @@ def test_allow_network_false_warns_from_model_info_without_probing(monkeypatch):
         id="expensive/input",
         name="expensive/input",
         family="",
-        provider_id="test",
+        provider_id="anthropic",
         cost_input=50.0,
         cost_output=1.0,
     )
 
     warning = expensive_model_warning(
-        "expensive/input", provider="test", model_info=info, allow_network=False
+        "expensive/input", provider="anthropic", model_info=info, allow_network=False
     )
 
     assert warning is not None

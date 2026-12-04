@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -15,20 +16,48 @@ import uuid
 
 from hermes_cli.active_sessions import _FileLock, _pid_liveness, _process_start_time
 
+logger = logging.getLogger(__name__)
+
 
 def _alive(entry: dict) -> bool:
     return _pid_liveness(entry.get("pid"), entry.get("started")) is not False
 
 
+def _empty_state() -> dict:
+    return {"entries": [], "maintenance": None}
+
+
 def _read(path: Path) -> dict:
-    if not path.exists():
-        return {"entries": [], "maintenance": None}
-    state = json.loads(path.read_text(encoding="utf-8"))
-    state["entries"] = [entry for entry in state["entries"] if _alive(entry)]
+    # The registry is rewritten whenever work starts or ends. A file damaged by a
+    # crash, a full disk or another writer must not stop conversations, cron jobs
+    # or the desktop's update gate (#187): treat it as empty and let the next
+    # write replace it. Live entries it held are lost; their owners clean up on exit.
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _empty_state()
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable update activity registry %s: %s", path, exc)
+        return _empty_state()
+    if not isinstance(state, dict):
+        logger.warning("Ignoring malformed update activity registry %s", path)
+        return _empty_state()
+    entries = state.get("entries")
+    state["entries"] = [
+        entry for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict) and _alive(entry)
+    ]
     gate = state.get("maintenance")
-    if gate and (not _alive(gate) or gate["expires"] <= time.time()):
+    if gate and (not isinstance(gate, dict) or not _alive(gate) or _gate_expired(gate)):
         state["maintenance"] = None
     return state
+
+
+def _gate_expired(gate: dict) -> bool:
+    try:
+        return float(gate.get("expires", 0)) <= time.time()
+    except (TypeError, ValueError):
+        return True
 
 
 def _write(path: Path, state: dict) -> None:
@@ -71,7 +100,7 @@ class UpdateActivity:
         path = self.root / "activity.json"
         with _FileLock(self.root / "activity.lock"):
             state = _read(path)
-            state["entries"] = [e for e in state["entries"] if e["id"] != self.id]
+            state["entries"] = [e for e in state["entries"] if e.get("id") != self.id]
             _write(path, state)
 
 

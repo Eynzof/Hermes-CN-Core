@@ -43,6 +43,8 @@ def _cost_guard(
     base_url: Optional[str],
     api_key: Optional[str],
     model_info: Optional[ModelInfo],
+    *,
+    allow_network: bool = True,
 ) -> Optional[SelectionWarning]:
     from hermes_cli.model_cost_guard import expensive_model_warning
 
@@ -52,6 +54,7 @@ def _cost_guard(
         base_url=base_url,
         api_key=api_key,
         model_info=model_info,
+        allow_network=allow_network,
     )
     if warning is None:
         return None
@@ -107,6 +110,7 @@ def selection_warnings(
     api_key: Optional[str] = None,
     model_info: Optional[ModelInfo] = None,
     include_kinds: Optional[Iterable[str]] = None,
+    allow_network: bool = True,
 ) -> List[SelectionWarning]:
     """Run every registered selection guard and return the warnings that fired.
 
@@ -119,12 +123,23 @@ def selection_warnings(
 
     A misbehaving guard must never break model selection: individual guard
     exceptions are swallowed.
+
+    CN P-028: ``allow_network=False`` keeps the cost guard on the models.dev
+    cache / bundled snapshot so a model switch never blocks on the network.
+    Every switch surface passes it; without the parameter here those calls
+    raised TypeError, the surfaces swallowed it, and no guard ever fired.
     """
     wanted = set(include_kinds) if include_kinds is not None else None
     results: List[SelectionWarning] = []
     for guard in _GUARDS:
         try:
-            warning = guard(model_name, provider, base_url, api_key, model_info)
+            if guard is _cost_guard:
+                warning = _cost_guard(
+                    model_name, provider, base_url, api_key, model_info,
+                    allow_network=allow_network,
+                )
+            else:
+                warning = guard(model_name, provider, base_url, api_key, model_info)
         except Exception:
             continue
         if warning is None:
@@ -152,6 +167,7 @@ def combined_selection_warning(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     model_info: Optional[ModelInfo] = None,
+    allow_network: bool = True,
 ) -> Optional[SelectionWarning]:
     """Drop-in replacement for ``expensive_model_warning`` call sites.
 
@@ -167,6 +183,7 @@ def combined_selection_warning(
         base_url=base_url,
         api_key=api_key,
         model_info=model_info,
+        allow_network=allow_network,
     )
     if not warnings:
         return None

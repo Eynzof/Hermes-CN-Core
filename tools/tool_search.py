@@ -110,6 +110,11 @@ class ToolSearchConfig:
     # Absolute cap on the embedded listing, regardless of context size.
     # Effective budget = min(listing_max_tokens, threshold_pct% of context).
     listing_max_tokens: int = 4000
+    # Per-server cap on per-tool lines. A server exposing more tools than
+    # this is always listed as one summary line (name, count, key topics):
+    # a 278-tool MCP server listed by name costs ~2.5k tokens on every turn
+    # even when it fits the budget, which defeats lazy loading. 0 = no cap.
+    listing_max_tools_per_group: int = 40
 
     @classmethod
     def from_raw(cls, raw: Any) -> "ToolSearchConfig":
@@ -158,6 +163,9 @@ class ToolSearchConfig:
         else:
             listing = "auto"
         listing_max_tokens = max(200, min(60000, _safe_int(raw.get("listing_max_tokens"), 4000)))
+        listing_max_tools_per_group = max(
+            0, min(10000, _safe_int(raw.get("listing_max_tools_per_group"), 40))
+        )
 
         return cls(
             enabled=enabled,
@@ -166,6 +174,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=listing,
             listing_max_tokens=listing_max_tokens,
+            listing_max_tools_per_group=listing_max_tools_per_group,
         )
 
 
@@ -636,10 +645,41 @@ def _listing_group_label(source_name: str) -> str:
     return label
 
 
+_TOPIC_STOPWORDS = frozenset({
+    "a", "an", "and", "by", "for", "from", "in", "of", "on", "or", "the", "to",
+    "with", "get", "set", "list", "read", "write", "create", "update", "delete",
+    "add", "remove", "run", "find", "search", "query", "fetch", "show", "make",
+    "tool", "tools", "mcp", "all", "one", "new", "info", "data", "by", "id",
+})
+
+
+def _group_topics(names: List[str], label: str, limit: int = 8) -> List[str]:
+    """Most common words across a server's tool names, for its summary line.
+
+    ``mcp__rea__inspect_native_function`` contributes ``inspect``,
+    ``native``, ``function``. Ranked by how many tools use the word, then
+    alphabetically, so the line is byte-stable for a given catalog.
+    """
+    label_tokens = set(re.split(r"[^a-z0-9]+", label.lower()))
+    counts: Dict[str, int] = {}
+    for name in names:
+        bare = name.split("__")[-1] if "__" in name else name
+        words = {
+            w for w in re.split(r"[^a-z0-9]+", bare.lower())
+            if len(w) > 2 and w not in _TOPIC_STOPWORDS
+            and w not in label_tokens and not w.isdigit()
+        }
+        for w in words:
+            counts[w] = counts.get(w, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [w for w, c in ranked if c > 1][:limit]
+
+
 def build_catalog_listing(
     deferrable: List[Dict[str, Any]],
     *,
     max_tokens: int = 4000,
+    max_tools_per_group: int = 0,
 ) -> Optional[str]:
     """Render a skills-style manifest of the deferred catalog.
 
@@ -664,8 +704,13 @@ def build_catalog_listing(
          (name + tool count), so the model always knows WHICH domains are
          reachable through the bridge even when per-tool names don't fit
       4. ``None`` — only when the summary itself exceeds the budget
+
+    ``max_tools_per_group`` (>0) forces servers with more tools than that
+    into the summary form even when their names would fit the budget.
     """
-    text, _form = build_catalog_listing_with_form(deferrable, max_tokens=max_tokens)
+    text, _form = build_catalog_listing_with_form(
+        deferrable, max_tokens=max_tokens, max_tools_per_group=max_tools_per_group
+    )
     return text
 
 
@@ -673,6 +718,7 @@ def build_catalog_listing_with_form(
     deferrable: List[Dict[str, Any]],
     *,
     max_tokens: int = 4000,
+    max_tools_per_group: int = 0,
 ) -> Tuple[Optional[str], str]:
     """Like :func:`build_catalog_listing` but also reports the form used.
 
@@ -707,8 +753,10 @@ def build_catalog_listing_with_form(
         """Render one server's block. mode: 'full' | 'names' | 'summary'."""
         tools = sorted(groups[label])
         if mode == "summary":
+            topics = _group_topics([name for name, _ in tools], label)
+            covers = f"covers: {', '.join(topics)}; " if topics else ""
             return (f"{label} ({len(tools)} tools — names not listed; "
-                    f"discover via `{TOOL_SEARCH_NAME}`)")
+                    f"{covers}discover via `{TOOL_SEARCH_NAME}`)")
         lines = [f"{label} tools ({len(tools)}):"]
         if mode == "full":
             for name, desc in tools:
@@ -727,15 +775,26 @@ def build_catalog_listing_with_form(
     def fits(text: str) -> bool:
         return math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens
 
+    # Oversized servers are summarized up front, whatever the budget.
+    forced = {
+        lbl for lbl, tools in groups.items()
+        if max_tools_per_group > 0 and len(tools) > max_tools_per_group
+    }
+
+    def form_of(modes: Dict[str, str], per_tool: str) -> str:
+        if all(m == "summary" for m in modes.values()):
+            return "groups"
+        return "mixed" if forced else per_tool
+
     # 1. Everything full.
-    modes = {lbl: "full" for lbl in groups}
+    modes = {lbl: "summary" if lbl in forced else "full" for lbl in groups}
     if fits(assemble(modes)):
-        return assemble(modes), "full"
+        return assemble(modes), form_of(modes, "full")
 
     # 2. Everything names-only.
-    modes = {lbl: "names" for lbl in groups}
+    modes = {lbl: "summary" if lbl in forced else "names" for lbl in groups}
     if fits(assemble(modes)):
-        return assemble(modes), "names"
+        return assemble(modes), form_of(modes, "names")
 
     # 3. Per-server degradation: collapse the LARGEST rendered groups to
     #    summary lines first, keeping per-tool names for small servers.
@@ -947,7 +1006,10 @@ def assemble_tool_defs(
     listing_budget = listing_token_budget(config, context_length)
     if config.listing != "off":
         listing, listing_form = build_catalog_listing_with_form(
-            deferrable, max_tokens=listing_budget)
+            deferrable,
+            max_tokens=listing_budget,
+            max_tools_per_group=config.listing_max_tools_per_group,
+        )
     bridge = bridge_tool_schemas(len(deferrable), listing=listing,
                                  listing_form=listing_form)
     result = visible + bridge

@@ -859,14 +859,15 @@ class TestTimestampPreservation:
 
         history = db.get_messages_as_conversation("s1")
         # Simulate a compression that keeps the last two turns verbatim and
-        # prepends a fresh summary message (no timestamp — falls back to now).
+        # prepends a fresh summary message (no timestamp: placed just before
+        # the first kept row so the rewrite stays chronological, P-088).
         compressed = [{"role": "user", "content": "[summary]"}] + history[-2:]
         db.replace_messages("s1", compressed)
 
         raw = self._raw_timestamps(db, "s1")
         assert len(raw) == 3
         assert raw[1:] == timestamps[-2:]
-        assert raw[0] > timestamps[-1]  # summary stamped with a current time
+        assert timestamps[0] < raw[0] < raw[1]  # summary sits before the kept tail
 
 
 # =========================================================================

@@ -692,6 +692,10 @@ async def get_session_messages(
             content = _normalize_message_content(msg["content"])
             if content is None:
                 continue
+            if content != msg["content"] and msg.get("display_kind") == "model_switch":
+                # A pre-P-088 merged marker+ask row: what is left is the
+                # user's own message, not a timeline marker.
+                msg["display_kind"] = None
             msg["content"] = content
         normalized.append(msg)
     messages = normalized

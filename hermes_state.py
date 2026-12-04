@@ -12021,22 +12021,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         ``(inserted_count, tool_call_count)``. Does NOT touch sessions.* counters
         — the caller owns that, since the two flows reconcile counts differently.
         """
-        now_ts = time.time()
+        resolved_timestamps = self._resolve_rewrite_timestamps(messages, time.time())
         inserted = 0
         tool_calls_total = 0
-        for msg in messages:
+        for msg, message_timestamp in zip(messages, resolved_timestamps):
             role = msg.get("role", "unknown")
             tool_calls = msg.get("tool_calls")
-            message_timestamp = now_ts
-            if msg.get("timestamp") is not None:
-                try:
-                    ts_value = msg.get("timestamp")
-                    if hasattr(ts_value, "timestamp"):
-                        message_timestamp = float(ts_value.timestamp())
-                    else:
-                        message_timestamp = float(ts_value)
-                except (TypeError, ValueError):
-                    logger.debug("Ignoring invalid explicit message timestamp: %r", msg.get("timestamp"))
             reasoning_details = msg.get("reasoning_details") if role == "assistant" else None
             codex_reasoning_items = (
                 msg.get("codex_reasoning_items") if role == "assistant" else None
@@ -12103,8 +12093,57 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 tool_calls_total += (
                     len(tool_calls) if isinstance(tool_calls, list) else 1
                 )
-            now_ts = max(now_ts + 1e-6, message_timestamp + 1e-6)
         return inserted, tool_calls_total
+
+    @staticmethod
+    def _explicit_message_timestamp(msg: Any) -> Optional[float]:
+        ts_value = msg.get("timestamp") if isinstance(msg, dict) else None
+        if ts_value is None:
+            return None
+        try:
+            if hasattr(ts_value, "timestamp"):
+                return float(ts_value.timestamp())
+            return float(ts_value)
+        except (TypeError, ValueError):
+            logger.debug("Ignoring invalid explicit message timestamp: %r", ts_value)
+            return None
+
+    @classmethod
+    def _resolve_rewrite_timestamps(
+        cls, messages: List[Dict[str, Any]], now_ts: float
+    ) -> List[float]:
+        """Timestamps for a rewritten transcript, in list order.
+
+        CN fork (P-088). Explicit timestamps are kept as-is. A message without
+        one (the compaction summary, a rebuilt or synthetic row) used to get
+        the wall-clock time of the rewrite, even when it sits between older
+        rows — compaction then produced a live transcript whose ids and
+        timestamps disagreed (head copies 01:09, summary 01:15, tail copies
+        back at 01:09), and Desktop, which sorts a turn by ``createdAt``, showed
+        the rows out of order. Now such a message is placed right after the
+        previous row, or right before the next timestamped row when it leads
+        the list; only a trailing run with nothing timestamped after it (new
+        turns appended by retry/undo rewrites) still takes the current time.
+        """
+        explicit = [cls._explicit_message_timestamp(msg) for msg in messages]
+        resolved: List[float] = []
+        step = 1e-6
+        prev: Optional[float] = None
+        for idx, ts in enumerate(explicit):
+            if ts is None:
+                next_idx = next(
+                    (j for j in range(idx + 1, len(explicit)) if explicit[j] is not None),
+                    None,
+                )
+                if next_idx is None:
+                    ts = now_ts if prev is None else max(now_ts, prev + step)
+                elif prev is not None:
+                    ts = prev + step
+                else:
+                    ts = explicit[next_idx] - step * (next_idx - idx)
+            resolved.append(ts)
+            prev = ts
+        return resolved
 
     def replace_messages(
         self,

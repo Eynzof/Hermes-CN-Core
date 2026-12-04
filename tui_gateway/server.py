@@ -5849,7 +5849,59 @@ def _is_pivot_marker(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("display_kind") == "personality_switch"
 
 
-def _append_model_switch_marker(session: dict | None, *, model: str, provider: str) -> None:
+def _normalize_switch_base_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
+def _model_switch_marker_needed(
+    session: dict,
+    *,
+    model: str,
+    base_url: str | None,
+    previous_model: str | None,
+    previous_base_url: str | None,
+) -> bool:
+    """Whether a live switch is a real conversation pivot worth a marker.
+
+    CN fork (P-088): the marker exists so the model stops trusting earlier
+    assistant turns about which model is answering. Two cases have no such
+    pivot, and the marker there is pure harm:
+
+    - No assistant turn yet. The system prompt is rebuilt (and persisted)
+      just before this call and already carries ``Model:`` / ``Provider:``.
+      Desktop applies the selected model to every new session before the first
+      prompt, so this fired on every new chat; the marker then sat directly in
+      front of the first user message, ``repair_message_sequence`` merged the
+      two into one durable user dict, and context compaction later rewrote it
+      as a fresh row with a new timestamp (the out-of-order transcript and the
+      ``[System: The active model …]`` leak).
+    - Same model at the same endpoint. Desktop's apply step relabels the
+      provider (``custom`` → ``custom:<host>``) without changing what answers.
+    """
+    if previous_model is not None and str(previous_model).strip() == str(model or "").strip():
+        if (
+            previous_base_url is None
+            or base_url is None
+            or _normalize_switch_base_url(previous_base_url)
+            == _normalize_switch_base_url(base_url)
+        ):
+            return False
+    history = session.get("history") or []
+    return any(
+        isinstance(entry, dict) and entry.get("role") == "assistant"
+        for entry in history
+    )
+
+
+def _append_model_switch_marker(
+    session: dict | None,
+    *,
+    model: str,
+    provider: str,
+    base_url: str | None = None,
+    previous_model: str | None = None,
+    previous_base_url: str | None = None,
+) -> None:
     """Record a real system-history pivot after a live model switch.
 
     Only the most recent marker is kept: each new switch first strips any
@@ -5858,11 +5910,22 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     every subsequent API call (#65891). The in-memory history is the payload
     re-sent each turn; the dedup is self-healing across resumes because the
     next switch collapses whatever markers a reload brought back.
+
+    No marker is written when the switch is not a pivot (see
+    :func:`_model_switch_marker_needed`).
     """
     if not session:
         return
     session_key = str(session.get("session_key") or "").strip()
     if not session_key:
+        return
+    if not _model_switch_marker_needed(
+        session,
+        model=model,
+        base_url=base_url,
+        previous_model=previous_model,
+        previous_base_url=previous_base_url,
+    ):
         return
 
     provider_part = f" via provider {provider}" if provider else ""
@@ -5875,7 +5938,16 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     # this marker after prior conversation turns, and strict OpenAI-compatible
     # providers (vLLM, Qwen) reject system messages that are not at the
     # beginning of the API message list (#48338).
-    entry = {"role": "user", "content": marker, "display_kind": "model_switch"}
+    # The in-memory copy carries the switch time so a later transcript rewrite
+    # (compaction, retry) keeps it where the switch happened instead of
+    # stamping it with the rewrite time (P-088).
+    switched_at = time.time()
+    entry = {
+        "role": "user",
+        "content": marker,
+        "display_kind": "model_switch",
+        "timestamp": switched_at,
+    }
 
     def _replace_markers() -> None:
         history = session.setdefault("history", [])
@@ -5900,6 +5972,7 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
                 role="user",
                 content=marker,
                 display_kind="model_switch",
+                timestamp=switched_at,
             )
             return
 
@@ -5911,6 +5984,7 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
                     role="user",
                     content=marker,
                     display_kind="model_switch",
+                    timestamp=switched_at,
                 )
     except Exception:
         logger.debug("failed to persist model switch marker", exc_info=True)
@@ -6608,7 +6682,12 @@ def _apply_model_switch(
         _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
         _append_model_switch_marker(
-            session, model=result.new_model, provider=result.target_provider
+            session,
+            model=result.new_model,
+            provider=result.target_provider,
+            base_url=result.base_url or current_base_url,
+            previous_model=current_model,
+            previous_base_url=current_base_url,
         )
         _emit("session.info", sid, _session_info(agent, session))
         if one_turn:

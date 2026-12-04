@@ -375,3 +375,56 @@ def test_glm_listing_keeps_existing_inference_route(tmp_path, monkeypatch, key_f
         monkeypatch.delenv("GLM_CODING_API_KEY", raising=False)
     route = resolve_runtime_provider(requested="zai-coding-cn", target_model="glm-5.3")
     assert (route["base_url"], route["api_key"]) == (base, key)
+
+
+def test_zai_international_coding_plan_lists_from_coding_root(monkeypatch):
+    """Z.AI international Coding Plan refreshes from its own /models root
+    with its own subscription key (not the China key, not the pay-as-you-go key)."""
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {"providers": {}})
+    monkeypatch.setenv("ZAI_CODING_API_KEY", "test-intl-subscription")
+    monkeypatch.setenv("GLM_CODING_API_KEY", "test-cn-subscription")
+    monkeypatch.setenv("GLM_API_KEY", "test-pay-as-you-go")
+    calls = []
+
+    def get_models(url, **kwargs):
+        calls.append((url, kwargs["headers"]))
+        return _FakeResponse(200, _models_payload("glm-5.4", "glm-5.3"))
+
+    result = _call_models(monkeypatch, get_models, provider="zai-coding-global")["result"]
+    assert calls == [(
+        "https://api.z.ai/api/coding/paas/v4/models",
+        {"Authorization": "Bearer test-intl-subscription"},
+    )]
+    assert result["models"] == ["glm-5.4", "glm-5.3"]
+
+
+def test_zai_international_coding_plan_probe_uses_coding_root(monkeypatch):
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {"providers": {}})
+    monkeypatch.setenv("ZAI_CODING_API_KEY", "test-intl-subscription")
+    calls = []
+
+    def get_models(url, **kwargs):
+        calls.append(url)
+        return _FakeResponse(200, _models_payload("glm-5.4"))
+
+    monkeypatch.setattr(httpx, "get", get_models)
+    resp = handle_request({"jsonrpc": "2.0", "id": 1, "method": "provider.probe",
+                           "params": {"provider": "zai-coding-global"}})
+    assert resp["result"]["ok"] is True
+    assert calls == ["https://api.z.ai/api/coding/paas/v4/models"]
+
+
+def test_glm_54_in_coding_plan_defaults():
+    from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS
+    from hermes_cli.auth import ZAI_ENDPOINTS
+    from hermes_cli.config_defaults import OPTIONAL_ENV_VARS
+
+    coding = {ep[0]: ep[2] for ep in ZAI_ENDPOINTS if ep[0].startswith("coding-")}
+    assert coding["coding-global"][0] == "glm-5.4"
+    assert coding["coding-cn"][0] == "glm-5.4"
+    assert DEFAULT_CONTEXT_LENGTHS["glm-5.4"] == 1_048_576
+    assert OPTIONAL_ENV_VARS["ZAI_CODING_API_KEY"]["password"] is True

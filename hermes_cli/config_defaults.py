@@ -4107,6 +4107,14 @@ OPTIONAL_ENV_VARS = {
         "category": "provider",
         "advanced": True,
     },
+    "ZAI_CODING_API_KEY": {
+        "description": "Z.AI GLM Coding Plan subscription key for the international endpoint",
+        "prompt": "Z.AI GLM Coding Plan API key",
+        "url": "https://z.ai/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
     "GLM_API_KEY": {
         "description": "Z.AI / GLM API key (also recognized as ZAI_API_KEY / Z_AI_API_KEY)",
         "prompt": "Z.AI / GLM API key",

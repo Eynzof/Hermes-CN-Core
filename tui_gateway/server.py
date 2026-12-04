@@ -16667,6 +16667,7 @@ def _fetch_provider_model_ids(
 # existing custom-provider routing for inference.
 _LISTING_PRESETS = {
     "zai-coding-cn": ("https://open.bigmodel.cn/api/coding/paas/v4", "GLM_CODING_API_KEY"),
+    "zai-coding-global": ("https://api.z.ai/api/coding/paas/v4", "ZAI_CODING_API_KEY"),
 }
 
 

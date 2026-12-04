@@ -560,6 +560,9 @@ DEFAULT_CONTEXT_LENGTHS = {
     # 2026-08-21) — longer key wins over the 1M paid entry above.
     "glm-5.2:free": 256_000,
     "glm-5.3": 1_048_576,
+    # GLM-5.4: 1M context / 128K max output per docs.z.ai/guides/llm/glm-5.4
+    # (checked 2026-12-03).
+    "glm-5.4": 1_048_576,
     "glm": 202752,
     # xAI Grok — xAI /v1/models does not return context_length metadata,
     # so these hardcoded fallbacks prevent Hermes from probing-down to

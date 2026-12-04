@@ -454,6 +454,67 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
 })
 
 
+# Package roots that ``hermes_cli.update_cmd._purge_stale_hermes_modules``
+# evicts from ``sys.modules`` after ``hermes update`` changes the checkout.
+_PURGEABLE_MODULE_ROOTS = frozenset(
+    {"hermes_cli", "gateway", "tools", "tui_gateway", "agent", "hermes_constants"}
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_evicted_hermes_modules():
+    """Undo ``sys.modules`` evictions of Hermes packages made by a test.
+
+    ``cmd_update`` tests reach the real ``_purge_stale_hermes_modules``, and
+    a few fixtures pop Hermes modules to force fresh imports. Without this
+    guard, every later test in the same process sees two module generations:
+    objects imported at collection time come from the old modules, while
+    function-level imports return new ones. Module-level state such as the
+    ``ContextVar`` that carries curses menu navigation is then split, so a
+    test drives one copy while the code reads the other.
+
+    That split made ``test_standalone_model_flow_renders_previous_and_reopens_provider``
+    loop forever (Left arrow ignored, fake screen returns -1, every frame
+    appended to its write log) until one serial run reached 271 GB RSS.
+
+    Restores only entries that existed before the test and were removed or
+    replaced; when that happens, Hermes modules first imported during the
+    test are dropped too, because they were built against the evicted copies.
+    Submodule attributes on parent packages are put back as well: the purge
+    keeps ``hermes_cli`` itself, and a fresh import rebinds ``hermes_cli.auth``
+    on it, so string targets like ``monkeypatch.setattr("hermes_cli.auth.x")``
+    would otherwise patch a module the code no longer imports.
+    """
+    snapshot = dict(sys.modules)
+    yield
+    evicted = False
+    for name, mod in snapshot.items():
+        if name.split(".", 1)[0] not in _PURGEABLE_MODULE_ROOTS:
+            continue
+        if sys.modules.get(name) is not mod:
+            sys.modules[name] = mod
+            evicted = True
+    if not evicted:
+        return
+    for name in list(sys.modules):
+        if (
+            name not in snapshot
+            and name.split(".", 1)[0] in _PURGEABLE_MODULE_ROOTS
+        ):
+            stale = sys.modules.pop(name)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name) if parent_name else None
+            if parent is not None and getattr(parent, child, None) is stale:
+                delattr(parent, child)
+    for name, mod in snapshot.items():
+        if name.split(".", 1)[0] not in _PURGEABLE_MODULE_ROOTS:
+            continue
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name) if parent_name else None
+        if parent is not None and getattr(parent, child, None) is not mod:
+            setattr(parent, child, mod)
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_environment(tmp_path, monkeypatch):
     """Blank out all credential/behavioral env vars so local and CI match.

@@ -1,4 +1,10 @@
-"""A check that keeps failing is reported at WARNING once, not every probe."""
+"""A check that keeps failing stays out of errors.log (P-090, P-094).
+
+P-090 reported the first failure of each check at WARNING and repeats at
+DEBUG. P-094 moves the per-check line to DEBUG altogether (the per-session
+INFO summary lives in get_definitions(); see test_registry_unavailable_log.py)
+but keeps P-090's "first time / unchanged" bookkeeping for the detail line.
+"""
 
 import logging
 
@@ -23,41 +29,50 @@ def _warnings(caplog):
             if r.levelno >= logging.WARNING and "check_fn" in r.getMessage()]
 
 
-def test_repeated_failure_warns_once(caplog):
+def _first_reports(caplog):
+    return [r for r in caplog.records
+            if "check_fn" in r.getMessage() and "until it passes" in r.getMessage()]
+
+
+def test_repeated_failure_never_warns(caplog):
     def check_browser_requirements():
         return False
 
     caplog.set_level(logging.DEBUG, logger="tools.registry")
     for _ in range(5):
         assert registry._check_fn_cached(check_browser_requirements) is False
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1
-    assert "check_browser_requirements returned False" in warnings[0].getMessage()
+    assert _warnings(caplog) == []
+    first = _first_reports(caplog)
+    assert len(first) == 1
+    assert first[0].levelno == logging.DEBUG
+    assert "check_browser_requirements returned False" in first[0].getMessage()
     debug = [r for r in caplog.records if r.levelno == logging.DEBUG and "(unchanged)" in r.getMessage()]
     assert len(debug) == 4
 
 
-def test_failure_after_recovery_warns_again(caplog):
+def test_failure_after_recovery_is_reported_again(caplog):
     state = {"ok": False}
 
     def check_sandbox_requirements():
         return state["ok"]
 
-    caplog.set_level(logging.WARNING, logger="tools.registry")
+    caplog.set_level(logging.DEBUG, logger="tools.registry")
     registry._check_fn_cached(check_sandbox_requirements)
     state["ok"] = True
     assert registry._check_fn_cached(check_sandbox_requirements) is True
     state["ok"] = False
     registry._check_fn_cached(check_sandbox_requirements)
-    assert len(_warnings(caplog)) == 2
+    assert len(_first_reports(caplog)) == 2
+    assert _warnings(caplog) == []
 
 
 def test_invalidate_resets_reporting(caplog):
     def check_computer_use_requirements():
         return False
 
-    caplog.set_level(logging.WARNING, logger="tools.registry")
+    caplog.set_level(logging.DEBUG, logger="tools.registry")
     registry._check_fn_cached(check_computer_use_requirements)
     registry.invalidate_check_fn_cache()
     registry._check_fn_cached(check_computer_use_requirements)
-    assert len(_warnings(caplog)) == 2
+    assert len(_first_reports(caplog)) == 2
+    assert _warnings(caplog) == []

@@ -36,6 +36,21 @@ from email import encoders
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+# [CN-fork] P-087: ``connect()`` uses the module-level ``imaplib`` / ``smtplib``
+# names (IMAP4_SSL, IMAP4.error, SMTPAuthenticationError, ...). The import must
+# stay tolerant of a runtime that ships without them — ``_check_dependencies``
+# reports that case at plugin registration — but it must bind the names when
+# they exist, or every connect fails with ``NameError: name 'imaplib' is not
+# defined`` and the adapter is marked fatally broken.
+try:
+    import imaplib
+except ImportError:  # pragma: no cover - reported by _check_dependencies()
+    imaplib = None  # type: ignore[assignment]
+try:
+    import smtplib
+except ImportError:  # pragma: no cover - reported by _check_dependencies()
+    smtplib = None  # type: ignore[assignment]
+
 
 def _check_dependencies() -> None:
     """Verify that the Python stdlib modules required by this plugin are available.

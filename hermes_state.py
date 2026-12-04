@@ -4684,6 +4684,18 @@ def classify_session_status(
     return SESSION_STATUS_COMPLETE
 
 
+
+# Rows written by other runtime generations (e.g. the 0.9.1 prototype bundled a
+# 0.23 runtime that stored ``messages.display_identity`` as a BLOB) can carry
+# raw bytes in columns this runtime never reads. Message dicts are returned
+# straight to JSON APIs (``/api/sessions/{id}/messages``, export), where a
+# single ``bytes`` value makes the whole response fail and the desktop shows
+# the session as empty. ``content`` is decoded separately and is never dropped.
+def _without_binary_columns(msg: Dict[str, Any]) -> Dict[str, Any]:
+    for key in [k for k, v in msg.items() if k != "content" and isinstance(v, (bytes, bytearray, memoryview))]:
+        msg.pop(key, None)
+    return msg
+
 class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin):
     """
     SQLite-backed session storage with FTS5 search.
@@ -12625,7 +12637,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 rows.reverse()
         result = []
         for row in rows:
-            msg = dict(row)
+            msg = _without_binary_columns(dict(row))
             if msg.pop("_compressed_summary", 0):
                 msg["_compressed_summary"] = True
             if "content" in msg:
@@ -12721,7 +12733,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         rows = list(reversed(before_rows)) + list(after_rows)
         result = []
         for row in rows:
-            msg = dict(row)
+            msg = _without_binary_columns(dict(row))
             if "content" in msg:
                 msg["content"] = self._decode_content(msg["content"])
             if msg.get("tool_calls"):

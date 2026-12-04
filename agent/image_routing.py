@@ -474,6 +474,54 @@ def _explicit_aux_vision_override(cfg: Optional[Dict[str, Any]]) -> bool:
     return True
 
 
+# Vendor (from the model name) -> provider id whose models.dev catalog is
+# authoritative for that vendor's own models.
+_FIRST_PARTY_CATALOG = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "google": "gemini",
+    "deepseek": "deepseek",
+    "x-ai": "xai",
+}
+_first_party_fallback_warned: set = set()
+
+
+def _first_party_capabilities(provider: str, model: str):
+    """Capabilities of a well-known model served through a relay provider.
+
+    Relays (中转站) such as ``micu`` are absent from models.dev, so a model
+    the user did not list under ``providers.<relay>.models`` resolved to
+    "unknown" and was treated as text-only: images got stripped from a
+    Claude Opus turn. When the model name clearly belongs to a vendor whose
+    own catalog has the exact model, use that entry and say so once.
+    """
+    try:
+        from hermes_cli.model_normalize import detect_vendor
+        from agent.models_dev import get_model_capabilities
+
+        vendor = detect_vendor(model or "")
+        catalog = _FIRST_PARTY_CATALOG.get(vendor or "")
+        if not catalog or catalog == (provider or "").strip().lower():
+            return None
+        bare = model.split("/", 1)[1] if "/" in model else model
+        caps = get_model_capabilities(catalog, bare, allow_network=False)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("image_routing: first-party caps lookup failed for %s:%s — %s", provider, model, exc)
+        return None
+    if caps is None:
+        return None
+    key = ((provider or "").strip().lower(), model)
+    if key not in _first_party_fallback_warned:
+        _first_party_fallback_warned.add(key)
+        logger.warning(
+            "Model %r is not listed under providers.%s.models in config.yaml; "
+            "using %s's catalog entry for it (vision=%s, tools=%s). Add it there "
+            "to declare its capabilities explicitly.",
+            model, provider, catalog, caps.supports_vision, caps.supports_tools,
+        )
+    return caps
+
+
 def _lookup_supports_vision(
     provider: str,
     model: str,
@@ -527,6 +575,10 @@ def _lookup_supports_vision(
         logger.debug("image_routing: caps lookup failed for %s:%s — %s", provider, model, exc)
     if caps is not None:
         return bool(caps.supports_vision)
+
+    vendor_caps = _first_party_capabilities(provider, model)
+    if vendor_caps is not None:
+        return bool(vendor_caps.supports_vision)
 
     base_url = _resolve_inference_base_url(cfg, provider)
     if not base_url and (provider or "").strip().lower() == "ollama":

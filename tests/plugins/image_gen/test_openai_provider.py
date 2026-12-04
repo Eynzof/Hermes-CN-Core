@@ -101,6 +101,113 @@ class TestModelResolution:
         assert meta["quality"] == "low"
 
 
+# ── Endpoint / credential routing (P-085, upstream 3fa2c45bd8 + fc08fdb171) ─
+
+
+class TestEndpointConfig:
+    """A 中转站 / OpenAI-compatible gateway can serve image generation: its URL and
+    key come from ``image_gen.openai`` or a named custom endpoint, and its own
+    model ids reach the request verbatim."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_IMAGE_MODEL"):
+            monkeypatch.delenv(key, raising=False)
+
+    def test_config_base_url_and_key_env_reach_client_and_availability(self, monkeypatch, tmp_path):
+        import yaml
+        monkeypatch.setenv("IMAGE_GATEWAY_TOKEN", "gateway-token")
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {"openai": {
+            "base_url": "http://localhost:18081/v1/", "key_env": "IMAGE_GATEWAY_TOKEN"}}}))
+        provider = openai_plugin.OpenAIImageGenProvider()
+        assert provider.is_available() is True  # same resolver as generate(); no OPENAI_API_KEY needed
+        fake_client = MagicMock()
+        fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+        with _patched_openai(fake_client):
+            assert provider.generate("a cat")["success"] is True
+            kwargs = sys.modules["openai"].OpenAI.call_args.kwargs
+        assert kwargs["base_url"] == "http://localhost:18081/v1"
+        assert kwargs["api_key"] == "gateway-token"
+        assert kwargs["default_headers"]["OpenAI-Project"] == ""
+        kwargs["http_client"].close()
+
+    def test_openai_base_url_env_is_honoured(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example/v1/")
+        assert openai_plugin._resolve_endpoint() == ("https://relay.example/v1", "k")
+
+    def test_custom_model_id_passes_through_without_quality(self, monkeypatch, tmp_path):
+        """A non-catalog ``image_gen.openai.model`` (e.g. a relay's ``gpt-image-2.5-flare``)
+        is sent verbatim with no ``quality``; a stale top-level ``image_gen.model`` from
+        another provider never passes through."""
+        import yaml
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {
+            "model": "fal-ai/flux-2/klein/9b", "openai": {"model": "gpt-image-2.5-flare"}}}))
+        fake_client = MagicMock()
+        fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+        with _patched_openai(fake_client):
+            result = openai_plugin.OpenAIImageGenProvider().generate("a cat")
+        assert result["success"] is True and result["model"] == "gpt-image-2.5-flare"
+        request = fake_client.images.generate.call_args.kwargs
+        assert request["model"] == "gpt-image-2.5-flare" and "quality" not in request
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {"model": "fal-ai/flux-2/klein/9b"}}))
+        assert openai_plugin._resolve_model()[0] == "gpt-image-2-medium"
+
+    def test_catalog_tier_still_maps_to_gpt_image_2(self, monkeypatch, tmp_path):
+        import yaml
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {"openai": {"model": "gpt-image-2-high"}}}))
+        fake_client = MagicMock()
+        fake_client.images.generate.return_value = _fake_response(b64=_b64_png())
+        with _patched_openai(fake_client):
+            openai_plugin.OpenAIImageGenProvider().generate("a cat")
+        request = fake_client.images.generate.call_args.kwargs
+        assert request["model"] == "gpt-image-2" and request["quality"] == "high"
+
+    def test_named_custom_endpoint_supplies_base_url_and_key(self, monkeypatch, tmp_path):
+        """``image_gen.openai.provider: <name>`` inherits that ``providers:`` entry's base_url
+        and key when ``base_url``/``key_env`` are unset; explicit values still win."""
+        import yaml
+        monkeypatch.setenv("MY_GW_KEY", "gw-token")
+        monkeypatch.setenv("IMAGE_ONLY_KEY", "image-token")
+        gateway = {"my-gateway": {"name": "My Gateway", "api": "https://gw.example/v1", "key_env": "MY_GW_KEY"}}
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({
+            "providers": gateway, "image_gen": {"openai": {"provider": "my-gateway"}}}))
+        assert openai_plugin._resolve_endpoint() == ("https://gw.example/v1", "gw-token")
+        assert openai_plugin.OpenAIImageGenProvider().is_available() is True
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({
+            "providers": gateway, "image_gen": {"openai": {"provider": "my-gateway", "key_env": "IMAGE_ONLY_KEY"}}}))
+        assert openai_plugin._resolve_endpoint() == ("https://gw.example/v1", "image-token")
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {"openai": {"provider": "no-such"}}}))
+        assert openai_plugin._resolve_endpoint() == ("", "")
+
+    def test_named_endpoint_with_inline_key_like_desktop_saves_it(self, tmp_path):
+        """Hermes CN Desktop saves a custom 中转站 as ``providers.<name>`` with ``base_url`` +
+        inline ``api_key``; ``provider: custom:<name>`` must reuse both."""
+        import yaml
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({
+            "providers": {"relay": {"name": "relay", "base_url": "https://relay.example/v1",
+                                    "api_key": "inline-key", "api_mode": "codex_responses"}},
+            "image_gen": {"provider": "openai", "openai": {"provider": "custom:relay"}}}))
+        assert openai_plugin._resolve_endpoint() == ("https://relay.example/v1", "inline-key")
+
+    def test_custom_base_url_ignores_system_proxy(self, monkeypatch):
+        import httpx
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy",
+                    "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(key, raising=False)
+        fake_openai = MagicMock()
+        with patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7890",
+                                                              "http": "http://127.0.0.1:7890"}):
+            openai_plugin._build_client(fake_openai, "http://localhost:18081/v1", "k")
+        http_client = fake_openai.OpenAI.call_args.kwargs["http_client"]
+        assert isinstance(http_client, httpx.Client)
+        assert not any(type(getattr(m, "_pool", None)).__name__ == "HTTPProxy"
+                       for m in http_client._mounts.values() if m is not None)
+        http_client.close()
+
+
 # ── Generate ────────────────────────────────────────────────────────────────
 
 

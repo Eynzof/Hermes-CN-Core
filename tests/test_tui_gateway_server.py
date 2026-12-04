@@ -9965,6 +9965,12 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
     db = SessionDB()
     agent._session_db = db
     session = _session(agent=agent)
+    # A mid-conversation switch: the marker is only written once an assistant
+    # turn exists (P-088).
+    session["history"] = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
     server._sessions["sid"] = session
     monkeypatch.setenv("HERMES_TUI_PROVIDER", "openai-codex")
     monkeypatch.delenv("HERMES_MODEL", raising=False)

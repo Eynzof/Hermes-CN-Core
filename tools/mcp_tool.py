@@ -225,6 +225,24 @@ def _get_mcp_stderr_log() -> Any:
         return _mcp_stderr_log_fh
 
 
+def _mcp_launch_context() -> str:
+    """Which process is starting the server, for the stderr log marker.
+
+    Every process sharing a Hermes home appends to the same
+    ``mcp-stderr.log``: the gateway, and each ``hermes mcp add/test/list``
+    CLI run. Without the pid and the CLI subcommand, five quick
+    ``hermes mcp test`` runs read like a server crash-looping.
+    """
+    context = f"pid {os.getpid()}"
+    try:
+        args = [str(a) for a in sys.argv[1:3]]
+    except Exception:
+        args = []
+    if args and args[0] == "mcp":
+        context += ", cli: hermes " + " ".join(args)
+    return context
+
+
 def _write_stderr_log_header(server_name: str) -> None:
     """Write a human-readable session marker before launching a server.
 
@@ -235,7 +253,10 @@ def _write_stderr_log_header(server_name: str) -> None:
     fh = _get_mcp_stderr_log()
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        fh.write(f"\n===== [{ts}] starting MCP server '{server_name}' =====\n")
+        fh.write(
+            f"\n===== [{ts}] starting MCP server '{server_name}' "
+            f"({_mcp_launch_context()}) =====\n"
+        )
         fh.flush()
     except Exception:
         pass

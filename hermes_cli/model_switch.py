@@ -768,6 +768,9 @@ class ModelSwitchResult:
     runtime_capabilities: Optional[dict[str, bool]] = None
     model_info: Optional[ModelInfo] = None
     is_global: bool = False
+    # Set (with error_message) when several configured providers declare the
+    # typed model and nothing identified one; surfaces render their own copy.
+    ambiguous_providers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1704,12 +1707,26 @@ def _configured_provider_matches(
                     matches[slug] = hit
                     break
 
+    # [CN-fork] P-101: get_compatible_custom_providers() re-lists every
+    # ``providers.<key>`` entry in the legacy list shape, tagged with
+    # ``provider_key=<key>``.  That copy is the provider scanned above, not a
+    # second one: counting it again turned a single ``providers.micu``
+    # (name "Micu") into the "ambiguous" pair ``micu`` / ``custom:Micu``.
+    user_keys = (
+        {slug.strip().lower() for slug in user_providers if isinstance(slug, str)}
+        if isinstance(user_providers, dict)
+        else set()
+    )
+
     if isinstance(custom_providers, list):
         for entry in custom_providers:
             if not isinstance(entry, dict):
                 continue
             name = entry.get("name")
             if not isinstance(name, str) or not name.strip():
+                continue
+            provider_key = str(entry.get("provider_key") or "").strip().lower()
+            if provider_key and provider_key in user_keys:
                 continue
             slug = f"custom:{name}"
             if slug in matches:
@@ -1721,6 +1738,99 @@ def _configured_provider_matches(
                     break
 
     return matches
+
+
+def _configured_provider_identity(
+    slug: str,
+    user_providers: Optional[dict],
+    custom_providers: Optional[list],
+) -> tuple[frozenset[str], str]:
+    """``(aliases, normalized base_url)`` of one ``_configured_provider_matches`` slug."""
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    entry: Optional[dict] = None
+    provider_key = ""
+    if isinstance(user_providers, dict) and isinstance(user_providers.get(slug), dict):
+        entry = user_providers[slug]
+        provider_key = slug
+    elif slug.startswith("custom:") and isinstance(custom_providers, list):
+        name = slug.split(":", 1)[1]
+        entry = next(
+            (
+                item for item in custom_providers
+                if isinstance(item, dict) and item.get("name") == name
+            ),
+            None,
+        )
+        if entry is not None:
+            provider_key = str(entry.get("provider_key") or "")
+    if entry is None:
+        return frozenset({slug.strip().lower()}), ""
+    aliases = set(custom_provider_aliases(str(entry.get("name") or ""), provider_key))
+    aliases.add(slug.strip().lower())
+    url = entry.get("base_url") or entry.get("url") or entry.get("api") or ""
+    return frozenset(aliases), normalize_route_base_url(str(url).strip().rstrip("/"))
+
+
+def _pick_configured_provider(
+    cfg_matches: dict[str, str],
+    *,
+    current_provider: str,
+    current_base_url: str,
+    preferred_providers,
+    user_providers: Optional[dict],
+    custom_providers: Optional[list],
+) -> tuple[str, str]:
+    """Choose between several configured providers that declare the same model.
+
+    Returns ``(slug, reason)``; ``slug`` is ``""`` when nothing identifies one.
+
+    Order (P-101): the session's current provider by slug or alias
+    (``custom:micu`` / ``micu``); otherwise the candidates on the session's
+    current endpoint (a runtime-resolved ``custom`` agent carries no slug, only
+    its base_url); within those, ``preferred_providers`` in order.  The caller
+    routes to the returned slug so its credentials resolve explicitly: staying
+    on a bare ``custom`` provider re-resolves it from config, which can land on
+    an unrelated default endpoint.
+    """
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    slugs = sorted(cfg_matches)
+    identity = {
+        slug: _configured_provider_identity(slug, user_providers, custom_providers)
+        for slug in slugs
+    }
+
+    def _find(provider: str, pool: list[str]) -> str:
+        # Exact slug first; any other spelling must be an alias of exactly one
+        # candidate ("custom:micu" names both ``micu`` and ``custom:Micu``).
+        wanted = str(provider or "").strip()
+        if not wanted:
+            return ""
+        if wanted in pool:
+            return wanted
+        aliased = [slug for slug in pool if wanted.lower() in identity[slug][0]]
+        return aliased[0] if len(aliased) == 1 else ""
+
+    current = _find(current_provider, slugs)
+    if current:
+        return current, f"current provider {current_provider}"
+
+    pool = slugs
+    current_url = normalize_route_base_url(str(current_base_url or "").strip().rstrip("/"))
+    same_endpoint = [slug for slug in slugs if current_url and identity[slug][1] == current_url]
+    if len(same_endpoint) == 1:
+        return same_endpoint[0], f"current endpoint {current_url}"
+    if same_endpoint:
+        pool = same_endpoint
+
+    for provider in preferred_providers or ():
+        chosen = _find(provider, pool)
+        if chosen:
+            return chosen, f"selected provider {provider}"
+    if same_endpoint:
+        return same_endpoint[0], f"current endpoint {current_url}"
+    return "", ""
 
 
 def _resolve_named_custom_model_id(
@@ -1768,6 +1878,7 @@ def switch_model(
     explicit_provider: str = "",
     user_providers: dict = None,
     custom_providers: list | None = None,
+    preferred_providers: tuple[str, ...] | list[str] | None = None,
 ) -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
@@ -1802,6 +1913,9 @@ def switch_model(
         explicit_provider: From --provider flag (empty = no explicit provider).
         user_providers: The ``providers:`` dict from config.yaml (for user endpoints).
         custom_providers: The ``custom_providers:`` list from config.yaml.
+        preferred_providers: Provider slugs the caller's UI has selected, best
+            first. Only consulted when several configured providers declare a
+            typed model and the current provider is not one of them.
 
     Returns:
         ModelSwitchResult with all information the caller needs.
@@ -2104,15 +2218,34 @@ def switch_model(
                 else:
                     match_slugs = sorted(cfg_matches)
                     if len(match_slugs) > 1:
-                        return ModelSwitchResult(
-                            success=False,
-                            is_global=is_global,
-                            error_message=(
-                                f"'{new_model}' is declared by multiple configured "
-                                f"providers ({', '.join(match_slugs)}). Re-run with "
-                                f"--provider <slug> to choose which one to use."
-                            ),
+                        # [CN-fork] P-101: Desktop re-sends a queued message's
+                        # model pick without --provider; prefer the session's
+                        # own provider, then the UI's selection, over failing.
+                        chosen, reason = _pick_configured_provider(
+                            cfg_matches,
+                            current_provider=current_provider,
+                            current_base_url=current_base_url,
+                            preferred_providers=preferred_providers,
+                            user_providers=user_providers,
+                            custom_providers=custom_providers,
                         )
+                        if not chosen:
+                            return ModelSwitchResult(
+                                success=False,
+                                is_global=is_global,
+                                error_message=(
+                                    f"'{new_model}' is declared by multiple configured "
+                                    f"providers ({', '.join(match_slugs)}). Re-run with "
+                                    f"--provider <slug> to choose which one to use."
+                                ),
+                                ambiguous_providers=tuple(match_slugs),
+                            )
+                        logger.warning(
+                            "'%s' is declared by multiple configured providers "
+                            "(%s); using %s (%s)",
+                            new_model, ", ".join(match_slugs), chosen, reason,
+                        )
+                        match_slugs = [chosen]
                     target_provider = match_slugs[0]
                     new_model = cfg_matches[target_provider]
                     config_routed = True

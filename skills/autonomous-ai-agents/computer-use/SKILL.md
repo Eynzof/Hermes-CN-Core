@@ -10,6 +10,7 @@ metadata:
     tags: [computer-use, desktop, automation, gui, cross-platform]
     category: desktop
     related_skills: []
+    requires_toolsets: [computer_use]
 ---
 
 # Computer Use (universal, any-model, cross-platform)

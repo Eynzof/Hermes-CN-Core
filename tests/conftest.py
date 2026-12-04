@@ -21,6 +21,7 @@ test runner at ``scripts/run_tests.sh``.
 
 import asyncio
 import atexit
+import gc
 import importlib
 import os
 import shutil
@@ -513,6 +514,179 @@ def _restore_evicted_hermes_modules():
         parent = sys.modules.get(parent_name) if parent_name else None
         if parent is not None and getattr(parent, child, None) is not mod:
             setattr(parent, child, mod)
+
+
+_FD_DIR = next(
+    (d for d in ("/dev/fd", "/proc/self/fd") if os.path.isdir(d)), None
+)
+_FD_GC_HEADROOM = 24
+_fd_gc_state = {"next": 0}
+
+
+def _open_fd_count():
+    if _FD_DIR is None:
+        return None
+    try:
+        return len(os.listdir(_FD_DIR))
+    except OSError:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _collect_unreachable_fd_holders():
+    """Free descriptors held by unreachable objects once they pile up.
+
+    Many tests drop SQLite connections without closing them: ``with
+    sqlite3.connect(db) as conn`` / ``with kb.connect() as c`` (sqlite3's
+    context manager commits, it does not close), or a ``SessionStore``,
+    ``SessionDB``, adapter or hosted-room store built and thrown away.
+    Production closes these through their owners (``SessionDB.close()``,
+    adapter ``disconnect()``, ``kanban_db.connect_closing``). In the tests the
+    dropped objects sit in reference cycles (fixture generator frames,
+    tracebacks, mocks), so each keeps its db + wal + shm descriptors until a
+    full GC pass, which a large test process rarely runs. A serial run of
+    ``tests/gateway`` and ``tests/hermes_cli`` peaked at ~210 open files,
+    close to the macOS default ``ulimit -n 256``.
+
+    Closing those connections from teardown is not safe: a daemon thread the
+    test started (e.g. the dashboard lifespan's ``statedb-eager-reconcile``)
+    may still be inside SQLite on the same connection, and closing it under
+    that thread segfaults the interpreter. ``gc.collect()`` only frees objects
+    nothing can reach any more, so it releases exactly the leaked handles.
+    It runs only when the descriptor count has grown by
+    ``_FD_GC_HEADROOM`` since the last collection, so most tests pay a single
+    directory listing.
+    """
+    yield
+    count = _open_fd_count()
+    if count is None or count < _fd_gc_state["next"]:
+        return
+    gc.collect()
+    after = _open_fd_count()
+    _fd_gc_state["next"] = (after if after is not None else count) + _FD_GC_HEADROOM
+
+
+@pytest.fixture(autouse=True)
+def _close_session_dbs_opened_in_test(tmp_path, monkeypatch):
+    """Close ``SessionDB`` instances a test opened under its own tmp_path.
+
+    Some of them stay reachable, so ``gc.collect()`` cannot free them:
+    ``hermes_cli.goals._DB_CACHE`` keeps one per HERMES_HOME (production has
+    a single home, every test has a new one), and ``SessionStore`` /
+    ``APIServerAdapter`` objects built by tests stay referenced after the
+    test. Each holds state.db + wal + shm.
+
+    ``SessionDB.close()`` is safe to call from teardown: it drains readers
+    and closes the writer under the instance's own locks, and a late caller
+    reopens instead of crashing (#94736). Instances are recorded only after
+    ``__init__`` returns, so teardown never races a connection that is still
+    being set up.
+    """
+    hermes_state = sys.modules.get("hermes_state")
+    session_db_cls = getattr(hermes_state, "SessionDB", None)
+    if session_db_cls is None:
+        yield
+        return
+
+    opened = []
+    original_init = session_db_cls.__init__
+
+    def _recording_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        opened.append(self)
+
+    monkeypatch.setattr(session_db_cls, "__init__", _recording_init)
+    yield
+
+    root = os.path.realpath(tmp_path)
+    for db in opened:
+        db_path = getattr(db, "db_path", None)
+        if db_path is None:
+            continue
+        path = os.path.realpath(db_path)
+        if path != root and not path.startswith(root + os.sep):
+            continue
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _drop_log_handlers_added_in_test(tmp_path):
+    """Close Hermes rotating log handlers a test attached for its tmp home.
+
+    ``hermes_logging.setup_logging()`` adds an ``agent.log`` / ``errors.log``
+    (and ``gui.log`` / ``gateway.log``) handler for each new HERMES_HOME and
+    never removes one: production configures logging once per process. Tests
+    that call it (directly, via ``force=True``, or through ``hermes gui`` /
+    gateway startup paths) each point it at a fresh tmp home, so every such
+    test left 2–3 open log files on the shared queue listener.
+    """
+    hermes_logging = sys.modules.get("hermes_logging")
+    if hermes_logging is None or not hasattr(hermes_logging, "_queued_file_handlers"):
+        yield
+        return
+    before = {id(h) for h in hermes_logging._queued_file_handlers}
+    yield
+
+    root = os.path.realpath(tmp_path)
+
+    def _in_tmp(handler):
+        path = getattr(handler, "baseFilename", None)
+        if not path:
+            return False
+        path = os.path.realpath(path)
+        return path == root or path.startswith(root + os.sep)
+
+    with hermes_logging._queue_state_lock:
+        handlers = hermes_logging._queued_file_handlers
+        stale = [h for h in handlers if id(h) not in before and _in_tmp(h)]
+        if not stale:
+            return
+        hermes_logging._stop_queue_listener_locked()
+        handlers[:] = [h for h in handlers if not any(h is s for s in stale)]
+        if handlers and hermes_logging._log_queue is not None:
+            listener = hermes_logging.QueueListener(
+                hermes_logging._log_queue, *handlers, respect_handler_level=True
+            )
+            listener.start()
+            hermes_logging._queue_listener = listener
+    for handler in stale:
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_prompt_toolkit_output_cache():
+    """Drop prompt_toolkit's cached default-AppSession output around each test.
+
+    ``cli._cprint`` renders through ``prompt_toolkit.print_formatted_text``,
+    which lazily creates an ``Output`` from ``sys.stdout`` on first use and
+    caches it on the process-global default ``AppSession`` forever. The first
+    test in a worker that emits through ``_cprint`` pins that cache to *its*
+    stdout (pytest's capture buffer, or its own ``capsys`` buffer); every
+    later ``capsys`` test asserting on ``_cprint`` output then reads an empty
+    buffer. Seen as order-only failures in test_billing_cli /
+    test_subscription_cli after test_goal_resume_restart's ``/goal resume``
+    printed first. Only touches prompt_toolkit when something already
+    imported it.
+    """
+
+    def _clear() -> None:
+        current = sys.modules.get("prompt_toolkit.application.current")
+        if current is None:
+            return
+        try:
+            current.get_app_session()._output = None
+        except Exception:
+            pass
+
+    _clear()
+    yield
+    _clear()
 
 
 @pytest.fixture(autouse=True)

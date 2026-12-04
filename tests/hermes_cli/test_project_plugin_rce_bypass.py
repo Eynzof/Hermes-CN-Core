@@ -45,10 +45,22 @@ def _reset_plugin_cache(monkeypatch):
     """The plugin scanner caches its result per-process.  Bust the
     cache before *and* after each test so leakage between tests can't
     mask a regression — and so the production cache the import-time
-    ``_mount_plugin_api_routes()`` populated doesn't bleed in."""
+    ``_mount_plugin_api_routes()`` populated doesn't bleed in.
+
+    Also restores the global app's routes and lifespan: these tests call
+    ``_mount_plugin_api_routes()`` on ``web_server.app``, some of them with
+    ``importlib.util.spec_from_file_location`` patched to a MagicMock. The
+    bundled plugins then load as mocks, ``include_router`` merges the mock
+    router's lifespan into the app, and every later ``with TestClient(app)``
+    failed at startup with ``AsyncMock.keys() returned a non-iterable``."""
+    app = web_server.app
+    original_routes = list(app.router.routes)
+    original_lifespan = app.router.lifespan_context
     web_server._dashboard_plugins_cache = None
     yield
     web_server._dashboard_plugins_cache = None
+    app.router.routes[:] = original_routes
+    app.router.lifespan_context = original_lifespan
 
 
 def _write_plugin_manifest(root: Path, name: str, manifest: dict) -> Path:

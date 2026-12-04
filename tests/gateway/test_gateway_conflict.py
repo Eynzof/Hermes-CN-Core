@@ -143,6 +143,19 @@ def _restart_args():
     return types.SimpleNamespace(gateway_command="restart", system=False, all=False)
 
 
+def _install_fake_gateway_windows(monkeypatch, fake_win):
+    """Make ``from hermes_cli import gateway_windows`` return *fake_win*.
+
+    That import reads the ``hermes_cli`` package attribute before
+    ``sys.modules``, so once any earlier test has imported the real module
+    (always true in a full run) a ``sys.modules`` entry alone is ignored.
+    """
+    import hermes_cli
+
+    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_windows", fake_win)
+    monkeypatch.setattr(hermes_cli, "gateway_windows", fake_win, raising=False)
+
+
 @pytest.fixture()
 def windows_restart_env(monkeypatch):
     """Drive the restart branch to the Windows path, desktop-managed."""
@@ -167,7 +180,7 @@ def test_desktop_managed_foreign_service_declines(runtime_dir, windows_restart_e
         restart=mock.Mock(),
         stop=mock.Mock(),
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_windows", fake_win)
+    _install_fake_gateway_windows(monkeypatch, fake_win)
     run_gateway = mock.Mock()
     monkeypatch.setattr(gw, "run_gateway", run_gateway)
 
@@ -193,7 +206,7 @@ def test_desktop_managed_force_takeover(runtime_dir, windows_restart_env, monkey
         restart=mock.Mock(),
         stop=mock.Mock(),
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_windows", fake_win)
+    _install_fake_gateway_windows(monkeypatch, fake_win)
     monkeypatch.setattr(gw, "_free_conflicting_local_gateways", lambda: 0)
     monkeypatch.setattr(gw, "stop_profile_gateway", lambda: False)
     monkeypatch.setattr(gw, "_wait_for_gateway_exit", lambda **k: None)
@@ -220,7 +233,7 @@ def test_non_desktop_windows_uses_service_restart(runtime_dir, windows_restart_e
         restart=mock.Mock(),
         stop=mock.Mock(),
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_windows", fake_win)
+    _install_fake_gateway_windows(monkeypatch, fake_win)
     run_gateway = mock.Mock()
     monkeypatch.setattr(gw, "run_gateway", run_gateway)
 

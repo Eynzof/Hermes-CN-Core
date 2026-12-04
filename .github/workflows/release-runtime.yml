@@ -868,6 +868,26 @@ jobs:
             grep -F "Plugin:    installed" <<< "$output"
           done
 
+      - name: Verify every bundled plugin imports in the frozen runtime
+        shell: bash
+        run: |
+          # P-092: cn.25 reached Windows users with ten bundled plugins that
+          # failed to import on every launch, and a bundled platform plugin
+          # that fails shadows the built-in adapter of the same name, so
+          # WeChat/QQ/Signal went dark. Import every plugin manifest in the
+          # payload inside the frozen process, and require the payload to carry
+          # exactly this commit's plugins: an extra one is a leftover from
+          # another build, a missing one was dropped by packaging. Any failure
+          # blocks the artifact upload and therefore the release.
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          smoke_home="$RUNNER_TEMP/hermes-plugin-import-smoke"
+          mkdir -p "$smoke_home"
+          HERMES_HOME="$smoke_home" \
+          HERMES_ENABLE_PROJECT_PLUGINS=0 \
+          HERMES_SMOKE_PLUGINS_DIR="dist/$NAME/_internal/plugins" \
+          HERMES_SMOKE_PLUGINS_SOURCE=plugins \
+            "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_plugins.py
+
       - name: Verify bundled Node runtime + TUI
         shell: bash
         run: |

@@ -21317,12 +21317,25 @@ _METADATA_MODEL_SWITCH_PREFIXES = (
     "[Note: model was just switched",
 )
 
+_MODEL_SWITCH_MARKER_END = "about what model/provider is active.]"
+
 _IMAGE_METADATA_RE = re.compile(
     r"^\[The user attached an image[\s\S]*?\]\n?"
     r"\[(?:If you need a closer look, use |You can examine it with )"
     r"vision_analyze (?:with |using )?image_url: [^\]\n]+\]",
     re.MULTILINE,
 )
+
+
+def _strip_leading_model_switch_marker(text: str) -> str:
+    """Return what follows a leading model-switch marker ("" when nothing)."""
+    end = text.find(_MODEL_SWITCH_MARKER_END)
+    if end >= 0:
+        return text[end + len(_MODEL_SWITCH_MARKER_END):].strip()
+    end = text.find("]\n")
+    if end >= 0:
+        return text[end + 1:].strip()
+    return ""
 
 
 def _normalize_message_content(content: str | None) -> str | None:
@@ -21337,7 +21350,11 @@ def _normalize_message_content(content: str | None) -> str | None:
     # Check for model-switch markers
     for prefix in _METADATA_MODEL_SWITCH_PREFIXES:
         if stripped.startswith(prefix):
-            return None  # drop entirely
+            # CN fork (P-088): before the fix, the alternation repair merged
+            # the marker and the next user ask into one row ("marker\n\nask").
+            # Show the ask instead of dropping the user's message with it.
+            remainder = _strip_leading_model_switch_marker(stripped)
+            return remainder or None
     # Check for image pre-analysis metadata
     if _IMAGE_METADATA_RE.match(stripped):
         return None  # drop entirely

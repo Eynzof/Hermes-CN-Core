@@ -3050,6 +3050,10 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4
             # estimate), regardless of context size. Range 200..60000.
             "listing_max_tokens": 4000,
+            # Servers with more tools than this are listed as one summary
+            # line (name, tool count, common topics) instead of every tool
+            # name, so a large MCP server stays lazily loaded. 0 = no cap.
+            "listing_max_tools_per_group": 40,
         },
     },
 

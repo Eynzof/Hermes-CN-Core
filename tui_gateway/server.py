@@ -416,6 +416,8 @@ _LONG_HANDLERS = frozenset(
         "session.active_list",
         "session.branch",
         "session.compress",
+        # P-097: may copy the full transcript into a branch first.
+        "session.edit",
         "session.list",
         "session.resume",
         # Workspace re-home runs git branch/root subprocess probes against an
@@ -4400,6 +4402,68 @@ def _rewind_active_session_history(
         if hasattr(agent, "_db_flush_scan_prefix"):
             agent._db_flush_scan_prefix = installed[:] if persisted else None
     return installed, live_view, rewound_count
+
+
+def _is_real_user_row(message: Any) -> bool:
+    """P-097: a user ask the transcript shows as a bubble (not a timeline marker)."""
+    return (
+        isinstance(message, dict)
+        and message.get("role") == "user"
+        and not message.get("display_kind")
+    )
+
+
+def _branch_cut_index(
+    history: list[dict], target_row_id: int, *, through: bool
+) -> int | None:
+    """P-097: slice end for ``session.branch`` at a durable message address.
+
+    ``through=False`` (``before_row_id``): the target must be a user ask; the
+    branch keeps everything strictly before it, so the user can re-ask from
+    there in the new session.  ``through=True`` (``through_row_id``): the
+    branch keeps the target row and the rest of its exchange — every row up to
+    (not including) the next user ask.  Returns None when the row is not in the
+    branch's visible history (stale address, compacted away, hidden row).
+    """
+    for index, message in enumerate(history):
+        if _message_row_id(message) != target_row_id:
+            continue
+        if not through:
+            return index if _is_real_user_row(message) else None
+        end = index + 1
+        while end < len(history) and not _is_real_user_row(history[end]):
+            end += 1
+        return end
+    return None
+
+
+def _last_retryable_user_text(session: dict) -> tuple[str | None, str | None]:
+    """P-097: ``(text, error)`` for replaying the newest user turn verbatim.
+
+    Same gate as ``/retry``: attached-but-unsent media and non-text turns fail
+    closed, because there is no attachment replay protocol.
+    """
+    from agent.context_compressor import (
+        history_before_user_originated_turn,
+        retryable_user_text,
+        user_originated_turn_view,
+    )
+
+    if session.get("attached_images"):
+        return None, "regenerate cannot safely reconstruct or combine attached media"
+    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    user_indices = [
+        index
+        for index, message in enumerate(history)
+        if user_originated_turn_view(message) is not None
+    ]
+    if not user_indices:
+        return None, "no previous user message to regenerate"
+    _prefix, live_view = history_before_user_originated_turn(history, user_indices[-1])
+    try:
+        return retryable_user_text(live_view.get("content")), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def _history_without_ephemeral_scaffolding(history: list[dict]) -> list[dict]:

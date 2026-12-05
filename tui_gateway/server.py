@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import inspect
 import json
@@ -2656,19 +2657,20 @@ def write_json(obj: dict) -> bool:
     ``seq`` and recorded in the bounded replay ring (tui_gateway.event_replay)
     so a WS client can resume losslessly after a reconnect via
     ``session.events.since``.
+
+    CN fork (P-100): stamping goes through tui_gateway.event_envelope, which
+    adds ``session_seq`` / ``turn_id`` / ``message_id`` (see that module).
     """
+    from tui_gateway.event_envelope import stamp as _stamp_envelope
+
     if obj.get("method") == "event":
         params = obj.get("params")
         sid = ((params or {}).get("session_id")) if isinstance(params, dict) else ""
         if sid and (t := (_sessions.get(sid) or {}).get("transport")) is not None:
-            from tui_gateway.event_replay import _stamp_event
-
-            _stamp_event(obj)
+            _stamp_envelope(obj)
             return t.write(obj)
 
-    from tui_gateway.event_replay import _stamp_event
-
-    _stamp_event(obj)
+    _stamp_envelope(obj)
     return (current_transport() or _stdio_transport).write(obj)
 
 
@@ -10511,16 +10513,29 @@ def _start_turn_watchdog(sid: str, session: dict) -> Callable[[], None]:
                 sid,
                 threshold,
             )
+            timeout_message = (
+                f"Turn timed out after {threshold}s of inactivity. "
+                "The agent may be stuck waiting for a provider or tool."
+            )
+            # CN fork (P-100): the watchdog clears the inflight turn below and
+            # its thread may never return, so store the failure here.
+            _record_turn_outcome(
+                session,
+                sid=sid,
+                status="error",
+                error=timeout_message,
+                error_surface={
+                    "layer": "gateway",
+                    "code": "turn_timeout",
+                    "retryable": True,
+                },
+                display_text=timeout_message,
+            )
             try:
                 _emit(
                     "error",
                     sid,
-                    {
-                        "message": (
-                            f"Turn timed out after {threshold}s of inactivity. "
-                            "The agent may be stuck waiting for a provider or tool."
-                        )
-                    },
+                    {"message": timeout_message},
                 )
             except Exception:
                 pass
@@ -10586,6 +10601,132 @@ def _fail_inflight_turn(
     turn["streaming"] = False
     turn["updated_at"] = now
     session["inflight_turn"] = turn
+
+
+# ── CN fork (P-100): turn identity on persisted rows + failed-turn records ──
+#
+# Live events carry turn_id/message_id (tui_gateway.event_envelope). These
+# helpers give the durable side the same identity: the rows a turn wrote are
+# labelled with its turn_id/message_id (inside display_metadata), and a turn
+# that ends in error leaves a record in state.db (table turn_failures) that
+# history reads return as a message with status/error_type. Both are
+# best-effort and never raise into the turn path.
+
+
+def _turn_envelope():
+    from tui_gateway import event_envelope
+
+    return event_envelope
+
+
+def _with_turn_db(session: dict, fn: Callable[[Any], Any]) -> Any:
+    """Run ``fn(db)`` on the store that owns this session's rows; never raises."""
+    try:
+        agent = session.get("agent")
+        db = getattr(agent, "_session_db", None) if agent is not None else None
+        if db is not None:
+            return fn(db)
+        with _session_db(session) as db:
+            if db is None:
+                return None
+            return fn(db)
+    except Exception:
+        logger.debug("turn record write skipped", exc_info=True)
+        return None
+
+
+def _note_turn_db_watermark(session: dict) -> None:
+    """Remember the newest message row id before this turn writes any."""
+    turn = session.get("inflight_turn")
+    if not isinstance(turn, dict) or not turn.get("turn_id") or "db_watermark" in turn:
+        return
+    key = str(session.get("session_key") or "")
+    if not key:
+        return
+    from hermes_state_turns import max_message_id
+
+    watermark = _with_turn_db(session, lambda db: max_message_id(db, key))
+    if isinstance(watermark, int):
+        turn["db_watermark"] = watermark
+        turn["db_session_key"] = key
+
+
+def _record_turn_outcome(
+    session: dict,
+    *,
+    sid: str = "",
+    status: str,
+    error: Any = None,
+    error_surface: Optional[dict] = None,
+    display_text: str = "",
+) -> None:
+    """Label the turn's persisted rows and, for a failed turn, store the failure.
+
+    Call before the turn's terminal frame is emitted so a client that
+    refetches history on ``message.complete`` already sees both. ``sid`` is
+    the runtime session whose event numbering the rows' ``session_seq``
+    watermark refers to; ``display_text`` is the copy the terminal frame
+    shows for a failure.
+    """
+    turn = session.get("inflight_turn")
+    if not isinstance(turn, dict):
+        return
+    turn_id = turn.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id or turn.get("outcome_recorded"):
+        return
+    key = str(session.get("session_key") or "")
+    if not key:
+        return
+    turn["outcome_recorded"] = True
+    import hermes_state_turns
+
+    watermark = turn.get("db_watermark")
+    start_key = str(turn.get("db_session_key") or key)
+    started_at = turn.get("started_at")
+    client_message_id = turn.get("client_message_id") or None
+    seq = None
+    if sid:
+        from tui_gateway import event_replay
+
+        seq = {
+            "session_seq": event_replay.latest_seq(sid),
+            "seq_epoch": event_replay.replay_epoch(),
+            "seq_session_id": sid,
+        }
+    message = ""
+    if status == "error":
+        message = (
+            (str(error) or type(error).__name__)
+            if isinstance(error, BaseException)
+            else str(error or "")
+        ) or str(turn.get("error") or "") or "turn failed"
+
+    def _write(db) -> None:
+        if isinstance(watermark, int):
+            hermes_state_turns.tag_turn_messages(
+                db,
+                [start_key, key],
+                turn_id,
+                after_id=watermark,
+                min_timestamp=(float(started_at) - 5.0) if started_at else None,
+                client_message_id=client_message_id,
+                seq=seq,
+            )
+        if status == "error":
+            hermes_state_turns.record_turn_failure(
+                db,
+                session_id=key,
+                turn_id=turn_id,
+                error=message,
+                error_surface=error_surface,
+                partial_text=str(turn.get("assistant") or ""),
+                user_text=str(turn.get("user") or ""),
+                display_text=display_text,
+                client_message_id=client_message_id,
+                seq=seq,
+            )
+
+    _with_turn_db(session, _write)
 
 
 # ── Auto-continue: resume a turn killed by a process/machine death ────
@@ -11124,6 +11265,16 @@ def _inflight_snapshot(session: dict) -> dict | None:
         "streaming": streaming,
         "user": user,
     }
+    turn_id = turn.get("turn_id")
+    if isinstance(turn_id, str) and turn_id:
+        # CN fork (P-100): lets a resuming client attach the snapshot to the
+        # same turn/message the live events (and persisted rows) name.
+        from tui_gateway.event_envelope import assistant_message_id
+
+        snapshot["turn_id"] = turn_id
+        snapshot["message_id"] = assistant_message_id(turn_id)
+        if turn.get("client_message_id"):
+            snapshot["client_message_id"] = turn["client_message_id"]
     raw_corrections = turn.get("corrections") or []
     raw_offsets = turn.get("correction_offsets") or []
     correction_pairs = [
@@ -11196,6 +11347,14 @@ def _emit_terminal_turn_error(
         partial = str(turn.get("assistant") or "")
         cols = int(session.get("cols", 80))
     text = partial or f"Error: {message}"
+    _record_turn_outcome(
+        session,
+        sid=sid,
+        status="error",
+        error=message,
+        error_surface=error_surface,
+        display_text=text,
+    )
     payload = {
         "text": text,
         "usage": _get_usage(agent) if agent is not None else {},
@@ -13497,6 +13656,16 @@ def _run_prompt_submit(
         # by the time a new turn starts — replace it, never append onto it.
         if not isinstance(inflight, dict) or inflight.get("status") == "error":
             _start_inflight_turn(session, text)
+            # CN fork (P-100): bind the turn id every event of this turn (and
+            # its persisted rows / failure record) will carry.
+            session["inflight_turn"]["turn_id"] = _turn_envelope().begin_turn(sid)
+        elif isinstance(inflight.get("turn_id"), str) and inflight["turn_id"]:
+            # Bound by prompt.submit (with the client's client_message_id).
+            _turn_envelope().resume_turn(
+                sid, inflight["turn_id"], inflight.get("client_message_id")
+            )
+        else:
+            inflight["turn_id"] = _turn_envelope().begin_turn(sid)
         agent = session["agent"]
         if hasattr(agent, "clear_interrupt"):
             try:
@@ -13559,12 +13728,22 @@ def _run_prompt_submit(
         # session_key mid-turn, so remember the key we wrote under.
         marker_home = _session_home(session)
         marker_key = str(session.get("session_key") or "")
+        # CN fork (P-100): the turn this thread runs; closed in the finally
+        # below on every exit path (a no-op once message.complete closed it).
+        _inflight_at_start = session.get("inflight_turn")
+        run_turn_id = (
+            _inflight_at_start.get("turn_id")
+            if isinstance(_inflight_at_start, dict)
+            else None
+        )
         marker_attempt = int(session.pop("_auto_continue_attempt", 0) or 0)
         marker_text = session.pop("_auto_continue_prompt", None) or text
         if isinstance(marker_text, str) and marker_text.strip():
             record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt)
         try:
             watchdog_cancel = _start_turn_watchdog(sid, session)
+            # CN fork (P-100): rows newer than this belong to this turn.
+            _note_turn_db_watermark(session)
             from tools.approval import (
                 reset_current_session_key,
                 set_current_session_key,
@@ -14067,6 +14246,21 @@ def _run_prompt_submit(
                     )
                 except Exception:
                     _error_surface = None
+            # CN fork (P-100): label the rows this turn wrote and, for a
+            # failed turn, store the failure — before the terminal frame, so
+            # a history refetch triggered by it already sees both.
+            _record_turn_outcome(
+                session,
+                sid=sid,
+                status=status,
+                error=(
+                    (result.get("error") if isinstance(result, dict) else "") or raw
+                )
+                if status == "error"
+                else None,
+                error_surface=_error_surface,
+                display_text=str(raw or "") if status == "error" else "",
+            )
             with session["history_lock"]:
                 if status == "error":
                     # Returned-error result (provider 4xx, budget, etc.): retain
@@ -14372,6 +14566,8 @@ def _run_prompt_submit(
                 session["last_active"] = time.time()
                 if not turn_error_retained:
                     _clear_inflight_turn(session)
+            if run_turn_id:
+                _turn_envelope().close_turn(sid, run_turn_id)
             if watchdog_cancel is not None:
                 watchdog_cancel()
             # Closing bookend of the "tui prompt accepted" record above —
@@ -19316,3 +19512,98 @@ for _m in (
 ):
     _m.register(sys.modules[__name__])
 del _m
+
+
+# ── CN fork (P-100): reconnect replay on session.resume ───────────────
+
+
+def _event_replay_payload(
+    sid: str,
+    since_seq: Any,
+    *,
+    epoch: Any = None,
+    since_session_id: Any = None,
+) -> dict:
+    """Events of ``sid`` newer than ``since_seq``, or a reset verdict.
+
+    ``reset: true`` means the client's watermark does not belong to this
+    numbering (gateway restarted → epoch changed, resume landed on a new
+    runtime session, or the watermark is ahead of the server): drop live
+    state for the session and rebuild it from the resume payload / history.
+    ``truncated: true`` means events after the watermark were evicted from
+    the ring: apply ``events``, then refetch history to close the gap.
+    """
+    from tui_gateway import event_replay
+
+    current_epoch = event_replay.replay_epoch()
+    latest = event_replay.latest_seq(sid)
+    try:
+        since = int(since_seq)
+    except (TypeError, ValueError):
+        since = -1
+    reason = ""
+    if since < 0:
+        reason = "invalid_since_seq"
+    elif epoch not in (None, "") and str(epoch) != current_epoch:
+        reason = "epoch_changed"
+    elif since_session_id not in (None, "") and str(since_session_id) != sid:
+        reason = "session_changed"
+    elif since > latest:
+        reason = "ahead_of_server"
+    if reason:
+        return {
+            "session_id": sid,
+            "epoch": current_epoch,
+            "latest_seq": latest,
+            "events": [],
+            "count": 0,
+            "truncated": False,
+            "reset": True,
+            "reason": reason,
+        }
+    events = event_replay.events_since(sid, since)
+    return {
+        "session_id": sid,
+        "epoch": current_epoch,
+        "latest_seq": latest,
+        "events": events,
+        "count": len(events),
+        "truncated": event_replay.is_truncated(sid, since),
+        "reset": False,
+    }
+
+
+def _with_resume_event_replay(handler: Callable) -> Callable:
+    """``session.resume`` + ``since_seq`` → result carries ``replay``.
+
+    Wrapping the registered handler covers every resume path (live reuse,
+    lazy, fresh rebuild) from one place. The replay is read AFTER the handler
+    rebound the session to the caller's transport, so each event is either
+    in ``replay.events`` or delivered live on the new transport (or both —
+    clients drop duplicates by ``session_seq``). Without ``since_seq`` the
+    response is untouched.
+    """
+
+    @functools.wraps(handler)
+    def resume_with_replay(rid, params: dict) -> dict:
+        response = handler(rid, params)
+        if not isinstance(params, dict) or params.get("since_seq") is None:
+            return response
+        try:
+            result = response.get("result") if isinstance(response, dict) else None
+            sid = str((result or {}).get("session_id") or "")
+            if sid:
+                result["replay"] = _event_replay_payload(
+                    sid,
+                    params.get("since_seq"),
+                    epoch=params.get("epoch"),
+                    since_session_id=params.get("since_session_id"),
+                )
+        except Exception:
+            logger.debug("session.resume replay attach failed", exc_info=True)
+        return response
+
+    return resume_with_replay
+
+
+_methods["session.resume"] = _with_resume_event_replay(_methods["session.resume"])

@@ -33,6 +33,7 @@ import time
 from typing import Any
 
 from tui_gateway import server
+from tui_gateway.event_envelope import CN_EVENT_PROTOCOL
 from tui_gateway.event_replay import replay_epoch
 
 _log = logging.getLogger(__name__)
@@ -389,6 +390,11 @@ async def handle_ws(
                         # clients detect a backend restart and reset their
                         # per-session seq watermarks (see event_replay).
                         "replay_epoch": replay_epoch(),
+                        # CN fork (P-100): version of the CN event contract
+                        # (session_seq / turn_id / message_id /
+                        # client_message_id, resume replay, failed turns in
+                        # history). Absent on older Core.
+                        "cn_event_protocol": CN_EVENT_PROTOCOL,
                     },
                 },
             }

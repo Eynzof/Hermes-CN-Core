@@ -647,6 +647,7 @@ async def get_session_messages(
     offset: int = Query(0, ge=0),
     order: Optional[str] = Query(None),
     include_compacted: bool = Query(False),
+    include_failed_turns: bool = Query(False),
 ):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(
@@ -669,20 +670,35 @@ async def get_session_messages(
             default_page = limit is None
             latest_page = order == "latest" or (order is None and default_page)
             _limit = 500 if default_page else min(limit, 500)
-            return sid, _limit, db.get_messages(
+            rows = db.get_messages(
                 sid,
                 limit=_limit,
                 offset=offset,
                 latest=latest_page,
                 include_compacted=include_compacted,
             )
+            failures = None
+            if include_failed_turns:
+                # CN fork (P-100): failed turns of this session, merged below
+                # as status="error" messages. Page edges: a failure anchored
+                # before the first row belongs to the oldest page, one after
+                # the last row to the newest page.
+                import hermes_state_turns
+
+                reached_end = len(rows) < _limit
+                failures = (
+                    hermes_state_turns.get_turn_failures(db, [sid]),
+                    reached_end if latest_page else offset == 0,
+                    offset == 0 if latest_page else reached_end,
+                )
+            return sid, _limit, rows, failures
         finally:
             db.close()
 
     result = await asyncio.to_thread(_read)
     if result is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    sid, _limit, messages = result
+    sid, _limit, messages, turn_failures = result
     # CN fork: strip internal metadata prefixes (model-switch notices,
     # image pre-analysis stubs) from persisted user content.
     from hermes_cli.web_server import _normalize_message_content
@@ -719,6 +735,23 @@ async def get_session_messages(
             projected["display_content"] = display_view.get("content")
             projected.pop("display_kind", None)
         projected_messages.append(projected)
+    # CN fork (P-100): every row carries its turn identity at the top level
+    # (turn_id, message_id, client_message_id, session_seq / seq_epoch /
+    # seq_session_id; None when unknown), so a client merges live events and
+    # history by id. Failed turns join only with include_failed_turns=true.
+    import hermes_state_turns
+
+    projected_messages = [
+        hermes_state_turns.promote_turn_identity(m) for m in projected_messages
+    ]
+    if turn_failures is not None:
+        failures, is_oldest_page, is_newest_page = turn_failures
+        projected_messages = hermes_state_turns.merge_turn_failures(
+            projected_messages,
+            failures,
+            include_before_first=is_oldest_page,
+            include_after_last=is_newest_page,
+        )
     return {
         "session_id": sid,
         "messages": projected_messages,

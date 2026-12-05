@@ -47,23 +47,16 @@ class TestFalCatalog:
             assert not missing, f"{mid} missing required keys: {missing}"
 
 
-    def test_klein_landscape_uses_preset(self, image_tool):
-        """Default-on upscaling: every model whose native output is below
-        ~2MP upscales by default so users never silently get low-res images.
-        Models that already emit >=2MP natively (Seedream tiers, Krea 2
-        Large on FAL) skip the pass — upscaling them wastes money."""
-        native_hi_res = {
-            "bytedance/seedream/v5/pro/text-to-image",   # 1536²-2048² native
-            "bytedance/seedream/v5/lite/text-to-image",  # up to 4K native
-            "fal-ai/krea/v2/large/text-to-image",        # 2K native
-        }
+    def test_upscale_is_opt_in_for_every_model(self, image_tool):
+        """Upscaling is opt-in (since Aug 2026): the Clarity upscaler is a
+        creative enhancer that can alter fine detail, so no catalog entry
+        chains it by default; callers pass upscale=true when they want it.
+
+        P-098: this test still asserted the earlier default-on policy and
+        reused the name of TestImageSizePresetFamily's klein preset test.
+        """
         for mid, meta in image_tool.FAL_MODELS.items():
-            if mid in native_hi_res:
-                assert meta["upscale"] is False, \
-                    f"{mid} is native hi-res — should not double-upscale"
-            else:
-                assert meta["upscale"] is True, \
-                    f"{mid} should default to upscale=True (sub-2MP native)"
+            assert meta["upscale"] is False, f"{mid} should not upscale by default"
 
 
     def test_edit_capable_entries_declare_a_full_edit_contract(self, image_tool):
@@ -409,6 +402,7 @@ class TestExtractHttpStatus:
 class TestManagedGatewayErrorTranslation:
     """4xx from the Nous managed gateway should be translated to a user-actionable message."""
 
+    @pytest.mark.requires_fal
     def test_4xx_translates_to_value_error_with_remediation(self, image_tool, monkeypatch):
         """403 from managed gateway → ValueError mentioning FAL_KEY + hermes tools."""
         from unittest.mock import MagicMock
@@ -438,6 +432,7 @@ class TestManagedGatewayErrorTranslation:
         assert exc_info.value.__cause__ is bad_request
 
 
+    @pytest.mark.requires_fal
     def test_non_http_exception_from_managed_bubbles_up(self, image_tool, monkeypatch):
         """Connection errors, timeouts, etc. from managed mode aren't 4xx —
         they should bubble up unchanged so callers can retry or diagnose."""

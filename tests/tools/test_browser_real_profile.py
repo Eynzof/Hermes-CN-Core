@@ -964,7 +964,21 @@ class TestReviewRound3:
         import tools.browser_tool as bt
         bt._real_profile_cdp_cache.clear()
         proc = Mock(returncode=0, stdout="", stderr="")
+        # The relaunch path starts the real browser binary itself (Popen) and
+        # waits for DevToolsActivePort. Fake both (P-098): the unpatched test
+        # launched the host's real Chrome headless on tmp_path and never
+        # stopped it, leaking one Chrome per run.
+        chrome = Mock()
+        chrome.poll.return_value = None
+
+        def _fake_popen(argv, **_kw):
+            (tmp_path / "DevToolsActivePort").write_text("9251\n/devtools/browser/x\n")
+            return chrome
+
         with patch.object(bt, "_use_real_profile", return_value=True), \
+             patch("hermes_cli.browser_connect.chromium_executable",
+                   return_value="/fake/chrome"), \
+             patch.object(bt.subprocess, "Popen", side_effect=_fake_popen) as popen, \
              patch.object(bt, "_using_lightpanda_engine", return_value=False), \
              patch("hermes_cli.browser_connect.detect_default_chromium", return_value="chrome"), \
              patch("hermes_cli.browser_connect.real_profile_copy_dir", return_value=str(tmp_path)), \
@@ -977,8 +991,11 @@ class TestReviewRound3:
              patch.object(bt, "_is_headed_mode", return_value=False):
             cdp, err = bt._real_profile_cdp()
         assert err is None
+        assert cdp == "http://127.0.0.1:9251"
         snap.assert_called_once()
+        assert popen.call_args.args[0][0] == "/fake/chrome"
         bt._real_profile_cdp_cache.clear()
+        bt._real_profile_chrome_procs.clear()
 
 
 class TestWindowsLockedProfileCopy:

@@ -1229,6 +1229,9 @@ class TestRgDispatchToRipgrepy:
         """On local env with rg, _search_files_rg → _search_files_rg_ripgrepy."""
         ops = self._make_local_ops()
         monkeypatch.setattr(ops, "_has_command", lambda cmd: cmd in ("rg",))
+        # Dispatch keys off _find_rg(), not _has_command; pin it so the
+        # test does not depend on rg being installed on the host (P-098).
+        monkeypatch.setattr("hermes_cli.dep_ensure._find_rg", lambda: "/usr/bin/rg")
 
         called = {"ripgrepy": False, "shell": False}
         monkeypatch.setattr(ops, "_search_files_rg_ripgrepy",
@@ -1261,6 +1264,9 @@ class TestRgDispatchToRipgrepy:
         """On local env with rg, _search_with_rg → _search_with_rg_ripgrepy."""
         ops = self._make_local_ops()
         monkeypatch.setattr(ops, "_has_command", lambda cmd: cmd in ("rg",))
+        # Dispatch keys off _find_rg(), not _has_command; pin it so the
+        # test does not depend on rg being installed on the host (P-098).
+        monkeypatch.setattr("hermes_cli.dep_ensure._find_rg", lambda: "/usr/bin/rg")
 
         called = {"ripgrepy": False, "shell": False}
         monkeypatch.setattr(ops, "_search_with_rg_ripgrepy",

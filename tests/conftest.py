@@ -1354,6 +1354,7 @@ def _wal_is_usable() -> bool:
 # is the env var alone.
 
 _AUDIO_GUARD_BYPASS_MARK = "real_audio_playback"
+_DEP_INSTALL_BYPASS_MARK = "real_dep_install"
 _ALLOW_MACOS_KEYCHAIN_MARK = "allow_macos_keychain"
 
 # ---------------------------------------------------------------------------
@@ -1448,6 +1449,12 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
     )
     config.addinivalue_line(
         "markers",
+        f"{_DEP_INSTALL_BYPASS_MARK}: bypass the guard that stops "
+        "``hermes_cli.dep_ensure.ensure_dependency`` from running the real "
+        "install script during tests.",
+    )
+    config.addinivalue_line(
+        "markers",
         "real_memory_guard: bypass the autouse fixture that pins the kanban "
         "dispatcher's memory guard to 'no data' — only for tests that "
         "exercise the guard itself with their own patched samples.",
@@ -1525,6 +1532,7 @@ def _reject_multiple_os_marks(items):
 _OPTIONAL_SDK_MARKS = {
     "requires_anthropic": ("anthropic", "anthropic"),
     "requires_mcp": ("mcp", "mcp"),
+    "requires_fal": ("fal_client", "fal"),
 }
 
 
@@ -1984,6 +1992,52 @@ def _audio_playback_guard(request, monkeypatch):
     if hasattr(_voice, "play_audio_file"):
         monkeypatch.setattr(_voice, "play_audio_file", _blocked_play_audio_file)
 
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _shutdown_session_kernels():
+    """Tear down execute_code session kernels a test left running (P-098).
+
+    Kernels are per-owner and long-lived by design (atexit cleans them up in
+    production), so a test that runs real code leaves a live
+    ``hermes_kernel_runner`` child plus reader threads for the rest of the
+    pytest process. Teardown-only and a no-op unless the module was imported.
+    """
+    yield
+    kernel_mod = sys.modules.get("tools.code_kernel")
+    if kernel_mod is not None and getattr(kernel_mod, "_KERNELS", None):
+        try:
+            kernel_mod.shutdown_all_kernels()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _dep_install_guard(request, monkeypatch):
+    """Never run the real lazy-install script from a test (P-098).
+
+    ``tools.browser_tool._find_agent_browser()`` falls back to
+    ``ensure_dependency("browser")`` when no agent-browser is on PATH, which
+    runs ``scripts/install.sh --ensure browser``: it downloads Node from
+    nodejs.org and npm-installs agent-browser. On a host without agent-browser
+    any browser test that reaches that fallback unpatched stalled the whole
+    ``tests/tools`` run on a network download (and installed into the
+    per-test HERMES_HOME). Report "not installed" instead; tests that patch
+    ``ensure_dependency`` themselves still win, and
+    ``@pytest.mark.real_dep_install`` opts out.
+    """
+    if request.node.get_closest_marker(_DEP_INSTALL_BYPASS_MARK):
+        yield
+        return
+    try:
+        import hermes_cli.dep_ensure as _dep_ensure
+    except Exception:
+        yield
+        return
+    monkeypatch.setattr(
+        _dep_ensure, "ensure_dependency", lambda dep, interactive=True: False
+    )
     yield
 
 

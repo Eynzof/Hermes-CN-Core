@@ -10,6 +10,7 @@ Run with:  python -m pytest tests/test_delegate.py -v
 """
 
 import orjson
+import json
 import os
 import threading
 import time
@@ -735,51 +736,38 @@ class TestToolNamePreservation(unittest.TestCase):
                     f"_saved_tool_names leaked back into wrong scope: {exc}"
                 )
 
-    def test_build_child_agent_ignores_acp_command_when_binary_missing(self):
-        """Stale delegation.command config must not force ACP subprocess mode."""
+    def test_build_child_agent_rejects_acp_command_when_binary_missing(self):
+        """A pinned delegation.command whose binary is missing fails the spawn.
+
+        Contract changed in 184cddb449 (#80450): an explicitly pinned
+        transport that cannot run must fail loudly instead of silently
+        falling back to the default transport (which would run the child
+        somewhere the user routed it away from). P-098 updated this test,
+        which still asserted the old silent fallback.
+        """
         parent = _make_mock_parent(depth=0)
-        # The crash scenario is a TG/cron agent on a host with no ACP CLI —
-        # parent itself has no acp_command, so clearing the override must NOT
-        # fall through to a stray parent value.
         parent.acp_command = None
         parent.acp_args = []
-        captured = {}
 
         with patch("run_agent.AIAgent") as MockAgent, \
              patch("shutil.which", return_value=None) as mock_which:
-            mock_child = MagicMock()
-            MockAgent.return_value = mock_child
+            with self.assertRaises(ValueError) as ctx:
+                _build_child_agent(
+                    task_index=0,
+                    goal="search X for crypto twitter",
+                    context=None,
+                    toolsets=None,
+                    model=None,
+                    max_iterations=10,
+                    parent_agent=parent,
+                    task_count=1,
+                    override_acp_command="copilot",
+                    override_acp_args=["--foo"],
+                )
 
-            _build_child_agent(
-                task_index=0,
-                goal="search X for crypto twitter",
-                context=None,
-                toolsets=None,
-                model=None,
-                max_iterations=10,
-                parent_agent=parent,
-                task_count=1,
-                override_acp_command="copilot",
-                override_acp_args=["--foo"],
-            )
-
-            _, kwargs = MockAgent.call_args
-            captured["provider"] = kwargs.get("provider")
-            captured["acp_command"] = kwargs.get("acp_command")
-            captured["acp_args"] = kwargs.get("acp_args")
-
-        # any_call, not called_with: the patch is global to shutil.which, so an
-        # unrelated which("uv") from a code path reached later in the same
-        # process (order-dependent under CI test-slicing) can be the *last*
-        # call. The intent here is only that the copilot binary was probed.
         mock_which.assert_any_call("copilot")
-        self.assertNotEqual(
-            captured["provider"],
-            "copilot-acp",
-            "missing acp_command binary must NOT force copilot-acp provider",
-        )
-        self.assertIsNone(captured["acp_command"])
-        self.assertEqual(captured["acp_args"], [])
+        self.assertIn("'copilot' was not found on PATH", str(ctx.exception))
+        MockAgent.assert_not_called()
 
     def test_build_child_agent_honors_acp_command_when_binary_present(self):
         """When the acp_command binary exists on PATH, behavior is unchanged:
@@ -2902,12 +2890,13 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
     @patch("tools.delegate_tool._resolve_delegation_credentials")
     @patch("tools.delegate_tool._load_config",
            return_value={"max_spawn_depth": 2})
-    def test_batch_mode_per_task_role_override(self, mock_cfg, mock_creds):
-        """Per-task role beats top-level; no top-level role → "leaf".
+    def test_batch_mode_per_task_role_is_ignored(self, mock_cfg, mock_creds):
+        """Capability is depth-derived; a per-task ``role`` no longer matters.
 
-        tasks=[{role:'orchestrator'},{role:'leaf'},{}] → first gets
-        delegation, second and third don't.  Requires max_spawn_depth>=2
-        (raised explicitly here) since the new default is 1 (flat).
+        Since 9dfbde19db (#96424) the legacy role argument is accepted for
+        wire compat but ignored: with max_spawn_depth=2 and a depth-0 parent
+        every child may delegate, whatever role each task declares. P-098
+        updated this test, which still asserted per-task role overrides.
         """
         mock_creds.return_value = {
             "provider": None, "base_url": None,
@@ -2915,11 +2904,12 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
         }
         parent = _make_mock_parent(depth=0)
         parent.enabled_toolsets = ["terminal", "file", "delegation"]
-        built_toolsets = []
+        built = {}
 
         def _factory(*a, **kw):
             m = _make_role_mock_child()
-            built_toolsets.append(kw.get("enabled_toolsets"))
+            # Key by the per-task log prefix: batch children run on a pool.
+            built[kw.get("log_prefix")] = kw.get("enabled_toolsets")
             return m
 
         with patch("run_agent.AIAgent", side_effect=_factory):
@@ -2931,9 +2921,9 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
                 ],
                 parent_agent=parent,
             )
-        self.assertIn("delegation", built_toolsets[0])
-        self.assertNotIn("delegation", built_toolsets[1])
-        self.assertNotIn("delegation", built_toolsets[2])
+        built_toolsets = [built[f"[subagent-{i}]"] for i in range(3)]
+        for toolsets in built_toolsets:
+            self.assertIn("delegation", toolsets)
 
     @patch("tools.delegate_tool._resolve_delegation_credentials")
     @patch("tools.delegate_tool._load_config",

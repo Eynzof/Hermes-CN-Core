@@ -2916,15 +2916,161 @@ def _(rid, params: dict) -> dict:
             for index, message in enumerate(history)
             if user_originated_turn_view(message) is not None
         ]
+        # P-097: `turns` backs up N user turns (CLI `/undo N`). Only turns
+        # in the live segment are addressable — older ones were compacted
+        # into the summary and cannot be rewound from here.
+        turns = params.get("turns", 1)
+        if isinstance(turns, bool) or not isinstance(turns, int) or turns < 1:
+            return _err(rid, 4004, "turns must be a positive integer")
+        if user_indices and turns > len(user_indices):
+            return _err(
+                rid,
+                4018,
+                f"only {len(user_indices)} turn(s) can be undone in this "
+                "segment; earlier turns were compressed",
+                data={"undoable_turns": len(user_indices)},
+            )
+        removed_text = None
         if user_indices:
             try:
-                _installed, _live_view, rewound_count = (
-                    _rewind_active_session_history(session, len(user_indices) - 1)
+                _installed, live_view, rewound_count = (
+                    _rewind_active_session_history(
+                        session, len(user_indices) - turns
+                    )
                 )
                 removed = rewound_count
             except Exception as exc:
                 return _err(rid, 5008, f"undo: {exc}")
-    return _ok(rid, {"removed": removed})
+            try:
+                from agent.context_compressor import retryable_user_text
+
+                removed_text = retryable_user_text(live_view.get("content"))
+            except Exception:
+                removed_text = None
+    result = {"removed": removed}
+    if removed:
+        result["turns"] = turns
+        result["text"] = removed_text
+    return _ok(rid, result)
+
+
+@method("session.regenerate")
+def _(rid, params: dict) -> dict:
+    """P-097: drop the last exchange and re-run the same user message.
+
+    One RPC instead of ``session.undo`` + ``prompt.submit`` from the client:
+    the rewind (reusing the ``/retry`` path, tool calls included) and the
+    resubmit happen under one busy check, and a turn that cannot be replayed
+    losslessly (media, non-text parts) is refused BEFORE anything is dropped.
+    """
+    session, err = _sess(params, rid)
+    if err:
+        return err
+    sid = params.get("session_id", "")
+    if session.get("running"):
+        return _err(rid, 4009, "session busy — interrupt the current turn first")
+    with session["history_lock"]:
+        if session.get("running"):
+            return _err(rid, 4009, "session busy — interrupt the current turn first")
+        text, problem = _last_retryable_user_text(session)
+        if problem:
+            return _err(rid, 4018, problem)
+        from agent.context_compressor import (
+            retryable_user_text,
+            user_originated_turn_view,
+        )
+
+        history = _history_without_ephemeral_scaffolding(session.get("history", []))
+        last_ordinal = (
+            sum(1 for m in history if user_originated_turn_view(m) is not None) - 1
+        )
+        try:
+            _installed, durable_view, removed = _rewind_active_session_history(
+                session, last_ordinal, require_retryable=True
+            )
+        except ValueError as exc:
+            return _err(rid, 4018, str(exc))
+        except Exception as exc:
+            return _err(rid, 5008, f"regenerate: failed to persist history: {exc}")
+        text = retryable_user_text(durable_view.get("content"))
+    submit = _methods["prompt.submit"](rid, {"session_id": sid, "text": text})
+    if "error" in submit:
+        # History is already rewound; hand the text back so the client can
+        # put it in the composer instead of losing it.
+        error = dict(submit["error"])
+        error["data"] = {
+            **(error.get("data") or {}),
+            "rewound": True,
+            "removed": removed,
+            "text": text,
+        }
+        return {**submit, "error": error}
+    result = dict(submit.get("result") or {})
+    result.update({"regenerated": True, "removed": removed, "text": text})
+    return _ok(rid, result)
+
+
+@method("session.edit")
+def _(rid, params: dict) -> dict:
+    """P-097: edit user message ``row_id`` and resend it.
+
+    A thin, explicit wrapper over the confirmed-truncation path of
+    ``prompt.submit`` (same addressing, same fail-closed checks, compaction
+    prefix handling and skill re-expansion). With ``keep_original`` the full
+    pre-edit transcript is first copied into a branch session (closed again
+    right away — it stays resumable from the session list).
+    """
+    session, err = _sess(params, rid)
+    if err:
+        return err
+    sid = params.get("session_id", "")
+    row_id = params.get("row_id")
+    if isinstance(row_id, bool) or not isinstance(row_id, int):
+        return _err(rid, 4004, "row_id must be an integer")
+    text = params.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return _err(rid, 4004, "text must be a non-empty string")
+    if session.get("running"):
+        return _err(rid, 4009, "session busy — interrupt the current turn first")
+    original = None
+    if is_truthy_value(params.get("keep_original")):
+        branch = _methods["session.branch"](
+            rid,
+            {
+                "session_id": sid,
+                **({"name": params["branch_name"]} if params.get("branch_name") else {}),
+            },
+        )
+        if "error" in branch:
+            return branch
+        b = branch.get("result") or {}
+        _methods["session.close"](rid, {"session_id": b.get("session_id", "")})
+        original = {
+            "stored_session_id": b.get("stored_session_id"),
+            "title": b.get("title"),
+            "message_count": b.get("message_count"),
+        }
+    submit_params = {
+        "session_id": sid,
+        "text": text,
+        "truncate_before_row_id": row_id,
+        "confirm_truncate": True,
+    }
+    for passthrough in ("truncate_before_user_ordinal", "rebind_survivor_row_ids"):
+        if params.get(passthrough) is not None:
+            submit_params[passthrough] = params[passthrough]
+    submit = _methods["prompt.submit"](rid, submit_params)
+    if "error" in submit:
+        if original is not None:
+            error = dict(submit["error"])
+            error["data"] = {**(error.get("data") or {}), "original": original}
+            return {**submit, "error": error}
+        return submit
+    result = dict(submit.get("result") or {})
+    result["edited"] = True
+    if original is not None:
+        result["original"] = original
+    return _ok(rid, result)
 
 
 @method("session.compress")
@@ -3232,6 +3378,28 @@ def _(rid, params: dict) -> dict:
             history = _visible_branch_history(in_memory_history)
         if not history:
             return _err(rid, 4008, "nothing to branch — send a message first")
+        # P-097: fork at a durable address (row ids from session.history).
+        before_row_id = params.get("before_row_id")
+        through_row_id = params.get("through_row_id")
+        if before_row_id is not None or through_row_id is not None:
+            if (
+                (before_row_id is not None and through_row_id is not None)
+                or params.get("count") is not None
+            ):
+                return _err(
+                    rid, 4004, "use only one of count, before_row_id, through_row_id"
+                )
+            target = before_row_id if before_row_id is not None else through_row_id
+            if isinstance(target, bool) or not isinstance(target, int):
+                return _err(rid, 4004, "before_row_id / through_row_id must be an integer")
+            cut = _branch_cut_index(history, target, through=through_row_id is not None)
+            if cut is None:
+                return _err(
+                    rid, 4018, "target message is no longer in session history"
+                )
+            history = history[:cut]
+            if not history:
+                return _err(rid, 4008, "nothing to branch before the first message")
         count = params.get("count")
         if isinstance(count, int) and count > 0:
             history = history[:count]

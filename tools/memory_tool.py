@@ -1274,6 +1274,14 @@ def apply_memory_pending(payload: Dict[str, Any], store: "MemoryStore") -> Dict[
 # OpenAI Function-Calling Schema
 # =============================================================================
 
+# P-098: one source for the TARGETS sentence. _build_memory_schema_overrides
+# rewrites it when only one store is enabled; a reworded schema used to turn
+# that rewrite into a silent no-op.
+_MEMORY_TARGETS_LINE = (
+    "TARGETS: 'user' = who the user is; 'memory' = your notes "
+    "(environment, conventions, tool quirks, lessons)."
+)
+
 MEMORY_SCHEMA = {
     "name": "memory",
     "description": (
@@ -1287,8 +1295,7 @@ MEMORY_SCHEMA = {
         "details, or stable facts about environment/conventions/workflow.\n\n"
         "IF FULL: add is rejected showing current entries — reissue as ONE "
         "batch that removes/shortens stale entries and adds the new one.\n\n"
-        "TARGETS: 'user' = who the user is; 'memory' = your notes "
-        "(environment, conventions, tool quirks, lessons).\n\n"
+        f"{_MEMORY_TARGETS_LINE}\n\n"
         "SKIP: trivial info, re-discoverable facts, raw dumps, task progress, "
         "completed-work logs, temporary todo state (use session_search). "
         "Procedures belong in a skill, not memory."
@@ -1359,16 +1366,14 @@ def _build_memory_schema_overrides() -> Dict[str, Any]:
     if targets == ["memory"]:
         target_schema["description"] = "The enabled built-in store: 'memory' for personal notes."
         description = description.replace(
-            "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-            "notes (environment, conventions, tool quirks, lessons).",
+            _MEMORY_TARGETS_LINE,
             "TARGET: only 'memory' is enabled for personal notes (environment, conventions, "
             "tool quirks, lessons).",
         )
     elif targets == ["user"]:
         target_schema["description"] = "The enabled built-in store: 'user' for user profile."
         description = description.replace(
-            "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-            "notes (environment, conventions, tool quirks, lessons).",
+            _MEMORY_TARGETS_LINE,
             "TARGET: only 'user' is enabled for user profile facts (name, role, preferences, style).",
         )
 

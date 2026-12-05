@@ -427,10 +427,17 @@ class TestModelsDevOfflineFirst:
         response = MagicMock()
         response.json.return_value = SAMPLE_REGISTRY
         mock_get.side_effect = [OSError("models.dev unreachable"), response]
+        # Order-independent (P-098): an earlier test may have hydrated the
+        # in-memory cache or the bundled snapshot, either of which would serve
+        # the first call instead of the failing fetch this test needs.
+        self._reset(md)
 
         with patch.object(md, "_disk_cache_age_seconds", return_value=None), patch.object(
             md, "_load_disk_cache", return_value={}
-        ), patch.object(md, "_save_disk_cache"):
+        ), patch.object(md, "_save_disk_cache"), \
+             patch.object(md, "_load_bundled_snapshot", return_value={}), \
+             patch.object(md, "_load_etag", return_value=""), \
+             patch.object(md, "_save_etag"):
             assert fetch_models_dev() == {}
             assert fetch_models_dev(force_refresh=True) == SAMPLE_REGISTRY
 

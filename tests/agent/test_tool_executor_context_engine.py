@@ -52,7 +52,7 @@ def agent():
     )
 
     # Keep the pipeline transparent
-    a._append_guardrail_observation = lambda name, args, result, failed: result
+    a._append_guardrail_observation = lambda name, args, result, failed, **_kw: result
     a._tool_result_content_for_active_model = lambda name, result: result
 
     # Default compress: return shorter list to simulate compression

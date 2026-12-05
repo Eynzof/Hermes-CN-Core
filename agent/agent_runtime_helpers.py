@@ -68,6 +68,9 @@ from utils import (
 )
 
 logger = logging.getLogger(__name__)
+# P-098: sanitize_api_messages logs on run_agent's channel without importing
+# run_agent (it must stay importable from lightweight callers).
+_RUN_AGENT_LOG = logging.getLogger("run_agent")
 
 
 # Max consecutive successful credential-pool token refreshes of the SAME entry
@@ -4384,11 +4387,11 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
                 name = getattr(fn, "name", None) if fn else None
             if isinstance(name, str) and name.strip():
                 continue
-            _ra().logger.warning(
+            _RUN_AGENT_LOG.warning(
                 "Pre-call sanitizer: repairing tool_call with empty "
                 "function.name -> %r (id=%s)",
                 _EMPTY_NAME_SENTINEL,
-                _ra().AIAgent._get_tool_call_id_static(tc),
+                coalesce_tool_call_id(tc),
             )
             if isinstance(fn, dict):
                 fn["name"] = _EMPTY_NAME_SENTINEL
@@ -4420,7 +4423,7 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
         if not (m.get("role") == "tool" and not (m.get("tool_call_id") or "").strip())
     ]
     if len(messages) != _pre_id_filter_count:
-        _ra().logger.debug(
+        _RUN_AGENT_LOG.debug(
             "Pre-call sanitizer: dropped %d tool result(s) with missing/empty tool_call_id",
             _pre_id_filter_count - len(messages),
         )
@@ -4464,7 +4467,7 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
             cid = coalesce_tool_call_id(tc) or key
             paired.append({
                 "role": "tool",
-                "name": _ra().AIAgent._get_tool_call_name_static(tc),
+                "name": get_tool_call_name(tc),  # P-098: no run_agent import
                 "content": "[Result unavailable — see context summary above]",
                 "tool_call_id": cid,
             })
@@ -4515,12 +4518,12 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     if dropped_positional_orphans or added_stubs:
         messages = paired
     if dropped_positional_orphans:
-        _ra().logger.debug(
+        _RUN_AGENT_LOG.debug(
             "Pre-call sanitizer: removed %d positionally orphaned tool result(s)",
             dropped_positional_orphans,
         )
     if added_stubs:
-        _ra().logger.debug(
+        _RUN_AGENT_LOG.debug(
             "Pre-call sanitizer: added %d stub tool result(s) for "
             "positionally unanswered tool call(s)",
             added_stubs,

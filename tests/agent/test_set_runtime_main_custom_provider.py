@@ -161,6 +161,7 @@ class TestResolveAutoCustomEndToEnd:
         finally:
             mod.clear_runtime_main()
 
+    @pytest.mark.requires_anthropic
     def test_named_custom_anthropic_messages_keeps_full_name_and_url(
             self, tmp_path, monkeypatch):
         """PR #36043: a ``custom:<name>`` main provider whose config entry

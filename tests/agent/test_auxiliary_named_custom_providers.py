@@ -290,6 +290,7 @@ class TestProvidersDictApiModeAnthropicMessages:
 
 
 
+    @pytest.mark.requires_anthropic
     def test_resolve_provider_client_returns_anthropic_client(self, tmp_path, monkeypatch):
         """Named custom provider with api_mode=anthropic_messages must
         route through AnthropicAuxiliaryClient."""

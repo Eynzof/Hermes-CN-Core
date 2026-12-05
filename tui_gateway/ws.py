@@ -417,6 +417,11 @@ async def handle_ws(
             server._schedule_startup_orphan_sweep()
         except Exception:
             _log.warning("startup orphan sweep scheduling failed", exc_info=True)
+        # P-095: warm the first agent build while the user is still typing.
+        try:
+            server._start_first_turn_prewarm()
+        except Exception:
+            _log.debug("first-turn prewarm failed to start", exc_info=True)
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1

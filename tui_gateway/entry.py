@@ -482,6 +482,12 @@ def main():
         prewarm_picker_cache_async()
     except Exception:
         logger.debug("picker cache prewarm (tui) failed to start", exc_info=True)
+    # P-095: warm the first agent build (imports, plugins, tools, context
+    # window) off-thread so the first prompt doesn't pay for it.
+    try:
+        server._start_first_turn_prewarm()
+    except Exception:
+        logger.debug("first-turn prewarm (tui) failed to start", exc_info=True)
 
     while True:
         raw = sys.stdin.readline()

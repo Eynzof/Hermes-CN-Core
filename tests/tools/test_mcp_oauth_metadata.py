@@ -24,7 +24,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mcp.shared.auth import OAuthMetadata
+# Optional SDK (P-098): skip, do not error at collection, without the mcp extra.
+pytest.importorskip("mcp", reason="needs the optional mcp SDK (install the mcp/dev extra)")
+
+from mcp.shared.auth import OAuthMetadata  # noqa: E402
 
 from tools.mcp_oauth import HermesTokenStorage
 from tools.mcp_oauth_manager import _HERMES_PROVIDER_CLS

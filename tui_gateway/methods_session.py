@@ -1717,9 +1717,16 @@ def _(rid, params: dict) -> dict:
 
 @method("session.usage")
 def _(rid, params: dict) -> dict:
-    session, err = _sess_nowait(params, rid)
-    if err:
-        return err
+    sid = params.get("session_id") or ""
+    session = _sessions.get(sid)
+    if session is None:
+        # CN-fork P-094: the desktop polls usage for whatever runtime id it
+        # last held. Once that runtime is detached/reaped the poll is routine,
+        # not a lost message, so answer with an explicit "resume first" result
+        # (the client stops polling and resumes on its next real action)
+        # instead of a 4001 error plus a WARNING per poll in gui.log/errors.log.
+        logger.debug("session.usage for runtime %r not in memory: needs_resume", sid)
+        return _ok(rid, {"needs_resume": True, "session_id": sid})
     agent = session.get("agent")
     usage: dict = _session_usage_snapshot(session)
     if agent is None and not usage:

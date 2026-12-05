@@ -263,6 +263,10 @@ TOOLSETS = {
             "read_window_below",
             "focus_pane", "react_to_message",
             "setup_mcp", "tour", "tip",
+            # Registered into desktop_ui by tools/apply_layout_tool.py; listed
+            # here too so resolution does not depend on whether that module
+            # was already imported (lazy tool index, P-043).
+            "apply_layout",
         ],
         "includes": []
     },

@@ -1169,14 +1169,6 @@ def dispatch_tool_search(args: Dict[str, Any],
         "results": results,
         "tools": tools_map,
     }
-    if not hits and catalog:
-        result["available_sources"] = _available_source_summary(catalog)
-        result["hint"] = (
-            "No lexical match was found, but the sources above are connected "
-            "and their tools remain available. Retry tool_search with the "
-            "service name plus a concrete action or object before concluding "
-            "the capability is unavailable."
-        )
     return orjson.dumps(result).decode('utf-8')
 
 

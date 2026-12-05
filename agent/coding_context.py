@@ -211,6 +211,11 @@ def _edit_format_line(model: Optional[str]) -> str:
     return _EDIT_FORMAT_GUIDANCE[family][1]
 
 
+# P-098: the todo sentence lives in one place so the no-todo-tool rewrite in
+# system_prompt_parts can't drift from the brief text (it silently did).
+_TODO_PATH_LINE = "Track multi-step work with `todo`; reference code as `path:line`."
+_PATH_ONLY_LINE = "Reference code as `path:line`."
+
 # Operating brief for the coding posture. Tool names referenced here (read_file,
 # search_files, patch, write_file, terminal, todo) are in the coding toolset and
 # in _HERMES_CORE_TOOLS, so they're present on every surface this fires on.
@@ -230,7 +235,7 @@ CODING_AGENT_GUIDANCE = (
     "claiming done. Terminal state persists across calls: cwd and exported env vars carry forward. "
     "Activate a virtualenv or export setup vars once, then reuse instead of re-sourcing it before "
     "every test command. Fix root-cause classes — check sibling call paths. Stop after ~3 linter "
-    "attempts on a file, then ask. Track multi-step work with `todo`; reference code as `path:line`.\n"
+    "attempts on a file, then ask. " + _TODO_PATH_LINE + "\n"
     "\n"
     "Respect the repo: no commit/push unless asked; never read, print, or commit secrets — leave "
     "`.env`/credential files alone. Workspace snapshot is from session start — re-run `git status`/"
@@ -521,12 +526,7 @@ class RuntimeMode:
         if self.profile.guidance:
             brief = self.profile.guidance
             if valid_tool_names is not None and "todo" not in valid_tool_names:
-                brief = brief.replace(
-                    "- Track multi-step work with `todo`. Reference code as "
-                    "`path:line` instead of pasting whole files.",
-                    "- Reference code as `path:line` instead of pasting "
-                    "whole files.",
-                )
+                brief = brief.replace(_TODO_PATH_LINE, _PATH_ONLY_LINE)
             edit_line = _edit_format_line(self.model)
             if edit_line:
                 brief = f"{brief}\n{edit_line}"

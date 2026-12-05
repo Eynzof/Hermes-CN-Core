@@ -113,6 +113,7 @@ def test_maybe_wrap_anthropic_sdk_missing_falls_back():
 # Integration: resolve_provider_client for named kimi-coding provider
 # ---------------------------------------------------------------------------
 
+@pytest.mark.requires_anthropic
 def test_resolve_provider_client_kimi_coding_wraps_anthropic(monkeypatch, tmp_path):
     """End-to-end: resolve_provider_client('kimi-coding', 'kimi-for-coding')
     must return AnthropicAuxiliaryClient because /coding speaks Anthropic.

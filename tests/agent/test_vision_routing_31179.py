@@ -213,6 +213,7 @@ model:
             "that will fail at API time"
         )
 
+    @pytest.mark.requires_anthropic
     def test_vision_capable_main_used(self, isolated_home, monkeypatch):
         """Vision-capable main provider should be returned by auto chain."""
         _write_config(isolated_home, """

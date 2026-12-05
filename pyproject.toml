@@ -722,6 +722,8 @@ markers = [
     "requires_wal: needs the runtime to actually enable SQLite WAL mode (skipped where Hermes falls back to journal_mode=DELETE)",
     "no_isolate: opt out of per-file subprocess isolation (tests share mutable module-level state)",
     "ssh: marks tests requiring a reachable SSH server (skipped in normal CI)",
+    "requires_anthropic: needs the optional anthropic SDK (skipped when the anthropic extra is not installed)",
+    "requires_mcp: needs the optional mcp SDK (skipped when the mcp/dev extra is not installed)",
       "linux_only: exercises Linux-specific behaviour; skipped on other hosts",
       "macos_only: exercises macOS-specific behaviour; skipped on other hosts",
       "windows_only: exercises native-Windows behaviour; skipped on other hosts",

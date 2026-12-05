@@ -6530,12 +6530,6 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
                     async_kwargs["default_headers"] = dict(_ph_async.default_headers)
         except Exception:
             pass
-    try:
-        from agent.httpx_clients import build_openai_async_http_client
-
-        async_kwargs["http_client"] = build_openai_async_http_client()
-    except Exception:
-        pass
     _merged_async = _apply_user_default_headers(async_kwargs.get("default_headers"))
     if _merged_async:
         async_kwargs["default_headers"] = _merged_async
@@ -6546,6 +6540,17 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         **_openai_http_client_kwargs(sync_base_url, async_mode=True),
         **async_kwargs,
     }
+    # P-098: the keepalive client above (env-only proxy, per-URL verify) wins;
+    # the shared-SSL default is only a fallback. Setting it unconditionally
+    # before the merge silently replaced the keepalive client on every async
+    # auxiliary call.
+    if "http_client" not in async_kwargs:
+        try:
+            from agent.httpx_clients import build_openai_async_http_client
+
+            async_kwargs["http_client"] = build_openai_async_http_client()
+        except Exception:
+            pass
     # See _create_openai_client: disable SDK-internal retries so Hermes owns
     # the auxiliary retry/timeout budget (issue #54465).
     async_kwargs.setdefault("max_retries", 0)
@@ -6989,14 +6994,9 @@ def resolve_provider_client(
                 custom_key = build_command_token_provider(
                     custom_key_cmd, custom_entry.get("name") or provider
                 ) or custom_key
-            custom_key = custom_key or "no-key-required"
-            if custom_key == "no-key-required":
-                logger.warning(
-                    "resolve_provider_client: named custom provider %r has no resolvable "
-                    "api_key — request will be sent with placeholder no-key-required "
-                    "and will 401 on auth-required endpoints",
-                    custom_entry.get("name") or provider,
-                )
+            # P-098: the no-key placeholder is applied only after the
+            # same-host main-key inheritance and the anthropic_messages
+            # no-key refusal below; assigning it here made both dead code.
             # An explicit per-task api_mode override (from _resolve_task_provider_model)
             # wins; otherwise fall back to what the provider entry declared.
             entry_api_mode = (api_mode or custom_entry.get("api_mode") or "").strip()
@@ -7015,6 +7015,13 @@ def resolve_provider_client(
                         custom_entry.get("name") or provider,
                     )
                     return None, None
+                if not custom_key:
+                    logger.warning(
+                        "resolve_provider_client: named custom provider %r has no resolvable "
+                        "api_key — request will be sent with placeholder no-key-required "
+                        "and will 401 on auth-required endpoints",
+                        custom_entry.get("name") or provider,
+                    )
                 custom_key = custom_key or "no-key-required"
                 final_model = _normalize_resolved_model(
                     model

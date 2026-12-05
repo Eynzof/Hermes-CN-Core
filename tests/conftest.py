@@ -23,7 +23,9 @@ import asyncio
 import atexit
 import gc
 import importlib
+import importlib.util
 import os
+import weakref
 import shutil
 import sqlite3
 import sys
@@ -588,18 +590,25 @@ def _close_session_dbs_opened_in_test(tmp_path, monkeypatch):
         yield
         return
 
+    # Weak references (P-098): a strong list kept every instance alive for
+    # the whole test, so tests asserting that an abandoned SessionDB is
+    # garbage-collected (and its connection released) could never pass.
+    # Unreachable instances are freed by GC; reachable ones are closed below.
     opened = []
     original_init = session_db_cls.__init__
 
     def _recording_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        opened.append(self)
+        opened.append(weakref.ref(self))
 
     monkeypatch.setattr(session_db_cls, "__init__", _recording_init)
     yield
 
     root = os.path.realpath(tmp_path)
-    for db in opened:
+    for db_ref in opened:
+        db = db_ref()
+        if db is None:
+            continue
         db_path = getattr(db, "db_path", None)
         if db_path is None:
             continue
@@ -610,6 +619,22 @@ def _close_session_dbs_opened_in_test(tmp_path, monkeypatch):
             db.close()
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_skill_write_origin():
+    """Restore the skill write-origin ContextVar after each test (P-098).
+
+    ``agent.turn_context`` binds it at the start of every agent turn and never
+    resets it (the next turn re-binds). A test that runs a background-review
+    turn therefore left ``background_review`` on the worker thread, and a later
+    test's direct skill edit was refused as autonomous curation.
+    """
+    yield
+    provenance = sys.modules.get("tools.skill_provenance")
+    var = getattr(provenance, "_write_origin", None)
+    if var is not None:
+        var.set("foreground")
 
 
 @pytest.fixture(autouse=True)
@@ -1496,6 +1521,13 @@ def _reject_multiple_os_marks(items):
         )
 
 
+# marker name -> (importable module, pyproject extra that provides it)
+_OPTIONAL_SDK_MARKS = {
+    "requires_anthropic": ("anthropic", "anthropic"),
+    "requires_mcp": ("mcp", "mcp"),
+}
+
+
 def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
     """Apply host-OS gating, then skip ``requires_wal`` where WAL is unusable.
 
@@ -1509,6 +1541,19 @@ def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
     skip is diagnosable rather than mysterious.
     """
     _reject_multiple_os_marks(items)
+
+    # Optional-SDK gating (P-098): CI installs these extras, but a local
+    # regression venv built from `--extra dev` alone does not. Skip with the
+    # install hint instead of failing on the SDK's own ImportError.
+    for mark_name, (module, extra) in _OPTIONAL_SDK_MARKS.items():
+        if importlib.util.find_spec(module) is not None:
+            continue
+        skip_sdk = pytest.mark.skip(
+            reason=f"needs the optional '{module}' SDK (install the '{extra}' extra)"
+        )
+        for item in items:
+            if item.get_closest_marker(mark_name) is not None:
+                item.add_marker(skip_sdk)
 
     for mark_name, (is_host, label) in _OS_MARKS.items():
         if is_host():

@@ -491,6 +491,11 @@ class AIAgent:
     for AI models that support function calling.
     """
 
+    # P-096: optional structured turn-phase callback ``(phase, info)``.
+    # Set as an attribute by front-ends (tui_gateway) after construction;
+    # ``None`` means no consumer and _emit_phase is a no-op.
+    phase_callback = None
+
     _TOOL_CALL_ARGUMENTS_CORRUPTION_MARKER = (
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
@@ -1169,6 +1174,22 @@ class AIAgent:
                 self.status_callback("lifecycle", message)
             except Exception:
                 logger.debug("status_callback error in _emit_status", exc_info=True)
+
+    def _emit_phase(self, phase: str, **info) -> None:
+        """Report a coarse turn phase (P-096) to ``phase_callback``.
+
+        Phases: ``connecting`` / ``waiting_first_token`` / ``streaming`` /
+        ``retrying`` / ``rate_limited``.  Unlike ``_buffer_status`` this is
+        never held back: it exists so UIs can show a steady status line while
+        nothing else is streaming.  Never raises.
+        """
+        cb = getattr(self, "phase_callback", None)
+        if cb is None:
+            return
+        try:
+            cb(str(phase), {k: v for k, v in info.items() if v is not None})
+        except Exception:
+            logger.debug("phase_callback error in _emit_phase", exc_info=True)
 
     def _emit_warning(self, message: str) -> None:
         """Emit a user-visible warning through the same status plumbing.

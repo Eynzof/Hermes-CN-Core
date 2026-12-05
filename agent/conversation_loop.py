@@ -3699,6 +3699,13 @@ def run_conversation(
                     # Backoff before retry — jittered exponential: 5s base, 120s cap
                     wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
                     agent._buffer_vprint(f"⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...")
+                    agent._emit_phase(
+                        "retrying",
+                        attempt=retry_count,
+                        max_attempts=max_retries,
+                        retry_in_s=round(float(wait_time), 1),
+                        reason=str(_failure_hint)[:120] or "invalid response",
+                    )
                     logger.warning("Invalid API response (retry %d/%d): %s | Provider: %s", retry_count, max_retries, ', '.join(error_details), provider_name)
 
                     # Sleep in small increments to stay responsive to interrupts
@@ -7213,6 +7220,17 @@ def run_conversation(
                     agent._buffer_status(
                         f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})..."
                     )
+                agent._emit_phase(
+                    "rate_limited" if (is_rate_limited or _is_zai_coding_overload) else "retrying",
+                    attempt=retry_count,
+                    max_attempts=max_retries,
+                    retry_in_s=round(float(wait_time), 1),
+                    reason=(
+                        _wait_reason
+                        if (is_rate_limited or _is_zai_coding_overload)
+                        else (type(api_error).__name__ + (f" {getattr(api_error, 'status_code', '')}" if getattr(api_error, "status_code", None) else ""))
+                    ),
+                )
                 logger.warning(
                     "Retrying API call in %ss (attempt %s/%s) %s policy=%s error=%s",
                     wait_time,
@@ -8638,6 +8656,13 @@ def run_conversation(
                             " — high-cost request, reduced retry budget"
                             if _empty_retry_budget < _empty_guard.DEFAULT_EMPTY_RETRY_BUDGET
                             else ""
+                        )
+                        agent._emit_phase(
+                            "retrying",
+                            attempt=agent._empty_content_retries,
+                            max_attempts=_empty_retry_budget,
+                            retry_in_s=round(float(wait_time), 1),
+                            reason="empty response",
                         )
                         agent._buffer_status(
                             f"⚠️ Empty response from model — retrying "

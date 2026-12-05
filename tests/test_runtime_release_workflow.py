@@ -131,6 +131,108 @@ def test_runtime_smoke_only_accepts_expected_missing_driver(tmp_path, exit_code,
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
 
 
+_PLUGIN_GATE = "Verify every bundled plugin imports in the frozen runtime"
+
+
+def _write_plugin(root: Path, relative: str, body: str = "def register(ctx):\n    pass\n", kind: str = "") -> None:
+    plugin = root / relative
+    plugin.mkdir(parents=True)
+    manifest = f"name: {plugin.name}-plugin\nversion: 1.0.0\n" + (f"kind: {kind}\n" if kind else "")
+    (plugin / "plugin.yaml").write_text(manifest, encoding="utf-8")
+    (plugin / "__init__.py").write_text(body, encoding="utf-8")
+
+
+def _plugin_tree(root: Path) -> Path:
+    root.mkdir(parents=True)
+    (root / "__init__.py").write_text("", encoding="utf-8")
+    _write_plugin(root, "standalone")
+    _write_plugin(root, "web/searchy")
+    _write_plugin(root, "platforms/chatty", kind="platform")
+    _write_plugin(root, "model-providers/acme", body="PROFILE = 'acme'\n")
+    _write_plugin(root, "memory/notes")
+    return root
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("damage,culprit", [
+    (None, None),
+    # P-092: what cn.25 shipped on Windows — plugins of an older build that
+    # import modules this runtime does not have, and a leftover that imports.
+    ("broken-platform", "platforms/chatty"),
+    ("broken-provider", "model-providers/acme"),
+    ("stale-plugin", "web/perplexity"),
+    ("dropped-plugin", "web/searchy"),
+])
+def test_release_gate_imports_every_bundled_plugin(tmp_path, damage, culprit):
+    name = "hermes-agent-cn-runtime-linux-x64"
+    source = _plugin_tree(tmp_path / "plugins")
+    if damage == "broken-platform":
+        (source / "platforms/chatty/__init__.py").write_text(
+            "from gateway.platforms._shared import cancel_task\n", encoding="utf-8"
+        )
+    if damage == "broken-provider":
+        (source / "model-providers/acme/__init__.py").write_text(
+            "from agent.reasoning_effort import generic_nested_reasoning\n", encoding="utf-8"
+        )
+    payload = tmp_path / "dist" / name / "_internal" / "plugins"
+    shutil.copytree(source, payload)
+    if damage == "stale-plugin":
+        _write_plugin(payload, "web/perplexity")
+    if damage == "dropped-plugin":
+        shutil.rmtree(payload / "web" / "searchy")
+
+    (tmp_path / "scripts").mkdir()
+    shutil.copy2(_repo_root() / "scripts" / "smoke_runtime_plugins.py", tmp_path / "scripts")
+    # Stand-in for the frozen runtime's hidden ``__run-script`` command.
+    binary = tmp_path / "dist" / name / name
+    binary.write_text(
+        '#!/bin/bash\n[[ "$1" == __run-script ]] || exit 64\n'
+        f"export PYTHONPATH={shlex.quote(str(_repo_root()))} HERMES_SMOKE_ALLOW_SOURCE=1\n"
+        f'exec {shlex.quote(sys.executable)} "$2"\n',
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+
+    script = _workflow_step_script("build", _PLUGIN_GATE)
+    for key, value in (("platform", "linux"), ("arch", "x64"), ("ext", "")):
+        script = script.replace("${{ matrix." + key + " }}", value)
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path / "runner-temp")}
+    env.pop("HERMES_BUNDLED_PLUGINS", None)
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    output = result.stdout + result.stderr
+    if culprit is None:
+        assert result.returncode == 0, output
+        assert "5 imported, 0 skipped, 0 failed" in output
+    else:
+        assert result.returncode != 0, output
+        assert any(line.startswith("FAILED") and culprit in line for line in output.splitlines()), output
+
+
+def test_release_gate_checks_the_signed_payload_before_upload():
+    steps = [step.get("name") for step in yaml.safe_load(_workflow_text())["jobs"]["build"]["steps"]]
+    gate = steps.index(_PLUGIN_GATE)
+    assert steps.index("Sign macOS runtime payload") < gate < steps.index("Zip artifact")
+    script = _workflow_step_script("build", _PLUGIN_GATE)
+    assert 'HERMES_SMOKE_PLUGINS_DIR="dist/$NAME/_internal/plugins"' in script
+    assert "HERMES_SMOKE_PLUGINS_SOURCE=plugins" in script
+    assert "|| true" not in script and "continue-on-error" not in _workflow_text()
+
+
+def test_plugin_smoke_refuses_a_source_run_or_the_user_home(tmp_path):
+    script = _repo_root() / "scripts" / "smoke_runtime_plugins.py"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("HERMES_SMOKE_")}
+    env["PYTHONPATH"] = str(_repo_root())
+    env["HERMES_HOME"] = str(tmp_path)
+    result = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True)
+    assert result.returncode == 2 and "frozen runtime" in result.stderr
+    env["HERMES_SMOKE_ALLOW_SOURCE"] = "1"
+    env.pop("HERMES_HOME")
+    result = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True)
+    assert result.returncode == 2 and "HERMES_HOME" in result.stderr
+
+
 def _cn_desktop_extra() -> list[str]:
     if tomllib is None:  # pragma: no cover
         pytest.skip("tomllib unavailable")

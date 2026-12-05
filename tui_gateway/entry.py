@@ -20,6 +20,7 @@ import traceback
 from tui_gateway._stdin_recovery import handle_spurious_eof
 
 from tui_gateway import server
+from tui_gateway.event_envelope import CN_EVENT_PROTOCOL
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.server import _CRASH_LOG, dispatch, resolve_skin, write_json
 from tui_gateway.transport import TeeTransport
@@ -463,6 +464,8 @@ def main():
                 "skin": resolve_skin(),
                 "change_events": True,
                 "replay_epoch": replay_epoch(),
+                # CN fork (P-100): CN event contract version (see ws.py).
+                "cn_event_protocol": CN_EVENT_PROTOCOL,
             },
         },
     }):

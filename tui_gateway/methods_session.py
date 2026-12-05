@@ -2816,6 +2816,14 @@ def _(rid, params: dict) -> dict:
     if err:
         return err
     history = list(session.get("history", []))
+    # CN fork (P-100): a row the gateway labelled carries its turn identity
+    # (turn_id, message_id, client_message_id, session_seq watermark);
+    # include_failed_turns=true also returns failed turns (turn_failures) as
+    # status="error" messages.
+    include_failed_turns = is_truthy_value(params.get("include_failed_turns", False))
+    failures: list = []
+    identities: dict = {}
+    messages: list | None = None
     if session.get("session_key"):
         with _session_db(session) as db:
             if db is not None:
@@ -2833,11 +2841,34 @@ def _(rid, params: dict) -> dict:
                     )
                 except Exception:
                     pass
+                import hermes_state_turns
+
+                messages = _history_to_messages(history)
+                identities = hermes_state_turns.identity_by_row_id(
+                    db, [m.get("row_id") for m in messages]
+                )
+                if include_failed_turns:
+                    try:
+                        lineage = db._session_lineage_root_to_tip(session["session_key"])
+                    except Exception:
+                        lineage = [session["session_key"]]
+                    failures = hermes_state_turns.get_turn_failures(db, lineage)
+    import hermes_state_turns
+
+    if messages is None:
+        messages = _history_to_messages(history)
+    for message in messages:
+        for key, value in identities.get(message.get("row_id"), {}).items():
+            message.setdefault(key, value)
+    if include_failed_turns:
+        messages = hermes_state_turns.merge_turn_failures(
+            messages, failures, id_key="row_id", text_key="text"
+        )
     return _ok(
         rid,
         {
             "count": len(history),
-            "messages": _history_to_messages(history),
+            "messages": messages,
         },
     )
 
@@ -3704,7 +3735,9 @@ def _(rid, params: dict) -> dict:
     """
     sid = str(params.get("session_id") or "")
     try:
-        last_seen = int(params.get("last_seen", 0))
+        # ``since_seq`` (CN fork P-100) is the same watermark under the name
+        # session.resume uses; ``last_seen`` stays for existing clients.
+        last_seen = int(params.get("since_seq", params.get("last_seen", 0)))
     except (TypeError, ValueError):
         return _err(rid, -32602, "invalid params: last_seen must be an integer")
     from tui_gateway import event_replay

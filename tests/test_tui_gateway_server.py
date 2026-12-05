@@ -16248,6 +16248,10 @@ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch)
         )
 
         inflight = resp["result"].get("inflight")
+        # P-100: the snapshot also names the running turn.
+        turn_id = inflight.pop("turn_id")
+        assert len(turn_id) == 32
+        assert inflight.pop("message_id") == f"{turn_id}:assistant"
         assert inflight == {
             "assistant": "partial answer",
             "streaming": True,
@@ -16277,6 +16281,90 @@ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch)
         release.set()
         done.wait(2)
         server._sessions.pop("sid-live", None)
+
+
+def test_prompt_submit_echoes_client_message_id_on_result_frames_and_snapshot(monkeypatch):
+    """CN P-100: the client's id for its prompt comes back on the RPC result,
+    on every frame of the turn it opened, and on the resume snapshot."""
+    from tui_gateway import event_envelope
+
+    release = threading.Event()
+    done = threading.Event()
+
+    class _Socket:
+        def __init__(self):
+            self.frames = []
+
+        def write(self, obj):
+            self.frames.append(json.loads(json.dumps(obj)))
+            if (obj.get("params") or {}).get("type") == "message.complete":
+                done.set()
+            return True
+
+    class _Agent:
+        model = "model-live"
+
+        def run_conversation(self, prompt, conversation_history=None, stream_callback=None, **_kwargs):
+            stream_callback("hi")
+            assert release.wait(2)
+            return {"final_response": "hi"}
+
+    socket = _Socket()
+    server._sessions["sid-cmid"] = _session(agent=_Agent(), transport=socket)
+    monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
+    monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+    try:
+        submit = server.handle_request(
+            {
+                "id": "submit",
+                "method": "prompt.submit",
+                "params": {"session_id": "sid-cmid", "text": "hello", "client_message_id": "cm-1"},
+            }
+        )
+        result = submit["result"]
+        assert result["status"] == "streaming"
+        assert result["client_message_id"] == "cm-1"
+        turn_id = result["turn_id"]
+        assert result["message_id"] == f"{turn_id}:assistant"
+
+        snapshot = server._inflight_snapshot(server._sessions["sid-cmid"])
+        assert snapshot["client_message_id"] == "cm-1"
+        assert snapshot["turn_id"] == turn_id
+
+        release.set()
+        assert done.wait(5), "turn never completed"
+    finally:
+        release.set()
+        server._sessions.pop("sid-cmid", None)
+        event_envelope.reset_turn_state()
+
+    turn_frames = [
+        f["params"] for f in socket.frames
+        if (f.get("params") or {}).get("type", "").startswith(("message.", "status."))
+    ]
+    assert turn_frames and turn_frames[-1]["type"] == "message.complete"
+    for params in turn_frames:
+        assert params["turn_id"] == turn_id, params["type"]
+        assert params["client_message_id"] == "cm-1", params["type"]
+
+
+@pytest.mark.parametrize("bad", [5, "", "a\nb", "x" * 129])
+def test_prompt_submit_rejects_a_malformed_client_message_id(bad):
+    server._sessions["sid-bad"] = _session()
+    try:
+        resp = server.handle_request(
+            {
+                "id": "bad",
+                "method": "prompt.submit",
+                "params": {"session_id": "sid-bad", "text": "hi", "client_message_id": bad},
+            }
+        )
+    finally:
+        server._sessions.pop("sid-bad", None)
+    assert resp["error"]["code"] == 4002
+    assert "client_message_id" in resp["error"]["message"]
 
 
 def test_session_activate_returns_prompt_queued_during_busy_turn(monkeypatch):

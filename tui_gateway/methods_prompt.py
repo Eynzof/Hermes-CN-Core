@@ -291,6 +291,19 @@ def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
+    # CN fork (P-100): an opaque id the client minted for this prompt, echoed
+    # in the result, on every frame of the turn it opens and on the persisted
+    # user row, so the client binds its optimistic bubble by id, not by text.
+    client_message_id = params.get("client_message_id")
+    if client_message_id is not None:
+        if (
+            not isinstance(client_message_id, str)
+            or not 0 < len(client_message_id) <= 128
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in client_message_id)
+        ):
+            return _err(
+                rid, 4002, "client_message_id must be a string of 1-128 printable characters"
+            )
     # Off-screen sends (widget intents): type the persisted user row so no
     # client renders it as a bubble. Whitelisted to "hidden" — display_kind
     # is a DB-only sidecar and this RPC must not mint arbitrary kinds.
@@ -970,6 +983,24 @@ def _(rid, params: dict) -> dict:
             5071,
             f"session storage could not be written: {exc}",
         )
+    # CN fork (P-100): bind the turn now, so an agent-init failure or a
+    # cancel before the agent is ready is still attributed to this prompt.
+    from tui_gateway.event_envelope import assistant_message_id, begin_turn
+
+    with session["history_lock"]:
+        inflight = session.get("inflight_turn")
+        if isinstance(inflight, dict):
+            if client_message_id:
+                inflight["client_message_id"] = client_message_id
+            inflight["turn_id"] = begin_turn(sid, client_message_id)
+    # Echoed only to a client that sent client_message_id: older clients get
+    # the result shape they always had.
+    turn_echo: dict = {}
+    if client_message_id:
+        turn_echo["client_message_id"] = client_message_id
+        if isinstance(inflight, dict) and inflight.get("turn_id"):
+            turn_echo["turn_id"] = inflight["turn_id"]
+            turn_echo["message_id"] = assistant_message_id(inflight["turn_id"])
     _start_agent_build(sid, session)
 
     def run_after_agent_ready() -> None:
@@ -1034,6 +1065,7 @@ def _(rid, params: dict) -> dict:
         rid,
         {
             "status": "streaming",
+            **turn_echo,
             **(
                 {"survivor_user_row_ids": survivor_user_row_ids}
                 if survivor_user_row_ids is not None

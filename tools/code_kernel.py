@@ -485,7 +485,7 @@ def _stdout_reader(kernel: SessionKernel) -> None:
         # BufferedReader blocks until n bytes or EOF, which would sit on a
         # complete frame smaller than the buffer forever.
         chunk = stream.read1(4096)
-        if not chunk:
+        if not chunk or not isinstance(chunk, (bytes, bytearray)):
             if buf:
                 _append_bounded(kernel.raw_chunks, kernel.raw_bytes, buf, MAX_STDOUT_BYTES)
             kernel.response_q.put({"status": "kernel-eof"})
@@ -538,7 +538,10 @@ def _stderr_reader(kernel: SessionKernel) -> None:
     assert kernel.proc is not None and kernel.proc.stderr is not None
     while True:
         chunk = kernel.proc.stderr.read1(4096)
-        if not chunk:
+        # A non-bytes chunk means the stream is not a real pipe (a stand-in
+        # object); treat it as EOF instead of spinning forever (P-098: a
+        # MagicMock proc made this loop spin, hog the GIL and grow memory).
+        if not chunk or not isinstance(chunk, (bytes, bytearray)):
             return
         _append_bounded(kernel.stderr_chunks, kernel.stderr_bytes, chunk, MAX_STDERR_BYTES)
 

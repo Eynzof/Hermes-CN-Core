@@ -33,6 +33,11 @@ def _reset_registry():
 @pytest.fixture
 def matrix_env(tmp_path, monkeypatch):
     """Set up HERMES_HOME, stub fal_client + httpx, force plugin discovery."""
+    # The fixture stubs the SDK module, but lazy_deps.ensure() checks the
+    # installed *distribution* metadata, so the stub never counted and the
+    # code refused with FeatureUnavailable wherever the extra is absent
+    # (P-098). The stub is the whole point here: skip the install gate.
+    monkeypatch.setattr("tools.lazy_deps.ensure", lambda *a, **k: None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("FAL_KEY", "test-key")
     monkeypatch.setenv("XAI_API_KEY", "test-key")

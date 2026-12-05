@@ -54,6 +54,11 @@ def _patch_daytona_imports(monkeypatch):
 @pytest.fixture()
 def daytona_sdk(monkeypatch):
     """Provide a mock daytona SDK module and return it for assertions."""
+    # The fixture stubs the SDK module, but lazy_deps.ensure() checks the
+    # installed *distribution* metadata, so the stub never counted and the
+    # code refused with FeatureUnavailable wherever the extra is absent
+    # (P-098). The stub is the whole point here: skip the install gate.
+    monkeypatch.setattr("tools.lazy_deps.ensure", lambda *a, **k: None)
     return _patch_daytona_imports(monkeypatch)
 
 

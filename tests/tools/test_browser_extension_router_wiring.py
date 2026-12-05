@@ -42,6 +42,16 @@ def _route_spy(monkeypatch):
         lambda url="", task_id=None, local_browser=False: "legacy-nav",
     )
     monkeypatch.setattr(browser_cdp_tool, "browser_cdp", lambda *a, **k: "legacy-cdp")
+
+    # The spy calls through to the real handlers, which reach
+    # _run_browser_command -> _find_agent_browser(). On a host without
+    # agent-browser that fell back to ensure_dependency("browser") and ran the
+    # real install script (Node download), hanging tests/tools for minutes
+    # (P-098). Report "not installed" so handlers fail fast with an error.
+    def _no_agent_browser(*_a, **_k):
+        raise FileNotFoundError("agent-browser CLI not found (stubbed in test)")
+
+    monkeypatch.setattr(browser_tool, "_find_agent_browser", _no_agent_browser)
     return calls
 
 

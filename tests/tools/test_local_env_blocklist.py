@@ -982,6 +982,12 @@ class TestPythonpathSelectiveStrip:
             proc = MagicMock()
             proc.stdout.read.return_value = b""
             proc.stderr.read.return_value = b""
+            # The session kernel's reader threads use read1(); an unstubbed
+            # MagicMock returns a truthy Mock forever, so the stderr reader
+            # spun and recorded every call — unbounded memory (P-098: the
+            # tests/tools run grew to 12-24 GB here).
+            proc.stdout.read1.return_value = b""
+            proc.stderr.read1.return_value = b""
             proc.wait.return_value = 0
             proc.returncode = 0
             proc.poll.return_value = 0
@@ -998,7 +1004,12 @@ class TestPythonpathSelectiveStrip:
                  "PYTHONPATH": os.pathsep.join(
                      [hermes_root, venv_sp, user_a, user_b]),
              }):
-            execute_code(code="pass", task_id="test-int", enabled_tools=[])
+            try:
+                execute_code(code="pass", task_id="test-int", enabled_tools=[])
+            finally:
+                from tools.code_kernel import shutdown_all_kernels
+
+                shutdown_all_kernels()
 
         assert "PYTHONPATH" in captured["env"], \
             "execute_code never reached Popen"

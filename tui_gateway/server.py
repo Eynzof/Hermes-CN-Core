@@ -6502,6 +6502,50 @@ def _restart_completed_failed_agent_build(
     return True
 
 
+class ModelSwitchUserError(ValueError):
+    """A model-switch failure whose message is complete, user-facing copy."""
+
+
+def _session_preferred_providers(session: Any, cfg: Any) -> list[str]:
+    """Provider slugs this session's picker has selected, best first (P-101).
+
+    ``switch_model`` only consults them when several configured providers
+    declare a model typed without ``--provider`` and the live agent's own
+    provider is not one of them (a runtime-resolved ``custom`` endpoint).
+    """
+    preferred: list[str] = []
+    if isinstance(session, dict):
+        override = session.get("model_override")
+        if isinstance(override, dict):
+            preferred.append(str(override.get("provider") or ""))
+        resume = session.get("resume_runtime_overrides")
+        if isinstance(resume, dict):
+            preferred.append(str(resume.get("provider_override") or ""))
+    if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+        preferred.append(str(cfg["model"].get("provider") or ""))
+    return [slug for slug in dict.fromkeys(preferred) if slug.strip()]
+
+
+def _ambiguous_provider_message(
+    model_input: str, slugs: Any, user_provs: Any, custom_provs: Any
+) -> str:
+    """Desktop copy for an unresolvable same-model pick, without CLI flags."""
+    labels: list[str] = []
+    for slug in slugs:
+        name = ""
+        entry = user_provs.get(slug) if isinstance(user_provs, dict) else None
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+        elif str(slug).startswith("custom:"):
+            name = str(slug).split(":", 1)[1]
+        labels.append(name or str(slug))
+    names = "、".join(dict.fromkeys(labels))
+    return (
+        f"有多个渠道都提供模型 {model_input}（{names}），无法判断要用哪一个。"
+        "请在模型选择器里选定渠道后再发送。"
+    )
+
+
 def _apply_model_switch(
     sid: str,
     session: dict,
@@ -6602,8 +6646,16 @@ def _apply_model_switch(
         explicit_provider=explicit_provider,
         user_providers=user_provs,
         custom_providers=custom_provs,
+        preferred_providers=_session_preferred_providers(session, cfg),
     )
     if not result.success:
+        ambiguous = getattr(result, "ambiguous_providers", ()) or ()
+        if ambiguous:
+            raise ModelSwitchUserError(
+                _ambiguous_provider_message(
+                    model_input, ambiguous, user_provs, custom_provs
+                )
+            )
         raise ValueError(result.error_message or "model switch failed")
 
     restore_snapshot = _snapshot_agent_model_runtime(agent) if (one_turn and agent) else None
@@ -7238,6 +7290,8 @@ def _apply_pending_model_switch(sid: str, session: dict) -> None:
                 sid,
                 {"message": result.get("confirm_message") or result.get("warning") or ""},
             )
+    except ModelSwitchUserError as e:
+        _emit("error", sid, {"message": str(e)})
     except Exception as e:
         _emit(
             "error",

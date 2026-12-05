@@ -464,6 +464,19 @@ def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
         )
 
 
+def _stream_done(chunk) -> bool:
+    """True when a read1() result means the reader thread must stop.
+
+    Empty bytes is EOF. Anything that is not bytes also ends the loop: a
+    real pipe never returns one, but a test double (a bare MagicMock proc)
+    returns a truthy mock forever, and the loop would then spin and grow
+    the mock's call log without bound (two pytest workers reached 188 GB
+    each and starved the host). ``_append_bounded`` cannot cap it either,
+    because ``len()`` of a mock is 0.
+    """
+    return not isinstance(chunk, (bytes, bytearray)) or not chunk
+
+
 def _append_bounded(chunks: List[bytes], total: List[int], data: bytes, cap: int) -> None:
     if total[0] >= cap:
         return
@@ -485,7 +498,7 @@ def _stdout_reader(kernel: SessionKernel) -> None:
         # BufferedReader blocks until n bytes or EOF, which would sit on a
         # complete frame smaller than the buffer forever.
         chunk = stream.read1(4096)
-        if not chunk:
+        if _stream_done(chunk):
             if buf:
                 _append_bounded(kernel.raw_chunks, kernel.raw_bytes, buf, MAX_STDOUT_BYTES)
             kernel.response_q.put({"status": "kernel-eof"})
@@ -520,7 +533,7 @@ def _stdout_reader(kernel: SessionKernel) -> None:
             missing = length - len(body)
             while missing > 0:
                 more = stream.read1(missing)
-                if not more:
+                if _stream_done(more):
                     kernel.response_q.put({"status": "kernel-eof"})
                     return
                 body += more
@@ -538,7 +551,7 @@ def _stderr_reader(kernel: SessionKernel) -> None:
     assert kernel.proc is not None and kernel.proc.stderr is not None
     while True:
         chunk = kernel.proc.stderr.read1(4096)
-        if not chunk:
+        if _stream_done(chunk):
             return
         _append_bounded(kernel.stderr_chunks, kernel.stderr_bytes, chunk, MAX_STDERR_BYTES)
 

@@ -4067,12 +4067,14 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
 
     def _fire_first_delta():
-        if not first_delta_fired["done"] and on_first_delta:
+        if not first_delta_fired["done"]:
             first_delta_fired["done"] = True
-            try:
-                on_first_delta()
-            except Exception:
-                pass
+            agent._emit_phase("streaming")
+            if on_first_delta:
+                try:
+                    on_first_delta()
+                except Exception:
+                    pass
 
     def _call_chat_completions(stream_attempt_id: int):
         """Stream a chat completions response."""
@@ -4167,11 +4169,13 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             attempt_request_client["value"] = request_client
             last_chunk_time["t"] = time.time()
             agent._touch_activity("waiting for provider response (streaming)")
+            agent._emit_phase("connecting", model=agent.model)
             return request_client.chat.completions.create(**stream_kwargs)
 
         def _stream_created(raw_stream: Any) -> None:
             response = getattr(raw_stream, "response", None)
             attempt_stream_response["value"] = response
+            agent._emit_phase("waiting_first_token", model=agent.model)
             agent._capture_rate_limits(response)
             agent._capture_credits(response)
             agent._stream_diag_capture_response(_diag, response)
@@ -4752,12 +4756,14 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 final_kwargs,
                 log_prefix=getattr(agent, "log_prefix", ""),
             )
+            agent._emit_phase("connecting", model=agent.model)
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
             return manager.__enter__()
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream
+            agent._emit_phase("waiting_first_token", model=agent.model)
             # The Anthropic SDK exposes the raw httpx response on
             # ``stream.response``. Snapshot diagnostics immediately so they
             # survive a stream that dies before the first event.

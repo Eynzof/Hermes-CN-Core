@@ -3116,6 +3116,50 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
     _emit("approval.request", sid, payload)
 
 
+# P-096: coarse turn phases for a steady "what is it doing" status line while
+# nothing else streams (connecting, waiting for the first token, retry
+# backoff, compaction). New event type ``turn.phase``; older Desktops fall back
+# to RawGatewayEvent and ignore it.
+_PHASE_LABELS = {
+    "connecting": "连接模型中",
+    "waiting_first_token": "等待首个 token",
+    "streaming": "正在生成",
+    "compacting": "上下文压缩中",
+}
+
+
+def _phase_text(phase: str, info: dict) -> str:
+    if phase == "retrying":
+        n = info.get("attempt")
+        reason = str(info.get("reason") or "").strip()
+        head = f"重试第 {n} 次" if n else "重试中"
+        wait = info.get("retry_in_s")
+        tail = f"，{wait:g} 秒后" if isinstance(wait, (int, float)) and wait > 0 else ""
+        return f"{head}（{reason}）{tail}" if reason else f"{head}{tail}"
+    if phase == "rate_limited":
+        wait = info.get("retry_in_s")
+        if isinstance(wait, (int, float)) and wait > 0:
+            return f"被限流，{wait:g} 秒后重试"
+        return "被限流，稍后重试"
+    return _PHASE_LABELS.get(phase, phase)
+
+
+def _emit_turn_phase(sid: str, phase: str, info: dict | None = None) -> None:
+    info = dict(info or {})
+    payload = {**info, "phase": phase, "text": _phase_text(phase, info), "at": time.time()}
+    _emit("turn.phase", sid, payload)
+
+
+def _phase_callback(sid: str):
+    def _cb(phase: str, info: dict | None = None) -> None:
+        try:
+            _emit_turn_phase(sid, str(phase), info if isinstance(info, dict) else {})
+        except Exception:
+            pass
+
+    return _cb
+
+
 def _status_update(sid: str, kind: str, text: str | None = None):
     body = (text if text is not None else kind).strip()
     if not body:
@@ -3130,6 +3174,8 @@ def _status_update(sid: str, kind: str, text: str | None = None):
         if is_compaction_progress_status(body):
             out_kind = "compacting"
     _emit("status.update", sid, {"kind": out_kind, "text": body})
+    if out_kind == "compacting":
+        _emit_turn_phase(sid, "compacting")
 
 
 def _estimate_image_tokens(width: int, height: int) -> int:
@@ -8405,6 +8451,51 @@ def _todo_state_from_history(history) -> dict | None:
         return None
 
 
+def _tool_description(name: str, args: dict | None) -> str:
+    """P-096: one short human description for tool.start.
+
+    Prefer a ``description`` the model passed itself; otherwise derive one
+    for the common built-ins (``运行 pnpm test``). Empty string when there is
+    nothing better than the tool name.
+    """
+    args = args if isinstance(args, dict) else {}
+    given = args.get("description")
+    if isinstance(given, str) and given.strip():
+        return " ".join(given.split())[:120]
+
+    def _short(value, limit: int = 60) -> str:
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ""
+        text = " ".join(str(value or "").split())
+        return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    def _base(path) -> str:
+        text = str(path or "").rstrip("/\\")
+        return text.replace("\\", "/").rsplit("/", 1)[-1]
+
+    if name == "terminal" and args.get("command"):
+        return f"运行 {_short(str(args['command']).splitlines()[0])}"
+    if name == "read_file" and args.get("path"):
+        return f"读取 {_base(args['path'])}"
+    if name == "write_file" and args.get("path"):
+        return f"写入 {_base(args['path'])}"
+    if name == "patch" and args.get("path"):
+        return f"修改 {_base(args['path'])}"
+    if name == "search_files" and args.get("pattern"):
+        return f"搜索文件 {_short(args['pattern'], 40)}"
+    if name == "web_search" and args.get("query"):
+        return f"搜索网页：{_short(args['query'], 40)}"
+    if name == "web_extract" and args.get("urls"):
+        return f"读取网页 {_short(args['urls'], 60)}"
+    if name == "browser_navigate" and args.get("url"):
+        return f"打开 {_short(args['url'], 60)}"
+    if name == "execute_code":
+        return "执行代码"
+    if name == "delegate_task" and args.get("goal"):
+        return f"委派子任务：{_short(args['goal'], 40)}"
+    return ""
+
+
 def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
     session = _sessions.get(sid)
     if session is not None:
@@ -8423,6 +8514,9 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
             "name": name,
             "context": _tool_ctx(name, args),
         }
+        description = _tool_description(name, args)
+        if description:
+            payload["description"] = description
         # The desktop renders the expanded tool row (the `$` transcript) from
         # the args of the part, and `context` is an 80-char display preview.
         # tool.complete already ships full args to every client. When
@@ -9692,6 +9786,7 @@ def _make_agent(
     agent._context_cwd_is_launch_artifact = bool(
         context_cwd_is_launch_artifact
     )
+    agent.phase_callback = _phase_callback(sid)
     return agent
 
 

@@ -2245,6 +2245,88 @@ def _start_backend_heartbeat_refresher() -> None:
     thread.start()
 
 
+_first_turn_prewarm_started = threading.Event()
+
+
+def _first_turn_prewarm_steps() -> list[tuple[str, Any]]:
+    """Process-wide, cacheable pieces of the first agent build (P-095).
+
+    Each step fills a cache the real build reads later: the lazily imported
+    OpenAI client class, plugin discovery, the enabled-toolset resolution, the
+    tool-definition snapshot (which also resolves the active model's context
+    window through its own bounded probes) and the runtime-provider
+    resolution. None of them binds a session.
+    """
+
+    def _openai() -> None:
+        from agent.process_bootstrap import _load_openai_cls
+
+        _load_openai_cls()
+
+    def _plugins() -> None:
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()
+
+    def _tools() -> None:
+        from model_tools import get_tool_definitions
+
+        get_tool_definitions(enabled_toolsets=_load_enabled_toolsets(), quiet_mode=True)
+
+    def _runtime() -> None:
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        resolve_runtime_provider(requested=None)
+
+    return [
+        ("openai", _openai),
+        ("plugins", _plugins),
+        ("runtime_provider", _runtime),
+        ("tools", _tools),
+    ]
+
+
+def _start_first_turn_prewarm() -> "threading.Thread | None":
+    """Warm the first agent build off-thread, once per process.
+
+    CN fork (P-095): the first build in a fresh backend paid ~0.6 s (Mac) to
+    ~2 s (Windows) of one-time work -- imports, plugin discovery, toolset and
+    tool-definition resolution, the context-window probe -- and Desktop's first
+    send waited on it. A later build in the same process takes ~0.1 s. Doing
+    that work while the user is still typing moves it off the send path.
+
+    Fire-and-forget on a daemon thread: startup never waits for it, a failing
+    step is logged and skipped, and the network probes inside keep their own
+    timeouts. A build that starts before the warm-up finishes simply does the
+    remaining work itself, exactly as before. Disabled under pytest and with
+    ``HERMES_DISABLE_FIRST_TURN_PREWARM=1``.
+    """
+    if _first_turn_prewarm_started.is_set():
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
+        "HERMES_DISABLE_FIRST_TURN_PREWARM", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    _first_turn_prewarm_started.set()
+
+    def _warm() -> None:
+        timings = []
+        for name, step in _first_turn_prewarm_steps():
+            started = time.perf_counter()
+            try:
+                step()
+            except Exception:
+                logger.debug("first-turn prewarm step %s failed", name, exc_info=True)
+                timings.append(f"{name}=failed")
+                continue
+            timings.append(f"{name}={(time.perf_counter() - started) * 1000:.0f}ms")
+        logger.info("first-turn prewarm done: %s", " ".join(timings))
+
+    thread = threading.Thread(target=_warm, daemon=True, name="first-turn-prewarm")
+    thread.start()
+    return thread
+
+
 def _schedule_startup_orphan_sweep() -> None:
     """Schedule the once-per-process startup orphan sweep (#65194).
 
@@ -6659,8 +6741,15 @@ def _apply_model_switch(
         raise ValueError(result.error_message or "model switch failed")
 
     restore_snapshot = _snapshot_agent_model_runtime(agent) if (one_turn and agent) else None
+    # CN fork (P-095): Desktop confirms the session's model before every first
+    # send, and that pick is almost always the model the agent already runs.
+    # Re-applying it rebuilt the client, re-probed the context window twice and
+    # rebuilt + persisted the system prompt (~250 ms warm, ~2 s on a cold
+    # Windows backend) for no change at all. A no-op pick keeps the guards and
+    # the session pin below but skips the swap.
+    noop_switch = not one_turn and _is_noop_model_switch(agent, result)
 
-    if agent:
+    if agent and not noop_switch:
         try:
             from hermes_cli.context_switch_guard import merge_preflight_compression_warning
 
@@ -6707,7 +6796,7 @@ def _apply_model_switch(
                 "confirm_message": confirm_msg,
             }
 
-    if agent:
+    if agent and not noop_switch:
         try:
             agent.switch_model(
                 new_model=result.new_model,
@@ -6746,6 +6835,15 @@ def _apply_model_switch(
             session["one_turn_model_restore"] = restore_snapshot
         else:
             session.pop("one_turn_model_restore", None)
+    elif agent and noop_switch:
+        # Nothing to swap; still record the runtime row and let an explicit
+        # session pick cancel a pending /model --once restore, as above.
+        # Adopt the picked label for a named custom endpoint so the runtime
+        # row and later picks see "custom:<name>", as a real switch would.
+        if result.target_provider and agent.provider != result.target_provider:
+            agent.provider = result.target_provider
+        _persist_live_session_runtime(session)
+        session.pop("one_turn_model_restore", None)
 
     # Record the switch as a PER-SESSION override so a later rebuild of THIS
     # session (e.g. /new via _reset_session_agent, or resume) re-derives the
@@ -6776,6 +6874,144 @@ def _apply_model_switch(
         "confirm_required": False,
         "scope": "once" if one_turn else ("global" if persist_global else "session"),
     }
+
+
+def _inflight_build_target(session: dict) -> tuple[str, str] | None:
+    """(model, provider) an in-flight agent build is constructing, else None."""
+    ready = session.get("agent_ready")
+    if (
+        session.get("agent") is not None
+        or not session.get("agent_build_started")
+        or ready is None
+        or ready.is_set()
+    ):
+        return None
+    override = session.get("model_override")
+    if isinstance(override, dict) and override.get("model"):
+        return (
+            str(override.get("model") or "").strip(),
+            str(override.get("provider") or "").strip(),
+        )
+    try:
+        from hermes_cli.config import load_config
+
+        model_cfg = (load_config() or {}).get("model")
+    except Exception:
+        return None
+    if not isinstance(model_cfg, dict):
+        return None
+    return (
+        str(_resolve_model() or "").strip(),
+        str(model_cfg.get("provider") or "").strip(),
+    )
+
+
+def _queue_pick_matching_inflight_build(
+    rid: Any,
+    session: dict,
+    value: str,
+    parsed_flags: Any,
+    *,
+    confirmed: bool,
+) -> dict | None:
+    """Answer a pick of the model an in-flight build is already making.
+
+    CN fork (P-095). Desktop pre-creates a draft session, RPCs on it start the
+    agent build, and the first send then confirms the session's model with
+    ``config.set model``. That call waited for the whole cold build (~0.7 s on
+    a Mac, ~2 s on Windows) and then re-applied the same model before the
+    composer could send. When the pick names exactly the model and provider
+    the build is constructing, nothing has to wait: stash it like a mid-turn
+    pick and let ``_apply_pending_model_switch`` settle it at turn start,
+    where it is a cheap no-op (``_is_noop_model_switch``). A different pick
+    keeps the blocking path, which also restarts a failed build.
+    """
+    if session.get("running") or session.get("pending_model_switch"):
+        return None
+    if session.get("one_turn_model_restore"):
+        return None
+    model = str(getattr(parsed_flags, "model_input", "") or "").strip()
+    provider = str(getattr(parsed_flags, "explicit_provider", "") or "").strip()
+    if not model or not provider:
+        return None
+    if getattr(parsed_flags, "is_global", False) or getattr(parsed_flags, "is_once", False):
+        return None
+    target = _inflight_build_target(session)
+    if target is None or target != (model, provider):
+        return None
+    if not confirmed:
+        warning = _pending_switch_selection_warning(model, provider)
+        if warning is not None:
+            return None  # let the full path build the confirm round-trip
+    session["pending_model_switch"] = {
+        "raw": value,
+        "confirm_expensive_model": confirmed,
+        "display_model": model,
+        "display_provider": provider,
+    }
+    return _ok(
+        rid,
+        {
+            "key": "model",
+            "value": model,
+            "warning": "",
+            "confirm_required": False,
+            "confirm_message": "",
+            "scope": "session",
+            "deferred": False,
+        },
+    )
+
+
+def _normalize_runtime_base_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+def _is_noop_model_switch(agent: Any, result: Any) -> bool:
+    """Whether a resolved switch leaves the live agent's runtime unchanged."""
+    if agent is None:
+        return False
+    if str(getattr(result, "new_model", "") or "") != str(getattr(agent, "model", "") or ""):
+        return False
+    new_provider = str(getattr(result, "target_provider", "") or "")
+    cur_provider = str(getattr(agent, "provider", "") or "")
+    # A named custom endpoint ("custom:<name>") is built as the bare "custom"
+    # runtime; the same endpoint and model under either label is the same
+    # runtime (the base_url check below keeps two endpoints apart).
+    if new_provider != cur_provider and not (
+        cur_provider == "custom" and new_provider.startswith("custom:")
+    ):
+        return False
+    if _normalize_runtime_base_url(getattr(result, "base_url", "")) != _normalize_runtime_base_url(
+        getattr(agent, "base_url", "")
+    ):
+        return False
+    new_mode = getattr(result, "api_mode", None)
+    if new_mode and new_mode != getattr(agent, "api_mode", None):
+        return False
+    return _same_credential(getattr(result, "api_key", None), getattr(agent, "api_key", None))
+
+
+def _same_credential(new_key: Any, cur_key: Any) -> bool:
+    """Whether a resolved credential is the one the agent already uses.
+
+    ``key_cmd`` providers resolve to a fresh ``CommandTokenSource`` on every
+    resolution; two of them running the same command are the same credential.
+    Any other callable (e.g. an Entra ID bearer provider) only matches itself.
+    """
+    if new_key is cur_key:
+        return True
+    if new_key is None or new_key == "":
+        return cur_key is None or cur_key == ""
+    if isinstance(new_key, str):
+        return new_key == cur_key
+    try:
+        from agent.command_token_source import CommandTokenSource
+    except Exception:
+        return False
+    if isinstance(new_key, CommandTokenSource) and isinstance(cur_key, CommandTokenSource):
+        return getattr(new_key, "_command", None) == getattr(cur_key, "_command", None)
+    return False
 
 
 def _call_apply_model_switch(sid: str, session: dict, raw_input: str, **kwargs) -> dict:
@@ -14616,6 +14852,15 @@ def _(rid, params: dict) -> dict:
                     )
                 parsed_flags = parse_model_switch_args(value)
                 explicit_provider = parsed_flags.explicit_provider
+                queued = _queue_pick_matching_inflight_build(
+                    rid,
+                    session,
+                    value,
+                    parsed_flags,
+                    confirmed=bool(params.get("confirm_expensive_model", False)),
+                )
+                if queued is not None:
+                    return queued
                 # A prewarmed desktop draft may already be constructing its
                 # agent from the previous model. Merely pinning an override
                 # now would acknowledge the pick, then let that build publish

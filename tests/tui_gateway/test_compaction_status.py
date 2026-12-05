@@ -36,8 +36,14 @@ def server():
 
 def _capture(server, monkeypatch):
     events: list[dict] = []
+    # P-096: compaction also emits a ``turn.phase`` event; these tests only
+    # pin the ``status.update`` re-tagging.
     monkeypatch.setattr(
-        server, "_emit", lambda event, sid, payload=None: events.append(payload or {})
+        server,
+        "_emit",
+        lambda event, sid, payload=None: events.append(payload or {})
+        if event == "status.update"
+        else None,
     )
     return events
 

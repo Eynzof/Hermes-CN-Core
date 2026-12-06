@@ -242,9 +242,54 @@ def get_loop_tick_socket_path(
     its write moved off-loop (#90502).
     """
     base = home if home is not None else _process_hermes_home()
-    return base.joinpath(
-        "state", f"gateway.loop-tick.{int(pid if pid is not None else os.getpid())}.sock"
-    )
+    pid_int = int(pid if pid is not None else os.getpid())
+    path = base.joinpath("state", f"gateway.loop-tick.{pid_int}.sock")
+    if _fits_af_unix(path):
+        return path
+    # [CN-fork] P-106: the desktop app's HERMES_HOME lives under
+    # ``~/Library/Application Support/<bundle id>/runtime/hermes-home`` and the
+    # full socket path (~121 bytes) exceeds macOS's 104-byte sun_path, so the
+    # bind failed with ``OSError: AF_UNIX path too long`` and the gateway ran
+    # without its loop-scheduling witness. Fall back to a short, per-user temp
+    # dir keyed by a hash of the home, so producer and probe (both call this
+    # function) still agree on one path per (home, pid).
+    return _short_loop_tick_socket_path(base, pid_int)
+
+
+# sun_path is 104 bytes on macOS/BSD and 108 on Linux, NUL terminator included.
+_AF_UNIX_PATH_MAX = 108 if sys.platform.startswith("linux") else 104
+_SHORT_LOOP_TICK_PREFIX = "lt."
+
+
+def _fits_af_unix(path: Path) -> bool:
+    try:
+        return len(os.fsencode(str(path))) < _AF_UNIX_PATH_MAX
+    except Exception:
+        return False
+
+
+def _short_loop_tick_socket_path(home: Path, pid: int) -> Path:
+    import hashlib
+    import tempfile
+
+    digest = hashlib.sha256(os.fsencode(str(home))).hexdigest()[:10]
+    getuid = getattr(os, "getuid", None)
+    owner = str(getuid()) if callable(getuid) else "user"
+    name = f"{_SHORT_LOOP_TICK_PREFIX}{digest}.{pid}.sock"
+    candidate = Path(tempfile.gettempdir()) / f"hermes-{owner}" / name
+    if _fits_af_unix(candidate):
+        return candidate
+    return Path("/tmp") / f"hermes-{owner}" / name
+
+
+def _loop_tick_sweep_glob(path: Path) -> str:
+    """Glob for sibling witness nodes left by dead PIDs next to *path*."""
+    if path.name.startswith(_SHORT_LOOP_TICK_PREFIX):
+        # Short temp dir is shared by every home of this user: only sweep
+        # nodes of the same home (same digest).
+        digest = path.name[len(_SHORT_LOOP_TICK_PREFIX):].split(".", 1)[0]
+        return f"{_SHORT_LOOP_TICK_PREFIX}{digest}.*.sock"
+    return "gateway.loop-tick.*.sock"
 
 
 def get_shutdown_watchdog_dump_path(home: Optional[Path] = None) -> Path:
@@ -537,7 +582,7 @@ async def loop_heartbeat_forever(
     tick_socket_path = None
     try:
         tick_socket_path = get_loop_tick_socket_path(home)
-        tick_socket_path.parent.mkdir(parents=True, exist_ok=True)
+        tick_socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Re-bind over a leftover node from a dead process (os._exit(75) /
         # SIGKILL skip the finally-unlink; PID reuse re-lands on this
         # PID-suffixed path) is handled by asyncio itself:
@@ -552,7 +597,7 @@ async def loop_heartbeat_forever(
         if os.name == "posix":
             try:
                 for _stale in tick_socket_path.parent.glob(
-                    "gateway.loop-tick.*.sock"
+                    _loop_tick_sweep_glob(tick_socket_path)
                 ):
                     if _stale == tick_socket_path:
                         continue

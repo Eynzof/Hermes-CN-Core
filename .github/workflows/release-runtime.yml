@@ -27,6 +27,10 @@
 #     binaries are heavily flagged), and a stamped version-info resource
 #     (CompanyName/ProductName/FileVersion). Windows Authenticode is optional;
 #     Ed25519 runtime manifest signatures remain mandatory on all platforms.
+#   - Windows on Arm (win32-arm64) is built natively on the hosted
+#     windows-11-arm runner. A few locked dependencies have no win_arm64
+#     wheel; that payload swaps or omits them (local Whisper STT, Qdrant gRPC,
+#     anydoc document conversion). See docs/windows-arm64-runtime.md.
 
 name: release-runtime
 
@@ -84,6 +88,13 @@ jobs:
             platform: win32
             arch: x64
             ext: .exe
+          # Windows on Arm: native arm64 CPython, wheels and PyInstaller
+          # bootloader. Optional in the release set; see the verify step.
+          - runner: windows-11-arm
+            platform: win32
+            arch: arm64
+            ext: .exe
+            optional: true
           # Target macOS 14 when selecting wheels on the supported hosted runner.
           - runner: ${{ inputs.darwin_arm64_runner || 'macos-15' }}
             platform: darwin
@@ -101,6 +112,9 @@ jobs:
             ext: ""
 
     runs-on: ${{ matrix.runner }}
+    # An optional target (Windows arm64) must not block the four accepted
+    # platforms from reaching the draft release.
+    continue-on-error: ${{ matrix.optional == true }}
 
     steps:
       - uses: actions/checkout@v4
@@ -174,6 +188,9 @@ jobs:
         if: matrix.platform != 'darwin' || matrix.arch != 'arm64'
         with:
           python-version: "3.14"
+          # Explicit so the Windows arm64 job can never fall back to an x64
+          # interpreter running under emulation.
+          architecture: ${{ matrix.platform == 'win32' && matrix.arch || '' }}
 
       - name: Set macOS 14 deployment target
         if: matrix.platform == 'darwin'
@@ -217,7 +234,7 @@ jobs:
           # DLLs\sqlite3.dll, which has the WAL-reset corruption bug (Core #181).
           # Replace it with the official hash-checked release before the venv
           # and PyInstaller pick it up.
-          python scripts/pin_windows_sqlite.py --record diagnostics/sqlite-windows-build-record.json
+          python scripts/pin_windows_sqlite.py --arch "${{ matrix.arch }}" --record diagnostics/sqlite-windows-build-record.json
 
       - name: Install build deps + agent
         shell: bash
@@ -252,7 +269,31 @@ jobs:
             uv cache clean cryptography
             sync_args+=(--no-install-package onnxruntime --no-binary-package cryptography)
           fi
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then
+            # PyPI has no cp314 win_arm64 wheel for these locked versions
+            # (docs/windows-arm64-runtime.md). Never compile them from sdists
+            # on the runner: install the nearest release that ships one below,
+            # or leave the optional feature out of the arm64 payload.
+            #   ctranslate2 (+ faster-whisper): no arm64 build at all -> no local
+            #     Whisper STT (or its Silero VAD) on arm64; cloud STT stays.
+            #   grpcio: only Qdrant's optional gRPC transport (mem0 uses HTTP).
+            #   firecrawl-anydoc: optional read_file PDF/Office conversion.
+            #   ruamel-yaml-clib: optional C speedup; ruamel.yaml falls back.
+            for pkg in cryptography brotli ciso8601 httptools \
+                       ctranslate2 faster-whisper grpcio firecrawl-anydoc ruamel-yaml-clib; do
+              sync_args+=(--no-install-package "$pkg")
+            done
+          fi
           uv sync --locked --python "$build_python" --extra cn-desktop "${sync_args[@]}"
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then
+            # Nearest releases with cp314/abi3 win_arm64 wheels. cryptography
+            # 51 is the first release after the locked 50.0.0 with an arm64
+            # Windows wheel; its API is the subset the code already uses.
+            uv pip install --python .venv --only-binary :all: --no-deps \
+              "cryptography==51.0.1" "brotli==1.2.1" "ciso8601==2.4.1" "httptools==0.9.0"
+            mkdir -p diagnostics
+            uv pip freeze --python .venv > diagnostics/win32-arm64-installed.txt
+          fi
 
           # Install packaging-only tooling into that same locked environment.
           uv pip install --python .venv "pyinstaller==6.*"
@@ -463,6 +504,12 @@ jobs:
           # so collect both the direct backend packages and the cross-platform
           # transitive SDK packages those backends load dynamically.
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          # Local Whisper STT needs CTranslate2, which has no Windows arm64
+          # build (see the install step).
+          speech_collect=()
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" != "win32-arm64" ]]; then
+            speech_collect+=(--collect-all faster_whisper --collect-all ctranslate2)
+          fi
           pyinstaller --noconfirm \
             --name "$NAME" \
             --onedir \
@@ -474,8 +521,7 @@ jobs:
             --runtime-hook scripts/pyinstaller_hooks/runtime-components.py \
             --add-data "tools/hindsight-wheels.json:tools" \
             --add-data "packaging/edge-tts:legal/edge-tts" \
-            --collect-all faster_whisper \
-            --collect-all ctranslate2 \
+            "${speech_collect[@]}" \
             --collect-all onnxruntime \
             --collect-all av \
             --collect-all tokenizers \
@@ -606,6 +652,7 @@ jobs:
             darwin-x64)   pkg="node-v$ver-darwin-x64";   ar="tar.gz" ;;
             linux-x64)    pkg="node-v$ver-linux-x64";    ar="tar.xz" ;;
             win32-x64)    pkg="node-v$ver-win-x64";      ar="zip"    ;;
+            win32-arm64)  pkg="node-v$ver-win-arm64";    ar="zip"    ;;
             *) echo "::error::unmapped platform ${{ matrix.platform }}-${{ matrix.arch }} for node download" >&2; exit 1 ;;
           esac
           url="https://nodejs.org/dist/v$ver/$pkg.$ar"
@@ -830,7 +877,13 @@ jobs:
         shell: bash
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
-          HERMES_HOME="$RUNNER_TEMP/hermes-voice-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_voice.py
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then
+            # No CTranslate2 on Windows arm64: check that local Whisper is
+            # reported unavailable (cloud STT is used) instead of crashing.
+            HERMES_HOME="$RUNNER_TEMP/hermes-voice-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_voice_win_arm64.py
+          else
+            HERMES_HOME="$RUNNER_TEMP/hermes-voice-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_voice.py
+          fi
 
       - name: Verify frozen auth and image provider registration
         shell: bash
@@ -1019,8 +1072,13 @@ jobs:
 
           root = Path("dist")
           expected = {("win32", "x64"), ("darwin", "arm64"), ("darwin", "x64"), ("linux", "x64")}
+          # Windows arm64 is built every time but stays optional for the
+          # release set until it has been accepted on real hardware.
+          optional = {("win32", "arm64")}
           manifests = list(root.glob("runtime-*/*.json"))
-          assert len(manifests) == len(expected), "expected four signed runtime manifests"
+          present = {(json.loads(p.read_text())["platform"], json.loads(p.read_text())["arch"]) for p in manifests}
+          expected |= present & optional
+          assert len(manifests) == len(expected), f"expected {len(expected)} signed runtime manifests, got {len(manifests)}"
           identities = set()
           for path in manifests:
               manifest = json.loads(path.read_text())
@@ -1036,7 +1094,7 @@ jobs:
           assert not expected and len(identities) == 1, "runtime artifacts do not share one release identity"
           if os.environ["RECOVERY_SHA"]:
               assert identities == {(os.environ["RECOVERY_VERSION"], "stable", os.environ["RECOVERY_SHA"])}, "wrong recovery identity"
-          print("All four signed runtime archives and manifests are complete")
+          print(f"All {len(manifests)} signed runtime archives and manifests are complete")
           PY
 
       - name: Create draft release
@@ -1064,4 +1122,4 @@ jobs:
         run: |
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$EXPECTED_SHA"
           gh release create "$TAG" --draft --latest=false --verify-tag --title "$TAG" \
-            --notes "Four-platform runtime build from $EXPECTED_SHA." dist/*/*.zip dist/*/*.json
+            --notes "Runtime build from $EXPECTED_SHA." dist/*/*.zip dist/*/*.json

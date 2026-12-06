@@ -21338,13 +21338,36 @@ def _strip_leading_model_switch_marker(text: str) -> str:
     return ""
 
 
-def _normalize_message_content(content: str | None) -> str | None:
+def _normalize_message_content(content: Any) -> Any:
     """Strip internal metadata prefixes from persisted message content.
 
     Returns None for metadata-only messages (to be dropped entirely),
     or the original/clean content for normal messages.
+
+    CN fork (P-102, Desktop #739): multimodal user rows are stored as
+    ``\x00json:[...]`` and come back from ``SessionDB`` as a list of parts.
+    Calling ``.strip()`` on that list made ``GET /api/sessions/{id}/messages``
+    return 500 for the whole session. Normalize each text part instead and
+    pass any other non-string content through unchanged.
     """
     if not content:
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                text = _normalize_message_content(part["text"])
+                if not text:
+                    continue
+                if text != part["text"]:
+                    part = {**part, "text": text}
+            parts.append(part)
+        return parts or None
+    if not isinstance(content, str):
         return content
     stripped = content.strip()
     # Check for model-switch markers

@@ -75,3 +75,24 @@ def test_drops_image_failed_analysis():
     """Failed image analysis metadata must be dropped."""
     marker = "[The user attached an image but analysis failed.]\n[You can examine it with vision_analyze using image_url: /tmp/img.png]"
     assert _normalize_message_content(marker) is None
+
+
+def test_multimodal_user_content_does_not_crash():
+    """P-102 (#739): list content from ``\\x00json:`` rows must not raise."""
+    parts = [
+        {"type": "text", "text": "[Hermes UI Image]\nname=image.png\nwhat is this?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+    ]
+    assert _normalize_message_content(parts) == parts
+
+
+def test_multimodal_user_content_strips_marker_text_part():
+    """Metadata-only text parts are dropped; image parts are kept."""
+    marker = "[Note: model was just switched from gpt-4 to gpt-5 via openai. Adjust your self-identification accordingly.]"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    assert _normalize_message_content([{"type": "text", "text": marker}, image]) == [image]
+    assert _normalize_message_content([{"type": "text", "text": marker}]) is None
+
+
+def test_non_string_scalar_content_passes_through():
+    assert _normalize_message_content({"unexpected": True}) == {"unexpected": True}

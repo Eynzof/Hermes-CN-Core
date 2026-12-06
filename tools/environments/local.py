@@ -1721,7 +1721,7 @@ def _build_powershell_background_script(
         "$OutputEncoding=[System.Text.Encoding]::UTF8",
         # Set native command argument passing to Windows (backward-compat) mode.
         # PS 7.3+ defaults to 'Standard' which can break legacy tools.
-        "if (Get-Command -Name pwsh -ErrorAction SilentlyContinue) { $PSNativeCommandArgumentPassing = 'Windows' }",
+        "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
         "$ErrorActionPreference = 'Continue'",
         f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
         f"if ($?) {{ Set-Location -LiteralPath '{quoted_cwd}' }} else {{ exit 126 }}",
@@ -1731,6 +1731,9 @@ def _build_powershell_background_script(
         # it, output produced before a timeout kill is lost entirely.
         # ``try/catch`` protects against malformed user commands so the exit
         # code and cwd file are always written.  Parity with spawn path.
+        # CN fork (P-103): only the user's command may count as a failure —
+        # setup lines can leave entries in ``$Error`` even when silenced.
+        "$Error.Clear()",
         f"try {{ Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output }} catch {{ $_ | Out-String -Width 4096 -Stream | Write-Output }}",
         # ``$Error.Count`` catches non-terminating errors that don't set
         # ``$LASTEXITCODE`` (e.g. ``Get-ChildItem`` on a missing path).
@@ -2988,7 +2991,7 @@ class LocalEnvironment(BaseEnvironment):
             # Set native command argument passing to Windows (backward-compat)
             # mode.  PS 7.3+ defaults to 'Standard' which can break legacy tools
             # that rely on the old argument passing behaviour.
-            "if (Get-Command -Name pwsh -ErrorAction SilentlyContinue) { $PSNativeCommandArgumentPassing = 'Windows' }",
+            "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
             "$ErrorActionPreference = 'Continue'",
             f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
             f"if ($?) {{ Set-Location -LiteralPath '{quoted_cwd}' }} else {{ exit 126 }}",
@@ -3005,6 +3008,9 @@ class LocalEnvironment(BaseEnvironment):
             # ``try/catch`` protects the session from malformed user commands
             # (unbalanced quotes, parse errors) so the CWD marker and exit code
             # are always emitted.  Parity with ``PowerShellSession.run_script``.
+            # CN fork (P-103): only the user's command may count as a failure —
+            # setup lines can leave entries in ``$Error`` even when silenced.
+            "$Error.Clear()",
             f"try {{ Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output }} catch {{ $_ | Out-String -Width 4096 -Stream | Write-Output }}",
             # ``$Error.Count`` catches non-terminating errors that don't set
             # ``$LASTEXITCODE`` (e.g. ``Get-ChildItem`` on a missing path).
@@ -3061,7 +3067,7 @@ class LocalEnvironment(BaseEnvironment):
         parts = [
             # Set native command argument passing to Windows (backward-compat) mode.
             # PS 7.3+ defaults to 'Standard' which can break legacy tools.
-            "if (Get-Command -Name pwsh -ErrorAction SilentlyContinue) { $PSNativeCommandArgumentPassing = 'Windows' }",
+            "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
             "$ErrorActionPreference = 'Continue'",
             f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
             # ``-Stream``: keep partial output alive when the command is

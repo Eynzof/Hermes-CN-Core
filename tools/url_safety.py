@@ -280,10 +280,99 @@ def _resolve_allow_private_urls() -> bool:
 
 
 def _reset_allow_private_cache() -> None:
-    """Reset the cached toggle — only for tests."""
-    global _allow_private_resolved, _cached_allow_private
+    """Reset the cached toggle and the cached fake-ip ranges — only for tests."""
+    global _allow_private_resolved, _cached_allow_private, _fake_ip_resolved, _cached_fake_ip_ranges
     _allow_private_resolved = False
     _cached_allow_private = False
+    _fake_ip_resolved = False
+    _cached_fake_ip_ranges = ()
+
+
+# ---------------------------------------------------------------------------
+# [CN-fork] P-105: local TUN proxy fake-ip block (security.fake_ip_ranges)
+# ---------------------------------------------------------------------------
+# Backport of upstream ``security.fake_ip_ranges`` (v0.23.6, 0f870069ea /
+# e4c00097b4 / 2837d25259).  Clash/Mihomo fake-ip and Surge enhanced mode
+# answer DNS for every public name with an address from 198.18.0.0/15; the
+# dial then goes to the local proxy, which resolves and connects to the real
+# target.  Treating that sentinel as an internal host blocked every
+# web_extract on such machines (github.com -> 198.18.0.194).
+#
+# Upstream defaults to an empty list.  The CN distribution defaults to the
+# Clash/Surge block when the key is ABSENT, because TUN fake-ip is the common
+# setup for our users; ``security.fake_ip_ranges: []`` turns it off.
+_CN_DEFAULT_FAKE_IP_RANGES = ("198.18.0.0/15",)
+
+# Address classes a declaration can never excuse: a local proxy owns none of
+# them, so an entry overlapping one (including 0.0.0.0/0) is dropped.
+_FAKE_IP_UNDECLARABLE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/32", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "100.64.0.0/10",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10",
+))
+
+_fake_ip_resolved = False
+_cached_fake_ip_ranges: tuple = ()
+
+
+def _resolve_fake_ip_ranges() -> tuple:
+    """CIDR blocks this host's local proxy answers DNS with."""
+    try:
+        from hermes_cli.config import read_raw_config
+        cfg = read_raw_config()
+        block = cfg.get("security", {}) if isinstance(cfg, dict) else {}
+        if isinstance(block, dict) and "fake_ip_ranges" in block:
+            raw = block.get("fake_ip_ranges")
+        else:
+            raw = _CN_DEFAULT_FAKE_IP_RANGES
+    except Exception:
+        return ()  # config unavailable (tests, early import) — keep the secure default
+    entries = [raw] if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else ()
+    networks = []
+    for entry in entries:
+        try:
+            net = ipaddress.ip_network(str(entry).strip(), strict=False)
+        except ValueError:
+            logger.warning("Ignoring unparseable security.fake_ip_ranges entry: %r", entry)
+            continue
+        clash = next(
+            (r for r in _FAKE_IP_UNDECLARABLE_NETWORKS
+             if r.version == net.version and net.overlaps(r)),
+            None,
+        )
+        if clash is not None:
+            logger.warning(
+                "Ignoring security.fake_ip_ranges entry %r: it overlaps %s, which stays blocked",
+                entry, clash,
+            )
+            continue
+        networks.append(net)
+    return tuple(networks)
+
+
+def _global_fake_ip_ranges() -> tuple:
+    """Process-lifetime cache, bypassed for profile-scoped homes like the toggle above."""
+    global _fake_ip_resolved, _cached_fake_ip_ranges
+    if get_hermes_home_override() is not None:
+        return _resolve_fake_ip_ranges()
+    if not _fake_ip_resolved:
+        _fake_ip_resolved, _cached_fake_ip_ranges = True, _resolve_fake_ip_ranges()
+    return _cached_fake_ip_ranges
+
+
+def _is_declared_fake_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True when a DNS answer falls in a declared fake-ip block (dial goes to the local proxy)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _global_fake_ip_ranges())
+
+
+def _is_literal_ip_host(hostname: str) -> bool:
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -492,7 +581,12 @@ def is_safe_url(url: str) -> bool:
                 )
                 return False
 
-            if not allow_all_private and not allow_private_ip and _is_blocked_ip(ip):
+            if (
+                not allow_all_private
+                and not allow_private_ip
+                and _is_blocked_ip(ip)
+                and not (not _is_literal_ip_host(hostname) and _is_declared_fake_ip(ip))
+            ):
                 logger.warning(
                     "Blocked request to private/internal address: %s -> %s",
                     hostname, ip_str,
@@ -581,7 +675,12 @@ def _resolved_http_connect_ips(host: str, port: int, scheme: str) -> list[str]:
                 f"Blocked request to cloud metadata address during connect: {hostname} -> {ip_str}"
             )
 
-        if not allow_all_private and not allow_private_ip and _is_blocked_ip(ip):
+        if (
+            not allow_all_private
+            and not allow_private_ip
+            and _is_blocked_ip(ip)
+            and not (not _is_literal_ip_host(hostname) and _is_declared_fake_ip(ip))
+        ):
             raise SSRFConnectionBlocked(
                 f"Blocked request to private/internal address during connect: {hostname} -> {ip_str}"
             )

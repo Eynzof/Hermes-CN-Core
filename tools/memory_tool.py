@@ -1152,6 +1152,16 @@ def memory_tool(
         return orjson.dumps(result).decode('utf-8')
 
     # --- Single-op path ---------------------------------------------------
+    # [CN-fork] P-107: a call with neither 'action' nor 'operations' used to
+    # fall through to "Unknown action 'None'", which reads like a typo in an
+    # action name rather than a missing field.
+    if action is None or (isinstance(action, str) and not action.strip()):
+        return tool_error(
+            "Missing 'action'. Pass action='add'|'replace'|'remove' for one "
+            "change, or 'operations': [{action, content?, old_text?}, ...] "
+            "for several.",
+            success=False,
+        )
     # Validate required params BEFORE the gate so an invalid write is rejected
     # immediately instead of being staged and only failing at approve time.
     if action == "add" and not content:

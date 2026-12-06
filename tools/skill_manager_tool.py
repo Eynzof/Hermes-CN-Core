@@ -2142,7 +2142,9 @@ SKILL_MANAGE_SCHEMA = {
                             "description": (
                                 "Full SKILL.md text (YAML frontmatter + "
                                 "markdown body) for create, or a full "
-                                "rewrite on patch."
+                                "rewrite on patch. On create the frontmatter "
+                                f"'description' must be <= {SKILL_PROMPT_DESC_LIMIT} "
+                                "chars or the op is rejected."
                             )
                         },
                         "category": {

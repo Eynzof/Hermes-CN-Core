@@ -2866,6 +2866,9 @@ def _normalize_pool_priorities(provider: str, entries: List[PooledCredential]) -
     return changed
 
 
+_COPILOT_DEGRADED_WARNED: Set[str] = set()
+
+
 def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
     changed = False
     active_sources: Set[str] = set()
@@ -3070,7 +3073,17 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
                 # turn. exchange_copilot_token now retries + reuses a persisted
                 # JWT, so this should be rare; surface it at WARNING so a
                 # recurrence is visible in logs instead of failing silently.
-                if api_token == token and not enterprise_base_url:
+                if (
+                    api_token == token
+                    and not enterprise_base_url
+                    and source_name not in _COPILOT_DEGRADED_WARNED
+                ):
+                    # [CN-fork] P-107: credential listing (model picker, pool
+                    # reload) reseeds Copilot from an auto-discovered gh CLI
+                    # token even when Copilot is not the active provider; the
+                    # same warning then repeated on every reload (168/day in a
+                    # real log). Say it once per process and source.
+                    _COPILOT_DEGRADED_WARNED.add(source_name)
                     logger.warning(
                         "Copilot token exchange degraded to RAW token (exchange "
                         "unavailable); enterprise-only models may 400 with "

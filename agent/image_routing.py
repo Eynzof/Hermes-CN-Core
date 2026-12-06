@@ -486,7 +486,23 @@ _FIRST_PARTY_CATALOG = {
 _first_party_fallback_warned: set = set()
 
 
-def _first_party_capabilities(provider: str, model: str):
+def _model_declared_under_provider(cfg, provider: str, model: str) -> bool:
+    """True when ``providers.<provider>.models`` names *model* (dict key or list item)."""
+    if not isinstance(cfg, dict):
+        return False
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    entry = providers.get(provider) or providers.get((provider or "").strip().lower())
+    models = entry.get("models") if isinstance(entry, dict) else None
+    if isinstance(models, dict):
+        return model in models
+    if isinstance(models, list):
+        return any((m == model) or (isinstance(m, dict) and m.get("id") == model) for m in models)
+    return False
+
+
+def _first_party_capabilities(provider: str, model: str, cfg: Optional[Dict[str, Any]] = None):
     """Capabilities of a well-known model served through a relay provider.
 
     Relays (中转站) such as ``micu`` are absent from models.dev, so a model
@@ -513,12 +529,24 @@ def _first_party_capabilities(provider: str, model: str):
     key = ((provider or "").strip().lower(), model)
     if key not in _first_party_fallback_warned:
         _first_party_fallback_warned.add(key)
-        logger.warning(
-            "Model %r is not listed under providers.%s.models in config.yaml; "
-            "using %s's catalog entry for it (vision=%s, tools=%s). Add it there "
-            "to declare its capabilities explicitly.",
-            model, provider, catalog, caps.supports_vision, caps.supports_tools,
-        )
+        if _model_declared_under_provider(cfg, provider, model):
+            # [CN-fork] P-107: the model IS listed (e.g. only
+            # ``supports_tools: true``) but has no supports_vision. Saying
+            # "not listed" sent users hunting for a typo in a correct
+            # config; this is informational.
+            logger.info(
+                "No supports_vision declared for model %r under providers.%s.models "
+                "in config.yaml; using %s's catalog entry for it (vision=%s, tools=%s). "
+                "Set supports_vision there to override.",
+                model, provider, catalog, caps.supports_vision, caps.supports_tools,
+            )
+        else:
+            logger.warning(
+                "Model %r is not listed under providers.%s.models in config.yaml; "
+                "using %s's catalog entry for it (vision=%s, tools=%s). Add it there "
+                "to declare its capabilities explicitly.",
+                model, provider, catalog, caps.supports_vision, caps.supports_tools,
+            )
     return caps
 
 
@@ -576,7 +604,7 @@ def _lookup_supports_vision(
     if caps is not None:
         return bool(caps.supports_vision)
 
-    vendor_caps = _first_party_capabilities(provider, model)
+    vendor_caps = _first_party_capabilities(provider, model, cfg)
     if vendor_caps is not None:
         return bool(vendor_caps.supports_vision)
 

@@ -72,7 +72,7 @@ _EOF = object()
 _INIT_SCRIPT = (
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
     "$OutputEncoding=[System.Text.Encoding]::UTF8; "
-    "if (Get-Command -Name pwsh -ErrorAction SilentlyContinue) "
+    "if (Get-Command -Name pwsh -ErrorAction Ignore) "
     "{ $PSNativeCommandArgumentPassing = 'Windows' }; "
     "$ErrorActionPreference='Continue'; "
     "$ProgressPreference='SilentlyContinue'"
@@ -328,6 +328,7 @@ class PowerShellSession:
                 f"[Convert]::FromBase64String('{payload}'));"
                 f"$global:LASTEXITCODE=$null;"
                 f"$__hermes_ecnt=0;"  # reset error count before command
+                f"$Error.Clear();"  # P-103: count only this command's errors
                 f"try{{Invoke-Expression $__hs}}"
                 f"catch{{$_|Out-String -Width 4096|Write-Output}};"
                 f"$__hec=$LASTEXITCODE;"

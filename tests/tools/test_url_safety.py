@@ -142,7 +142,11 @@ class TestProxyEnvironmentDnsDelegation:
             assert is_safe_url("http://evil.com/") is False
 
     def test_benchmark_ip_blocked_for_non_allowlisted_host(self):
-        with _resolves_to("198.18.0.23"):
+        # With no fake-ip block declared (security.fake_ip_ranges: []), the
+        # benchmark range keeps the private verdict.
+        with _resolves_to("198.18.0.23"), patch(
+            "tools.url_safety._global_fake_ip_ranges", return_value=()
+        ):
             assert is_safe_url("https://example.com/file.jpg") is False
 
     @pytest.mark.parametrize("url, expected", [
@@ -154,7 +158,9 @@ class TestProxyEnvironmentDnsDelegation:
         ("http://multimedia.nt.qq.com.cn/download?id=123", False),
     ])
     def test_qq_multimedia_hostname_exception(self, url, expected):
-        with _resolves_to("198.18.0.23"):
+        with _resolves_to("198.18.0.23"), patch(
+            "tools.url_safety._global_fake_ip_ranges", return_value=()
+        ):
             assert is_safe_url(url) is expected
 
 
@@ -496,3 +502,69 @@ class TestRedirectTargetFromResponse:
             next_request=_FakeNextRequest("http://10.0.0.1/meta"),
         )
         assert redirect_target_from_response(resp) == "http://10.0.0.1/meta"
+
+
+class TestFakeIpRanges:
+    """[CN-fork] P-105: Clash/Surge fake-ip answers (198.18.0.0/15) are dialable."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_cache(self, monkeypatch):
+        monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
+        _reset_allow_private_cache()
+        yield
+        _reset_allow_private_cache()
+
+    def _cfg(self, security):
+        return patch("hermes_cli.config.read_raw_config", return_value={"security": security})
+
+    def test_cn_default_allows_fake_ip_answer_for_public_name(self):
+        # Real log: "Blocked request to private/internal address: github.com -> 198.18.0.194"
+        with self._cfg({}), _resolves_to("198.18.0.194"):
+            assert is_safe_url("https://github.com/Eynzof/Hermes-CN-Core") is True
+
+    def test_cn_default_covers_whole_slash_15(self):
+        with self._cfg({}), _resolves_to("198.19.255.1"):
+            assert is_safe_url("https://example.com/") is True
+
+    def test_empty_list_turns_it_off(self):
+        with self._cfg({"fake_ip_ranges": []}), _resolves_to("198.18.0.194"):
+            assert is_safe_url("https://github.com/") is False
+
+    def test_literal_ip_url_stays_blocked(self):
+        with self._cfg({}), _resolves_to("198.18.0.194"):
+            assert is_safe_url("http://198.18.0.194/admin") is False
+
+    def test_real_private_answers_stay_blocked(self):
+        for ip in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "100.64.0.1"):
+            _reset_allow_private_cache()
+            with self._cfg({}), _resolves_to(ip):
+                assert is_safe_url("https://example.com/") is False, ip
+
+    def test_mixed_answer_with_real_private_ip_is_blocked(self):
+        with self._cfg({}), _resolves_to("198.18.0.194", "10.0.0.5"):
+            assert is_safe_url("https://example.com/") is False
+
+    def test_declaration_overlapping_rfc1918_is_ignored(self):
+        with self._cfg({"fake_ip_ranges": ["10.0.0.0/8", "0.0.0.0/0"]}), _resolves_to("10.1.2.3"):
+            assert is_safe_url("https://example.com/") is False
+
+    def test_custom_declared_range(self):
+        with self._cfg({"fake_ip_ranges": "28.0.0.0/8"}), _resolves_to("28.0.0.9"):
+            # 28.0.0.0/8 is public anyway; the point is a string entry parses.
+            assert is_safe_url("https://example.com/") is True
+        _reset_allow_private_cache()
+        with self._cfg({"fake_ip_ranges": ["198.18.0.0/16"]}), _resolves_to("198.19.0.1"):
+            assert is_safe_url("https://example.com/") is False
+
+    def test_config_unavailable_keeps_secure_default(self):
+        with patch("hermes_cli.config.read_raw_config", side_effect=Exception("no config")), \
+                _resolves_to("198.18.0.194"):
+            assert is_safe_url("https://github.com/") is False
+
+    def test_connect_time_check_matches(self):
+        with self._cfg({}), _resolves_to("198.18.0.194"):
+            assert _resolved_http_connect_ips("github.com", 443, "https") == ["198.18.0.194"]
+        _reset_allow_private_cache()
+        with self._cfg({}), _resolves_to("198.18.0.194"):
+            with pytest.raises(SSRFConnectionBlocked):
+                _resolved_http_connect_ips("198.18.0.194", 443, "https")

@@ -1544,6 +1544,40 @@ def _prop_needs_nested_repair(prop_schema: dict) -> bool:
     return False
 
 
+_MAX_NESTED_ARGUMENT_LAYERS = 8
+
+
+def unwrap_nested_arguments(args: Any, schema: Optional[dict]) -> Any:
+    """Peel ``{"arguments": {...}}`` wrappers a model added around real args.
+
+    CN fork (P-104, Desktop #554): some models wrap a tool call's parameters
+    in one or more ``arguments`` layers (``{"arguments": {"arguments":
+    {"command": "ls"}}}``), so every required field resolved to ``None`` and
+    the tool failed on each retry. When the tool's schema does not itself
+    declare an ``arguments`` parameter and the payload's only key is
+    ``arguments`` holding an object (or a JSON object string), use the inner
+    object instead. Anything else is returned unchanged.
+    """
+    if not isinstance(args, dict) or not schema:
+        return args
+    properties = (schema.get("parameters") or {}).get("properties") or {}
+    if "arguments" in properties:
+        return args
+    for _ in range(_MAX_NESTED_ARGUMENT_LAYERS):
+        if len(args) != 1 or "arguments" not in args:
+            break
+        inner = args["arguments"]
+        if isinstance(inner, str):
+            try:
+                inner = orjson.loads(inner)
+            except (ValueError, TypeError):
+                break
+        if not isinstance(inner, dict):
+            break
+        args = inner
+    return args
+
+
 def _args_match_schema_exactly(args: Any, schema: Optional[dict]) -> bool:
     """Return True when *args* already match *schema* so that BOTH
     ``repair_tool_arg_keys`` and ``coerce_tool_args`` are guaranteed no-ops.
@@ -2042,6 +2076,10 @@ def handle_function_call(
     # hot dispatch does a single registry lookup instead of three (the pipeline
     # used to re-fetch it in coerce → repair → coerce).
     _tool_schema = registry.get_schema(function_name)
+    _unwrapped_args = unwrap_nested_arguments(function_args, _tool_schema)
+    if _unwrapped_args is not function_args:
+        logger.info("Unwrapped nested 'arguments' wrapper for %s", function_name)
+        function_args = _unwrapped_args
 
     # Fast path (P1 concurrent dispatch): when the arguments already match the
     # schema exactly — known keys, correct value types, no nested-object repair

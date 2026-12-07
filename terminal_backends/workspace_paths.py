@@ -48,7 +48,7 @@ def _expand_tilde(path: str, task_id: str = "default") -> str:
     except Exception:
         home = None
     if home and (path == "~" or path.startswith("~/")):
-        return home if path == "~" else os.path.join(home, path[2:])
+        return home if path == "~" else posixpath.join(home, path[2:])  # [CN-fork] "/" join (Windows tests)
     return os.path.expanduser(path)
 
 
@@ -398,8 +398,9 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
         if resolved.is_relative_to(root):
             return None
         return (
-            f"Relative path {filepath!r} resolved to {str(resolved)!r}, which is "
-            f"OUTSIDE the active workspace ({str(root)!r}). The edit will land in "
+            # [CN-fork] plain quoting: repr() doubles every backslash of a Windows path.
+            f"Relative path '{filepath}' resolved to '{resolved}', which is "
+            f"OUTSIDE the active workspace ('{root}'). The edit will land in "
             f"a different directory than the terminal's cwd. If this is not "
             f"intended (e.g. a git-worktree session writing into the main "
             f"checkout), pass an absolute path under the workspace instead.")

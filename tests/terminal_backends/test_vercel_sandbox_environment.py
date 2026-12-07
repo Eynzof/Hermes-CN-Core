@@ -1,6 +1,6 @@
 """Unit tests for the Vercel Sandbox terminal backend."""
-
 from __future__ import annotations
+
 
 import importlib
 import io
@@ -337,6 +337,8 @@ class TestFileSync:
 
         result = env.execute("echo hello")
 
+        # Invariant, not snapshot: output + returncode (result also carries
+        # elapsed_seconds/… metadata now).
         assert result["output"] == "hello\n"
         assert result["returncode"] == 0
         assert vercel_sdk.current.write_files_calls[-1] == [

@@ -299,7 +299,9 @@ def _is_unusable_container_cwd(cwd: str, *, mounted_host: str | None = None) -> 
         return False
     if _is_mounted_host_cwd(cwd, mounted_host):
         return True
-    return _is_host_cwd(cwd) or not os.path.isabs(cwd)
+    # [CN-fork] On a Windows host ``ntpath.isabs("/workspace")`` is False (no drive), yet container
+    # cwds are always POSIX: a leading "/" counts as absolute.
+    return _is_host_cwd(cwd) or not (cwd.startswith("/") or os.path.isabs(cwd))
 
 
 def _tenv(name: str, default: str = "") -> str:

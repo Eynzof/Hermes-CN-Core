@@ -40,6 +40,11 @@ from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
+from terminal_backends._process_bash_command import _prepare_bash_cmd
+from terminal_backends.bash_fix import fix_bash_command
+from terminal_backends.process_pwsh import pwsh_transform
+from terminal_backends.pwsh_fix import fix_pwsh_command
+from terminal_backends.windows_env import refresh_env_from_registry
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -1305,6 +1310,452 @@ def stop_foreground_scopes() -> None:
     systemd_scope._stop_systemd_unit(f"{_FOREGROUND_SCOPE_PREFIX}-{os.getpid()}-*.scope", no_block=True)
 
 
+# --- [CN-fork] Windows native PowerShell / Git Bash selection (P-016/019/042/050/052/054/058/103) ---
+def _safe_which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except AttributeError:
+        return None
+
+
+def _resolve_pwsh_session_reuse(shell_type: str) -> bool:
+    """Return True when the persistent-PowerShell-session fast path is enabled.
+
+    [CN-fork P-042] Windows + PowerShell only.  Canonical setting is
+    ``terminal.powershell_session_reuse`` in config.yaml; the internal
+    ``HERMES_PWSH_SESSION_REUSE`` env var bridges it (and lets tests/subprocess
+    children flip it) and takes precedence when set.  Default OFF — a persistent
+    session carries shell state between commands, which is a deliberate opt-in.
+    """
+    if not _IS_WINDOWS or shell_type not in ("powershell", "pwsh"):
+        return False
+    override = os.environ.get("HERMES_PWSH_SESSION_REUSE")
+    if override is not None:
+        return override.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        return bool((cfg.get("terminal") or {}).get("powershell_session_reuse", False))
+    except Exception:
+        return False
+
+
+class _SessionFallback(Exception):
+    """Raised inside a fast path to punt a command to the spawn path."""
+
+
+# ---------------------------------------------------------------------------
+# cmd.exe fast path for trivial builtins (P-042 #3, opt-in)
+# ---------------------------------------------------------------------------
+#
+# A cold ``powershell.exe`` spawn costs ~200-400ms (~80-100ms warm); a
+# ``cmd.exe`` spawn is ~10-20ms.  For a handful of trivial, self-contained
+# builtins that carry no PowerShell-only syntax, cmd.exe is a much cheaper
+# launcher.  This is OFF by default and strictly narrower than — and superseded
+# by — the persistent-session fast path, which is *faster* (~1-5ms warm) AND
+# keeps full PowerShell semantics (the shell the agent was prompted for).
+# cmd.exe routing exists only as a spawn-model option for deployments that
+# don't want a long-lived session holding shell state between commands.
+#
+# ``is_simple_command`` is the plan's coarse classifier (does the command LOOK
+# like a bare builtin?).  ``_cmd_fast_path_eligible`` is the strict executor
+# gate that additionally rejects shell metacharacters and stateful builtins, so
+# a routed command can't behave differently under cmd.exe than under PowerShell.
+
+_SIMPLE_COMMAND_PATTERNS = (
+    "dir", "echo", "type", "copy", "move", "del", "erase",
+    "mkdir", "md", "rmdir", "rd", "cd", "chdir", "cls",
+    "ver", "whoami", "hostname", "where",
+)
+_SIMPLE_COMMAND_RE = re.compile(
+    r"^(?:" + "|".join(_SIMPLE_COMMAND_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
+# Shell metacharacters whose meaning differs between cmd.exe and PowerShell
+# (pipes, redirection, chaining, quoting, expansion, globbing).  Any of them
+# forces the safe PowerShell path.
+_CMD_METACHAR_RE = re.compile(r"""[|&<>;`$%()'\"^!*?\[\]{}\n\r]""")
+# Builtins that mutate shell state (cwd / env).  A one-shot ``cmd /c`` can't
+# persist their effect, so they must never take the cmd fast path.
+_CMD_STATEFUL_RE = re.compile(
+    r"^(?:cd|chdir|pushd|popd|set|setx|start|call|exit)\b", re.IGNORECASE
+)
+
+
+def is_simple_command(command: str) -> bool:
+    """True when *command* looks like a bare cmd.exe-compatible builtin.
+
+    Coarse classifier from the P-042 plan: matches on the leading verb only
+    (``dir``/``echo``/``type``/``copy``/``move``/``del``/``mkdir``/``rmdir``/
+    ``cd`` …).  Callers that actually *route* to cmd.exe must additionally pass
+    :func:`_cmd_fast_path_eligible`, which rejects metacharacters and stateful
+    builtins so behaviour can't diverge from PowerShell.
+    """
+    return bool(command and _SIMPLE_COMMAND_RE.match(command.strip()))
+
+
+def _cmd_fast_path_eligible(command: str) -> bool:
+    """Strict gate: *command* is a bare builtin AND safe to run via cmd.exe.
+
+    Requires :func:`is_simple_command`, no shell metacharacters (so quoting /
+    redirection / chaining / globbing can't be reinterpreted), and no cwd/env-
+    mutating builtin (a one-shot ``cmd /c`` couldn't persist the change the
+    tracked session expects).  Everything it rejects simply falls through to the
+    unchanged PowerShell path — safety over coverage.
+    """
+    if not command:
+        return False
+    stripped = command.strip()
+    if not is_simple_command(stripped):
+        return False
+    if _CMD_METACHAR_RE.search(stripped):
+        return False
+    if _CMD_STATEFUL_RE.match(stripped):
+        return False
+    return True
+
+
+def _resolve_cmd_fast_path(shell_type: str) -> bool:
+    """True when the opt-in cmd.exe fast path is enabled (Windows + PowerShell).
+
+    Canonical setting ``terminal.cmd_fast_path`` in config.yaml; the internal
+    ``HERMES_CMD_FAST_PATH`` env var bridges it and wins when set.  Default OFF
+    — the persistent-session fast path is faster and preserves PowerShell
+    semantics, so cmd.exe routing is only for deployments that opt in.
+    """
+    if not _IS_WINDOWS or shell_type not in ("powershell", "pwsh"):
+        return False
+    override = os.environ.get("HERMES_CMD_FAST_PATH")
+    if override is not None:
+        return override.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        return bool((cfg.get("terminal") or {}).get("cmd_fast_path", False))
+    except Exception:
+        return False
+
+
+def _decode_cmd_output(data: bytes) -> str:
+    """Decode cmd.exe output: UTF-8 first, then the system ANSI code page.
+
+    cmd builtins emit text in the console/OEM code page (cp936/GBK on a Chinese
+    Windows), so a hard UTF-8 decode would mojibake CJK.  Mirrors the file-read
+    fallback in file_operations (``_decode_file_bytes``).
+    """
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if _IS_WINDOWS:
+        try:
+            return data.decode("mbcs", errors="replace")
+        except (LookupError, ValueError):
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
+def _is_git_bash_install(bash_path: str) -> bool:
+    """Return True when *bash_path* is a bash of a Git for Windows install.
+
+    Both layouts are accepted: the native launcher ``<root>/bin/bash.exe``
+    and the real MSYS2 bash ``<root>/usr/bin/bash.exe``.  Git for Windows
+    always ships a ``<root>/cmd/git.exe`` marker; MSYS2 (which also ships
+    ``usr/bin/bash.exe``) has no such marker, so ``MSYSTEM`` neutralization
+    stays limited to Git Bash and never affects real MSYS2 shells.
+
+    Ported from kimix ``bash_tool._is_git_bash_install``.  The marker probe
+    is drive-anchored (``C:\\...``, never the drive-relative ``C:...``), so
+    the check is CWD-independent.
+    """
+    if not bash_path:
+        return False
+    if "/" in bash_path and "\\" not in bash_path:
+        path = Path(bash_path)
+        if path.name.casefold() != "bash.exe" or path.parent.name.casefold() != "bin":
+            return False
+        if path.parent.parent.name.casefold() == "usr":
+            root_path = path.parent.parent.parent
+        else:
+            root_path = path.parent.parent
+        return (root_path / "cmd" / "git.exe").is_file()
+    text = ntpath.normpath(bash_path)
+    drive, tail = ntpath.splitdrive(text)
+    parts = [p.lower() for p in tail.split("\\") if p]
+    # expect either ...\usr\bin\bash.exe or ...\bin\bash.exe
+    if len(parts) < 3 or parts[-1] != "bash.exe" or parts[-2] != "bin":
+        return False
+    if parts[-3] == "usr":
+        root = "\\".join(parts[:-3])
+    else:
+        root = "\\".join(parts[:-2])
+    root_path = (drive + "\\" if drive else "") + root
+    return os.path.isfile(ntpath.join(root_path, "cmd", "git.exe"))
+
+
+_MSYSTEM_NEUTRALIZE_PREFIX = "export MSYSTEM=; "
+
+
+def _with_msystem_neutralized(cmd: str, bash_path: str | None) -> str:
+    """Prepend an ``MSYSTEM``-neutralizing statement to *cmd* on Git Bash.
+
+    Git Bash's ``bin/bash.exe`` launcher unconditionally injects
+    ``MSYSTEM=MINGW64`` into the shell (setting ``MSYSTEM`` in the parent
+    environment is useless), and the MSYS2 runtime re-injects the variable
+    into children when it is *absent* (``unset`` does not stick).  Exporting
+    an *empty* value at the start of the command makes xmake — a child
+    process — see an empty ``MSYSTEM`` and default to the ``windows``/MSVC
+    platform, while the launcher's PATH setup stays intact.  Limited to Git
+    for Windows bash on Windows; all other platforms and shells run the
+    command unchanged.
+
+    Ported from kimix ``bash_tool._with_msystem_neutralized``.  In Hermes the
+    prefix is prepended per command inside ``LocalEnvironment._wrap_command``
+    (it runs AFTER the snapshot source inside the eval, so children spawned
+    by the user command still see the empty value).
+    """
+    if sys.platform == "win32" and _is_git_bash_install(bash_path or ""):
+        return _MSYSTEM_NEUTRALIZE_PREFIX + cmd
+    return cmd
+
+
+def _find_powershell() -> str:
+    r"""Return ``powershell.exe`` path on Windows.
+
+    Windows PowerShell 5.1 ships with every Windows 10/11 system at
+    ``C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe``
+    and is always on PATH.  No probing needed — just return the first
+    ``powershell.exe`` found via ``shutil.which``.
+    """
+    return _safe_which("powershell.exe") or "powershell.exe"
+
+
+def _find_pwsh() -> str | None:
+    """Detect PowerShell 7 (pwsh) using multiple strategies.
+
+    Returns the full path to pwsh.exe, or None if not found.
+    """
+    # Strategy 1: PATH search — skip Windows App Execution Aliases (stubs)
+    # that live under ``%LOCALAPPDATA%\Microsoft\WindowsApps``.  These stubs
+    # are reparse points that can fail in non-interactive / service contexts
+    # (``CreateProcessAsUserW`` error 1312).  Prefer real PE binaries from
+    # subsequent strategies.
+    path = _safe_which("pwsh") or _safe_which("pwsh.exe")
+    if path and "WindowsApps" not in path:
+        return path
+
+    # Strategy 2: Common install location via %%ProgramFiles%%
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidate = ntpath.join(program_files, "PowerShell", "7", "pwsh.exe")
+    if os.path.isfile(candidate):
+        return candidate
+
+    # Strategy 3: Registry App Paths
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe",
+            0, winreg.KEY_READ
+        ) as key:
+            reg_path, _ = winreg.QueryValueEx(key, "")
+            if reg_path and os.path.isfile(reg_path):
+                return reg_path
+    except (OSError, FileNotFoundError, ImportError):
+        pass
+
+    # Strategy 4: LocalAppData (Microsoft Store / winget install) — last resort.
+    # Verify the file is a real PE binary (size > 10KB, starts with "MZ")
+    # because Windows Store stubs are near-empty reparse points that behave
+    # differently under service-managed processes.
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        candidate = ntpath.join(
+            local_app_data, "Microsoft", "WindowsApps", "pwsh.exe"
+        )
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 10240:
+            return candidate
+
+    return None
+
+
+def _usable_git_bash() -> str | None:
+    """Official discovery (``pm.shell.bash()``: store-staged Git, HERMES_GIT_BASH_PATH,
+    Git for Windows roots, ``%LOCALAPPDATA%\\hermes\\git``, PATH minus stubs; each candidate
+    smoke-tested with all std streams on DEVNULL) — never raises."""
+    try:
+        import pm.shell
+
+        return pm.shell.bash()
+    except Exception as exc:
+        logger.debug("Git Bash discovery failed: %s", exc)
+        return None
+
+
+def _resolve_shell() -> tuple[str, str]:
+    """[CN-fork P-016/P-019/P-050/P-058] Pick the local shell.
+
+    Windows, ``HERMES_SHELL_TYPE`` unset/``auto``: Git Bash when a working one
+    exists, else PowerShell 7 (``pwsh``), else Windows PowerShell 5.1 (ships with
+    every Windows 10/11).  ``pwsh``/``powershell`` select PowerShell only (pwsh →
+    5.1 fallback, never Git Bash).  ``bash`` selects Git Bash and degrades to the
+    PowerShell chain when it is missing/broken instead of failing startup.
+
+    Non-Windows: always ``("bash", "")`` — the bash binary is resolved lazily by
+    the official ``_find_bash()`` in ``_run_bash`` (no probe at construction).
+    """
+    if not _IS_WINDOWS:
+        return ("bash", "")
+    shell_type = os.environ.get("HERMES_SHELL_TYPE", "auto").strip().lower() or "auto"
+    if shell_type not in ("auto", "bash", "pwsh", "powershell"):
+        raise RuntimeError(
+            f"Unknown HERMES_SHELL_TYPE={shell_type!r} on Windows. "
+            "Supported values: 'auto' (default → bash/pwsh/powershell), 'pwsh', "
+            "'powershell', 'bash' (requires a usable Git Bash).")
+    if shell_type in ("auto", "bash"):
+        bash_path = _usable_git_bash()
+        if bash_path:
+            logger.info("Selected shell: bash at %s", bash_path)
+            return ("bash", bash_path)
+        if shell_type == "bash":
+            logger.warning(
+                "HERMES_SHELL_TYPE=bash requested Git Bash on Windows but it is "
+                "not usable; falling back to PowerShell.")
+    pwsh_path = _find_pwsh()
+    if pwsh_path:
+        logger.info("Selected shell: pwsh at %s", pwsh_path)
+        return ("pwsh", pwsh_path)
+    ps_path = _find_powershell()
+    logger.info("Selected shell: powershell at %s", ps_path)
+    return ("powershell", ps_path)
+
+
+def _build_powershell_background_script(
+    command: str,
+    cwd: str,
+    shell_type: str,
+    cwd_file: str | None = None,
+) -> str:
+    """Build a PowerShell wrapper suitable for detached background processes.
+
+    Mirrors ``LocalEnvironment._wrap_command_powershell`` but omits the stdout
+    CWD marker (background output goes to the process-registry buffer) and only
+    persists the final CWD to *cwd_file* when one is provided.
+
+    Args:
+        command: Raw user command (will be down-levelled for PS5.1 unless
+            *shell_type* is ``pwsh``).
+        cwd: Working directory to switch to before running *command*.
+        shell_type: ``pwsh`` or ``powershell``.
+        cwd_file: Optional path to write the final working directory to.
+            When provided, the wrapper writes ``(Get-Location).Path`` to this
+            file so ``LocalEnvironment._update_cwd`` can pick it up.
+
+    Returns:
+        A multi-line PowerShell script ready for ``-Command``.
+    """
+    # Same PowerShell-aware quoting repair as the foreground wrapper, and like
+    # there it runs FIRST, before any PS7→5.1 transform: fix unclosed
+    # strings/here-strings/comments so the background script stays legal.
+    # (No warning channel here — background output goes to the
+    # process-registry buffer.)
+    if command.strip():
+        fix = fix_pwsh_command(command)
+        if fix is not None and fix.changed:
+            command = fix.command
+    if shell_type != "pwsh":
+        command, _ = pwsh_transform(command)
+
+    escaped = command.replace("'", "''")
+    quoted_cwd = cwd.replace("'", "''")
+
+    parts = [
+        # Force UTF-8 output encoding for stdout/stderr.
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
+        "$OutputEncoding=[System.Text.Encoding]::UTF8",
+        # Set native command argument passing to Windows (backward-compat) mode.
+        # PS 7.3+ defaults to 'Standard' which can break legacy tools.
+        "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
+        "$ErrorActionPreference = 'Continue'",
+        f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
+        f"if ($?) {{ Set-Location -LiteralPath '{quoted_cwd}' }} else {{ exit 126 }}",
+        # Run the command and flush PowerShell's formatting pipeline.
+        # ``-Stream`` emits each object's rendered text as it arrives instead
+        # of accumulating everything until the pipeline completes — without
+        # it, output produced before a timeout kill is lost entirely.
+        # ``try/catch`` protects against malformed user commands so the exit
+        # code and cwd file are always written.  Parity with spawn path.
+        # CN fork (P-103): only the user's command may count as a failure —
+        # setup lines can leave entries in ``$Error`` even when silenced.
+        "$Error.Clear()",
+        f"try {{ Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output }} catch {{ $_ | Out-String -Width 4096 -Stream | Write-Output }}",
+        # ``$Error.Count`` catches non-terminating errors that don't set
+        # ``$LASTEXITCODE`` (e.g. ``Get-ChildItem`` on a missing path).
+        "$hermes_ec = $LASTEXITCODE; if ($null -eq $hermes_ec -and $Error.Count -gt 0) { $hermes_ec = 1 }",
+    ]
+
+    if cwd_file:
+        quoted_cwd_file = cwd_file.replace("'", "''")
+        parts.append(
+            f"(Get-Location).Path | Out-File -Encoding utf8 -FilePath '{quoted_cwd_file}'"
+        )
+
+    parts.append("exit $hermes_ec")
+    return "\n".join(parts)
+
+
+def _build_bash_background_script(
+    command: str,
+    cwd: str,
+    cwd_file: str | None = None,
+) -> str:
+    """Build a bash wrapper suitable for detached background processes.
+
+    Mirrors ``_build_powershell_background_script`` for the bash-on-Windows
+    background path (used by ``process_registry`` when the resolved shell is
+    git-bash). The wrapper cd's to *cwd* (guarded — exits 126 when the
+    directory can't be entered), runs *command*, persists the final working
+    directory to *cwd_file* when one is provided, and exits with the
+    command's exit code.
+
+    The persisted ``pwd`` is in MSYS form (``/c/Users/x``) on Windows; the
+    consumer (``LocalEnvironment._update_cwd``) translates it via
+    ``_msys_to_windows_path`` for bash sessions.
+
+    Args:
+        command: Raw user command (bash syntax).
+        cwd: Working directory to switch to before running *command*.
+        cwd_file: Optional path to write the final working directory to.
+
+    Returns:
+        A multi-line bash script ready for ``bash -lc``.
+    """
+    escaped = command.replace("'", "'\\''")
+    quoted_cwd = _quote_bash_path(cwd)
+
+    parts = [
+        f"builtin cd -- {quoted_cwd} || exit 126",
+        f"eval '{escaped}'",
+        "__hermes_ec=$?",
+    ]
+
+    if cwd_file:
+        quoted_cwd_file = _quote_bash_path(cwd_file)
+        parts.append(f"pwd > {quoted_cwd_file} 2>/dev/null || true")
+
+    parts.append("exit $__hermes_ec")
+    return "\n".join(parts)
+
+
+_bash_starts_cache: dict[str, bool] = {}
+_bash_probe_details_cache: dict[str, str] = {}
+_mandatory_aslr_enabled_cache: "bool | None" = None
+
+
 class LocalEnvironment(BaseEnvironment):
     """Run commands directly on the host: every execute() spawns a fresh bash;
     the session snapshot preserves exported env vars across calls (unless
@@ -1339,6 +1790,14 @@ class LocalEnvironment(BaseEnvironment):
     def __init__(self, cwd: str = "", timeout: int = 60, env: dict | None = None, persistent: bool = True):
         super().__init__(cwd=_resolve_local_initial_cwd(cwd), timeout=timeout, env=env, persist_env=persistent)
         self._secret_handoff = SecretHandoff()
+        # [CN-fork P-016/P-019] Windows: Git Bash → pwsh → powershell.exe; POSIX: bash.
+        self._shell_type, self._shell_path = _resolve_shell()
+        # [CN-fork P-042] persistent PowerShell session / cmd.exe fast path (opt-in,
+        # Windows + PowerShell only; both resolvers return False for bash).
+        self._pwsh_session = None
+        self._pwsh_session_lock = threading.Lock()
+        self._pwsh_session_reuse = _resolve_pwsh_session_reuse(self._shell_type)
+        self._cmd_fast_path = _resolve_cmd_fast_path(self._shell_type)
         self.init_session()
 
     def _secret_dump_args(self) -> dict:
@@ -1390,6 +1849,568 @@ class LocalEnvironment(BaseEnvironment):
         fallback = tempfile.gettempdir()
         return _posix(fallback if fallback.startswith("/") else os.path.abspath(fallback))
 
+    # ------------------------------------------------------------------
+    # powershell-specific methods
+    # ------------------------------------------------------------------
+
+    def _run_powershell(self, cmd_string: str, *, login: bool = False,
+                  timeout: int = 120,
+                  stdin_data: str | None = None) -> subprocess.Popen:
+        """Spawn a PowerShell process to run *cmd_string*.
+
+        Uses ``-NoProfile`` for speed (profile loading can be slow).
+        Windows paths are handled natively — no backslash conversion needed.
+
+        PS7→PS5.1 down-leveling (``pwsh_transform``) is **not** done here.  It
+        runs in :meth:`_wrap_command_powershell` on the raw user command, before
+        the command is embedded as a single-quoted ``Invoke-Expression`` literal
+        (P-037).  Transforming the assembled wrapper at this point would be a
+        no-op — the user's command sits inside a single-quoted string that the
+        transform's region mask skips.
+        """
+        # Refresh PATH/PATHEXT from registry so newly installed tools are
+        # discoverable (e.g. WinGet, MSI).  No-op on non-Windows.
+        refresh_env_from_registry()
+
+        # Force PowerShell to emit UTF-8 on stdout/stderr regardless of the
+        # system code page.
+        from terminal_backends.windows_env import ps_with_utf8
+        cmd_string = ps_with_utf8(cmd_string)
+
+        _PS_MAX_CMDLINE = 30000
+        _tmp_ps1 = None
+        if len(cmd_string) > _PS_MAX_CMDLINE:
+            fd, tmp_path = tempfile.mkstemp(suffix=".ps1", prefix="hermes_cmd_")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(cmd_string)
+            _tmp_ps1 = tmp_path
+            args = [self._shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-File", tmp_path]
+        else:
+            args = [self._shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-C", cmd_string]
+        run_env = _make_run_env(self.env)
+        safe_cwd = self._spawn_cwd()
+
+        _popen_kwargs = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | windows_hide_flags()} if _IS_WINDOWS else {}
+
+        proc = subprocess.Popen(
+            args,
+            text=True,
+            env=run_env,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            cwd=safe_cwd,
+            **_popen_kwargs,
+        )
+
+        if stdin_data is not None:
+            _pipe_stdin(proc, stdin_data)
+
+        # The official ``LocalEnvironment._wait_for_process`` unlinks this once the child exited.
+        proc._hermes_command_file = _tmp_ps1
+        proc._hermes_secret_reader = None
+        return proc
+
+    def _wrap_command_powershell(self, command: str, cwd: str) -> str:
+        """Build a PowerShell script that cd's, runs the command, and emits
+        CWD marker + exit code.
+
+        PowerShell equivalents:
+          ``cd``      → ``Set-Location`` (``cd`` also works as alias)
+          ``$?``      → ``$LASTEXITCODE``
+          ``pwd -P``  → ``Get-Location``
+        """
+
+        # [CN-fork] P-037 / P-XXX: down-level PS7+ syntax (``&&`` ``||`` ``??``
+        # ``?:`` ``?.`` ``?[``) to PS5.1 on the RAW command *before* it is
+        # embedded as a single-quoted ``Invoke-Expression`` literal below.
+        # ``pwsh_transform`` builds a region mask that deliberately skips
+        # single-quoted string contents, so transforming the *assembled*
+        # wrapper (the old call site in ``_run_powershell``) never reached
+        # the user's command — the compatibility bridge was a silent no-op
+        # on the real exec path, and ``Invoke-Expression`` then re-parsed
+        # the un-leveled command under 5.1 and raised a ParserError on ``&&``
+        # etc.
+        #
+        # When running PowerShell 7 (``pwsh``) natively, skip the transform
+        # entirely — PS7 supports all modern operators natively.
+        # [CN-fork] bash_fix/pwsh_fix port: PowerShell-aware quoting repair runs
+        # FIRST, before any PS7→5.1 transform — validate the command under real
+        # PowerShell quoting rules and fix what is safely fixable: an unclosed
+        # string/here-string/comment gets its missing closing token appended,
+        # and a trailing line comment / ``--%`` / dangling continuation gets a
+        # newline so the try/catch wrapper below is not swallowed.  Unrepairable
+        # commands run as-is inside the wrapper's error guard, with a warning
+        # surfaced to the LLM.
+        pwsh_warnings: list[str] = []
+        if command.strip():
+            fix = fix_pwsh_command(command)
+            if fix is None:
+                pwsh_warnings.append(
+                    "PowerShell command could not be validated or auto-repaired; "
+                    "running it as-is inside the error-guarding try/catch wrapper."
+                )
+            elif fix.changed:
+                command = fix.command
+                pwsh_warnings.append(fix.warning)
+        # [CN-fork] P-037: down-level PS7+ syntax (``&&`` ``||`` ``??`` ``?:``
+        # ``?.`` ``?[``) to PS5.1 on the (repaired) RAW command *before* it is
+        # embedded as a single-quoted ``Invoke-Expression`` literal below.
+        # ``pwsh_transform`` builds a region mask that deliberately skips
+        # single-quoted string contents, so transforming the *assembled*
+        # wrapper (the old call site in ``_run_powershell``) never reached
+        # the user's command.  When running PowerShell 7 (``pwsh``) natively,
+        # skip the transform entirely — PS7 supports all modern operators
+        # natively.
+        if self._shell_type != "pwsh":
+            command, transform_warnings = pwsh_transform(command)
+            pwsh_warnings.extend(transform_warnings)
+        self._pwsh_warnings = pwsh_warnings
+
+        # Escape single quotes for PowerShell: double them
+        escaped = command.replace("'", "''")
+        quoted_cwd = cwd.replace("'", "''")
+        quoted_cwd_file = self._cwd_file.replace("'", "''")
+
+        marker = self._cwd_marker
+
+        # Build a PowerShell script.  We use ``Invoke-Expression`` to run
+        # the user's command (similar to bash ``eval``).  ``$LASTEXITCODE``
+        # captures the exit code of the last external command.
+        parts = [
+            # Force UTF-8 output encoding for stdout/stderr.
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
+            "$OutputEncoding=[System.Text.Encoding]::UTF8",
+            # Set native command argument passing to Windows (backward-compat)
+            # mode.  PS 7.3+ defaults to 'Standard' which can break legacy tools
+            # that rely on the old argument passing behaviour.
+            "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
+            "$ErrorActionPreference = 'Continue'",
+            f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
+            f"if ($?) {{ Set-Location -LiteralPath '{quoted_cwd}' }} else {{ exit 126 }}",
+            # Run the command and force PowerShell's formatting pipeline to
+            # flush before the wrapper exits.  Without ``Out-String``,
+            # object-producing commands such as ``pwd`` / ``Get-Location`` or
+            # mixed statements like ``Get-Location; Test-Path ...`` can return
+            # an empty stdout when followed by ``exit`` in non-interactive
+            # PowerShell hosts.  Use a wide string formatter so long paths are
+            # not ellipsized by the default table formatter.  ``-Stream``
+            # emits each object's rendered text as it arrives instead of
+            # accumulating everything until the pipeline completes — without
+            # it, output produced before a timeout kill is lost entirely.
+            # ``try/catch`` protects the session from malformed user commands
+            # (unbalanced quotes, parse errors) so the CWD marker and exit code
+            # are always emitted.  Parity with ``PowerShellSession.run_script``.
+            # CN fork (P-103): only the user's command may count as a failure —
+            # setup lines can leave entries in ``$Error`` even when silenced.
+            "$Error.Clear()",
+            f"try {{ Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output }} catch {{ $_ | Out-String -Width 4096 -Stream | Write-Output }}",
+            # ``$Error.Count`` catches non-terminating errors that don't set
+            # ``$LASTEXITCODE`` (e.g. ``Get-ChildItem`` on a missing path).
+            "$hermes_ec = $LASTEXITCODE; if ($null -eq $hermes_ec -and $Error.Count -gt 0) { $hermes_ec = 1 }",
+            # Write CWD to temp file
+            f"(Get-Location).Path | Out-File -Encoding utf8 -FilePath '{quoted_cwd_file}'",
+            # Emit CWD marker
+            "$cwd = (Get-Location).Path",
+            "Write-Output ''",
+            f"Write-Output ('{marker}' + $cwd + '{marker}')",
+            # Exit with captured code
+            "exit $hermes_ec",
+        ]
+
+        return "\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Persistent PowerShell session fast path (P-042, opt-in)
+    # ------------------------------------------------------------------
+
+    def _wrap_command_powershell_session(self, command: str, cwd: str) -> str:
+        """Build the per-command body for the reused PowerShell session.
+
+        Same shape as :meth:`_wrap_command_powershell` (down-level PS7 syntax on
+        the RAW command, cd, ``Invoke-Expression | Out-String``, persist cwd to
+        the marker file) but WITHOUT the UTF-8 preamble (the session sets it once
+        at start), WITHOUT a trailing ``exit`` (that would end the session), and
+        WITHOUT the stdout cwd marker (the file is authoritative for the local
+        backend's :meth:`_update_cwd`).
+        """
+        # Same PowerShell-aware quoting repair as _wrap_command_powershell, and
+        # like there it runs FIRST, before any PS7→5.1 transform: fix unclosed
+        # strings/here-strings/comments and protect the session body from
+        # trailing comments / ``--%`` / dangling continuations.
+        pwsh_warnings: list[str] = []
+        if command.strip():
+            fix = fix_pwsh_command(command)
+            if fix is None:
+                pwsh_warnings.append(
+                    "PowerShell command could not be validated or auto-repaired; "
+                    "running it as-is inside the error-guarding try/catch wrapper."
+                )
+            elif fix.changed:
+                command = fix.command
+                pwsh_warnings.append(fix.warning)
+        if self._shell_type != "pwsh":
+            command, transform_warnings = pwsh_transform(command)
+            pwsh_warnings.extend(transform_warnings)
+        self._pwsh_warnings = pwsh_warnings
+
+        escaped = command.replace("'", "''")
+        quoted_cwd = cwd.replace("'", "''")
+        quoted_cwd_file = self._cwd_file.replace("'", "''")
+        parts = [
+            # Set native command argument passing to Windows (backward-compat) mode.
+            # PS 7.3+ defaults to 'Standard' which can break legacy tools.
+            "if (Get-Command -Name pwsh -ErrorAction Ignore) { $PSNativeCommandArgumentPassing = 'Windows' }",
+            "$ErrorActionPreference = 'Continue'",
+            f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
+            # ``-Stream``: keep partial output alive when the command is
+            # killed mid-pipeline (timeout / interrupt).
+            f"Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output",
+            f"(Get-Location).Path | Out-File -Encoding utf8 -FilePath '{quoted_cwd_file}'",
+        ]
+        return "\n".join(parts)
+
+    def _session_env_refresh_prefix(self, run_env: dict) -> str:
+        """Return PS lines that re-assert PATH/PATHEXT into the live session.
+
+        The session process captured its env at spawn, so tools installed since
+        (P-020's whole point) wouldn't be on its PATH.  Re-assigning ``$env:PATH``
+        / ``$env:PATHEXT`` from the freshly-refreshed ``run_env`` on each command
+        keeps them discoverable without restarting the interpreter.
+        """
+        path_key = _path_env_key(run_env)
+        lines: list[str] = []
+        if path_key and run_env.get(path_key):
+            lines.append(f"$env:PATH = '{run_env[path_key].replace(chr(39), chr(39) * 2)}'")
+        pathext = run_env.get("PATHEXT")
+        if pathext:
+            lines.append(f"$env:PATHEXT = '{pathext.replace(chr(39), chr(39) * 2)}'")
+        return ("\n".join(lines) + "\n") if lines else ""
+
+    def _get_pwsh_session(self):
+        """Return a live :class:`PowerShellSession`, creating/reviving as needed."""
+        with self._pwsh_session_lock:
+            if self._pwsh_session is not None and self._pwsh_session.is_alive():
+                return self._pwsh_session
+            if self._pwsh_session is not None:
+                try:
+                    self._pwsh_session.close()
+                except Exception:
+                    pass
+            from terminal_backends.powershell_session import PowerShellSession
+
+            refresh_env_from_registry()
+            run_env = _make_run_env(self.env)
+            session = PowerShellSession(
+                shell_path=self._shell_path,
+                cwd=_resolve_safe_cwd(self.cwd),
+                env=run_env,
+                default_timeout=float(self.timeout),
+            )
+            session.start()
+            self._pwsh_session = session
+            return session
+
+    def _execute_via_session(
+        self,
+        command: str,
+        cwd: str,
+        *,
+        timeout: int | None,
+        rewrite_compound_background: bool,
+    ) -> dict:
+        """Run *command* through the reused PowerShell session.
+
+        Mirrors the prep in :meth:`BaseEnvironment.execute` (sudo transform,
+        compound-background rewrite, cwd/timeout resolution, missing-cwd
+        recovery, pwsh-warning + cwd propagation) but pipes the wrapped body to
+        the warm interpreter instead of spawning a new process.  Raises
+        :class:`_SessionFallback` when the command can't be served this way (it
+        needs stdin, or the session vanished before output) so the caller drops
+        to the proven spawn path.
+        """
+        self._before_execute()
+
+        exec_command, sudo_stdin = self._prepare_command(command)
+        if sudo_stdin is not None:
+            # A sudo password needs stdin piping the shared session can't do.
+            raise _SessionFallback("command needs stdin")
+        if rewrite_compound_background:
+            from terminal_backends.sudo import _rewrite_compound_background
+
+            exec_command = _rewrite_compound_background(exec_command)
+        effective_timeout = timeout or self.timeout
+        effective_cwd = cwd or self.cwd
+
+        # Recover a cwd deleted out from under us, same as the spawn path.
+        safe_cwd = _resolve_safe_cwd(effective_cwd)
+        if safe_cwd != effective_cwd:
+            normalized = os.path.normpath(
+                _msys_to_windows_path(effective_cwd) if _IS_WINDOWS else effective_cwd
+            )
+            if safe_cwd != normalized:
+                logger.warning(
+                    "LocalEnvironment cwd %r is missing on disk; falling back to "
+                    "%r so terminal commands keep working (session).",
+                    effective_cwd,
+                    safe_cwd,
+                )
+            self.cwd = safe_cwd
+            effective_cwd = safe_cwd
+
+        body = self._wrap_command_powershell_session(exec_command, effective_cwd)
+
+        session = self._get_pwsh_session()
+
+        refresh_env_from_registry()
+        run_env = _make_run_env(self.env)
+        script = self._session_env_refresh_prefix(run_env) + body
+
+        _now = time.monotonic()
+        from terminal_backends.environment import touch_activity_if_due
+
+        _activity_state = {"last_touch": _now, "start": _now}
+
+        def _activity() -> None:
+            touch_activity_if_due(_activity_state, "terminal command running")
+
+        res = session.run_script(
+            script, timeout=effective_timeout, activity_cb=_activity
+        )
+
+        if res.session_died and not res.output.strip():
+            # Interpreter died before producing anything; retry via spawn.
+            raise _SessionFallback("session died before output")
+
+        output = res.output
+        if res.timed_out:
+            suffix = f"\n[Command timed out after {effective_timeout}s]"
+            output = (output + suffix) if output else suffix.lstrip()
+        elif res.interrupted:
+            output = output + "\n[Command interrupted]"
+
+        result = {"output": output, "returncode": res.returncode}
+        self._read_cwd_file(result)
+
+        pwsh_warnings = getattr(self, "_pwsh_warnings", None)
+        if pwsh_warnings:
+            result["pwsh_warnings"] = pwsh_warnings
+            self._pwsh_warnings = None
+        return result
+
+    def _execute_via_cmd(self, command: str, cwd: str, *, timeout: int | None) -> dict:
+        """Run an eligible simple builtin through ``cmd.exe /c`` (P-042 #3).
+
+        Only reached for :func:`_cmd_fast_path_eligible` commands (bare builtin,
+        no metacharacters, no cwd/env mutation) when the opt-in flag is on and
+        the persistent session isn't handling the call.  Because eligible
+        commands can't change cwd, the tracked ``self.cwd`` is authoritative and
+        is used as the child's working directory — no marker round-trip needed.
+        Raises :class:`_SessionFallback` for anything it shouldn't serve so the
+        caller drops to the proven spawn path.
+        """
+        self._before_execute()
+        exec_command, sudo_stdin = self._prepare_command(command)
+        if sudo_stdin is not None:
+            raise _SessionFallback("command needs stdin")
+        # Re-check after _prepare_command: a sudo/transform rewrite could have
+        # introduced syntax that is no longer cmd-safe.
+        if not _cmd_fast_path_eligible(exec_command):
+            raise _SessionFallback("command not cmd-eligible after prepare")
+
+        effective_timeout = timeout or self.timeout
+        effective_cwd = _resolve_safe_cwd(cwd or self.cwd)
+        self.cwd = effective_cwd
+
+        refresh_env_from_registry()
+        run_env = _make_run_env(self.env)
+        popen_kwargs = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | windows_hide_flags()} if _IS_WINDOWS else {}
+        # Eligibility guarantees no shell metacharacters, so the command is safe
+        # to hand to cmd.exe as a single verbatim command line (no injection
+        # surface) — building it ourselves avoids subprocess.list2cmdline
+        # re-quoting a spaced builtin into an unrunnable "dir foo" program name.
+        cmdline = f"cmd.exe /d /c {exec_command}"
+        try:
+            proc = subprocess.run(
+                cmdline,
+                cwd=effective_cwd if os.path.isdir(effective_cwd) else None,
+                env=run_env,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=effective_timeout,
+                **popen_kwargs, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial = _decode_cmd_output(exc.output or b"") + _decode_cmd_output(
+                exc.stderr or b""
+            )
+            suffix = f"\n[Command timed out after {effective_timeout}s]"
+            return {
+                "output": (partial + suffix) if partial else suffix.lstrip(),
+                "returncode": 124,
+            }
+        except (OSError, ValueError) as exc:
+            raise _SessionFallback(f"cmd spawn failed: {exc}")
+
+        output = _decode_cmd_output(proc.stdout) + _decode_cmd_output(proc.stderr)
+        # Persist the (unchanged) cwd to the marker file so a later spawn/session
+        # call's _update_cwd reads a consistent value.
+        try:
+            Path(self._cwd_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(self._cwd_file).write_text(effective_cwd, encoding="utf-8")
+        except OSError:
+            pass
+        return {"output": output, "returncode": proc.returncode}
+
+    def execute(
+        self,
+        command: str,
+        cwd: str = "",
+        *,
+        timeout: int | None = None,
+        stdin_data: str | None = None,
+        rewrite_compound_background: bool = True,
+        bounded_capture: bool = False,
+        yield_handler=None,
+        allow_cwd_fallback: bool = False,
+        output_callback=None,
+        wait_for_pattern: str | None = None,
+        promote_on_timeout: bool = False,
+    ) -> dict:
+        """Execute a command via the fastest eligible path (P-042).
+
+        Order: the persistent PowerShell session (opt-in, warm ~1-5ms) → the
+        opt-in cmd.exe fast path for trivial builtins (spawn ~10-20ms) → the
+        unchanged spawn-per-call path in :meth:`BaseEnvironment.execute`.  Both
+        fast paths are OFF by default and fall through to spawn on anything they
+        can't serve (stdin present, non-PowerShell shell, ineligible command).
+        """
+        if (
+            self._pwsh_session_reuse
+            and stdin_data is None
+            and not bounded_capture
+            and output_callback is None
+            and not wait_for_pattern
+            and not promote_on_timeout
+            and self._shell_type in ("powershell", "pwsh")
+        ):
+            try:
+                return self._execute_via_session(
+                    command,
+                    cwd,
+                    timeout=timeout,
+                    rewrite_compound_background=rewrite_compound_background,
+                )
+            except _SessionFallback as exc:
+                logger.info(
+                    "PowerShell session fast path declined (%s); using spawn.", exc
+                )
+            except Exception as exc:
+                # wedge the tool; the spawn path is the safety net.
+                logger.warning(
+                    "PowerShell session execute failed (%s); using spawn.",
+                    exc,
+                    exc_info=True,
+                )
+        # [CN-fork P-042 #3] cmd.exe fast path (opt-in, spawn-model) — considered
+        # only when the session path didn't serve the call.  Narrow eligibility
+        # keeps behaviour identical to PowerShell; anything else falls through.
+        if (
+            self._cmd_fast_path
+            and stdin_data is None
+            and not bounded_capture
+            and output_callback is None
+            and not wait_for_pattern
+            and not promote_on_timeout
+            and self._shell_type in ("powershell", "pwsh")
+            and _cmd_fast_path_eligible(command)
+        ):
+            try:
+                return self._execute_via_cmd(command, cwd, timeout=timeout)
+            except _SessionFallback as exc:
+                logger.info("cmd fast path declined (%s); using spawn.", exc)
+            except Exception as exc:
+                logger.warning(
+                    "cmd fast path failed (%s); using spawn.", exc, exc_info=True
+                )
+        kwargs = {"yield_handler": yield_handler} if yield_handler is not None else {}
+        if output_callback is not None:
+            kwargs["output_callback"] = output_callback
+        if wait_for_pattern:
+            kwargs["wait_for_pattern"] = wait_for_pattern
+        if promote_on_timeout:
+            kwargs["promote_on_timeout"] = True
+        result = super().execute(
+            command,
+            cwd,
+            timeout=timeout,
+            stdin_data=stdin_data,
+            rewrite_compound_background=rewrite_compound_background,
+            bounded_capture=bounded_capture,
+            allow_cwd_fallback=allow_cwd_fallback,
+            **kwargs,
+        )
+        # [CN-fork P-037/P-052] surface PowerShell down-level / bash_fix rewrites once.
+        pwsh_warnings = getattr(self, "_pwsh_warnings", None)
+        if pwsh_warnings and isinstance(result, dict):
+            result["pwsh_warnings"] = pwsh_warnings
+        self._pwsh_warnings = None
+        bash_fix_warnings = getattr(self, "_bash_fix_warnings", None)
+        if bash_fix_warnings and isinstance(result, dict):
+            result["bash_fix_warnings"] = bash_fix_warnings
+        self._bash_fix_warnings = None
+        return result
+
+    def _read_cwd_file(self, result: dict) -> None:
+        """Session / cmd fast paths: the wrapper persisted the cwd to ``self._cwd_file``."""
+        try:
+            with open(self._cwd_file, encoding="utf-8-sig", errors="replace") as f:
+                cwd_path = f.read().strip()
+        except OSError:
+            return
+        if cwd_path and os.path.isdir(cwd_path):
+            self.cwd = cwd_path
+            result["cwd"] = cwd_path
+            result["cwd_observed"] = True
+
+    # [CN-fork P-016] PowerShell needs no bash snapshot: Windows env vars propagate via
+    # ``os.environ``; commands run fresh with ``-NoProfile``.
+    def init_session(self):
+        if getattr(self, "_shell_type", "bash") in ("powershell", "pwsh"):
+            self._snapshot_ready = False
+            try:
+                cwd_path = os.path.normpath(self.cwd) if _IS_WINDOWS else self.cwd
+                Path(self._cwd_file).parent.mkdir(parents=True, exist_ok=True)
+                Path(self._cwd_file).write_text(cwd_path, encoding="utf-8")
+            except Exception as exc:
+                logger.warning("init_session (%s) failed to write CWD file: %s", self._shell_type, exc)
+            logger.info("%s session ready (session=%s, cwd=%s)", self._shell_type, self._session_id, self.cwd)
+            return
+        return super().init_session()
+
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+        """PowerShell → :meth:`_wrap_command_powershell`. Windows Git Bash → bash_fix
+        (P-052: native POSIX words get Git Bash fallbacks, backslash paths normalized)
+        and ``MSYSTEM`` neutralization, then the official bash wrapper. Off Windows the
+        command is passed through byte-for-byte."""
+        if getattr(self, "_shell_type", "bash") in ("powershell", "pwsh"):
+            return self._wrap_command_powershell(command, cwd)
+        if sys.platform == "win32":
+            bash_fix_result = fix_bash_command(command)
+            command = bash_fix_result.command
+            if bash_fix_result.changed:
+                self._bash_fix_warnings = bash_fix_result.warning
+            command = _with_msystem_neutralized(command, getattr(self, "_shell_path", None))
+        return super()._wrap_command(command, cwd, cwd_fallback=cwd_fallback)
+
+    def _desktop_cli_dir_for_shell(self) -> str | None:
+        """[CN-fork] P-111: the desktop's ``desktop-bin`` in bash form (Git Bash needs ``/c/...``;
+        a native ``C:\\...`` entry would be split at the drive colon)."""
+        value = os.environ.get("HERMES_DESKTOP_CLI_DIR", "").strip()
+        return _bash_safe_path(value) if value else None
+
     @staticmethod
     def _quote_cwd_for_cd(cwd: str) -> str:
         """Use native paths for Python, but Git Bash-friendly paths for cd."""
@@ -1428,7 +2449,11 @@ class LocalEnvironment(BaseEnvironment):
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
+        if getattr(self, "_shell_type", "bash") in ("powershell", "pwsh"):
+            return self._run_powershell(cmd_string, login=login, timeout=timeout, stdin_data=stdin_data)
         bash = _find_bash()
+        # [CN-fork] Windows: unquoted backslashes → ``/`` so ``src\\pkg\\x`` survives ``bash -c``.
+        cmd_string = _prepare_bash_cmd(cmd_string)
         run_env = _make_run_env(self.env)
         handoff = getattr(self, "_secret_handoff", None)  # absent on bare test doubles (__new__)
         session_id = getattr(self, "_session_id", "")
@@ -1606,6 +2631,11 @@ class LocalEnvironment(BaseEnvironment):
         """Clean up temp files, including orphaned atomic-write snapshots
         (``snap.tmp.<bashpid>``) a failed/interrupted mv could leave behind, after stopping every
         long-lived process this environment started."""
+        session = getattr(self, "_pwsh_session", None)
+        if session is not None:  # [CN-fork P-042]
+            with contextlib.suppress(Exception):
+                session.close()
+            self._pwsh_session = None
         self.stop_all_processes()
         # See #38249.
         import glob

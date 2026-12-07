@@ -9,6 +9,7 @@ from contextlib import suppress
 import logging
 import os
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -21,6 +22,7 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
+from terminal_backends.local import _build_powershell_background_script, _resolve_shell  # [CN-fork P-016/P-019]
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -45,6 +47,37 @@ from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import max_wait_timeout
 
 logger = logging.getLogger(__name__)
+
+# [CN-fork P-061] Output-silence cap for pattern waits: a still-running process that prints
+# nothing for this long makes process_manage(action='wait', pattern=...) return early.
+_DEFAULT_INACTIVITY_TIMEOUT = 120
+
+
+def _output_since(session, cursor: int) -> str:
+    """[CN-fork P-061] Output after the absolute char *cursor* (``total_output_chars`` scale).
+    A cursor the rolling window already dropped returns the whole retained buffer."""
+    buf = session.output_buffer or ""
+    start = max(int(session.total_output_chars or 0) - len(buf), 0)
+    return buf[max(cursor - start, 0):]
+
+
+def _output_truncated(session) -> bool:
+    """[CN-fork P-061] True once the rolling window dropped older output."""
+    return int(session.total_output_chars or 0) > len(session.output_buffer or "")
+
+
+def _windows_powershell_bg_argv(command: str, cwd: str) -> Optional[list]:
+    """[CN-fork P-016/P-019] On Windows without a usable Git Bash (or with
+    HERMES_SHELL_TYPE=pwsh/powershell) background commands run under the same
+    PowerShell the foreground terminal uses; None everywhere else."""
+    if not _IS_WINDOWS:
+        return None
+    shell_type, shell_path = _resolve_shell()
+    if shell_type not in ("pwsh", "powershell"):
+        return None
+    script = _build_powershell_background_script(command=command, cwd=cwd, shell_type=shell_type)
+    return [shell_path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
+
 
 def _checkpoint_path() -> Path:
     """Active profile's crash-recovery checkpoint file, resolved per call: the multiplexed gateway
@@ -706,6 +739,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
         gateway and its messaging control plane)."""
+        pwsh_argv = _windows_powershell_bg_argv(session.command, session.cwd)
+        if pwsh_argv is not None:
+            return pwsh_argv
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
@@ -1575,8 +1611,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _status_head(session: ProcessSession) -> dict:
         return {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
 
-    def poll(self, session_id: str, acknowledge: bool = False) -> dict:
-        """Check status and get new output for a background process."""
+    def poll(self, session_id: str, acknowledge: bool = False, offset: int | None = None) -> dict:
+        """Check status and get new output for a background process.
+        [CN-fork P-061] ``offset`` (line number) turns poll into a new-output read: ``output`` =
+        lines at/after ``offset`` plus ``total_lines``, so a log can be paged incrementally."""
         session = self.get(session_id)
         if session is None or self._uncollected_gone(session):
             return _not_found(session_id)
@@ -1586,9 +1624,20 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with session._lock:
             output_preview = output_tail(session, 1000)
             exited, finalizing = session.exited, self._reader_finalizing(session)
+            full_buffer = session.output_buffer or ""
+            truncated = _output_truncated(session)
         result = {
             **self._status_head(session), "pid": session.pid,
-            "uptime_seconds": int(time.time() - session.started_at), "output_preview": output_preview}
+            "uptime_seconds": int(time.time() - session.started_at), "output_preview": output_preview,
+            "output_total_chars": int(session.total_output_chars or 0), "output_truncated": truncated}
+        if offset is not None:  # [CN-fork P-061]
+            from utils.text import strip_ansi
+            try:
+                offset = max(int(offset), 0)
+            except (TypeError, ValueError):
+                offset = 0
+            lines = strip_ansi(full_buffer).splitlines()
+            result.update(output="\n".join(lines[offset:]), total_lines=len(lines), offset=offset)
         if exited:
             result.update(self._exit_fields(session))
             # Read-only unless acknowledged: _poll_observed is CLI inline dedup only; a plain status check must
@@ -1602,8 +1651,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             result.update(detached=True, note="Process recovered after restart -- output history unavailable")
         return result
 
-    def read_log(self, session_id: str, offset: int | None = None, limit: int = 200) -> dict:
-        """Read the full output log with optional pagination by lines."""
+    def read_log(self, session_id: str, offset: int | None = None, limit: int = 200,
+                 output_path: str | None = None) -> dict:
+        """Read the full output log with optional pagination by lines.
+        [CN-fork P-061] ``output_path`` (a path, a directory, or ``"auto"``) also exports the
+        retained buffer to a file; ``output_total_chars``/``output_truncated`` say whether the
+        rolling window dropped older output."""
         from utils.text import strip_ansi
 
         session = self.get(session_id)
@@ -1612,6 +1665,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with session._lock:
             full_output = strip_ansi(session.output_buffer)
             exited, finalizing = session.exited, self._reader_finalizing(session)
+            total_chars, truncated = int(session.total_output_chars or 0), _output_truncated(session)
         lines = full_output.splitlines()
         total_lines = len(lines)
         # An explicit offset=0 means "start from the first line" — previously it was conflated with the
@@ -1627,16 +1681,55 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             observed_completion_output = total_lines == 0 or (bool(selected) and stop == total_lines)
         result = {
             **self._status_head(session), "output": "\n".join(selected),
-            "total_lines": total_lines, "showing": f"{len(selected)} lines"}
+            "total_lines": total_lines, "showing": f"{len(selected)} lines",
+            "output_total_chars": total_chars, "output_truncated": truncated}
+        if output_path:  # [CN-fork P-061]
+            path = self._export_output(session, full_output, output_path)
+            if path:
+                result["full_output_path"] = result["output_path"] = path
         if exited and observed_completion_output and not finalizing:
             self._completion_consumed.add(session.id)
         return result
 
-    def wait(self, session_id: str, timeout: int | None = None) -> dict:
+    @staticmethod
+    def _export_output(session: "ProcessSession", text: str, output_path: str) -> Optional[str]:
+        """[CN-fork P-061] Write *text* to *output_path* (``"auto"`` → the terminal temp dir).
+        Never raises: log retrieval must keep working when the export fails."""
+        try:
+            if output_path.strip().lower() == "auto":
+                out_path = Path(tempfile.gettempdir()) / f"hermes_{session.id}_output.txt"
+                try:
+                    from terminal_backends.local import _default_terminal_temp_dir
+                    base = _default_terminal_temp_dir()
+                    if base is not None:
+                        base.mkdir(parents=True, exist_ok=True)
+                        out_path = base / f"{session.id}_output.txt"
+                except Exception:
+                    pass
+            else:
+                out_path = Path(output_path).expanduser()
+                if out_path.is_dir():
+                    out_path = out_path / f"{session.id}_output.txt"
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text, encoding="utf-8")
+            return str(out_path)
+        except OSError as exc:
+            logger.debug("Output export failed for %s: %s", session.id, exc)
+            return None
+
+    def wait(self, session_id: str, timeout: int | None = None, *, pattern: str | None = None,
+             inactivity_timeout: int | None = None, since_chars: int | None = None) -> dict:
         """Block until the process exits, the timeout elapses, the user interrupts, or a
         mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
         ``timeout`` defaults to (and is clamped by) TERMINAL_TIMEOUT. Returns a dict
-        with status exited|timeout|interrupted|not_found|error and an output snapshot."""
+        with status exited|timeout|interrupted|not_found|error and an output snapshot.
+
+        [CN-fork P-061] ``pattern`` (regex): return ``status="matched"``/``wait_matched`` as soon
+        as NEW output matches, process still running. ``inactivity_timeout``: return early
+        (``status="timeout"``, ``inactivity_timeout=True``) after that many seconds of output
+        silence; defaults to 120 s with a pattern. ``since_chars`` (absolute char cursor, the
+        ``output_total_chars`` of an earlier result): report only newer output and, without a
+        pattern, return as soon as any arrives (``status="output"``)."""
         from tools.context import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
         max_timeout = max_wait_timeout()
@@ -1652,16 +1745,45 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        pattern_re = None
+        if pattern:
+            try:
+                pattern_re = re.compile(pattern)
+            except re.error:
+                return {"status": "error", "error": f"Invalid regex pattern: {pattern}"}
+        if inactivity_timeout is None and pattern_re is not None:
+            inactivity_timeout = _DEFAULT_INACTIVITY_TIMEOUT
+        try:
+            inactivity_timeout = int(inactivity_timeout) if inactivity_timeout is not None else None
+        except (TypeError, ValueError):
+            inactivity_timeout = None
+        if inactivity_timeout is not None and inactivity_timeout <= 0:
+            inactivity_timeout = None
+        cursor_mode = since_chars is not None
+        result_cursor = max(int(since_chars or 0), 0) if cursor_mode else int(session.total_output_chars or 0)
+        scan_cursor = result_cursor
+        started = last_output_at = time.monotonic()
+        fine_poll = pattern_re is not None or inactivity_timeout is not None or cursor_mode
         deadline = time.monotonic() + effective_timeout
         while time.monotonic() < deadline:
             session = self._refresh_detached_session(session)
             if session is None:
                 return _not_found(session_id)
             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
-            result = None
+            result = early = None
+            if fine_poll and not session.exited:  # [CN-fork P-061]
+                early, scan_cursor, last_output_at = self._p061_wait_check(
+                    session, pattern, pattern_re, inactivity_timeout, cursor_mode, result_cursor, scan_cursor,
+                    last_output_at)
             if session.exited and not self._reader_finalizing(session):
                 self._completion_consumed.add(session.id)
                 result = self._exit_snapshot(session, "exited")
+                if pattern_re is not None:
+                    result.update(wait_matched=False, pattern=pattern)
+                if cursor_mode:
+                    result["output"] = _output_since(session, result_cursor) or result.get("output", "")
+            elif early is not None:
+                result = early
             elif _is_interrupted():
                 result = {
                     "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
@@ -1679,11 +1801,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             if result is not None:
                 if timeout_note:
                     result["timeout_note"] = timeout_note
+                if fine_poll:
+                    result.setdefault("elapsed_seconds", round(time.monotonic() - started, 2))
+                    result.setdefault("output_total_chars", int(session.total_output_chars or 0))
                 return result
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(1.0, remaining))
+            session._completion_event.wait(timeout=min(0.25 if fine_poll else 1.0, remaining))
         result = {
             "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
             # Not a failure — models re-issued identical waits after misreading this as an error.
@@ -1699,6 +1824,40 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "notify_on_complete=true) next time for automatic notification.")
         result["timeout_note"] = f"{timeout_note}. {base_note}" if timeout_note else base_note
         return result
+
+    @staticmethod
+    def _p061_wait_check(session, pattern, pattern_re, inactivity_timeout, cursor_mode, result_cursor,
+                         scan_cursor, last_output_at):
+        """[CN-fork P-061] One wait tick → ``(result_or_None, scan_cursor, last_output_at)``; a
+        result means return now (pattern hit / new output in cursor mode / inactivity)."""
+        from utils.text import strip_ansi
+        now = time.monotonic()
+        with session._lock:
+            total = int(session.total_output_chars or 0)
+            new_text = _output_since(session, scan_cursor) if total > scan_cursor else ""
+            since_start = _output_since(session, result_cursor)
+        if new_text:
+            if pattern_re is not None:
+                match = pattern_re.search(strip_ansi(new_text))
+                if match:
+                    return ({"status": "matched", "command": session.command, "wait_matched": True,
+                             "matched_pattern": match.group(0), "pattern": pattern,
+                             "output": strip_ansi(since_start)[-2000:] or output_tail(session, 2000),
+                             "process_running": True}, total, now)
+            last_output_at, scan_cursor = now, total
+            if cursor_mode and pattern_re is None:
+                return ({"status": "output", "command": session.command, "output": strip_ansi(since_start),
+                         "process_running": True}, scan_cursor, last_output_at)
+        if inactivity_timeout is not None and now - last_output_at >= inactivity_timeout:
+            result = {"status": "timeout", "command": session.command, "inactivity_timeout": True,
+                      "process_running": True,
+                      "output": strip_ansi(since_start)[-2000:] if (cursor_mode or since_start) else output_tail(session, 1000),
+                      "timeout_note": (f"No new output for {inactivity_timeout}s — the process is still running. "
+                                       "This is not an error; poll/wait again or kill it.")}
+            if pattern_re is not None:
+                result.update(wait_matched=False, pattern=pattern)
+            return (result, scan_cursor, last_output_at)
+        return (None, scan_cursor, last_output_at)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:

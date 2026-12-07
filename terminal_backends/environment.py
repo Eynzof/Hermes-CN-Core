@@ -11,6 +11,7 @@ import contextvars
 import hashlib
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -194,6 +195,54 @@ def get_activity_callback() -> Callable[[str], None] | None:
     read it back) — e.g. the manual cron-run heartbeat (#76502).
     """
     return getattr(_activity_callback_local, "callback", None)
+
+
+def _install_output_observers(output, output_callback, wait_for_pattern) -> dict | None:
+    """[CN-fork P-061] Wrap ``output.append`` so every drained chunk also reaches
+    ``output_callback`` (live foreground streaming) and is scanned for ``wait_for_pattern``
+    (rolling 4 KiB tail so a match spanning chunks still hits). Returns the shared
+    ``{"matched", "text"}`` state, or None when no pattern was requested/valid."""
+    pattern_re = None
+    if wait_for_pattern:
+        try:
+            pattern_re = re.compile(wait_for_pattern)
+        except re.error:
+            logger.warning("Invalid wait_for_pattern %r ignored (bad regex)", wait_for_pattern)
+    if output_callback is None and pattern_re is None:
+        return None
+    hit = {"matched": False, "text": "", "tail": ""}
+    original_append = output.append
+
+    def _append(text: str) -> None:
+        original_append(text)
+        if not text:
+            return
+        if output_callback is not None:
+            try:
+                output_callback(text)
+            except Exception:  # live observation must never fail a command
+                pass
+        if pattern_re is not None and not hit["matched"]:
+            hit["tail"] = (hit["tail"] + text)[-4096:]
+            m = pattern_re.search(hit["tail"])
+            if m:
+                hit["matched"], hit["text"] = True, m.group(0)
+
+    output.append = _append
+    return hit if pattern_re is not None else None
+
+
+def _p061_wait_kwargs(output_callback, wait_for_pattern, promote_on_timeout) -> dict:
+    """Only forward the fork's P-061 wait options when set, so backends whose
+    ``_wait_for_process`` override predates them keep working."""
+    kwargs: dict = {}
+    if output_callback is not None:
+        kwargs["output_callback"] = output_callback
+    if wait_for_pattern:
+        kwargs["wait_for_pattern"] = wait_for_pattern
+    if promote_on_timeout:
+        kwargs["promote_on_timeout"] = True
+    return kwargs
 
 
 def touch_activity_if_due(state: dict, label: str) -> None:
@@ -529,6 +578,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
+    def _desktop_cli_dir_for_shell(self) -> str | None:
+        """[CN-fork] P-111: dir to keep first on PATH, in this shell's path form. Only the local
+        backend has one (the desktop's ``desktop-bin``); remote backends return None."""
+        return None
+
     def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
@@ -542,6 +596,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
+            pinned_path_dir=self._desktop_cli_dir_for_shell() or "",  # [CN-fork] P-111
             **self._secret_dump_args(),
             **self._snapshot_script_kwargs(cwd, own))
 
@@ -573,7 +628,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _wait_for_process(
         self, proc: ProcessHandle, timeout: int = 120, *,
         bounded_capture: bool = False, watch_interrupt_tid: int | None = None,
-        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None) -> dict:
+        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
+        output_callback: Callable[[str], None] | None = None, wait_for_pattern: str | None = None,
+        promote_on_timeout: bool = False) -> dict:
         """Poll-based wait with interrupt checking and stdout draining (shared, not overridden).
         ``yield_handler(proc, output_so_far, held_back)``: when the tool thread is asked to yield
         (``tools.context.request_yield`` — a user message arrived mid-command), the drain
@@ -593,9 +650,19 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         The default (False) preserves full-fidelity capture for internal consumers — file-operation ``cat``
         reads feeding the patch engine, code-execution RPC reads, log reads — where truncation would corrupt
         data. See #64435.
+
+        [CN-fork P-061] ``output_callback(text)`` sees every drained chunk (live streaming);
+        ``wait_for_pattern`` (regex) and ``promote_on_timeout`` reuse the ``yield_handler`` hand-off:
+        on a pattern match, or at the deadline instead of the kill, the LIVE process is handed to
+        the handler (local backend: adopted by the process registry) and its dict is returned with
+        ``promoted``/``pattern_matched``/``matched_pattern``/``timed_out``. A handler that declines
+        (returns None, e.g. a remote backend) leaves the historical behaviour: keep waiting / kill.
         """
+        _t0 = time.monotonic()
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
+        _pattern_hit = _install_output_observers(output, output_callback, wait_for_pattern)
+        _promote_tried = False
         drain_stop = threading.Event() if yield_handler is not None else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
@@ -621,6 +688,31 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     _kill_and_join()
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
+                _promote_reason = None
+                if yield_handler is not None and not _promote_tried:
+                    if _pattern_hit is not None and _pattern_hit["matched"]:
+                        _promote_reason = "pattern"
+                    elif promote_on_timeout and time.monotonic() > deadline:
+                        _promote_reason = "timeout"
+                if _promote_reason is not None:
+                    _promote_tried = True
+                    drain_stop.set()
+                    drain_thread.join(timeout=1)
+                    try:
+                        handed = yield_handler(proc, output.render(final=False), output.held_back())
+                    except Exception:
+                        logger.warning("promote-to-background handoff failed; continuing", exc_info=True)
+                        handed = None
+                    if handed is not None:
+                        output.close_spill()
+                        handed = {**handed, "promoted": True, "elapsed_seconds": round(time.monotonic() - _t0, 2)}
+                        if _promote_reason == "pattern":
+                            handed.update(pattern_matched=True, matched_pattern=_pattern_hit["text"])
+                        else:
+                            handed["timed_out"] = True
+                        return handed
+                    drain_stop.clear()
+                    drain_thread = _start_drain_thread(proc, output, drain_stop)
                 if yield_handler is not None and consume_yield(watch_interrupt_tid):
                     drain_stop.set()
                     drain_thread.join(timeout=1)
@@ -641,7 +733,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     if output.total_chars == 0:
                         rendered = rendered.lstrip()
                     # The flag tells Hermes' own deadline apart from a command's own ``exit 124``.
-                    return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+                    return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True,
+                            "elapsed_seconds": round(time.monotonic() - _t0, 2)}
                 touch_activity_if_due(_activity_state, "terminal command running")
                 trace.heartbeat()
                 time.sleep(_poll_sleep)
@@ -672,6 +765,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             stdin_thread.join(timeout=5)
         rendered = output.render()
         result = self._finalize_wait_result(output, rendered, proc.returncode)
+        result["elapsed_seconds"] = round(time.monotonic() - _t0, 2)  # [CN-fork P-061]
         if stdin_errors := getattr(proc, "_hermes_stdin_errors", None):
             result["stdin_error"] = err = str(stdin_errors[0])
             result["output"] = rendered + f"\n[stdin write failed: {err}]"
@@ -764,7 +858,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
         yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
-        allow_cwd_fallback: bool = False) -> dict:
+        allow_cwd_fallback: bool = False,
+        output_callback: Callable[[str], None] | None = None,
+        wait_for_pattern: str | None = None,
+        promote_on_timeout: bool = False) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
         tool may set it — internal full-fidelity consumers (file-op ``cat`` reads feeding the
@@ -839,7 +936,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
                     watch_interrupt_tid=parent_tid, output=output,
-                    **({"yield_handler": yield_handler} if yield_handler is not None else {}))
+                    **({"yield_handler": yield_handler} if yield_handler is not None else {}),
+                    **_p061_wait_kwargs(output_callback, wait_for_pattern, promote_on_timeout))
             finally:
                 with _live_foreground_cond:
                     _live_foreground.pop(id(spawned), None)

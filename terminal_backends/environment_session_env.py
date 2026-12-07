@@ -292,7 +292,8 @@ def _wrap_command_script(
     passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str,
     pipe_marker: str = "", persist_env: bool = True, seed_snaps: Iterable[str] = (),
     cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
-    secret_gen: str = "", secret_src: str = "", secret_restore: str = "") -> str:
+    secret_gen: str = "", secret_src: str = "", secret_restore: str = "",
+    pinned_path_dir: str = "") -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
     ``persist_env=False`` skips the re-dump, so every command starts from the login-time
     snapshot and exports from one command never reach the next (the CWD marker still runs).
@@ -324,6 +325,19 @@ def _wrap_command_script(
     elif snapshot_ready:
         parts.append(f"source {quoted_snap} >/dev/null 2>&1 || true")
     parts += restore
+    if pinned_path_dir:
+        # [CN-fork] P-111: the CN desktop exports HERMES_DESKTOP_CLI_DIR (its ``desktop-bin``, a
+        # ``hermes`` launcher for the managed runtime) first on the gateway PATH, but the snapshot
+        # sourced above re-exports the LOGIN shell's PATH, where profile scripts put e.g.
+        # ``~/.local/bin`` (another install with its own ``~/.hermes``) ahead of it. Re-pin it
+        # first and drop other copies so the re-dumped snapshot does not grow.
+        parts.append(
+            f"__hermes_d={shlex.quote(pinned_path_dir)}; "
+            '__hermes_p=":${PATH}:"; '
+            '__hermes_p="${__hermes_p//":${__hermes_d}:"/:}"; '
+            '__hermes_p="${__hermes_p#:}"; __hermes_p="${__hermes_p%:}"; '
+            'export PATH="${__hermes_d}${__hermes_p:+:${__hermes_p}}"; '
+            "unset __hermes_d __hermes_p")
     run = _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'"
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',

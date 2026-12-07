@@ -1546,6 +1546,9 @@ class AIAgent:
     ) -> None:
         """Forwarder — see ``agent.stream_diag.emit_stream_drop``."""
         from agent.stream_diag import emit_stream_drop
+        from agent import call_stats as _cn_call_stats
+
+        _cn_call_stats.note_stream_drop(self)  # [CN-fork] P-112
 
         emit_stream_drop(
             self,
@@ -3340,6 +3343,22 @@ class AIAgent:
         retryable: Optional[bool] = None,
         reason: Optional[str] = None,
     ) -> None:
+        # [CN-fork] P-112: count every failed attempt for relay benchmarking,
+        # whether or not a plugin listens. Only the classified reason and
+        # HTTP status are kept — never the error text.
+        try:
+            from agent import call_stats as _cn_call_stats
+
+            _cn_call_stats.record_call(
+                self,
+                ok=False,
+                started_at=api_start_time,
+                ended_at=time.time(),
+                reason=reason or error_type,
+                status_code=status_code,
+            )
+        except Exception:
+            pass
         # Lazy module import (not from-import) so tests can replace lifecycle
         # dispatch at this call site. After first call the import is a
         # ``sys.modules`` dict lookup, so retries don't repay any real cost.

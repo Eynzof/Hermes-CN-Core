@@ -57,6 +57,7 @@ _MANAGED_COMMANDS = frozenset({"uv", "node", "npm", "npx", "pnpm"})
 _EXEMPT_DIRS = (
     "tests",
     "plugins",
+    "cn_plugin_mirror",  # [CN-fork] P-110: vendored catalog plugins, byte-identical to their pins (like plugins/)
     "skills",
     "optional-skills",
     "scripts",

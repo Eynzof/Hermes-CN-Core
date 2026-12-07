@@ -26,7 +26,12 @@ from agent.agent_runtime_helpers import (
     repair_message_sequence,
 )
 from agent.context_compressor import ContextCompressor
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence.sqlite.conversation._store.messages import _interior_missing_timestamps, archive_and_compact
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway.server import (
     _MODEL_SWITCH_MARKER_PREFIX,
     _append_model_switch_marker,
@@ -37,26 +42,31 @@ SID = "sess-order"
 T0 = 1_796_404_147.0  # 2026-12-05 01:09:07 local on the report machine
 
 
+# [CN-fork] P-088 on v0.23.6: the legacy ``hermes_state.SessionDB`` is gone; the same scenarios run
+# through the storage interface (``open_persistence``) and the SQLite backend's compaction commit.
 @pytest.fixture()
 def db(tmp_path):
-    d = SessionDB(tmp_path / "state.db")
-    d.create_session(SID, source="desktop")
+    d = open_persistence(profile_scope(home=tmp_path))
+    seed_session(d, SID, "desktop")
     yield d
     d.close()
 
 
-def _persist(db: SessionDB, history: list, msg: dict) -> dict:
+def _rows(db) -> list:
+    return [r for r in transcript_rows(db, SID) if r.get("active", 1)]
+
+
+def _persist(db, history: list, msg: dict) -> dict:
     """Append to the in-memory history and the DB, like the agent flush."""
     history.append(msg)
-    db.append_message(
-        session_id=SID,
+    db.messages.append(SID, NewMessage(
         role=msg["role"],
         content=msg.get("content"),
-        tool_calls=msg.get("tool_calls"),
+        tool_calls=tuple(msg.get("tool_calls") or ()),
         tool_call_id=msg.get("tool_call_id"),
         timestamp=msg.get("timestamp"),
         display_kind=msg.get("display_kind"),
-    )
+    ))
     return msg
 
 
@@ -93,7 +103,7 @@ def _session(db, history) -> dict:
     }
 
 
-def _compact(db: SessionDB, messages: list) -> list:
+def _compact(db, messages: list) -> list:
     """Run the real compressor (summary call fails → static fallback summary)
     and commit through archive_and_compact, then return the live rows."""
     repair_message_sequence(SimpleNamespace(), messages)
@@ -109,8 +119,8 @@ def _compact(db: SessionDB, messages: list) -> list:
     with patch("agent.context_compressor.call_llm", side_effect=RuntimeError("no provider")):
         compacted = compressor.compress(list(messages))
     assert len(compacted) < len(messages)
-    db.archive_and_compact(SID, compacted)
-    return db.get_messages(SID)
+    archive_and_compact(raw_holder(db), SID, compacted)
+    return _rows(db)
 
 
 def _assert_chronological(rows: list) -> None:
@@ -139,7 +149,7 @@ def test_switch_before_first_reply_writes_no_marker(db):
         previous_base_url="https://open.bigmodel.cn/api/coding/paas/v4",
     )
     assert history == []
-    assert db.get_messages(SID) == []
+    assert _rows(db) == []
 
 
 def test_provider_relabel_of_same_model_writes_no_marker(db):
@@ -171,7 +181,7 @@ def test_real_switch_marker_carries_switch_time(db):
     assert _is_model_switch_marker(marker)
     assert marker["display_kind"] == "model_switch"
     assert marker["timestamp"] > T0
-    row = db.get_messages(SID)[-1]
+    row = _rows(db)[-1]
     assert row["display_kind"] == "model_switch"
     assert row["timestamp"] == pytest.approx(marker["timestamp"])
 
@@ -221,11 +231,11 @@ def test_rewrite_timestamps_fill_gaps_between_neighbours():
         {"role": "user", "content": "t", "timestamp": 200.0},
         {"role": "assistant", "content": "new"},  # no ts, trailing
     ]
-    out = SessionDB._resolve_rewrite_timestamps(msgs, now_ts=1000.0)
-    assert out[1] == 100.0 and out[3] == 200.0
-    assert out[0] < 100.0 < out[2] < 200.0 < out[4]
-    assert out[4] >= 1000.0
-    assert out == sorted(out)
+    # v0.23.6 store: rows with their own timestamp keep it; a leading or interior row without one is
+    # placed between its neighbours; a trailing run keeps the upstream "now" stamping (not returned).
+    out = _interior_missing_timestamps(msgs)
+    assert set(out) == {0, 2}
+    assert out[0] < 100.0 < out[2] < 200.0
 
 
 # ── end to end: switch, compaction, live transcript order ────────────────

@@ -1,19 +1,25 @@
 """Rows written by another runtime generation may hold raw bytes in columns
 this runtime never reads (the 0.9.1 prototype's 0.23 runtime stored
 ``messages.display_identity`` as a BLOB). Message reads feed JSON APIs, so a
-single bytes value must not make the whole transcript unserializable."""
+single bytes value must not make the whole transcript unserializable.
+
+[CN-fork] e3145a62d4 on v0.23.6: the store's row projection (``_WIRE_ROW_KEYS``) leaves the display-index
+columns out, so this now pins upstream behaviour through the storage interface."""
 
 import json
 import sqlite3
 
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation, transcript_rows
+from tests.fixtures.storage_seed import seed_session
 
 
 def _legacy_db(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("legacy", source="desktop")
-    db.append_message("legacy", role="user", content="你好")
-    db.append_message("legacy", role="assistant", content="hello")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "legacy", "desktop")
+    db.messages.append("legacy", NewMessage(role="user", content="你好"))
+    db.messages.append("legacy", NewMessage(role="assistant", content="hello"))
     raw = sqlite3.connect(tmp_path / "state.db")
     try:
         cols = {r[1] for r in raw.execute("PRAGMA table_info(messages)")}
@@ -29,23 +35,22 @@ def _legacy_db(tmp_path):
     return db
 
 
-def test_get_messages_drops_binary_columns_and_stays_json_serializable(tmp_path):
+def test_transcript_rows_drop_binary_columns_and_stay_json_serializable(tmp_path):
     db = _legacy_db(tmp_path)
     try:
-        for kwargs in ({}, {"limit": 500, "latest": True}, {"include_compacted": True}):
-            msgs = db.get_messages("legacy", **kwargs)
-            assert [m["content"] for m in msgs] == ["你好", "hello"]
-            assert all("display_identity" not in m for m in msgs)
-            json.dumps(msgs, ensure_ascii=False)
+        rows = transcript_rows(db, "legacy")
+        assert [r["content"] for r in rows] == ["你好", "hello"]
+        assert all("display_identity" not in r for r in rows)
+        json.dumps(rows, ensure_ascii=False)
     finally:
         db.close()
 
 
-def test_get_messages_around_drops_binary_columns(tmp_path):
+def test_conversation_replay_stays_json_serializable(tmp_path):
     db = _legacy_db(tmp_path)
     try:
-        first = db.get_messages("legacy")[0]["id"]
-        window = db.get_messages_around("legacy", first, window=5)
-        json.dumps(window, ensure_ascii=False)
+        msgs = conversation(db, "legacy")
+        assert [m["content"] for m in msgs] == ["你好", "hello"]
+        json.dumps(msgs, ensure_ascii=False)
     finally:
         db.close()

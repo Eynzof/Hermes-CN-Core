@@ -94,7 +94,10 @@ class TestHandleFunctionCallIntegration:
 
         all_tools = _registry.get_all_tool_names()
         assert all_tools, "no tools registered — test environment broken"
-        target = next(name for name in all_tools if name in _registry._tools)
+        # [CN-fork] the fork's ``agent_swarm`` sorts first and, like delegate_task, is refused before
+        # its handler runs (``_AGENT_LOOP_TOOLS``); pick a tool whose handler actually runs.
+        from tools.calls import _AGENT_LOOP_TOOLS
+        target = next(name for name in all_tools if name in _registry._tools and name not in _AGENT_LOOP_TOOLS)
         original = _registry._tools[target].handler
         _registry._tools[target].handler = boom
         try:

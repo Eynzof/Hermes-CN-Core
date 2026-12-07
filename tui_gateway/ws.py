@@ -431,7 +431,10 @@ async def handle_ws(
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1
-            _log.error("ws ready frame send failed peer=%s", peer)
+            # [CN-fork] P-107: the desktop closes sockets while switching
+            # sessions / reloading, so the peer is often gone before the ready
+            # frame lands. That is routine, not an ERROR (51/day in a real log).
+            _log.info("ws ready frame not delivered (peer closed early) peer=%s", peer)
             return
 
         while True:

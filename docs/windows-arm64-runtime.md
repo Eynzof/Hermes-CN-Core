@@ -14,7 +14,7 @@ job 是**可选**的：`continue-on-error`，release 汇总只要求原来四个
 ## 与锁文件的差异
 
 以下锁定版本在 PyPI 上没有 cp314 win_arm64 wheel（2026-12-06 用
-`uv.lock` 逐包核对）。arm64 job 不在 runner 上从 sdist 编译，改为：
+`uv.lock` 逐包核对）。除 grpcio 外，arm64 job 不在 runner 上从 sdist 编译，改为：
 
 | 包 | 锁定版本 | arm64 处理 | 影响 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ job 是**可选**的：`continue-on-error`，release 汇总只要求原来四个
 | httptools | 0.7.1 | 装 0.9.0 | 无（uvicorn HTTP 解析） |
 | ruamel-yaml-clib | 0.2.15 | 不装 | ruamel.yaml 退回纯 Python 实现，略慢 |
 | ctranslate2 / faster-whisper | 4.7.1 / 1.2.1 | 不装（ctranslate2 没有任何 Windows arm64 构建，也没有 sdist） | **本地 Whisper 语音识别及其 Silero VAD 不可用**；云端 STT 不受影响 |
-| grpcio | 1.81.1 | 不装 | 只影响 qdrant-client 的 gRPC 传输；mem0 云端和 HTTP 传输不受影响 |
+| grpcio | 1.81.1 | 在 runner 上从锁定的 sdist 编译（关闭 BoringSSL 汇编） | 无功能差异；qdrant-client 顶层导入 grpc，mem0 又导入 qdrant-client，不装会让 mem0 整体不可用 |
 | firecrawl-anydoc | 0.2.4 | 不装（只有 x64 wheel，Rust sdist） | `read_file` 的 PDF/Office 文档转换不可用（`read_extract._anydoc()` 返回 None） |
 
 实际装进构建环境的完整列表在 job 的 `diagnostics/win32-arm64-installed.txt`。

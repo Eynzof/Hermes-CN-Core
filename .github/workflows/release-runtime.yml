@@ -276,13 +276,19 @@ jobs:
             # or leave the optional feature out of the arm64 payload.
             #   ctranslate2 (+ faster-whisper): no arm64 build at all -> no local
             #     Whisper STT (or its Silero VAD) on arm64; cloud STT stays.
-            #   grpcio: only Qdrant's optional gRPC transport (mem0 uses HTTP).
+            #   grpcio: no win_arm64 wheel either, but qdrant-client imports it
+            #     unconditionally and mem0 imports qdrant-client, so it is the
+            #     one package compiled from its locked sdist (below).
             #   firecrawl-anydoc: optional read_file PDF/Office conversion.
             #   ruamel-yaml-clib: optional C speedup; ruamel.yaml falls back.
             for pkg in cryptography brotli ciso8601 httptools \
-                       ctranslate2 faster-whisper grpcio firecrawl-anydoc ruamel-yaml-clib; do
+                       ctranslate2 faster-whisper firecrawl-anydoc ruamel-yaml-clib; do
               sync_args+=(--no-install-package "$pkg")
             done
+            # grpcio from source with MSVC arm64: BoringSSL's assembly has no
+            # Windows arm64 flavour, so build it without asm.
+            export GRPC_BUILD_WITH_BORING_SSL_ASM=""
+            export GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS="$NUMBER_OF_PROCESSORS"
           fi
           uv sync --locked --python "$build_python" --extra cn-desktop "${sync_args[@]}"
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then

@@ -865,6 +865,19 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             "            enc = 'utf-16-le'\n"
             "        elif odd == 0 and even >= 2:\n"
             "            enc = 'utf-16-be'\n"
+            # [CN-fork] P-037: a GBK/GB18030 text file (Chinese Windows Notepad, Excel CSV exports, .bat)
+            # is invalid UTF-8, so it trips the binary guard like UTF-16 does. Transcode it when the
+            # whole file decodes strictly as GB18030, has no NUL, carries CJK text and almost no
+            # control characters.
+            "    if enc is None and b'\\x00' not in data:\n"
+            "        try:\n"
+            "            cand = data.decode('gb18030')\n"
+            "        except UnicodeDecodeError:\n"
+            "            cand = ''\n"
+            "        cjk = sum(1 for c in cand if '\\u4e00' <= c <= '\\u9fff')\n"
+            "        ctl = sum(1 for c in cand if c < ' ' and c not in '\\t\\r\\n\\f')\n"
+            "        if cjk and ctl * 100 <= len(cand):\n"
+            "            enc = 'gb18030'\n"
             "    if enc is None:\n"
             "        print('HERMES_UTF16:NO'); sys.exit(0)\n"
             "    text = data.decode(enc, 'replace')\n"

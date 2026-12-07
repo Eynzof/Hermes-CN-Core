@@ -50,6 +50,8 @@ examples/
 # Skills ship worked examples as support files; the bare pattern above is for dataset dumps.
 !optional-skills/**/examples/
 !skills/**/examples/
+# [CN-fork] P-110: OpenViking's Hermes plugin lives under examples/hermes-plugin in its pinned tree.
+!cn_plugin_mirror/**/examples/
 tests/quick_test_dataset.jsonl
 tests/sample_dataset.jsonl
 run_datagen_kimik2-thinking.sh

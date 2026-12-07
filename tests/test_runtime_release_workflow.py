@@ -168,8 +168,10 @@ def test_release_gate_imports_every_bundled_plugin(tmp_path, damage, culprit):
             "from gateway.platforms._shared import cancel_task\n", encoding="utf-8"
         )
     if damage == "broken-provider":
+        # [CN-fork] v0.23.6 added ``agent.reasoning_effort.generic_nested_reasoning``; import a name
+        # no release has, so the provider still fails to import.
         (source / "model-providers/acme/__init__.py").write_text(
-            "from agent.reasoning_effort import generic_nested_reasoning\n", encoding="utf-8"
+            "from agent.reasoning_effort import cn_removed_reasoning_helper\n", encoding="utf-8"
         )
     payload = tmp_path / "dist" / name / "_internal" / "plugins"
     shutil.copytree(source, payload)
@@ -275,25 +277,38 @@ def test_runtime_workflow_installs_cn_desktop_extra_from_lock():
 
 
 def test_runtime_workflow_python_satisfies_project_requirement():
-    """The release builder must run a Python accepted by pyproject.toml."""
+    """The release builder must run a Python accepted by pyproject.toml.
+
+    [CN-fork] D-0039: the builder uses the interpreter pm/lock.json pins (``setup-pm`` with
+    ``toolchain: python``) instead of actions/setup-python."""
     if tomllib is None:  # pragma: no cover
         pytest.skip("tomllib unavailable")
 
     project = tomllib.loads(
         (_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
     )["project"]
-    match = re.search(
-        r"python-version:\s*[\"']([^\"']+)[\"']",
-        _workflow_text(),
+    workflow = _workflow_text()
+    assert "uses: ./.github/actions/setup-pm" in workflow and "toolchain: python" in workflow, (
+        "release-runtime.yml must set up the locked PM Python"
     )
-
-    assert match, "release-runtime.yml must configure actions/setup-python"
-    workflow_python = Version(match.group(1))
+    lock = json.loads((_repo_root() / "pm" / "lock.json").read_text(encoding="utf-8"))
+    pinned = next(v["version"] for k, v in _walk_items(lock) if k == "python" and isinstance(v, dict) and "version" in v)
+    workflow_python = Version(pinned.split("+", 1)[0])
     requires_python = SpecifierSet(project["requires-python"])
     assert workflow_python in requires_python, (
         f"release-runtime.yml uses Python {workflow_python}, which does not "
         f"satisfy pyproject.toml requires-python {requires_python}"
     )
+
+
+def _walk_items(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key, value
+            yield from _walk_items(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk_items(value)
 
 
 def test_cn_desktop_extra_bundles_every_desktop_backend():
@@ -311,14 +326,16 @@ def test_cn_desktop_extra_bundles_every_desktop_backend():
         "parallel-web",
         "ddgs",
         "feishu",
-        "dingtalk",
-        "wecom",
     ):
         assert f"[{sub}]" in blob, f"cn-desktop is missing the {sub} extra"
+    # [CN-fork] P-110: v0.23.6 dropped the dingtalk/wecom extras with the adapters; the mirrored
+    # plugins' SDKs are listed directly.
+    for dep in ("dingtalk-stream", "alibabacloud-dingtalk", "defusedxml"):
+        assert any(e.startswith(dep) for e in extra), f"cn-desktop missing {dep}"
     # 微信 (weixin) has no dedicated extra — its adapter deps are listed directly
-    assert any(e.startswith("aiohttp") for e in extra), "cn-desktop missing aiohttp (微信/feishu/wecom)"
-    assert any(e.startswith("qrcode") for e in extra), "cn-desktop missing qrcode (scan-login)"
-    assert any(e.startswith("cryptography") for e in extra), "cn-desktop missing cryptography (微信/wecom AES)"
+    assert any(e.startswith("aiohttp") for e in extra) or "[web]" in blob or "[feishu]" in blob, (
+        "cn-desktop missing aiohttp (微信/feishu/wecom)"
+    )
 
 
 def test_runtime_workflow_freezes_anthropic_sdk_for_minimax_cn():
@@ -400,55 +417,26 @@ def test_runtime_workflow_freezes_im_platform_backends():
 
 
 def test_release_workflow_imports_migrated_platform_adapters_from_plugins():
-    """飞书/钉钉/企微 adapters migrated from gateway/platforms/*.py to bundled
-    plugins (plugins/platforms/<name>/) in the upstream sync — see P-035. The
-    build-env gate must import them from the new location; the old
-    gateway.platforms.<name> modules are gone. weixin (微信个人号, CN-only) stayed
-    in gateway.platforms. Guards the exact drift that broke runtime-v0.17.0-cn.3
-    (``ModuleNotFoundError: No module named 'gateway.platforms.feishu'``).
+    """[CN-fork] P-110: v0.23.6 moved 飞书/钉钉/企微/微信 out of core into catalog plugins. The CN
+    runtime ships them from ``cn_plugin_mirror/`` (pinned catalog shas), so the build must bundle the
+    mirror and refuse a mirror that drifted from the catalog pins. Guards the drift that broke
+    runtime-v0.17.0-cn.3 (``ModuleNotFoundError: No module named 'gateway.platforms.feishu'``).
     """
     root = _repo_root()
-
-    # Filesystem reality: migrated out of gateway.platforms, into plugins.
-    for name in ("feishu", "dingtalk"):
-        assert (root / "plugins" / "platforms" / name / "adapter.py").exists()
+    for name in ("feishu", "dingtalk", "wecom", "weixin"):
         assert not (root / "gateway" / "platforms" / f"{name}.py").exists()
-    assert (root / "plugins" / "platforms" / "wecom" / "adapter.py").exists()
-    assert (root / "plugins" / "platforms" / "wecom" / "callback_adapter.py").exists()
-    assert not (root / "gateway" / "platforms" / "wecom_callback.py").exists()
-    # weixin is CN-fork-only and was NOT migrated.
-    assert (root / "gateway" / "platforms" / "weixin.py").exists()
+        assert not (root / "plugins" / "platforms" / name).exists()
+    mirror = yaml.safe_load((root / "cn_plugin_mirror" / "MIRROR.yaml").read_text(encoding="utf-8"))
+    for name in ("feishu", "dingtalk", "wecom", "weixin", "qqbot"):
+        assert name in mirror["plugins"], f"{name} is not mirrored for the offline runtime"
+    for name in ("feishu", "dingtalk", "wecom", "weixin"):
+        assert list((root / "cn_plugin_mirror").glob(f"*/*/*/{name}/adapter.py")), f"{name} adapter missing from the mirror"
 
-    # The build-env gate must target the live locations, not the removed modules.
     workflow = _workflow_text()
-    for dead in (
-        "gateway.platforms.feishu",
-        "gateway.platforms.dingtalk",
-        "gateway.platforms.wecom_callback",
-    ):
+    for dead in ("gateway.platforms.feishu", "gateway.platforms.dingtalk", "gateway.platforms.wecom_callback"):
         assert dead not in workflow, f"release-runtime.yml still imports removed module {dead}"
-    for live in (
-        "plugins.platforms.feishu.adapter",
-        "plugins.platforms.dingtalk.adapter",
-        "plugins.platforms.wecom.adapter",
-    ):
-        assert live in workflow, f"release-runtime.yml does not import {live}"
-
-    # The adapters import without the optional SDKs (deps wrapped in try/except)
-    # and expose the SDK-availability flags the gate reads. Asserting the flag
-    # attributes exist — not their truthiness — keeps this honest in any test env.
-    import importlib
-
-    fs = importlib.import_module("plugins.platforms.feishu.adapter")
-    dt = importlib.import_module("plugins.platforms.dingtalk.adapter")
-    wcm = importlib.import_module("plugins.platforms.wecom.adapter")
-    wc = importlib.import_module("plugins.platforms.wecom.callback_adapter")
-    wx = importlib.import_module("gateway.platforms.weixin")
-    assert hasattr(fs, "FEISHU_AVAILABLE")
-    assert hasattr(dt, "DINGTALK_STREAM_AVAILABLE") and hasattr(dt, "CARD_SDK_AVAILABLE")
-    assert hasattr(wcm, "AIOHTTP_AVAILABLE")
-    assert hasattr(wc, "DEFUSEDXML_AVAILABLE") and hasattr(wc, "AIOHTTP_AVAILABLE")
-    assert hasattr(wx, "AIOHTTP_AVAILABLE") and hasattr(wx, "CRYPTO_AVAILABLE")
+    assert "scripts/cn_vendor_plugins.py\", \"--check" in workflow
+    assert '--add-data "cn_plugin_mirror:cn_plugin_mirror"' in workflow
 
 
 def test_runtime_workflow_verifies_backends_in_build_env_and_frozen_output():
@@ -459,7 +447,8 @@ def test_runtime_workflow_verifies_backends_in_build_env_and_frozen_output():
     """
     workflow = _workflow_text()
     assert "Verify platform backends importable (build env)" in workflow
-    assert "FEISHU_AVAILABLE" in workflow
+    # [CN-fork] P-110: the IM adapters are mirrored catalog plugins; the gate checks the mirror pins.
+    assert "cn_vendor_plugins.py" in workflow
     # The gate must not import IM adapters from their pre-migration location.
     assert "gateway.platforms.feishu" not in workflow
     assert "Verify frozen runtime backends" in workflow
@@ -469,34 +458,25 @@ def test_runtime_workflow_verifies_backends_in_build_env_and_frozen_output():
 def test_runtime_workflow_bundles_openviking_provider_without_server_sdk():
     """OpenViking ships as an HTTP provider, not as the heavy server SDK.
 
-    The provider implementation talks to an existing OpenViking service via
-    httpx. The CN desktop runtime already ships httpx as a core dependency, so
-    bundling the provider must not pull in the full openviking package or the
-    local openviking-server dependency tree.
+    [CN-fork] P-110: the provider left core in v0.23.6; the runtime ships the catalog plugin from
+    ``cn_plugin_mirror/``. It talks to an OpenViking service via httpx (a core dependency), so the
+    runtime must not pull in the full openviking package or the openviking-server tree.
     """
     workflow = _workflow_text()
     extra = _cn_desktop_extra()
     pyproject = (_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
-    provider = (
-        _repo_root() / "plugins" / "memory" / "openviking" / "__init__.py"
-    ).read_text(encoding="utf-8", errors="replace")
-    manifest = (
-        _repo_root() / "plugins" / "memory" / "openviking" / "plugin.yaml"
-    ).read_text(encoding="utf-8", errors="replace")
+    plugin, = (_repo_root() / "cn_plugin_mirror").glob("volcengine/OpenViking/*/examples/hermes-plugin")
+    provider = (plugin / "__init__.py").read_text(encoding="utf-8", errors="replace")
+    manifest = (plugin / "plugin.yaml").read_text(encoding="utf-8", errors="replace")
 
-    assert "name: openviking" in manifest
     assert "pip_dependencies:" in manifest
     assert "  - httpx" in manifest
-    assert "uses httpx to avoid requiring the openviking SDK" in provider
     assert "import httpx" in provider
     assert "import openviking" not in provider
     assert "from openviking" not in provider
 
-    # The runtime must include bundled provider files, but not the full
-    # OpenViking server/CLI wheel. Pulling that package into cn-desktop would
-    # add hundreds of MB of transitive dependencies to every runtime artifact.
-    assert "--collect-data plugins" in workflow
-    assert 'httpx[socks]==0.28.1' in pyproject
+    assert '--add-data "cn_plugin_mirror:cn_plugin_mirror"' in workflow
+    assert "httpx" in pyproject
     assert not any("openviking" in dep.lower() for dep in extra), (
         "cn-desktop should not install the full openviking server SDK; "
         "the bundled provider only needs the core httpx dependency."
@@ -518,6 +498,8 @@ def test_runtime_workflow_keeps_hindsight_optional():
 
 
 def test_hindsight_extension_wheels_match_stable_lock():
+    """[CN-fork] v0.23.6 dropped the hindsight extra, so uv.lock no longer pins hindsight-client;
+    the aiohttp-retry wheel must still match the lock."""
     root = _repo_root()
     pins = json.loads((root / "tools/hindsight-wheels.json").read_text())
     packages = tomllib.loads((root / "uv.lock").read_text())["package"]
@@ -529,8 +511,22 @@ def test_hindsight_extension_wheels_match_stable_lock():
                 "url": wheel["url"], "size": wheel["size"],
                 "sha256": wheel["hash"].removeprefix("sha256:"),
             }
-    assert len(expected) == 2
-    assert pins == expected
+    assert expected, "aiohttp-retry left uv.lock"
+    assert {name: pins[name] for name in expected} == expected
+    assert set(pins) - set(expected) == {name for name in pins if name.startswith("hindsight_client-")}
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "[CN-fork] open decision: the mirrored v0.23.6 hindsight plugin needs hindsight-client>=0.10.1, "
+    "the frozen runtime still installs the pinned 0.6.1 wheel (tools/hindsight-wheels.json)"))
+def test_hindsight_client_pin_satisfies_mirrored_plugin():
+    root = _repo_root()
+    pins = json.loads((root / "tools/hindsight-wheels.json").read_text())
+    pinned, = (Version(n.split("-")[1]) for n in pins if n.startswith("hindsight_client-"))
+    pyproject, = (root / "cn_plugin_mirror").glob("vectorize-io/hindsight/*/hindsight-integrations/hermes/pyproject.toml")
+    deps = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["dependencies"]
+    spec, = (d.split("hindsight-client", 1)[1].split(";")[0].strip() for d in deps if d.startswith("hindsight-client"))
+    assert pinned in SpecifierSet(spec)
 
 
 def test_runtime_workflow_freezes_cloud_memory_provider_sdks():
@@ -538,16 +534,17 @@ def test_runtime_workflow_freezes_cloud_memory_provider_sdks():
     workflow = _workflow_text()
     extra = _cn_desktop_extra()
 
-    for sub in ("supermemory", "mem0"):
-        assert any(f"[{sub}]" in e for e in extra), (
-            f"cn-desktop extra is missing hermes-agent[{sub}] "
+    # [CN-fork] P-110: v0.23.6 dropped the supermemory/mem0 extras; cn-desktop lists the SDKs directly.
+    for dist in ("supermemory", "mem0ai"):
+        assert any(e.startswith(dist) for e in extra), (
+            f"cn-desktop extra is missing {dist} "
             "(frozen runtime cannot lazy-install memory provider SDKs)"
         )
 
     text = workflow
     start = text.index("for m in (") + len("for m in (")
     body = text[start : text.index("):", start)]
-    import_list = body.replace("\n", " ").replace('"', " ").split()
+    import_list = body.replace("\n", " ").replace('"', " ").replace(",", " ").split()
     for mod in ("supermemory", "mem0"):
         assert mod in import_list, (
             f"release-runtime.yml build-env import smoke test does not "

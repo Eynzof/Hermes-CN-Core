@@ -517,8 +517,10 @@ def test_hindsight_extension_wheels_match_stable_lock():
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "[CN-fork] open decision: the mirrored v0.23.6 hindsight plugin needs hindsight-client>=0.10.1, "
-    "the frozen runtime still installs the pinned 0.6.1 wheel (tools/hindsight-wheels.json)"))
+    "[CN-fork] D-0061 (Enzo, 2026-12-07): the mirrored v0.23.6 hindsight plugin needs hindsight-client>=0.10.1, "
+    "the frozen runtime keeps the pinned 0.6.1 wheel (tools/hindsight-wheels.json) on purpose; Desktop hides "
+    "Hindsight for the 0.23 kernel instead of upgrading the wheel. This xfail turns into a failure (strict) "
+    "the day the pin is upgraded, so the Desktop gate gets revisited then"))
 def test_hindsight_client_pin_satisfies_mirrored_plugin():
     root = _repo_root()
     pins = json.loads((root / "tools/hindsight-wheels.json").read_text())

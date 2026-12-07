@@ -43,7 +43,9 @@ METRIC_FIX = {
     " judged); fix the syntax, or report the measurer bug",
 }
 
-PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*")
+# [CN-fork] P-110: cn_plugin_mirror/ is upstream plugin source vendored byte-for-byte at pinned
+# commits (scripts/cn_vendor_plugins.py --check); it is not ratcheted here, same as ruff.toml.
+PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*", "cn_plugin_mirror/*")
 TS_EXCLUDE = PY_EXCLUDE + ("*.d.ts", "*/dist/*", "*/build/*", "*/generated/*", "*.generated.ts")
 TESTS = ("tests/*", "*/tests/*", "tests-js/*", "*/conftest.py")
 # One-shot processes that serve a single profile (CI/release scripts, skill scripts run as a

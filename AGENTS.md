@@ -71,6 +71,10 @@ recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x`
 fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 `# health: allow <RULE> -- <why>` does.
 
+### Hermes CN 开发流程
+
+开发前预检（Core/Desktop 双仓同步 + worktree 隔离）和收尾流程见 [`docs/cn-dev-workflow.zh-CN.md`](docs/cn-dev-workflow.zh-CN.md)。
+
 ## Project Structure
 
 The filesystem is canonical. Load-bearing entry points:

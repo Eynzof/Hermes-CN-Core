@@ -27,8 +27,8 @@
 # when origin has no release tags rather than silently emitting an empty
 # matrix.
 #
-# Only vYYYY.M.D[.N] release tags are considered; the repo also carries
-# backup/* and one-off tags that are not releases.
+# CN Runtime tags identify the source commits shipped to CN users. Ignore
+# upstream calendar tags, prereleases, backups and one-off prototype tags.
 
 set -euo pipefail
 
@@ -67,22 +67,25 @@ if [ -z "$REPO" ]; then
   REPO="$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$script_dir")"
 fi
 
-# ls-remote lists origin's refs without fetching any objects. sort -V orders
-# v2026.4.8 before v2026.4.13 (numeric), which a plain lexicographic sort gets
-# wrong; on CalVer names it is also the release chronology, so the list can be
-# ordered from the tag names alone.
-remote_tags="$(git -C "$REPO" ls-remote --refs --tags origin 'v*')"
-mapfile -t tags < <(
+# CN fork: CN Runtime tags (runtime-vX.Y.Z-cn.N) identify the source commits
+# shipped to CN users; upstream calendar tags, prereleases and backups are
+# ignored. ls-remote lists origin's refs without fetching any objects.
+# Numeric ordering must put cn.9 before cn.10.
+remote_tags="$(git -C "$REPO" ls-remote --refs --tags origin 'runtime-v*-cn.*')"
+tags=()
+while IFS= read -r tag; do
+  tags+=("$tag")
+done < <(
   printf '%s\n' "$remote_tags" \
     | cut -f2 \
     | sed 's|^refs/tags/||' \
-    | grep -E '^v[0-9]{4}\.[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+    | grep -E '^runtime-v[0-9]+\.[0-9]+\.[0-9]+-cn\.[0-9]+$' \
     | sort -V
 )
 
 total="${#tags[@]}"
 if [ "$total" -eq 0 ]; then
-  echo "error: no vYYYY.M.D[.N] release tags found on origin" >&2
+  echo "error: no CN Runtime release tags (runtime-vX.Y.Z-cn.N) found on origin" >&2
   exit 1
 fi
 

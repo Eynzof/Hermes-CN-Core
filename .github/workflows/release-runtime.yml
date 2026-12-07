@@ -723,8 +723,14 @@ jobs:
               import winpty
               # pywinpty's ConPTY backend needs its matching OpenConsole host.
               # PyInstaller collects the DLLs but misses these helper programs.
+              import platform
               source = Path(winpty.__file__).parent
-              for name in ("OpenConsole.exe", "winpty-agent.exe"):
+              helpers = ["OpenConsole.exe"]
+              # The win_arm64 wheel ships only the ConPTY backend; the legacy
+              # winpty agent exists for x64 only.
+              if platform.machine().lower() not in ("arm64", "aarch64"):
+                  helpers.append("winpty-agent.exe")
+              for name in helpers:
                   shutil.copy2(source / name, internal / "winpty" / name)
           PY
 

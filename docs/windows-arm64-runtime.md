@@ -27,6 +27,8 @@ job 是**可选**的：`continue-on-error`，release 汇总只要求原来四个
 | grpcio（连同 qdrant-client、mem0ai） | 1.81.1 | 不装：没有 arm64 wheel，sdist 用 MSVC arm64 编译报 D8016（`/std:c++17` 与 `/std:c11` 冲突） | **mem0 记忆提供方在 arm64 上不可用**（qdrant-client 顶层导入 grpc，mem0ai 又导入 qdrant-client）；其他记忆提供方不受影响 |
 | firecrawl-anydoc | 0.2.4 | 不装（只有 x64 wheel，Rust sdist） | `read_file` 的 PDF/Office 文档转换不可用（`read_extract._anydoc()` 返回 None） |
 
+另外，pywinpty 的 win_arm64 wheel 只带 ConPTY 后端（`OpenConsole.exe`、`conpty.dll`），没有旧的 winpty agent；Windows 11 本来就走 ConPTY，不影响终端。
+
 实际装进构建环境的完整列表在 job 的 `diagnostics/win32-arm64-installed.txt`。
 
 `scripts/smoke_runtime_voice_win_arm64.py` 代替 `smoke_runtime_voice.py`，

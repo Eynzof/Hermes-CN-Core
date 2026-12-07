@@ -110,7 +110,7 @@ the old key and will reject anything signed by the new one.
    git tag runtime-v0.14.0-cn.1
    git push origin runtime-v0.14.0-cn.1
    ```
-3. The `release-runtime` workflow validates the tag against `pyproject.toml` and runs once per platform (Windows-x64 / macOS-arm64 / macOS-x64 / Linux-x64). The manifest signing key is required even for manual candidate builds; an unsigned build fails before packaging.
+3. The `release-runtime` workflow validates the tag against `pyproject.toml` and runs once per platform (Windows-x64 / macOS-arm64 / macOS-x64 / Linux-x64, plus the optional Windows-arm64 build described in [windows-arm64-runtime.md](windows-arm64-runtime.md)). The manifest signing key is required even for manual candidate builds; an unsigned build fails before packaging.
 4. Each job:
    - Builds a self-contained executable via PyInstaller
    - On macOS, normalizes PyInstaller-collected `.framework` directories back
@@ -120,7 +120,8 @@ the old key and will reject anything signed by the new one.
    - Zips the dist directory as `hermes-agent-cn-runtime-<platform>-<arch>.zip`
      and preserves symlinks for macOS artifacts
    - Signs the manifest with `scripts/sign_runtime_manifest.py`
-5. The aggregate `release` job verifies all four archives against their signed
+5. The aggregate `release` job verifies the four required archives (and the
+   Windows-arm64 one when that optional job succeeded) against their signed
    manifest hashes and checks that their version, channel and source commit
    agree. Tag-triggered builds create a **draft** GitHub Release. They do not
    automatically publish or change GitHub's latest release.
@@ -247,4 +248,5 @@ $ (cd dist && zip -r -y ../out/hermes-agent-cn-runtime-darwin-arm64.zip hermes-a
   The project-owned Ed25519 manifest signature and archive hash are mandatory
   on every platform; these signatures do not establish Windows publisher trust.
 * **Cross-arch builds**: x64-only for Linux today. Add arm64 matrix
-  entry once we have a runner.
+  entry once we have a runner. Windows arm64 builds natively on the hosted
+  `windows-11-arm` runner; see [windows-arm64-runtime.md](windows-arm64-runtime.md).

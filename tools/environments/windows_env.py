@@ -260,7 +260,12 @@ def _do_refresh_env_from_registry() -> None:
         path_parts.append(usr_val)
 
     if path_parts:
-        os.environ["PATH"] = _merge_dedup_paths(*path_parts)
+        # [CN-fork] P-111: the registry PATH replaces the process PATH, which
+        # dropped the CN desktop's ``desktop-bin`` (its ``hermes`` launcher for
+        # the managed runtime) — ``hermes`` in the terminal then resolved to
+        # another install. Keep that one dir pinned first.
+        pinned = os.environ.get("HERMES_DESKTOP_CLI_DIR", "").strip()
+        os.environ["PATH"] = _merge_dedup_paths(*([pinned] if pinned else []), *path_parts)
 
     # --- PATHEXT ---
     sys_val, sys_type = _read_registry_value(

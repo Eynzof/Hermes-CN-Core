@@ -3395,6 +3395,15 @@ class LocalEnvironment(BaseEnvironment):
         """Rewrite native/mixed Windows paths before quoting for Git Bash."""
         return _quote_bash_path(path)
 
+    def _desktop_cli_dir_for_shell(self) -> str | None:
+        """[CN-fork] P-111: the desktop's ``desktop-bin`` in bash form.
+
+        Git Bash needs ``/c/...``: a native ``C:\\...`` entry would be split
+        at the drive colon.
+        """
+        value = os.environ.get("HERMES_DESKTOP_CLI_DIR", "").strip()
+        return _bash_safe_path(value) if value else None
+
     def _quote_cwd_for_cd(self, cwd: str) -> str:
         """Rewrite native/mixed Windows CWD paths before quoting for Git Bash."""
         return _quote_bash_path(cwd)

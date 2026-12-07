@@ -928,6 +928,14 @@ class BaseEnvironment(ABC):
         """
         return shlex.quote(path)
 
+    def _desktop_cli_dir_for_shell(self) -> str | None:
+        """[CN-fork] P-111: dir to keep first on PATH, in this shell's path form.
+
+        Only the local backend has one (the desktop's ``desktop-bin``); remote
+        backends run on another machine and return None.
+        """
+        return None
+
     def _wrap_command(self, command: str, cwd: str) -> str:
         """Build the full bash script that sources snapshot, cd's, runs command,
         re-dumps env vars, and emits CWD markers."""
@@ -985,6 +993,25 @@ class BaseEnvironment(ABC):
                 f'else unset {name}; fi'
             )
             parts.append(f"unset {present} {value}")
+
+        # [CN-fork] P-111: the CN desktop exports HERMES_DESKTOP_CLI_DIR (its
+        # ``desktop-bin``, holding a ``hermes`` launcher for the managed
+        # runtime) and puts it first on the gateway's PATH. The session
+        # snapshot above re-exports the LOGIN shell's PATH, where profile
+        # scripts / path_helper put e.g. ``~/.local/bin`` (another Hermes
+        # install, own ``~/.hermes``) ahead of it — so ``hermes config set``
+        # typed by the agent changed the wrong install. Re-pin the dir first,
+        # dropping other copies so the re-dumped snapshot doesn't grow.
+        pinned_cli_dir = self._desktop_cli_dir_for_shell()
+        if pinned_cli_dir:
+            parts.append(
+                f"__hermes_d={shlex.quote(pinned_cli_dir)}; "
+                '__hermes_p=":${PATH}:"; '
+                '__hermes_p="${__hermes_p//":${__hermes_d}:"/:}"; '
+                '__hermes_p="${__hermes_p#:}"; __hermes_p="${__hermes_p%:}"; '
+                'export PATH="${__hermes_d}${__hermes_p:+:${__hermes_p}}"; '
+                "unset __hermes_d __hermes_p"
+            )
 
         # Harness attribution: every tool subprocess advertises that it runs
         # under Hermes via the cross-agent ``AI_AGENT`` standard (read by e.g.

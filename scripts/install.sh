@@ -29,6 +29,8 @@ INSTALL_COMMIT=""
 CHANNEL="${HERMES_INSTALL_CHANNEL:-}"
 INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+# [CN-fork] 7df43dbba7: --isolated-dir PATH keeps checkout, data and caches under PATH.
+ISOLATED_LAYOUT=false
 STAGE=""
 WANT_MANIFEST=false
 JSON=false
@@ -46,7 +48,7 @@ INSTALL_IN_STAGE=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --branch|-Branch|--commit|-Commit|--channel|-Channel|--dir|--hermes-home|-HermesHome|--stage|-Stage)
+        --branch|-Branch|--commit|-Commit|--channel|-Channel|--dir|--hermes-home|-HermesHome|--stage|-Stage|--isolated-dir)
             option="$1"
             if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
                 printf '%s needs a value\n' "$option" >&2
@@ -59,6 +61,10 @@ while [ $# -gt 0 ]; do
                 --dir) INSTALL_DIR="$2" ;;
                 --hermes-home|-HermesHome) HERMES_HOME="$2" ;;
                 --stage|-Stage) STAGE="$2" ;;
+                # [CN-fork] 7df43dbba7: the bootstrap writes install.log under HERMES_HOME before it
+                # clones, so data cannot live inside the checkout as it did; HERMES_HOME=PATH puts the
+                # checkout at PATH/hermes-agent (the default INSTALL_DIR) and the data beside it.
+                --isolated-dir) HERMES_HOME="$2"; ISOLATED_LAYOUT=true ;;
             esac
             shift 2 ;;
         --manifest|-Manifest) WANT_MANIFEST=true; shift ;;
@@ -71,7 +77,7 @@ while [ $# -gt 0 ]; do
         --verbose|-Verbose) VERBOSE=true; shift ;;
         -h|--help)
             echo "Usage: install.sh [--channel stable|main] [--branch NAME] [--commit SHA]"
-            echo "                  [--dir PATH] [--hermes-home PATH]"
+            echo "                  [--dir PATH] [--hermes-home PATH] [--isolated-dir PATH]"
             echo "                  [--manifest] [--stage NAME] [--json]"
             echo "                  [--non-interactive] [--include-desktop] [--verbose]"
             echo "                  [--skip-browser] [--skip-computer-use]"
@@ -79,6 +85,8 @@ while [ $# -gt 0 ]; do
             echo "  --channel       stable (default): the latest published release, then release"
             echo "                  to release. main: every commit. Also HERMES_INSTALL_CHANNEL;"
             echo "                  an explicit choice is saved like 'hermes update --set-channel'."
+            echo "  --isolated-dir  Self-contained install: checkout, data and installer caches"
+            echo "                  all under PATH (same as --hermes-home PATH plus cache dirs)."
             echo "  --skip-browser  Do not install the browser (Chromium). Alias: --no-playwright."
             echo "                  Remembered by later installs and 'hermes update';"
             echo "                  undo with 'hermes pm install chromium'."
@@ -94,6 +102,17 @@ case "$CHANNEL" in
     ""|stable|main) ;;
     *) printf -- '--channel must be stable or main, not %s\n' "$CHANNEL" >&2; exit 2 ;;
 esac
+
+if [ "$ISOLATED_LAYOUT" = true ]; then
+    # [CN-fork] 7df43dbba7: absolute, so `--isolated-dir hermes` means <cwd>/hermes after later cd's.
+    case "$HERMES_HOME" in
+        /*) ;;
+        *) HERMES_HOME="$PWD/$HERMES_HOME" ;;
+    esac
+    export UV_CACHE_DIR="${UV_CACHE_DIR:-$HERMES_HOME/cache/uv}"
+    export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$HERMES_HOME/cache/pip}"
+    export npm_config_cache="${npm_config_cache:-$HERMES_HOME/cache/npm}"
+fi
 
 INSTALL_DIR="${INSTALL_DIR:-$HERMES_HOME/hermes-agent}"
 export HERMES_HOME

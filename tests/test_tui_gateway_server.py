@@ -718,6 +718,12 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
 
     fixed_info = {"model": "gold-model", "provider": "gold-provider", "usage": {"total": 15}}
     usage = server._get_usage(_Agent())
+    # P-109: the real compute host runs server._run_prompt_submit, so its
+    # message.complete carries the same per-turn usage as the inline path.
+    _tu_session: dict = {}
+    _tu_agent = _Agent()
+    server._mark_turn_usage_baseline(_tu_session, _tu_agent)
+    turn_usage = server._turn_usage(_tu_session, _tu_agent)
     monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda _session: None)
     monkeypatch.setattr(server, "_persist_branch_seed", lambda _session: None)
@@ -754,7 +760,10 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
                 sid = frame["sid"]
                 server._emit("message.start", sid)
                 server._emit("message.delta", sid, {"text": "hi"})
-                server._emit("message.complete", sid, {"text": "hi", "usage": usage, "status": "complete"})
+                server._emit(
+                    "message.complete", sid,
+                    {"text": "hi", "usage": usage, "status": "complete", "turn_usage": turn_usage},
+                )
                 server._emit("session.info", sid, dict(fixed_info))
                 if on_complete is not None:
                     on_complete(

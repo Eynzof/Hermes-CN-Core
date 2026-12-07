@@ -3046,6 +3046,20 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
             copilot_sources = ["gh_cli"] + [f"env:{v}" for v in COPILOT_ENV_VARS]
             if all(_is_suppressed(provider, s) for s in copilot_sources):
                 return changed, active_sources
+            # [CN-fork] P-113: same gate as anthropic above — only auto-discover
+            # a gh CLI / env token when the user explicitly chose Copilot
+            # (active_provider, model.provider, a MoA slot, or a Copilot env
+            # var). Without it, any machine with ``gh auth login`` got a
+            # Copilot pool entry it never asked for: every credential listing
+            # ran ``gh auth token`` plus a token exchange (retries up to
+            # ~35s) and logged "token exchange degraded" (168/day in the
+            # desktop self-audit) while the user ran a different provider.
+            try:
+                from hermes_cli.auth import is_provider_explicitly_configured
+                if not is_provider_explicitly_configured("copilot"):
+                    return changed, active_sources
+            except ImportError:
+                pass
             token, source = resolve_copilot_token()
             if token:
                 # ``resolve_copilot_token`` returns exactly "gh auth token"

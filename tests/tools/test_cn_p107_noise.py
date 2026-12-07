@@ -75,6 +75,7 @@ def test_copilot_degraded_warning_once_per_source(caplog, monkeypatch):
     monkeypatch.setattr(cp, "_COPILOT_DEGRADED_WARNED", set())
     import hermes_cli.auth as auth
     monkeypatch.setattr(auth, "is_source_suppressed", lambda *a, **k: False)
+    monkeypatch.setattr(auth, "is_provider_explicitly_configured", lambda p: True)  # P-113 gate
     monkeypatch.setattr(cp, "_upsert_entry", lambda *a, **k: False, raising=False)
     import hermes_cli.copilot_auth as ca
     monkeypatch.setattr(ca, "resolve_copilot_token", lambda: ("ghu_raw", "gh auth token"), raising=False)

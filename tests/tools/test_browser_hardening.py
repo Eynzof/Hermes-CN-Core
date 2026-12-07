@@ -3,7 +3,6 @@
 import urllib.parse
 from unittest.mock import patch
 
-
 class TestSessionInactivityTimeout:
 
     def test_default_matches_config_default(self, monkeypatch):

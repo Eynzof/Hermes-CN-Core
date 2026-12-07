@@ -22,7 +22,8 @@ CALLS = {
                      "limit": 4, "offset": 2, "output_mode": "count", "context": 3, "order": "modified"},
     "patch": {"path": "output", "old_string": "old", "new_string": "new", "replace_all": True,
               "mode": "replace", "patch": None, "cross_profile": False},
-    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp"},
+    # [CN-fork] P-049: token_kill / max_lines are part of the sandbox terminal stub.
+    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp", "token_kill": True, "max_lines": None},
 }
 
 
@@ -82,7 +83,9 @@ def test_generated_file_rpc_kwargs_correlation_and_authority(tmp_path, monkeypat
             assert not (rpc / f"res_{seq:06d}").exists()
         assert seen == [] and counter == [0]
         for name, args in CALLS.items():
-            blocked = {"background", "heartbeat", "pty", "notify", "notify_on_complete", "watch_patterns", "persist_on_release"} if name == "terminal" else set()
+            # [CN-fork] P-061: the runtime blocked set (process-session params included).
+            from tools.code_execution_rpc import _TERMINAL_BLOCKED_PARAMS
+            blocked = set(_TERMINAL_BLOCKED_PARAMS) if name == "terminal" else set()
             schema_keys = set(registry.get_entry(name).schema["parameters"]["properties"]) - blocked
             assert schema_keys <= set(args), (name, schema_keys - set(args))
             assert namespace[name](**args) == {"name": name, "args": args}

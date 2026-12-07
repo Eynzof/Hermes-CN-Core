@@ -616,6 +616,11 @@ def _acquire_discovery_lock_with_retry():
     return cookie
 
 
+# [CN-fork P-014] "configured but SDK missing" is warned at most once per process (discovery re-runs on
+# startup, /reload-mcp and cron ticks).
+_warned_mcp_sdk_unavailable = False
+
+
 def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[str]:
     """Entry point: load config, connect servers, register tools. [] without the ``mcp``
     package; idempotent (only servers missing from a previous call are retried).
@@ -645,7 +650,16 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
     # SDK import deferred to here so a config without servers — or a -t filter that keeps
     # none — never pays it.
     if not _core._ensure_mcp_sdk():
-        logger.debug("MCP SDK not available -- skipping MCP tool discovery")
+        # [CN-fork P-014] Servers ARE configured here: a frozen desktop runtime shipped without the
+        # ``mcp`` package registered nothing and logged nothing at INFO (issue #16). Warn once.
+        global _warned_mcp_sdk_unavailable
+        if not _warned_mcp_sdk_unavailable:
+            _warned_mcp_sdk_unavailable = True
+            logger.warning("mcp_servers are configured but the MCP SDK is not available in this runtime -- "
+                           "no MCP tools will be registered. Install the 'mcp' package (frozen/desktop "
+                           "builds must bundle it).")
+        else:
+            logger.debug("MCP SDK not available -- skipping MCP tool discovery")
         return []
     cookie = _acquire_discovery_lock_with_retry()
     try:

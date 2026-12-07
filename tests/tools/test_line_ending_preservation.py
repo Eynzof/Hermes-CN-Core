@@ -8,6 +8,7 @@ CRLF endings while the replacement is LF-only).
 See issue #507 (Roo Code deep-dive, item 2c).
 """
 
+import orjson
 import json
 
 import pytest
@@ -84,6 +85,29 @@ class TestPatchCRLFPreservation:
         assert _crlf_count(raw) == 5
         assert b"key=99\r\n" in raw
 
+    def test_patch_on_lf_file_stays_lf(self, hermes_home, tmp_path):
+        """LF file with LF new_string stays LF — no spurious CRLF added."""
+        from tools.file_tools import _handle_patch
+
+        target = tmp_path / "config.ini"
+        target.write_bytes(b"[a]\nkey=1\n\n[b]\nkey=2\n")
+
+        result = _handle_patch(
+            {
+                "mode": "replace",
+                "path": str(target),
+                "old_string": "key=1",
+                "new_string": "key=99",
+            },
+            task_id="crlf_patch_2",
+        )
+        d = json.loads(result)
+        assert not d.get("error"), d
+
+        raw = target.read_bytes()
+        assert _crlf_count(raw) == 0, (
+            f"Spurious CRLF added to LF file: {raw!r}"
+        )
 
     def test_patch_multiline_replacement_on_crlf(self, hermes_home, tmp_path):
         """Multi-line new_string with bare LFs should be CRLF-converted
@@ -142,6 +166,19 @@ class TestWriteFileCRLFPreservation:
         )
         assert _crlf_count(raw) == 3
 
+    def test_new_file_written_as_is(self, hermes_home, tmp_path):
+        """No pre-existing file → write content verbatim (LF by default)."""
+        from tools.file_tools import _handle_write_file
+
+        target = tmp_path / "new.txt"
+        result = _handle_write_file(
+            {"path": str(target), "content": "a\nb\nc\n"},
+            task_id="crlf_write_2",
+        )
+        d = json.loads(result)
+        assert "error" not in d, d
+
+        assert target.read_bytes() == b"a\nb\nc\n"
 
     def test_overwrite_lf_file_stays_lf(self, hermes_home, tmp_path):
         """Pre-existing LF file should not get spurious CRLFs."""
@@ -155,7 +192,7 @@ class TestWriteFileCRLFPreservation:
             {"path": str(target), "content": "X\nY\nZ\n"},
             task_id="crlf_write_3",
         )
-        d = json.loads(result)
+        d = orjson.loads(result)
         assert "error" not in d, d
 
         raw = target.read_bytes()

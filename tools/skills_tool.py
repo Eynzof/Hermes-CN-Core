@@ -278,8 +278,25 @@ def find_all_skills(*, skip_disabled: bool = False) -> list[dict[str, Any]]:
     """Loadable skills (name, description, category): ``name`` is what skill_view() accepts —
     the declared name, or the exact relative path for a same-tier duplicate. Shadowed and
     unloadable copies are left out. ``skip_disabled=True`` ignores disabled state (config UI)."""
-    return [{"name": s["load_name"], "description": s["description"], "category": s["category"]}
+    # [CN-fork] origin / source_path / skill_file are kept for Desktop/dashboard consumers (fork contract).
+    try:
+        from tools.skills_sync import _read_manifest
+        bundled_names = set(_read_manifest())
+    except Exception:
+        bundled_names = set()
+    return [{"name": s["load_name"], "description": s["description"], "category": s["category"],
+             "origin": _skill_origin(s["load_name"], Path(s["path"]).parent, bundled_names),
+             "source_path": str(Path(s["path"]).parent), "skill_file": str(s["path"])}
             for s in _skill_catalog(skip_disabled=skip_disabled) if s["load_name"]]
+
+
+def _skill_origin(name: str, skill_dir: Path, bundled_names: set) -> str:
+    """[CN-fork] Best-effort source classification for dashboard/UI consumers: builtin / user / external."""
+    try:
+        skill_dir.relative_to(SKILLS_DIR)
+    except ValueError:
+        return "external"
+    return "builtin" if name in bundled_names else "user"
 
 
 def sort_skills(skills: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -576,7 +593,8 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
         else:
             candidates = [candidates[i] for i in contenders]
     if len(candidates) > 1:
-        paths = [str(smd) for _, smd in candidates]
+        # [CN-fork] POSIX-style separators in the surfaced paths (the lookup accepts forward slashes everywhere).
+        paths = [smd.as_posix() for _, smd in candidates]
         # A root-level copy's path IS the bare name, so it can't disambiguate itself.
         load_names = sorted({_owned_relative(sd, smd, all_dirs) for sd, smd in candidates} - {name})
         logger.warning("Skill name collision for '%s': %d candidates — %s", name, len(candidates), "; ".join(paths))
@@ -682,9 +700,9 @@ def skill_view(
             _parse_tags(hermes_meta.get(k) or frontmatter.get(k, "")) for k in ("tags", "related_skills"))
         linked_files = _skill_linked_files(skill_dir)
         try:
-            rel_path = str(skill_md.relative_to(active_skills_dir))
+            rel_path = skill_md.relative_to(active_skills_dir).as_posix()  # [CN-fork] skill identifier, POSIX on Windows too
         except ValueError:  # external skill — relative to its own parent dir
-            rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
+            rel_path = skill_md.relative_to(skill_md.parent.parent).as_posix() if skill_md.parent.parent else skill_md.name
         skill_name = frontmatter.get("name", skill_md.stem if not skill_dir else skill_dir.name)
         readiness, readiness_extras = _skill_readiness(frontmatter, skill_name)
         rendered_content = content if not preprocess else _preprocess_skill(

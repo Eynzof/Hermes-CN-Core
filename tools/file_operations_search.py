@@ -804,7 +804,7 @@ class SearchMixin:
         """Existence probe; stdout contains "exists" or "not_found" (or the probe's
         ``cwd_error`` when the exec wrapper itself failed)."""
         if self._native_read_enabled():
-            full = path if os.path.isabs(path) else os.path.join(getattr(self.env, "cwd", None) or self.cwd, path)
+            full = self._native_path(path)  # [CN-fork P-033] MSYS → native on Windows
             return ExecuteResult(stdout="exists" if os.path.exists(full) else "not_found")
         return self._exec(f"test -e {self._escape_shell_arg(path)} && echo exists || echo not_found")
 
@@ -820,9 +820,16 @@ class SearchMixin:
         parent = os.path.dirname(path) or "."
         basename_query = os.path.basename(path)
         hint_parts = [f"Path not found: {path}"]
-        parent_check = self._exec(f"test -d {self._escape_shell_arg(parent)} && echo yes || echo no")
+        if self._native_read_enabled():  # [CN-fork P-030/P-033] no POSIX test/ls under PowerShell
+            native_parent = self._native_path(parent)
+            entries = sorted(os.listdir(native_parent))[:20] if os.path.isdir(native_parent) else None
+            parent_check = ExecuteResult(stdout="yes" if entries is not None else "no")
+        else:
+            entries = None
+            parent_check = self._exec(f"test -d {self._escape_shell_arg(parent)} && echo yes || echo no")
         if "yes" in parent_check.stdout and basename_query:
-            ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(parent)} 2>/dev/null | head -20")
+            ls_result = (ExecuteResult(stdout="\n".join(entries), exit_code=0) if entries is not None else
+                         self._exec(f"ls -1 -- {self._escape_shell_arg(parent)} 2>/dev/null | head -20"))
             if ls_result.exit_code == 0 and ls_result.stdout.strip():
                 lq = basename_query.lower()
                 candidates = [

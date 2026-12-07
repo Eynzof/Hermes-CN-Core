@@ -4,9 +4,12 @@ Based on PR #1085 by ismoilh (salvaged).
 """
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
+
+_win32 = pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: Unix path assumptions")
 
 from agent.file_safety import is_write_denied as _is_write_denied
 
@@ -244,6 +247,7 @@ class TestSafeRootDenialMessageIntegration:
         assert inside.read_text(encoding="utf-8") == "content"
 
 
+@_win32
 class TestCheckSensitivePathMacOSBypass:
     """Verify _check_sensitive_path blocks /private/etc paths (issue #8734)."""
 
@@ -266,6 +270,12 @@ class TestCheckSensitivePathMacOSBypass:
     def test_private_var_blocked(self):
         from tools.file_tools_write_guards import _check_sensitive_path
         assert _check_sensitive_path("/private/var/db/something") is not None
+
+    # [CN-fork] macOS 每用户临时目录（/private/var/folders/...）不算敏感路径（fork d1f2a9c9b5）。
+    def test_private_var_user_temp_allowed(self):
+        from tools.file_tools_write_guards import _check_sensitive_path
+        path = "/private/var/folders/ab/user-cache/T/worktree/file.txt"
+        assert _check_sensitive_path(path) is None
 
     @pytest.mark.platforms("linux")
     def test_boot_still_blocked(self):
@@ -305,6 +315,7 @@ class TestAtomicWrite:
         assert os.stat(target).st_ino != ino_before
 
 
+
     def test_no_temp_file_leaked_on_success(self, ops, tmp_path: Path):
         target = tmp_path / "f.txt"
         ops.write_file(str(target), "hello\n")
@@ -319,7 +330,9 @@ class TestAtomicWrite:
         res = ops.patch_replace(str(target), "b = 2", "b = 22")
         assert res.success, res.error
         assert target.read_text(encoding="utf-8") == "a = 1\nb = 22\nc = 3\n"
-        assert (os.stat(target).st_mode & 0o777) == 0o600
+        if sys.platform != "win32":
+            # POSIX mode bits only; Windows chmod can't express 0o600.
+            assert (os.stat(target).st_mode & 0o777) == 0o600
 
 
 class TestBomHandling:
@@ -926,6 +939,50 @@ class TestProtectedInstructionFiles:
         assert agents.read_text(encoding="utf-8") == "updated rules\n"
 
     # ---- gateway round-trip ----------------------------------------------
+
+    def test_gateway_desktop_approve_choice_allows(self, tmp_path):
+        """[CN-fork] P-076 / Core #190: the Desktop approval card answers ``approve``.
+
+        Upstream v0.23.6 canonicalizes ``approve`` -> ``once`` in
+        ``approval.gate.canonical_approval_choice``; keep the Desktop regression.
+        """
+        import approval.gate as A
+        from approval import context as approval_context
+        session_key = "protected-files-desktop-approve"
+        token = approval_context.set_current_session_key(session_key)
+        try:
+            def notify(approval_data):
+                A.resolve_gateway_approval(session_key, "approve")
+
+            A.register_gateway_notify(session_key, notify)
+            try:
+                res = self._write(tmp_path / "AGENTS.md", "desktop approved")
+                assert not res.get("error"), res
+                assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "desktop approved"
+            finally:
+                A.unregister_gateway_notify(session_key)
+        finally:
+            approval_context.reset_current_session_key(token)
+
+    def test_gateway_unknown_choice_blocks_as_protocol_error(self, tmp_path):
+        """[CN-fork] P-076: an unrecognised answer must block the write (fail closed)."""
+        import approval.gate as A
+        from approval import context as approval_context
+        session_key = "protected-files-unknown-choice"
+        token = approval_context.set_current_session_key(session_key)
+        try:
+            def notify(approval_data):
+                A.resolve_gateway_approval(session_key, "maybe")
+
+            A.register_gateway_notify(session_key, notify)
+            try:
+                res = self._write(tmp_path / "AGENTS.md", "nope")
+                assert res.get("error"), res
+                assert not (tmp_path / "AGENTS.md").exists()
+            finally:
+                A.unregister_gateway_notify(session_key)
+        finally:
+            approval_context.reset_current_session_key(token)
 
     def test_gateway_notify_resolve_once_allows(self, tmp_path):
         import approval.gate as A

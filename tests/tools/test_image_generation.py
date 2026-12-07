@@ -6,8 +6,8 @@ whitelist, default merging, GPT quality override, and model resolution
 fallback. Does NOT exercise fal_client submission — that's covered by
 tests/tools/test_managed_media_gateways.py.
 """
-
 from __future__ import annotations
+
 
 from unittest.mock import patch
 
@@ -86,6 +86,18 @@ class TestFalCatalog:
         for mid, meta in image_tool.FAL_MODELS.items():
             missing = required - set(meta.keys())
             assert not missing, f"{mid} missing required keys: {missing}"
+
+
+    def test_upscale_is_opt_in_for_every_model(self, image_tool):
+        """Upscaling is opt-in (since Aug 2026): the Clarity upscaler is a
+        creative enhancer that can alter fine detail, so no catalog entry
+        chains it by default; callers pass upscale=true when they want it.
+
+        P-098: this test still asserted the earlier default-on policy and
+        reused the name of TestImageSizePresetFamily's klein preset test.
+        """
+        for mid, meta in image_tool.FAL_MODELS.items():
+            assert meta["upscale"] is False, f"{mid} should not upscale by default"
 
 
     def test_edit_capable_entries_declare_a_full_edit_contract(self, image_tool):

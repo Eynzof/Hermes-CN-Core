@@ -83,8 +83,12 @@ class TestForegroundTimeoutCap:
             mock_env = MagicMock()
             mock_env.execute.return_value = {"output": "usage", "returncode": 0}
 
+            # token_kill rewrites known commands through rtk when the binary is
+            # installed (P-049): disable rtk detection so the guard's raw-command
+            # passthrough is hermetic on hosts that happen to have rtk.
             with patch("tools.terminal_tool._active_environments", {"default": mock_env}), \
                  patch("tools.terminal_tool._last_activity", {"default": 0}), \
+                 patch("tools.rtk_provision._rtk_available", return_value=False), \
                  patch("tools.terminal_tool._check_all_guards", return_value={"approved": True}):
                 result = json.loads(terminal_tool(command="pnpm dev --help"))
 

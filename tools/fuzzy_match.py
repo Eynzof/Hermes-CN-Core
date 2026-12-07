@@ -660,27 +660,40 @@ def _detect_backslash_doubling(matched_regions: str, old_string: str,
         "as they appear in the file.")
 
 
-# (literal escape, control char, how old_string shows it typed the real char). A CR of a
-# CRLF line ending is no evidence: a LF old_string matches CRLF lines, and a CR inside
-# ``\r\n`` is the file's line ending, not text the model meant.
-_UNESCAPABLE = (("\\t", "\t", re.compile("\t")), ("\\r", "\r", re.compile("\r(?!\n)")))
+# [CN-fork] P-074: a literal escape is converted only where its POSITION makes it unambiguous.
+# ``\r`` only directly before a real line break; ``\t`` only in indentation (line start, or after a
+# literal ``\n`` this helper deliberately preserves). Runs are handled together so ``\t\t`` at a
+# line start becomes two real tabs. A newly added Windows path (``tdx_local\run.bat``,
+# ``dir\test\file.txt``) is therefore never split or tab-mangled.
+_CR_ESCAPE_BEFORE_NEWLINE = re.compile(r"\\r(?=\n)")
+_TAB_ESCAPE_INDENT = re.compile(r"(?m)(?:(?<=\\n)|^)((?:\\t)+)")
 
 
 def _maybe_unescape_new_string(new_string: str, content: str, matches: list[Span],
                                old_string: str) -> str:
-    """Convert literal ``\\t``/``\\r`` in new_string to control chars, per sequence, only when
-    the matched region holds the real char AND old_string carries it (real, or as the same
-    literal escape). Serialization drift hits both strings alike, so a region char old_string
-    never mentioned -- a tab or CR the fuzzy match absorbed as wrap whitespace or a line
-    ending -- leaves new_string's ``C:\\reports`` verbatim. ``sep = "\\t"`` files are left
-    alone (no real tab in the region); ``\\n`` is excluded: it would mangle source literals."""
+    """Convert literal ``\\t``/``\\r`` in new_string to control chars, per sequence, only where
+    the file vouches for it: EVERY replaced region contains the real control char and NONE of
+    them holds the literal two-character escape. ``\\n`` is excluded: rewriting it would mangle
+    source escape literals.
+
+    [CN-fork] P-074 (Core #183): a CRLF file puts a real CR in every multiline region, so "the
+    region has a CR" cannot mean "new_string's ``\\r`` meant a CR": the file itself holds the
+    backslash of ``tdx_local\\run_mainwave.bat``, and rewriting it split the line while the tool
+    reported success. A sequence the file holds literally is left as sent; ``\\t`` converts only in
+    indentation and ``\\r`` only directly before a real line break. ``old_string`` is accepted for
+    the upstream signature and not needed by these positional rules."""
     if "\\t" not in new_string and "\\r" not in new_string:
         return new_string
-    matched_regions = _matched_regions(content, matches)
-    for literal, control, typed in _UNESCAPABLE:
-        if (literal in new_string and control in matched_regions
-                and (literal in old_string or typed.search(old_string))):
-            new_string = new_string.replace(literal, control)
+    regions = [content[start:end] for start, end in matches]
+    for literal, control in (("\\t", "\t"), ("\\r", "\r")):
+        if literal not in new_string or any(literal in region for region in regions):
+            continue
+        if not all(control in region for region in regions):
+            continue
+        if literal == "\\t":
+            new_string = _TAB_ESCAPE_INDENT.sub(lambda match: control * (len(match.group(1)) // 2), new_string)
+        else:
+            new_string = _CR_ESCAPE_BEFORE_NEWLINE.sub(control, new_string)
     return new_string
 
 

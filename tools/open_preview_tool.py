@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 
 from tools import desktop_ui
 from tools.registry import tool_error
+from utils import env_var_enabled
 
 
 def _normalize_target(raw: str) -> str:
@@ -87,3 +88,8 @@ def open_preview_tool(url: str, label: str = "") -> str:
         "Failed to open the preview pane: ",
         "The preview pane is only available in the Hermes desktop app.",
         {"success": True, "url": target, "label": label})
+
+
+def check_open_preview_requirements() -> bool:
+    """Desktop GUI only — HERMES_DESKTOP is set on the gateway the app spawns (CN fork; used by tests/toolset gating)."""
+    return env_var_enabled("HERMES_DESKTOP")

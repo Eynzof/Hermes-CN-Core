@@ -286,3 +286,68 @@ class TestDDGSSearchOnlyErrors:
         assert result["success"] is False
         assert "search-only" in result["error"].lower()
         assert "duckduckgo" in result["error"].lower() or "ddgs" in result["error"].lower()
+
+
+def test_frozen_runtime_spawns_worker_through_run_script(monkeypatch):
+    """#620: the frozen CN runtime has no python, so the worker must go via __run-script."""
+    import subprocess as _subprocess
+    from plugins.web.ddgs import provider
+
+    captured = {}
+
+    class _Proc:
+        pid = 4242
+
+        def communicate(self, _input=None, timeout=None):
+            return ('{"ok": true, "results": []}', "")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        return _Proc()
+
+    monkeypatch.setattr(provider.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(_subprocess, "Popen", fake_popen)
+    assert provider._run_ddgs_search_bounded("hermes", 3) == []
+    argv = captured["argv"]
+    assert argv[0] == provider.sys.executable
+    assert argv[1] == "__run-script"
+    assert argv[2].endswith("_search_worker.py")
+
+
+def test_worker_envelope_survives_leading_stdout_noise(monkeypatch):
+    import subprocess as _subprocess
+    from plugins.web.ddgs import provider
+
+    class _Proc:
+        pid = 4243
+
+        def communicate(self, _input=None, timeout=None):
+            return ('startup notice\n{"ok": true, "results": [{"title": "t"}]}', "")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(_subprocess, "Popen", lambda argv, **kw: _Proc())
+    assert provider._run_ddgs_search_bounded("hermes", 3) == [{"title": "t"}]
+

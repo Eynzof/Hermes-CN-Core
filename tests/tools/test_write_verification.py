@@ -1,6 +1,7 @@
 """Tests for write_file post-write content verification (verified flag)."""
 
 import json
+import sys
 from unittest.mock import patch as mock_patch
 
 import pytest
@@ -40,6 +41,13 @@ class TestWriteVerification:
         assert r.get("verified") is True
         assert b"\r\n" in f.read_bytes()
 
+    # [CN-fork] Windows 本地后端校验哈希在进程内计算（P-033b/P-037），mock hashlib 无法制造不一致。
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Mocking hashlib.sha256 can only force a mismatch when the on-disk "
+        "hash comes from the real sha256sum shell; on the Windows local backend "
+        "both sides hash in-process through the mocked module (P-033b/P-037)",
+    )
     def test_hash_mismatch_is_hard_error(self, workdir, monkeypatch):
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")  # the shell sha256sum transport
         f = workdir / "bad.txt"
@@ -63,6 +71,13 @@ class TestWriteVerification:
             r = json.loads(write_file_tool(str(f), "actual content\n", task_id="t-wv3"))
         assert "error" in r and "verification failed" in r["error"]
 
+    # [CN-fork] Windows 本地后端校验哈希在进程内计算（P-033b/P-037），从不调用 sha256sum。
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Simulates sha256sum missing by mocking _exec; on the Windows local "
+        "backend verification hashing is in-process (P-033b/P-037) and never "
+        "shells out, so the scenario is unreachable — verification simply runs",
+    )
     def test_verification_failure_never_breaks_write(self, workdir, monkeypatch):
         # sha256sum unavailable/failing -> verified omitted, write still ok.
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")  # the shell sha256sum transport

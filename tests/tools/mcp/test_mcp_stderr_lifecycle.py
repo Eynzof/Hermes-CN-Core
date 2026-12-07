@@ -1,6 +1,7 @@
 """MCP shutdown releases only the selected profile's cached stderr handle."""
 
 import io
+import re
 from pathlib import Path
 
 from hermes_constants import (
@@ -87,4 +88,5 @@ def test_every_mcp_log_line_carries_a_stamp_hermes_logs_since_reads(tmp_path):
     assert [line[24:] for line in lines] == ["first half second half", "crlf line", "no newline at exit"]
     for line in [banner, *lines]:
         assert _parse_line_timestamp(line) is not None, line
-    assert banner.endswith("===== starting MCP server 'probe' =====")
+    # [CN-fork] P-089: the banner also names the launching process, e.g. "(pid 123, cli: hermes mcp test)".
+    assert re.search(r"===== starting MCP server 'probe' \(pid \d+[^)]*\) =====$", banner), banner

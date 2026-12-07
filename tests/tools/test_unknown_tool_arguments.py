@@ -39,11 +39,15 @@ def probe_tool():
 def test_closed_schema_refuses_unknown_keys_before_the_handler_runs(probe_tool):
     seen = probe_tool("mcp__probe__closed", additionalProperties=False)
 
-    result = json.loads(call_path.handle_function_call("mcp__probe__closed", {"arguments": {"query": "hello"}}))
-
+    # [CN-fork P-104] An {"arguments": {...}} wrapper is peeled before validation, so the
+    # wrapped call reaches the handler with the real arguments ...
+    wrapped = json.loads(call_path.handle_function_call("mcp__probe__closed", {"arguments": {"query": "hello"}}))
+    assert wrapped == {"ok": True, "query": "hello"} and seen == [{"query": "hello"}]
+    seen.clear()
+    # ... while a genuinely unknown key is still refused before the handler runs.
+    result = json.loads(call_path.handle_function_call("mcp__probe__closed", {"query": "hello", "bogus": 1}))
     assert seen == [], "handler must not run on a malformed call"
-    assert "arguments" in result["error"] and "Valid parameters: query" in result["error"]
-    assert "Do not wrap the arguments" in result["error"]
+    assert "bogus" in result["error"] and "Valid parameters: query" in result["error"]
     assert json.loads(call_path.handle_function_call("mcp__probe__closed", {"query": "hello"})) == {
         "ok": True, "query": "hello"}
 

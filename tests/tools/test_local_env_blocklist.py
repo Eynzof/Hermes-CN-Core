@@ -2,13 +2,13 @@
 
 import json
 import os
-import subprocess
 import sys
 import threading
+import pytest
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 from tests.tools._child_env_fixtures import child_env, observe_child, observe_terminal
 from terminal_backends import local
@@ -981,6 +981,11 @@ class TestNativeEnvironmentContracts:
             proc.stdout.read.return_value = b""
             proc.stdout.read1.return_value = b""
             proc.stderr.read.return_value = b""
+            # The session kernel's reader threads use read1(); an unstubbed
+            # MagicMock returns a truthy Mock forever, so the stderr reader
+            # spun and recorded every call — unbounded memory (P-098: the
+            # tests/tools run grew to 12-24 GB here).
+            proc.stdout.read1.return_value = b""
             proc.stderr.read1.return_value = b""
             proc.wait.return_value = 0
             proc.returncode = 0
@@ -998,7 +1003,12 @@ class TestNativeEnvironmentContracts:
                  "PYTHONPATH": os.pathsep.join(
                      [hermes_root, venv_sp, user_a, user_b]),
              }):
-            execute_code(code="pass", task_id="test-int", enabled_tools=[])
+            try:
+                execute_code(code="pass", task_id="test-int", enabled_tools=[])
+            finally:
+                from tools.code_kernel import shutdown_all_kernels
+
+                shutdown_all_kernels()
 
         assert "PYTHONPATH" in captured["env"], \
             "execute_code never reached Popen"
@@ -1541,6 +1551,7 @@ class TestBlocklistCoverage:
         assert extras.issubset(_HERMES_PROVIDER_ENV_BLOCKLIST)
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: Unix PATH semantics with `os.pathsep` being `;` on Windows")
 class TestSanePathIncludesHomebrew:
     """Verify _SANE_PATH includes macOS Homebrew directories."""
 

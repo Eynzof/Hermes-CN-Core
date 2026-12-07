@@ -32,6 +32,18 @@ from tools.file_operations_common import (
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
+from tools.file_operations_common import SearchMatch
+
+# [CN-fork P-030] Portable in-process search used on the local Windows backend when no ripgrep
+# resolves: the shell find/grep pipelines cannot run under PowerShell (GitHub #334). It cannot
+# honor .gitignore, so vendored/cache and hidden dirs are pruned and the walk is capped.
+_FALLBACK_PRUNE_DIRS = frozenset({
+    "node_modules", "__pycache__", ".git", ".hg", ".svn", ".venv", "venv",
+    "dist", "build", "target", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".tox", ".idea", ".gradle", ".next", ".cache",
+})
+_FALLBACK_MAX_FILES_SCANNED = 50_000
+_FALLBACK_MAX_CONTENT_BYTES = 8 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -281,10 +293,46 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
     def _cat(self, path: str) -> ExecuteResult:
         """``cat`` the file with stderr silenced (missing file → non-zero exit)."""
+        if self._native_read_enabled():  # [CN-fork P-033]
+            data = self._native_read_bytes(path)
+            if data is not None:
+                return ExecuteResult(stdout=data.decode("utf-8", "replace"), exit_code=0)
+            return ExecuteResult(stdout="", exit_code=1)
         return self._exec(f"cat {self._escape_shell_arg(path)} 2>/dev/null")
 
     def _head(self, path: str, nbytes: int) -> ExecuteResult:
+        if self._native_read_enabled():  # [CN-fork P-033]
+            data = self._native_read_bytes(path, nbytes)
+            if data is not None:
+                return ExecuteResult(stdout=data.decode("utf-8", "replace"), exit_code=0)
+            return ExecuteResult(stdout="", exit_code=1)
         return self._exec(f"head -c {nbytes} {self._escape_shell_arg(path)} 2>/dev/null")
+
+    def _native_read_bytes(self, path: str, nbytes: Optional[int] = None) -> Optional[bytes]:
+        """[CN-fork P-033] Bytes of a REGULAR file read in-process (None: missing/unreadable/not regular)."""
+        import stat as _stat
+        try:
+            fd = os.open(self._native_path(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        except OSError:
+            return None
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with open(fd, "rb", closefd=False) as fh:
+                return fh.read() if nbytes is None else fh.read(nbytes)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def _native_list_dir(self, dir_path: str) -> Optional[list[str]]:
+        """[CN-fork P-033] ``ls -1`` in-process (sorted names), None when not native or unreadable."""
+        if not self._native_read_enabled():
+            return None
+        try:
+            return sorted(os.listdir(self._native_path(dir_path or ".")))
+        except OSError:
+            return []
 
     def _fenced_read(self, body: str, *more: str) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         """Run BODY, then each of MORE, each in its own sentinel-delimited segment; return (those
@@ -334,6 +382,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         byte-exact read below: this sample is the binary-admission gate in FRONT of that read, so
         backend noise decoded into it decides whether a file is editable at all.
         """
+        if self._native_read_enabled():  # [CN-fork P-033]
+            return self._native_read_bytes(path, length)
         segments, read_rc, _ = self._fenced_read(
             f"head -c {length} {self._escape_shell_arg(path)} 2>/dev/null | base64")
         if segments is None or read_rc != 0:
@@ -356,14 +406,13 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             exit_code=1)
         if self._native_read_enabled():
             import stat as _stat
-            full = path if os.path.isabs(path) else os.path.join(
-                getattr(self.env, "cwd", None) or self.cwd, path)
+            full = self._native_path(path)
             try:
                 # One lookup, not two: a stat-then-open pair can have the path swapped for a FIFO in
                 # between, and that open blocks this thread forever (no backend timeout covers it).
                 # O_NONBLOCK returns a descriptor for a FIFO instead of waiting, and fstat judges THAT
                 # descriptor, so a non-regular file is rejected rather than read.
-                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
                 try:
                     if _stat.S_ISREG(os.fstat(fd).st_mode):
                         with open(fd, "rb", closefd=False) as fh:
@@ -680,6 +729,17 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         is a stat (symlinks followed) so it answers without touching content. A dangling
         symlink is ``not_regular``, never ``missing``: the entry exists, and a writer
         told the path is free would follow the link and create its target."""
+        if self._native_read_enabled():  # [CN-fork P-033] stat in-process (PowerShell has no [ -f ])
+            import stat as _stat
+            full = self._native_path(path)
+            try:
+                st = os.stat(full)
+            except (FileNotFoundError, NotADirectoryError):
+                return (0, "not_regular") if os.path.islink(full) else (0, "missing")
+            except OSError:
+                st = None
+            if st is not None:
+                return (st.st_size, "ok") if _stat.S_ISREG(st.st_mode) else (0, "not_regular")
         arg = self._escape_shell_arg(path)
         # A missing path ECHOES its sentinel: a non-zero exit with no sentinel means the shell itself did
         # not run (container still starting, removed out-of-band, transport down) — not a missing file.
@@ -752,6 +812,19 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         (``b'\\xfe\\xff'``) embedded in a ``-c`` program. ``exec`` decodes
         and runs it unchanged.
         """
+        if py is None and sys.platform == "win32" and self._native_read_enabled():
+            # [CN-fork P-033] PowerShell cannot run a quoted interpreter path without ``&``; the
+            # host interpreter runs the snippet directly instead.
+            import subprocess
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", snippet], capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=120, stdin=subprocess.DEVNULL,
+                    cwd=self._native_path(".") if os.path.isdir(self._native_path(".")) else None,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+                return ExecuteResult(stdout=(proc.stdout or "") + (proc.stderr or ""), exit_code=proc.returncode)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return ExecuteResult(stdout=f"python3: {exc}", exit_code=1)
         encoded = base64.b64encode(snippet.encode("utf-8")).decode("ascii")
         if py is None:
             py = self._python_interpreter_cmd()
@@ -942,10 +1015,18 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return False
         # Same "are these the host's files" test the LSP path uses; an attribute read
         # and self.env is never rebound, so nothing to memoize.
-        return sys.platform != "win32" and self._lsp_local_only()
+        # [CN-fork P-033/P-033b] Windows local too: the shell there may be PowerShell (P-016), where
+        # the POSIX probes (wc/sed/head/mktemp/base64) cannot run; ``_native_path`` turns the
+        # Git-Bash-style ``/c/...`` forms back into native paths.
+        return self._lsp_local_only()
 
     def _native_path(self, path: str) -> str:
         """``path`` resolved the way the shell resolves it: against the live backend cwd."""
+        if sys.platform == "win32":
+            from terminal_backends.local import _msys_to_windows_path
+            path = _msys_to_windows_path(path) if path else path
+            base = _msys_to_windows_path(getattr(self.env, "cwd", None) or self.cwd or "")
+            return path if os.path.isabs(path) else os.path.join(base, path)
         return path if os.path.isabs(path) else os.path.join(getattr(self.env, "cwd", None) or self.cwd, path)
 
     def _read_file_native(self, path: str, offset: int, limit: int) -> ReadResult:
@@ -960,8 +1041,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         unexpected OSError hands over to the shell path."""
         import stat as _stat
 
-        full = path if os.path.isabs(path) else os.path.join(
-            getattr(self.env, "cwd", None) or self.cwd, path)
+        full = self._native_path(path)
         try:
             st = os.stat(full)
         except (FileNotFoundError, NotADirectoryError):
@@ -1208,11 +1288,18 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if not filename:
             return None
         target = filename_match_key(filename)
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null")
-        if ls_result.exit_code != 0 or not ls_result.stdout.strip():
+        native_entries = self._native_list_dir(dir_path)  # [CN-fork P-033]
+        if native_entries is not None:
+            listing = "\n".join(native_entries)
+        else:
+            ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null")
+            if ls_result.exit_code != 0:
+                return None
+            listing = ls_result.stdout
+        if not listing.strip():
             return None
         candidates = [
-            entry for entry in _strip_terminal_fence_leaks(ls_result.stdout).splitlines()
+            entry for entry in _strip_terminal_fence_leaks(listing).splitlines()
             if entry and entry != filename and filename_match_key(entry) == target]
         if len(candidates) == 1:
             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
@@ -1225,7 +1312,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         basename_no_ext = os.path.splitext(filename)[0].lower()
         ext = os.path.splitext(filename)[1].lower()
         lower_name = filename.lower()
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
+        native_entries = self._native_list_dir(dir_path)  # [CN-fork P-033]
+        ls_result = (ExecuteResult(stdout="\n".join(native_entries[:50]), exit_code=0)
+                     if native_entries is not None else
+                     self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50"))
         scored: list = []  # (score, filepath) — higher is better
         if ls_result.exit_code == 0 and ls_result.stdout.strip():
             for f in ls_result.stdout.strip().split('\n'):
@@ -1305,6 +1395,11 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
+        if self._native_read_enabled():  # [CN-fork P-033]
+            data = self._native_read_bytes(path)
+            if data is not None:
+                return ReadResult(base64_content=base64.b64encode(data).decode("ascii"),
+                                  file_size=len(data), is_binary=True)
         encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
         if encoded.exit_code != 0:
             return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
@@ -1363,6 +1458,16 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             denied = get_write_denied_error(p, verb="Move", entry=True)
             if denied:
                 return WriteResult(error=denied)
+        if self._native_read_enabled():  # [CN-fork P-033] ``mv`` semantics in-process
+            import shutil
+            n_src, n_dst = self._native_path(src), self._native_path(dst)
+            try:
+                if os.path.isdir(n_dst) and not os.path.islink(n_dst):
+                    n_dst = os.path.join(n_dst, os.path.basename(n_src.rstrip("\\/")))
+                shutil.move(n_src, n_dst)
+            except (OSError, shutil.Error) as exc:
+                return WriteResult(error=f"Failed to move {src} -> {dst}: {exc}")
+            return WriteResult()
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1690,6 +1795,114 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return apply_v4a_operations(operations, self)
 
     # --- SEARCH -------------------------------------------------------------
+
+    # --- [CN-fork P-030] portable search on the local Windows backend without ripgrep ---
+
+    def _dispatch_search(self, pattern: str, path: str, target: str,
+                         file_glob: Optional[str], limit: int, offset: int,
+                         output_mode: str, context: int, order: str = "discovery") -> SearchResult:
+        if sys.platform == "win32" and self._native_read_enabled() and not self._has_command("rg"):
+            native_root = self._native_path(path)
+            if target == "files":
+                pat = pattern if ("/" in pattern or pattern.startswith("*")) else f"*{pattern}"
+                return self._search_files_python(pat.split("/")[-1] if pat.startswith("**/") else pat,
+                                                 native_root, limit, offset)
+            return self._search_content_python(pattern, native_root, file_glob, limit, offset,
+                                               output_mode, context)
+        return super()._dispatch_search(pattern, path, target, file_glob, limit, offset,
+                                        output_mode, context, order)
+
+    @staticmethod
+    def _collect_fallback_files(path: str) -> tuple[list[str], bool]:
+        """Walk *path* (pruning vendored/cache and hidden entries) → (files, hit_scan_cap)."""
+        if os.path.isfile(path):
+            return [path], False
+        paths: list[str] = []
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if d not in _FALLBACK_PRUNE_DIRS and not d.startswith(".")]
+            for f in files:
+                if f.startswith("."):
+                    continue
+                paths.append(os.path.join(root, f))
+                if len(paths) >= _FALLBACK_MAX_FILES_SCANNED:
+                    return paths, True
+        return paths, False
+
+    def _search_files_python(self, glob_pattern: str, path: str, limit: int, offset: int) -> SearchResult:
+        """File-name search via os.walk + fnmatch, newest first (mirrors ``rg --files --sortr=modified``)."""
+        import fnmatch
+        all_paths, hit_cap = self._collect_fallback_files(path)
+        matched = [p for p in all_paths if fnmatch.fnmatch(os.path.basename(p), glob_pattern)]
+
+        def _mtime(p: str) -> float:
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0
+        matched.sort(key=_mtime, reverse=True)
+        total = len(matched)
+        return SearchResult(
+            files=matched[offset:offset + limit], total_count=total,
+            truncated=total > offset + limit or hit_cap,
+            limit_reason=(f"search stopped after scanning {_FALLBACK_MAX_FILES_SCANNED:,} files; "
+                          "narrow the path or pattern") if hit_cap else None)
+
+    def _search_content_python(self, pattern: str, path: str, file_glob: Optional[str], limit: int,
+                               offset: int, output_mode: str, context: int) -> SearchResult:
+        """Content search via os.walk + per-line regex (line-oriented like rg without -U)."""
+        import fnmatch
+        from tools.binary_extensions import BINARY_EXTENSIONS
+        from tools.file_operations_search import _pattern_has_regex_newline
+        if _pattern_has_regex_newline(pattern):
+            return SearchResult(total_count=0)
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            return SearchResult(error=f"Invalid search pattern: {exc}", total_count=0)
+        all_paths, hit_cap = self._collect_fallback_files(path)
+        if file_glob:
+            all_paths = [p for p in all_paths if fnmatch.fnmatch(os.path.basename(p), file_glob)]
+        matches: list = []
+        files_with_matches: list[str] = []
+        counts: dict[str, int] = {}
+        for fp in all_paths:
+            if os.path.splitext(fp)[1].lower() in BINARY_EXTENSIONS:
+                continue
+            try:
+                if os.path.getsize(fp) > _FALLBACK_MAX_CONTENT_BYTES:
+                    continue
+                with open(fp, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            if b"\x00" in raw[:8192]:
+                continue
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            hits = [i for i, ln in enumerate(lines) if regex.search(ln)]
+            if not hits:
+                continue
+            if output_mode == "files_only":
+                files_with_matches.append(fp)
+                continue
+            if output_mode == "count":
+                counts[fp] = len(hits)
+                continue
+            wanted: set = set()
+            for ln in hits:
+                wanted.update(range(max(0, ln - context), min(len(lines) - 1, ln + context) + 1))
+            matches.extend(SearchMatch(path=fp, line_number=k + 1, content=lines[k][:500]) for k in sorted(wanted))
+        limit_reason = (f"search stopped after scanning {_FALLBACK_MAX_FILES_SCANNED:,} files; "
+                        "narrow the path or file_glob") if hit_cap else None
+        if output_mode == "files_only":
+            total = len(files_with_matches)
+            return SearchResult(files=files_with_matches[offset:offset + limit], total_count=total,
+                                truncated=total > offset + limit or hit_cap, limit_reason=limit_reason)
+        if output_mode == "count":
+            return SearchResult(counts=counts, total_count=sum(counts.values()), truncated=hit_cap,
+                                limit_reason=limit_reason)
+        total = len(matches)
+        return SearchResult(matches=matches[offset:offset + limit], total_count=total,
+                            truncated=total > offset + limit or hit_cap, limit_reason=limit_reason)
 
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,

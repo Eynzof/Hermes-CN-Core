@@ -323,12 +323,19 @@ def test_real_temp_repo_and_home_install_e2e(served_repo, monkeypatch, tmp_path)
     _repo, url = served_repo
     home = tmp_path / "home"
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Clear any context-local Hermes-home override leaked by an earlier test
+    # — it takes precedence over the HERMES_HOME env var above.
+    import hermes_constants
+    _home_tok = hermes_constants.set_hermes_home_override(None)
     monkeypatch.setattr("tools.skills_hub.is_safe_url", lambda _url: True)
     monkeypatch.setattr("tools.skills_hub.check_website_access", lambda _url: None)
     monkeypatch.setattr("tools.skills_hub_search.create_source_router", lambda auth=None: [UrlSource()])
 
     sink = StringIO()
-    do_install(url, console=Console(file=sink, force_terminal=False), skip_confirm=True)
+    try:
+        do_install(url, console=Console(file=sink, force_terminal=False), skip_confirm=True)
+    finally:
+        hermes_constants.reset_hermes_home_override(_home_tok)
 
     installed = home / "skills" / "demo-bundle"
     assert (installed / "references" / "guide.md").read_text() == "safe guide\n"

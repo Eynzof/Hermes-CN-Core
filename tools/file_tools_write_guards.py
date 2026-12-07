@@ -28,6 +28,9 @@ from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
+import logging
+
+logger = logging.getLogger(__name__)
 
 # Prefixes matched after realpath. macOS: /private/var mirrors /var — block the
 # sensitive subtrees only; a blanket "/private/var/" refuses every temp-file
@@ -36,7 +39,8 @@ _SENSITIVE_PATH_PREFIXES = (
     "/etc/", "/boot/", "/usr/lib/systemd/",
     "/private/etc/",
     "/private/var/db/", "/private/var/root/")
-_SENSITIVE_EXACT_PATHS = {"/var/run/docker.sock", "/run/docker.sock"}
+_SENSITIVE_EXACT_PATHS = {"/var/run/docker.sock", "/run/docker.sock",
+                          "/private/var/run/docker.sock"}  # [CN-fork] macOS realpath of /var/run
 
 def _get_hermes_config_resolved() -> str | None:
     """Resolved absolute path of the Hermes config file for the ACTIVE profile.
@@ -135,12 +139,11 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
             f"Refusing to write to {filepath}: it climbs above the SSH home and the remote "
             "home could not be detected, so its target cannot be checked. Pass an absolute path.")
     keys = [deny_key(c) for c in candidates]
-    if any(k.startswith(_SENSITIVE_PATH_PREFIXES) or k in _SENSITIVE_EXACT_PATHS for k in keys):
-        return (
-            f"Refusing to write to sensitive system path: {filepath}\n"
-            "Use the terminal tool with sudo if you need to modify system files.")
     # approvals.mode and other security settings live in config.yaml; a
     # prompt-injected agent could silently disable exec approval by editing it.
+    # [CN-fork] Checked BEFORE the generic system prefixes so callers get the
+    # actionable config-specific error even when a profile is rooted below a
+    # protected location.
     hermes_config = _get_hermes_config_resolved()
     if hermes_config and (deny_key(hermes_config) in keys or (
             _writes_host_filesystem(task_id) and _same_existing_file(candidates[0], hermes_config))):
@@ -148,6 +151,10 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
             f"Refusing to write to Hermes config file: {filepath}\n"
             "Agent cannot modify security-sensitive configuration. "
             "Edit ~/.hermes/config.yaml directly or use 'hermes config' instead.")
+    if any(k.startswith(_SENSITIVE_PATH_PREFIXES) or k in _SENSITIVE_EXACT_PATHS for k in keys):
+        return (
+            f"Refusing to write to sensitive system path: {filepath}\n"
+            "Use the terminal tool with sudo if you need to modify system files.")
     # A hosted path names the tenant's sandbox, and its skills are not this host's: resolving it
     # against this profile's locked skills would stat host paths and name host skills.
     from tools.context import host_feature_enabled
@@ -342,9 +349,20 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
                                       f"({getattr(choice, 'cause', 'no answer')}).")
         timed = choice == "timeout"
     # Any tapped scope is a one-operation grant; nothing is persisted.
-    if not timed and choice in {"once", "session", "always"}:
+    # [CN-fork] P-076: ``approve`` is what the Desktop approval card sends (Core #190 / Desktop #633).
+    if not timed and choice in _PROTECTED_WRITE_GRANT_CHOICES:
         return None
+    if not timed and notify_cb is not None and choice != "deny":
+        # [CN-fork] P-076: an unknown gateway choice is a protocol error, not "denied by the user".
+        logger.warning("Protected instruction write: unrecognised approval choice %r; treating it as a denial",
+                       choice)
+        return blocked.format(why=f"received an unrecognised approval choice ({choice!r}); treated as not approved.")
     return timed_out if timed else denied
+
+
+# [CN-fork] P-076: approval choices that grant a single protected-instruction write. The gateway/TUI
+# prompts answer once/session/always; the Desktop approval card answers approve/deny.
+_PROTECTED_WRITE_GRANT_CHOICES = frozenset({"once", "session", "always", "approve"})
 
 
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:

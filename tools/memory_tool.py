@@ -41,7 +41,8 @@ def get_memory_dir() -> Path:
 
 
 from tools.memory_tool_store import (
-    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
+    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content,
+    DEFAULT_MEMORY_CHAR_LIMIT, MIN_MEMORY_CHAR_LIMIT, MAX_MEMORY_CHAR_LIMIT, normalize_memory_char_limit)  # [CN-fork]
 
 
 def load_on_disk_store() -> MemoryStore:
@@ -53,7 +54,7 @@ def load_on_disk_store() -> MemoryStore:
         config = load_config() or {}
         mem_cfg = get_builtin_memory_config(config)
         memory_enabled, user_profile_enabled = get_builtin_memory_store_flags(config)
-        store = MemoryStore(int(mem_cfg.get("memory_char_limit", 2200)), int(mem_cfg.get("user_char_limit", 1375)),
+        store = MemoryStore(normalize_memory_char_limit(mem_cfg.get("memory_char_limit", DEFAULT_MEMORY_CHAR_LIMIT)), int(mem_cfg.get("user_char_limit", 1375)),
                             memory_enabled=memory_enabled, user_profile_enabled=user_profile_enabled)
     except Exception:
         store = MemoryStore()  # config optional — fall back to defaults rather than break /memory
@@ -370,6 +371,13 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
                                      payload.get("matched_entry"))
 
 
+# [CN-fork] P-098: one source for the TARGETS sentence. _build_memory_schema_overrides
+# rewrites it when only one store is enabled; a reworded schema used to turn that rewrite
+# into a silent no-op.
+_MEMORY_TARGETS_LINE = ("TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
+                        "notes (environment, conventions, tool quirks, lessons).")
+
+
 MEMORY_SCHEMA = {
     "name": "memory",
     "description": (
@@ -389,8 +397,7 @@ MEMORY_SCHEMA = {
         "stay small.\n\n"
         "IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that "
         "removes or shortens enough stale entries and adds the new one together.\n\n"
-        "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-        "notes (environment, conventions, tool quirks, lessons).\n\n"
+        f"{_MEMORY_TARGETS_LINE}\n\n"
         "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "
         "completed-work logs, temporary TODO state (use session_search for those). Reusable "
         "procedures belong in a skill, not memory."
@@ -457,9 +464,7 @@ def _build_memory_schema_overrides() -> dict[str, Any]:
     target_schema["enum"] = targets
     if narrowed := _SINGLE_TARGET_TEXT.get(tuple(targets)):
         target_schema["description"], replacement = narrowed
-        description = description.replace(
-            "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-            "notes (environment, conventions, tool quirks, lessons).", replacement)
+        description = description.replace(_MEMORY_TARGETS_LINE, replacement)
     return {"description": description, "parameters": parameters}
 
 

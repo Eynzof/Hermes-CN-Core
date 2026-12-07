@@ -978,7 +978,9 @@ def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_serv
 
     # Context-engine tools are runtime-provided, not in any static composite: keep them for a non-default
     # engine even after an explicit save. An explicit EMPTY list means none, unless ``context_engine`` is added by hand.
-    if _context_engine_active(config) and not (explicitly_configured and not toolset_names):
+    # CN fork: context-engine tools (compact / context tools) are a first-class default toolset for EVERY
+    # engine, including the built-in compressor; only an explicit empty selection suppresses them.
+    if not (explicitly_configured and not toolset_names):
         enabled_toolsets.add("context_engine")
 
     # Explicit non-configurable entries (custom toolsets, MCP server names) pass through.

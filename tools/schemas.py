@@ -165,12 +165,19 @@ def _tool_defs_cache_key(
     except (FileNotFoundError, OSError, ImportError):
         cfg_fp = None
     from terminal_backends.hosted_scope import hosted_scope
+    try:
+        # [CN-fork] The terminal tool's description depends on the resolved shell (bash / pwsh /
+        # powershell on Windows); a mid-session pwsh install must invalidate the cached list.
+        from tools.terminal_tool import _detect_shell_for_description
+        shell_fp = _detect_shell_for_description()
+    except Exception:
+        shell_fp = "bash"
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
-        hosted_scope() is not None,
+        hosted_scope() is not None, shell_fp,
     )
 
 
@@ -403,3 +410,68 @@ def check_toolset_requirements() -> dict[str, bool]:
 def check_tool_availability(quiet: bool = False) -> tuple[list[str], list[dict]]:
     """(available_toolsets, unavailable_info)."""
     return registry.check_tool_availability(quiet=quiet)
+
+
+# --- [CN-fork P-043] Dispatch-path warmup ---------------------------------------------------
+# The first tool dispatch / first API request on a cold process pays a one-off tax (check_fn
+# probes, schema assembly + sanitizing; ~4.5 s on Windows/py3.14 in the fork's measurements).
+# warm_dispatch_path() moves it off the user-visible hot path: entry points (CLI banner idle
+# window, AIAgent.warmup()) fire it fire-and-forget. Idempotent per toolset fingerprint,
+# thread-safe, never raises. (The fork's lazy built-in discovery is not ported: upstream
+# v0.23.6 discovers tools eagerly when this module is imported.)
+_dispatch_warm_lock = threading.Lock()
+_dispatch_warmed_keys: set[tuple] = set()
+
+
+def _dispatch_warm_key(enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]]) -> tuple:
+    return (frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
+            frozenset(disabled_toolsets) if disabled_toolsets else None)
+
+
+def _run_dispatch_warm(enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]], key: tuple) -> None:
+    try:
+        defs = get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                                    quiet_mode=True) or []
+        for td in defs:
+            name = (td.get("function") or {}).get("name")
+            if name:
+                try:
+                    registry.get_schema_json(name)
+                except Exception:
+                    pass
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("dispatch warmup skipped: %s", e)
+        with _dispatch_warm_lock:
+            _dispatch_warmed_keys.discard(key)
+
+
+def warm_dispatch_path(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+                       *, background: bool = True, force: bool = False) -> Optional[threading.Thread]:
+    """Pre-warm get_tool_definitions() (+ per-tool schema JSON) for a toolset selection.
+
+    Returns the spawned daemon Thread when ``background=True`` and a warmup started, else None.
+    """
+    key = _dispatch_warm_key(enabled_toolsets, disabled_toolsets)
+    if not force:
+        with _dispatch_warm_lock:
+            if key in _dispatch_warmed_keys:
+                return None
+            _dispatch_warmed_keys.add(key)
+    if not background:
+        _run_dispatch_warm(enabled_toolsets, disabled_toolsets, key)
+        return None
+    try:
+        thread = threading.Thread(target=_run_dispatch_warm, args=(enabled_toolsets, disabled_toolsets, key),
+                                  name="dispatch-warmup", daemon=True)
+        thread.start()
+        return thread
+    except Exception:
+        with _dispatch_warm_lock:
+            _dispatch_warmed_keys.discard(key)
+        return None
+
+
+def _reset_dispatch_warm_state() -> None:
+    """Test hook: forget which fingerprints were warmed."""
+    with _dispatch_warm_lock:
+        _dispatch_warmed_keys.clear()

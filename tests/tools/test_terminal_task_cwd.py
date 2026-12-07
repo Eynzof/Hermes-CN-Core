@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 from tools import terminal_tool
+from tools import terminal_output_stream
 
 
 def _minimal_terminal_config(cwd="/default"):
@@ -116,6 +117,52 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
 
     # The transient workdir must NOT have been recorded as the session cwd.
     assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
+
+
+
+
+def test_foreground_tool_call_forwards_live_output_to_gateway_sink(monkeypatch):
+    observed = []
+
+    class FakeEnv:
+        env = {}
+        cwd = "/resolved/workdir"
+
+        def execute(self, command, **kwargs):
+            kwargs["output_callback"]("first chunk\n")
+            return {"output": "first chunk\n", "returncode": 0}
+
+    task_id = "streaming-session"
+    monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
+    monkeypatch.setattr(terminal_tool, "_last_activity", {})
+    monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace"}})
+    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: _minimal_terminal_config())
+    monkeypatch.setattr(
+        terminal_tool,
+        "_check_all_guards",
+        lambda command, env_type, **kwargs: {"approved": True},
+    )
+    monkeypatch.setattr(
+        terminal_output_stream,
+        "_sink",
+        lambda tool_call_id, chunk: observed.append((tool_call_id, chunk)),
+    )
+
+    result = json.loads(
+        terminal_tool.terminal_tool(
+            command="printf hello",
+            task_id=task_id,
+            tool_call_id="tool-live-1",
+        )
+    )
+
+    assert result["exit_code"] == 0
+    # v0.23.6 echoes "cwd" only when the command changed directory (and the
+    # executor observed it); delegation status falls back to spec.workdir.
+    assert "cwd" not in result
+    assert observed == [("tool-live-1", "first chunk\n")]
+
+
 
 
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):

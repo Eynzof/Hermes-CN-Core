@@ -10,9 +10,11 @@ import pytest
 
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
+
 from unittest.mock import patch, MagicMock
 
 from tools.file_tools import (
@@ -65,6 +67,7 @@ def _make_safe_tempdir(prefix: str) -> str:
 # Device path blocking
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: `/dev/`, `/proc/` are Unix-specific")
 class TestDevicePathBlocking(unittest.TestCase):
     """Paths like /dev/zero should be rejected before any I/O."""
 
@@ -342,6 +345,8 @@ class TestCharacterCountGuard(unittest.TestCase):
         self.assertIn("offset", result["hint"])
 
 
+
+
     @patch("tools.file_tools._get_file_ops")
     @patch("tools.file_tools._get_max_read_chars", return_value=_DEFAULT_MAX_READ_CHARS)
     def test_content_under_limit_passes(self, _mock_limit, mock_ops):
@@ -432,6 +437,9 @@ class TestFileDedup(unittest.TestCase):
 
         self.assertIn("error", result)
         fake.write_file.assert_not_called()
+
+
+
 
 
     @patch("tools.file_tools._get_file_ops")
@@ -785,6 +793,7 @@ class TestWriteInvalidatesDedup(unittest.TestCase):
                             "offset=1 should not dedup after write")
         self.assertNotEqual(r2.get("dedup"), True,
                             "offset=50 should not dedup after write")
+
 
 
         # Task B still sees dedup (its cache is separate — the file

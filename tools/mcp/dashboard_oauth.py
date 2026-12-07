@@ -176,6 +176,12 @@ class DashboardOAuthFlow:
     def worker_done(self) -> bool:
         return self._worker_done.is_set()
 
+    async def wait_for_worker(self, timeout: float = 30.0) -> bool:
+        """[CN-fork] Wait (off the event loop) until the OAuth worker has released its slot.
+
+        Used by the dashboard cancel route so a retry right after cancel does not 409."""
+        return await asyncio.to_thread(self._worker_done.wait, timeout)
+
 
 _current_dashboard_flow: contextvars.ContextVar[DashboardOAuthFlow | None] = contextvars.ContextVar("mcp_dashboard_oauth_flow", default=None)
 

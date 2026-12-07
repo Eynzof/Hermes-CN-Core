@@ -1,6 +1,7 @@
 """Tests for TTS speed configuration across providers."""
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -24,7 +25,8 @@ def clean_env(monkeypatch):
 class TestEdgeTtsSpeed:
     def _run(self, tts_config, tmp_path):
         mock_comm = MagicMock()
-        mock_comm.save = AsyncMock()
+        # [CN-fork] Edge output is published only when audio arrived (empty file -> ValueError).
+        mock_comm.save = AsyncMock(side_effect=lambda path: Path(path).write_bytes(b"ID3"))
         mock_edge = MagicMock()
         mock_edge.Communicate = MagicMock(return_value=mock_comm)
 

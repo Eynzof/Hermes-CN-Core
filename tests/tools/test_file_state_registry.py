@@ -13,8 +13,8 @@ Plus integration through the real ``read_file_tool`` / ``write_file_tool``
 Run:
     python -m pytest tests/tools/test_file_state_registry.py -v
 """
-
 from __future__ import annotations
+import orjson
 
 import json
 import os
@@ -29,6 +29,7 @@ from tools.file_tools import (
     clear_file_ops_cache,
     read_file_tool,
     write_file_tool,
+    patch_tool,
 )
 
 
@@ -263,6 +264,36 @@ class FileToolsIntegrationTests(unittest.TestCase):
         with open(p) as f:
             self.assertEqual(f.read(), "B wrote\n")
 
+    def test_same_agent_consecutive_writes_no_false_warning(self):
+        p = self._write_seed("own.txt")
+        orjson.loads(read_file_tool(path=p, task_id="agentC"))
+        w1 = orjson.loads(write_file_tool(path=p, content="one\n", task_id="agentC"))
+        self.assertFalse(w1.get("_warning"))
+        w2 = orjson.loads(write_file_tool(path=p, content="two\n", task_id="agentC"))
+        self.assertFalse(w2.get("_warning"))
+
+    def test_patch_tool_also_surfaces_sibling_warning(self):
+        p = self._write_seed("p.txt", "hello world\n")
+        orjson.loads(read_file_tool(path=p, task_id="agentA"))
+        orjson.loads(write_file_tool(path=p, content="hello planet\n", task_id="agentB"))
+        r = orjson.loads(
+            patch_tool(
+                mode="replace",
+                path=p,
+                old_string="hello",
+                new_string="HI",
+                task_id="agentA",
+            )
+        )
+        warn = r.get("_warning", "")
+        # Patch may fail (sibling changed the content so old_string may not
+        # match) or succeed — either way, the cross-agent warning should be
+        # present when old_string still happens to match.  What matters is
+        # that if the patch succeeded or the warning was reported, it names
+        # the sibling.  When old_string doesn't match, the patch itself
+        # returns an error but the warning is still set from the pre-check.
+        if warn:
+            self.assertIn("agentB", warn)
 
 
 

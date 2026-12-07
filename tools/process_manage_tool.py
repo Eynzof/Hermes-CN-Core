@@ -44,9 +44,23 @@ PROCESS_SCHEMA = {
                 "description": "Max seconds for 'wait'.",
                 "minimum": 1
             },
+            # [CN-fork P-061] pattern / inactivity waits, poll offsets, log export.
+            "pattern": {
+                "type": "string",
+                "description": "With 'wait': regex to wait for in NEW output; returns status='matched' as soon as it hits, process still running (use for server-readiness)."
+            },
+            "inactivity_timeout": {
+                "type": "integer",
+                "description": "With 'wait': return early after this many seconds of output silence (status='timeout', inactivity_timeout=true). Default 120 with pattern.",
+                "minimum": 1
+            },
+            "output_path": {
+                "type": "string",
+                "description": "With 'log': also write the full retained output to this file (absolute path, or 'auto')."
+            },
             "offset": {
                 "type": "integer",
-                "description": "Log line offset (default: last 200)."
+                "description": "'log': line offset (default: last 200). 'poll': return only lines at/after this line."
             },
             "acknowledge": {"type": "boolean", "description": "'poll' on an exited process: you handled its result, so skip its notify_on_complete turn."},
             "limit": {
@@ -73,9 +87,12 @@ def _list_processes(task_id) -> dict:
 # action -> (handler(session_id, args) -> dict, redact output?). Output-bearing
 # actions are redacted; stdin actions return only status.
 _SESSION_ACTIONS = {
-    "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
-    "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
-    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),
+    "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True,
+                                                  offset=a.get("offset")), True),
+    "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200),
+                                                     output_path=a.get("output_path") or None), True),
+    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout"), pattern=a.get("pattern") or None,
+                                                  inactivity_timeout=a.get("inactivity_timeout")), True),
     "kill": (lambda sid, a: process_registry.kill_process(sid), True),
     "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
     "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),

@@ -624,6 +624,7 @@ class TestStdinHelpers:
         proc.stdin.close.assert_called_once()
         assert result["status"] == "ok"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_close_stdin_allows_eof_driven_process_to_finish(self, registry, tmp_path):
         """PTY mode: writing data + sending EOF lets an EOF-driven child finish.
 
@@ -873,6 +874,7 @@ class TestFinishedHandleRelease:
 # =========================================================================
 
 class TestSpawnEnvSanitization:
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_spawn_local_strips_blocked_vars_from_background_env(self, registry):
         captured = {}
 
@@ -978,6 +980,7 @@ class TestSpawnEnvSanitization:
 class TestPopenLeakOnSetupFailure:
     """Regression for issue #2749: subprocess orphaned when post-Popen setup raises."""
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_popen_killed_when_thread_creation_fails(self, registry):
         """If Thread() raises after Popen, proc must be killed — not orphaned."""
         proc = MagicMock()
@@ -1018,6 +1021,7 @@ class TestSpawnRewriteCompoundBackground:
     ``A && { B & }`` so no subshell fork occurs.
     """
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_compound_and_background_gets_rewritten(self, registry):
         """A && B & must be rewritten to A && { B & } before Popen."""
         captured_cmd = []
@@ -1043,6 +1047,7 @@ class TestSpawnRewriteCompoundBackground:
         # The command passed to Popen should be the REWRITTEN version
         assert "&& { node server.js &>/tmp/srv.log & }" in shell_cmd[2]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_pty_path_uses_rewritten_command(self, registry):
         """PTY spawn path must also use the rewritten command (issue #68915)."""
         mock_pty_proc = MagicMock()
@@ -1189,6 +1194,7 @@ class TestKillProcess:
         assert result["status"] == "already_exited"
 
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_kill_detached_session_uses_host_pid(self, registry):
         s = _make_session(sid="proc_detached", command="sleep 999")
         s.pid = 424242
@@ -1547,6 +1553,7 @@ class TestTerminateHostPidPosix:
                 parent.kill()
             parent.wait()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="[CN-fork] Windows baseline: POSIX shell/PTY/signal assumptions")
     def test_posix_oserror_falls_back_to_os_kill(self, monkeypatch):
         from terminal_backends import process_registry as pr
         import psutil

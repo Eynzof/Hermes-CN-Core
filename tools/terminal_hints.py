@@ -7,8 +7,8 @@ match wins, patterns ordered by observed production frequency; scans only the fi
 wrapper's own failed ``cd``, reads the last line of the final ``_SCAN_CHARS``); hints state the
 *next action* in 1-2 sentences; pure function, no I/O or config reads.
 """
-
 from __future__ import annotations
+
 
 import re
 from typing import Callable, Optional

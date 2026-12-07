@@ -259,6 +259,7 @@ class TestLegacyCloudMigration:
         assert bu_cli.is_legacy_browser_use_cloud_config({}) is True
 
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_migrated_config_gets_bu_autospawn(self, tmp_path, monkeypatch):
         monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: self._LEGACY)
         monkeypatch.setenv("BROWSER_USE_API_KEY", "bu-key")
@@ -661,6 +662,7 @@ class TestNativeScreenshots:
         out = f"{stale}\n/nonexistent/dir/x.png\n"
         assert bu_cli._find_screenshot(out, since=time.time()) is None
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_vision_model_gets_multimodal_envelope(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
         cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
@@ -679,6 +681,7 @@ class TestNativeScreenshots:
         assert result["meta"]["screenshot_path"] == shot
         assert shot in result["text_summary"]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_text_only_model_gets_plain_result_with_path(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
         cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
@@ -796,6 +799,7 @@ class TestBrowserExec:
         result = json.loads(bu_cli.browser_exec("   "))
         assert "error" in result
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_code_piped_on_stdin(self, tmp_path, monkeypatch):
         cli = _fake_cli(tmp_path, 'code=$(cat)\necho "got:$code"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
@@ -805,6 +809,7 @@ class TestBrowserExec:
         assert 'got:print("hi")' in result["output"]
         assert "session" not in result
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_session_sets_bu_name(self, tmp_path, monkeypatch):
         cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "bu:$BU_NAME"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
@@ -819,6 +824,7 @@ class TestBrowserExec:
         assert "error" in result
         assert "session" in result["error"].lower()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
     def test_nonzero_exit_reports_failure_and_stderr(self, tmp_path, monkeypatch):
         cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "boom" >&2\nexit 3\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])

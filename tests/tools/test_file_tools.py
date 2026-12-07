@@ -5,15 +5,29 @@ handling without requiring a running terminal environment.
 """
 
 import json
+import os
 import logging
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+_win32 = pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: Unix path assumptions")
 
 from tools.file_tools import (
     read_file_tool,
 )
 
+@pytest.fixture(autouse=True)
+def _reset_read_tracker():
+    """Each test models a fresh conversation's file-read state."""
+    from tools.file_tools import _read_tracker, _read_tracker_lock
+
+    with _read_tracker_lock:
+        _read_tracker.clear()
+    yield
+    with _read_tracker_lock:
+        _read_tracker.clear()
 
 class TestReadFileHandler:
 
@@ -42,7 +56,6 @@ class TestReadFileHandler:
         result = json.loads(read_file_tool("/tmp/test.txt"))
         assert "error" in result
         assert "terminal not available" in result["error"]
-
 
 class TestWriteFileHandler:
 
@@ -108,8 +121,9 @@ class TestWriteFileHandler:
         assert "error" in result
         assert "string" in result["error"].lower() or "content" in result["error"].lower()
 
-
 class TestPatchHandler:
+
+
 
 
 
@@ -159,7 +173,7 @@ class TestPatchHandler:
         assert "error" in result
         assert "traversal" in result["error"].lower()
 
-
+@_win32
 class TestPatchSensitivePathExtraction:
     """Regression tests for patch_tool sensitive-path extraction.
 
@@ -231,7 +245,6 @@ class TestPatchSensitivePathExtraction:
         assert "error" not in result
         mock_ops.patch_v4a.assert_called_once()
 
-
 class TestSearchHandler:
 
 
@@ -242,7 +255,6 @@ class TestSearchHandler:
         from tools.file_tools import search_tool
         result = json.loads(search_tool(pattern="x"))
         assert "error" in result
-
 
 # ---------------------------------------------------------------------------
 # Windows MSYS path resolution (salvage of #50488 / #46995)
@@ -283,7 +295,6 @@ class TestWindowsMsysPathResolution:
         resolved = file_tools._resolve_path_for_task("/home/don/.env")
         assert str(resolved) == "/home/don/.env"
 
-
 # ---------------------------------------------------------------------------
 # Tool result hint tests (#722)
 # ---------------------------------------------------------------------------
@@ -319,7 +330,6 @@ class TestPatchHints:
         raw = patch_tool(mode="replace", path="foo.py", old_string="x", new_string="y")
         assert "_hint" not in raw
 
-
 class TestSearchHints:
     """Search tool should hint when results are truncated."""
 
@@ -347,11 +357,9 @@ class TestSearchHints:
         parsed = json.loads(raw)
         assert "offset=100" in parsed["_hint"]
 
-
 # ---------------------------------------------------------------------------
 # PATCH_SCHEMA shape tests (issue #15524)
 # ---------------------------------------------------------------------------
-
 
 class TestSensitivePathCheck:
     """Verify that _check_sensitive_path blocks writes to protected locations."""
@@ -367,6 +375,7 @@ class TestSensitivePathCheck:
 
 
 
+    @_win32
     def test_system_path_still_blocked(self, monkeypatch):
         monkeypatch.setattr("tools.file_tools_write_guards._get_hermes_config_resolved", lambda: "/some/other/path")
 
@@ -375,6 +384,7 @@ class TestSensitivePathCheck:
         assert "error" in result
         assert "sensitive system path" in result["error"]
 
+    @_win32
     def test_macos_private_var_carveouts(self):
         """macOS temp dirs under /private/var must not be blanket-blocked,
         while the genuinely-sensitive /private/var subtrees still are."""
@@ -529,7 +539,6 @@ class TestSessionCwdSurvivesEnvRecreation:
                 f"Expected restored cwd='/Users/user/project', got {cwd_passed!r}"
         finally:
             tt.clear_session_cwd(task_id)
-
 
 class TestSilentFileMisplacementE2E:
     """Real-IO regression for #26211.

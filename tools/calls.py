@@ -15,7 +15,7 @@ from dataclasses import asdict
 from typing import Any, Optional
 
 from tools import context as tool_context, schemas
-from tools.arg_coercion import coerce_tool_args
+from tools.arg_coercion import coerce_tool_args, repair_tool_arg_keys_and_notify, unwrap_nested_arguments
 from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
@@ -40,7 +40,7 @@ def suppress_post_tool_call_hook(suppressed: bool = True):
 
 
 # Intercepted by the agent loop (need agent-level state); dispatch returns a stub error.
-_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task"}
+_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task", "agent_swarm"}  # [CN-fork] agent_swarm
 
 
 # Legacy tool-name aliases accepted at every dispatch seam (old sessions/saved
@@ -309,6 +309,19 @@ def handle_function_call(
     it (single-fire contract). enabled/disabled_toolsets scope the Tool Search
     bridge catalog to this session's grant (None = unrestricted).
     """
+    if isinstance(function_args, str):
+        # [CN-fork] Some transports hand ``tool_call.arguments`` through as a JSON string: parse it
+        # once so the arguments are kept instead of silently becoming ``{}`` below.
+        try:
+            parsed_args = json.loads(function_args)
+        except (ValueError, TypeError):
+            parsed_args = None
+        function_args = parsed_args if isinstance(parsed_args, dict) else {}
+    # [CN-fork P-104] Peel {"arguments": {...}} wrappers some models add around the real args.
+    unwrapped_args = unwrap_nested_arguments(function_args, registry.get_schema(function_name))
+    if unwrapped_args is not function_args:
+        logger.info("Unwrapped nested 'arguments' wrapper for %s", function_name)
+        function_args = unwrapped_args
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):
         function_args = {}
@@ -364,6 +377,13 @@ def handle_function_call(
     original_args = dict(function_args)
     if not skip_tool_request_middleware:
         function_args, original_args, trace = _apply_request_middleware(function_name, function_args, ids, trace)
+    if not trace:
+        # [CN-fork P-013] Repair LLM field-name drift ("file"->"path") after the request-middleware
+        # seam: middleware must see (and may deliberately keep) the model's own payload; when none
+        # rewrote it, canonicalize before hooks/dispatch so handlers receive schema field names.
+        repaired_args = repair_tool_arg_keys_and_notify(function_name, function_args)
+        if repaired_args is not function_args and isinstance(repaired_args, dict):
+            function_args = coerce_tool_args(function_name, repaired_args)
 
     try:
         if function_name in _AGENT_LOOP_TOOLS:

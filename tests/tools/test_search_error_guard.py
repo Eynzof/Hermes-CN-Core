@@ -23,6 +23,7 @@ These tests drive the real methods through the real local terminal backend.
 
 import os
 import shutil
+import sys
 
 import pytest
 
@@ -58,7 +59,9 @@ def partial_error_tree(tmp_path):
 
 
 # Run every test once per available backend method.
-_METHODS = ["_search_with_grep"]
+# [CN-fork] P-030: on Windows the grep shell backend is unavailable (PowerShell-only), so only rg
+# is exercised there (rg comes from the official `hermes pm` store; dep_ensure is gone, D-0038).
+_METHODS = ["_search_with_grep"] if sys.platform != "win32" else []
 if shutil.which("rg"):
     _METHODS.append("_search_with_rg")
 

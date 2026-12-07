@@ -106,12 +106,26 @@ class _StderrTee:
         return self._tail.decode("utf-8", errors="replace")
 
 
+def _mcp_launch_context() -> str:
+    """[CN-fork P-089] Which process starts the server: every process sharing a Hermes home appends to
+    the same ``mcp-stderr.log`` (the gateway and each ``hermes mcp add/test/list`` run), so without the
+    pid and the CLI subcommand five quick ``hermes mcp test`` runs read like a crash loop."""
+    context = f"pid {os.getpid()}"
+    try:
+        args = [str(a) for a in sys.argv[1:3]]
+    except Exception:
+        args = []
+    if args and args[0] == "mcp":
+        context += ", cli: hermes " + " ".join(args)
+    return context
+
+
 def _write_stderr_log_header(server_name: str) -> None:
     """Session marker so operators can find each server's output in the shared log; it leads with the
     same stamp as every server line (``_StderrTee``) so ``hermes logs mcp --since`` can filter it."""
     fh = _get_mcp_stderr_log()
     try:
-        fh.write(f"\n{timestamp()} ===== starting MCP server '{server_name}' =====\n")
+        fh.write(f"\n{timestamp()} ===== starting MCP server '{server_name}' ({_mcp_launch_context()}) =====\n")
         fh.flush()
     except Exception:
         pass

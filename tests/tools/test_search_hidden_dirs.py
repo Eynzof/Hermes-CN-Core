@@ -14,6 +14,7 @@ directories, matching ripgrep's default behavior.
 """
 
 
+import sys
 import pytest
 
 from tools.file_operations import ShellFileOperations
@@ -51,6 +52,10 @@ def searchable_tree(tmp_path):
 
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX grep only",
+)
 class TestGrepExcludesHiddenDirs:
     """The real search_files grep fallback should search the default root."""
 
@@ -60,6 +65,8 @@ class TestGrepExcludesHiddenDirs:
             LocalEnvironment(cwd=str(searchable_tree)),
             cwd=str(searchable_tree),
         )
+        # [CN-fork] fork 的本地后端走 ripgrepy 分派（_is_local_env）；强制走 shell grep 回退路径。
+        monkeypatch.setattr(ops, "_is_local_env", lambda: False, raising=False)
         monkeypatch.setattr(ops, "_has_command", lambda command: command == "grep")
         return ops
 

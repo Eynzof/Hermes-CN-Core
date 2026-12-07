@@ -1,0 +1,326 @@
+"""Tests for pwsh_transform warning propagation through LocalEnvironment.
+
+Verifies that _wrap_command_powershell captures warnings from pwsh_transform
+(always-on, run on the raw command — see P-037), execute() attaches them to the
+result dict, and terminal_tool surfaces them in JSON.
+Also verifies that pwsh (PowerShell 7) skips the transform entirely.
+"""
+
+import orjson
+import os
+import sys
+import pytest
+from unittest.mock import MagicMock, patch, PropertyMock
+
+
+@pytest.fixture(autouse=True)
+def _force_pwsh_shell(monkeypatch):
+    """P-058 made git-bash the Windows auto default; these PowerShell-feature
+    tests must pin the shell type so they exercise the PowerShell path."""
+    monkeypatch.setenv("HERMES_SHELL_TYPE", "pwsh")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _fake_popen_for_powershell(stdout_data="output"):
+    """Return a fake Popen that captures what was passed to it."""
+
+    def fake_popen(args, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = MagicMock()
+        proc.stdout.__iter__ = lambda s: iter([stdout_data])
+        proc.stdin = MagicMock()
+        proc.poll.return_value = 0
+        return proc
+
+    return fake_popen
+
+
+# ---------------------------------------------------------------------------
+# _wrap_command_powershell captures warnings (always-on pwsh_transform, P-037)
+# ---------------------------------------------------------------------------
+
+class TestWrapCommandCapturesWarnings:
+    """Test that _wrap_command_powershell runs pwsh_transform on the RAW command
+    and stores its warnings on self._pwsh_warnings (P-037).
+
+    The transform moved here from _run_powershell: the wrapper embeds the user
+    command as a single-quoted Invoke-Expression literal, and the transform's
+    region mask skips single-quoted strings — so transforming the assembled
+    wrapper (the old call site) never reached the user's command.
+    """
+
+    def test_refresh_env_from_registry_called(self):
+        """refresh_env_from_registry is still called by _run_powershell."""
+        from terminal_backends.local import LocalEnvironment
+
+        with patch(
+            "terminal_backends.local.refresh_env_from_registry",
+        ) as mock_refresh, patch(
+            "terminal_backends.local.subprocess.Popen",
+            _fake_popen_for_powershell(),
+        ):
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            env._run_powershell("Write-Output hello")
+
+            mock_refresh.assert_called_once()
+
+    def test_warnings_stored_on_instance(self):
+        """When pwsh_transform returns warnings, the wrapper stores them on self._pwsh_warnings."""
+        from terminal_backends.local import LocalEnvironment
+
+        # Mock to return tuple with warnings
+        mock_transform_result = ("transformed code", ["Line 1: ternary operator `$a ? $b : $c` rewritten"])
+
+        with patch(
+            "terminal_backends.local.pwsh_transform",
+            return_value=mock_transform_result,
+        ):
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_type = "powershell"
+            env._wrap_command_powershell("$a ? $b : $c", r"C:\tmp")
+
+            assert hasattr(env, "_pwsh_warnings")
+            assert env._pwsh_warnings == ["Line 1: ternary operator `$a ? $b : $c` rewritten"]
+
+    def test_pwsh_transform_applied_to_raw_command(self):
+        """pwsh_transform is run on the RAW command (not the assembled wrapper)."""
+        from terminal_backends.local import LocalEnvironment
+
+        with patch(
+            "terminal_backends.local.pwsh_transform",
+            return_value=("code", []),
+        ) as mock_transform:
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_type = "powershell"
+            env._wrap_command_powershell("Write-Output hello", r"C:\tmp")
+
+            # Transform must see the user's raw command, not the wrapper script.
+            mock_transform.assert_called_once_with("Write-Output hello")
+
+    def test_real_transform_downlevels_command_inside_wrapper(self):
+        """Regression for P-037: the down-leveled command actually lands inside
+        the Invoke-Expression literal (the bug left `&&` un-leveled there)."""
+        from terminal_backends.local import LocalEnvironment
+
+        env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+        env._shell_type = "powershell"
+        # Real pwsh_transform (not mocked).
+        wrapped = env._wrap_command_powershell(
+            "git add . && git commit -m x", r"C:\tmp"
+        )
+
+        # The PS7 `&&` must be gone — it would raise a ParserError under 5.1.
+        assert "&&" not in wrapped
+        # The down-leveled `; if ($?) { ... }` short-circuit is present, still
+        # wrapped in Invoke-Expression, and both halves of the command survive.
+        assert "Invoke-Expression" in wrapped
+        assert "if ($?)" in wrapped
+        assert "git add ." in wrapped
+        assert "git commit -m x" in wrapped
+        # And the transform recorded a down-level warning for the LLM.
+        assert env._pwsh_warnings
+
+    def test_pwsh_skips_transform(self):
+        """When shell_type is 'pwsh', pwsh_transform is NOT called."""
+        from terminal_backends.local import LocalEnvironment
+
+        with patch(
+            "terminal_backends.local.pwsh_transform",
+        ) as mock_transform:
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_type = "pwsh"
+            # Use PS7 syntax that would normally be transformed
+            env._wrap_command_powershell("$a ?? $b", r"C:\tmp")
+
+            # Transform must NOT be called for pwsh
+            mock_transform.assert_not_called()
+
+    def test_pwsh_no_warnings(self):
+        """When shell_type is 'pwsh', _pwsh_warnings is empty list."""
+        from terminal_backends.local import LocalEnvironment
+
+        env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+        env._shell_type = "pwsh"
+        env._wrap_command_powershell("$a ?? $b", r"C:\tmp")
+
+        assert hasattr(env, "_pwsh_warnings")
+        assert env._pwsh_warnings == []
+
+
+# ---------------------------------------------------------------------------
+# execute() attaches warnings to result dict
+# ---------------------------------------------------------------------------
+
+class TestExecuteAttachesWarnings:
+    """Test that execute() propagates _pwsh_warnings to the result dict."""
+
+    def test_execute_attaches_pwsh_warnings_to_result(self):
+        from terminal_backends.local import LocalEnvironment
+
+        mock_transform_result = ("transformed code", ["Line 2: null-coalescing `??` rewritten"])
+
+        with patch(
+            "terminal_backends.local.pwsh_transform",
+            return_value=mock_transform_result,
+        ), patch(
+            "terminal_backends.local.subprocess.Popen",
+            _fake_popen_for_powershell("foo"),
+        ), patch(
+            "terminal_backends.local.os.path.isdir", return_value=True
+        ):
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            # Force the powershell shell type so execute() dispatches to
+            # _run_powershell (otherwise on a non-Windows test host it routes
+            # to the bash path and never captures pwsh warnings).
+            env._shell_type = "powershell"
+            result = env.execute("$a ?? $b")
+
+            assert "pwsh_warnings" in result
+            assert result["pwsh_warnings"] == ["Line 2: null-coalescing `??` rewritten"]
+
+    def test_execute_pwsh_no_warnings_in_result(self):
+        """When shell_type is 'pwsh', execute() result does NOT contain pwsh_warnings."""
+        from terminal_backends.local import LocalEnvironment
+
+        with patch(
+            "terminal_backends.local.subprocess.Popen",
+            _fake_popen_for_powershell("foo"),
+        ), patch(
+            "terminal_backends.local.os.path.isdir", return_value=True
+        ):
+            env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
+            env._shell_path = r"C:\Program Files\PowerShell\7\pwsh.exe"
+            env._shell_type = "pwsh"
+            result = env.execute("$a ?? $b")
+
+            # pwsh should not have warnings
+            assert "pwsh_warnings" not in result
+
+
+# ---------------------------------------------------------------------------
+# terminal_tool surfaces warnings in JSON
+# ---------------------------------------------------------------------------
+
+class TestTerminalToolSurfacesWarnings:
+    """terminal_tool() includes pwsh_warnings in its JSON when the underlying
+    execute() result carries them, and omits the key otherwise.
+
+    terminal_tool runs a real command through the active environment, so we
+    inject a fake local environment whose execute() returns a controlled result
+    dict, then assert on the (flat) JSON terminal_tool emits.
+    """
+
+    def _run_with_fake_env_result(self, exec_result, tmp_path, task_id):
+        import tools.terminal_tool as tt
+
+        fake_env = MagicMock()
+        fake_env.cwd = str(tmp_path)
+        fake_env.env = {}
+        fake_env.execute.return_value = exec_result
+
+        with patch("terminal_backends.backends._create_environment", return_value=fake_env), \
+             patch.dict(tt._active_environments, {}, clear=True):
+            raw = tt.terminal_tool("echo hi", task_id=task_id)
+        return orjson.loads(raw)
+
+    def test_terminal_tool_json_includes_pwsh_warnings(self, tmp_path):
+        parsed = self._run_with_fake_env_result(
+            {
+                "output": "hello world",
+                "returncode": 0,
+                "pwsh_warnings": ["Line 1: ternary operator rewritten"],
+            },
+            tmp_path,
+            task_id="pwsh-warn-present",
+        )
+        assert parsed["pwsh_warnings"] == ["Line 1: ternary operator rewritten"]
+
+    def test_no_warnings_key_when_empty(self, tmp_path):
+        parsed = self._run_with_fake_env_result(
+            {"output": "hello world", "returncode": 0, "pwsh_warnings": []},
+            tmp_path,
+            task_id="pwsh-warn-empty",
+        )
+        assert "pwsh_warnings" not in parsed
+
+
+# ---------------------------------------------------------------------------
+# UTF-8 encoding: _run_powershell() emits correct UTF-8 output
+# ---------------------------------------------------------------------------
+
+class TestRunPowershellUtf8Encoding:
+    """Verify _run_powershell() emits correct UTF-8 output."""
+
+    pytestmark = pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="PowerShell UTF-8 roundtrip depends on Windows shell selection",
+    )
+
+    def test_unicode_output_roundtrips(self, tmp_path):
+        """Non-ASCII output from PowerShell is preserved."""
+        from terminal_backends.local import LocalEnvironment
+        env = LocalEnvironment(cwd=str(tmp_path))
+        # Write a command that outputs UTF-8 characters
+        result = env.execute("Write-Output 'caf\u00e9 \u4f60\u597d'")
+        assert result["returncode"] == 0
+        assert "caf\u00e9" in result["output"]
+        assert "\u4f60\u597d" in result["output"]
+
+    def test_cjk_filenames_in_output(self, tmp_path):
+        """Filenames with CJK characters are preserved."""
+        from terminal_backends.local import LocalEnvironment
+        env = LocalEnvironment(cwd=str(tmp_path))
+        result = env.execute("Get-ChildItem -Name")
+        assert result["returncode"] == 0
+        # Output should be valid UTF-8 (no UnicodeDecodeError during capture)
+
+    def test_stderr_unicode(self, tmp_path):
+        """Non-ASCII in stderr is preserved."""
+        from terminal_backends.local import LocalEnvironment
+        env = LocalEnvironment(cwd=str(tmp_path))
+        result = env.execute(
+            "Write-Error '\u9519\u8bef\u4fe1\u606f'"
+        )
+        # Write-Error output (stderr merged into stdout) should contain the CJK
+        assert "\u9519\u8bef\u4fe1\u606f" in result["output"]
+
+
+# ---------------------------------------------------------------------------
+# pwsh_transform + encoding preamble composition
+# ---------------------------------------------------------------------------
+
+class TestPwshTransformAndUtf8Compose:
+    """pwsh_transform runs BEFORE the encoding preamble is prepended."""
+
+    def test_transform_applied_before_preamble(self):
+        """Encoding preamble must NOT be transformed by pwsh_transform."""
+        from terminal_backends.process_pwsh import pwsh_transform
+        preamble = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "$OutputEncoding=[System.Text.Encoding]::UTF8;"
+        )
+        result, warnings = pwsh_transform(preamble + "Get-ChildItem")
+        # Preamble should survive unchanged
+        assert "[Console]::OutputEncoding" in result
+        assert "$OutputEncoding" in result
+        # No warnings should be generated for the preamble itself
+        assert not any("OutputEncoding" in w for w in warnings)
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="PowerShell UTF-8 roundtrip depends on Windows shell selection",
+    )
+    def test_command_with_ternary_and_unicode_output(self, tmp_path):
+        """Full pipeline: transform → preamble → execute → UTF-8 output."""
+        from terminal_backends.local import LocalEnvironment
+        env = LocalEnvironment(cwd=str(tmp_path))
+        # Use PS7 ternary syntax that pwsh_transform will down-level
+        result = env.execute("$x = $true; if ($x) { '\u4f60\u597d' } else { 'world' }")
+        assert result["returncode"] == 0
+        assert "\u4f60\u597d" in result["output"]

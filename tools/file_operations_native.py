@@ -23,7 +23,7 @@ def _open_regular(path: str) -> Optional[int]:
     """fd of ``path`` when it is a regular file; None when missing; raises ``_NotRegular`` otherwise.
     One lookup with O_NONBLOCK, judged by fstat: a FIFO swapped in never blocks this thread."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -70,7 +70,8 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
         except FileNotFoundError:
             mode = None
         tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_BINARY", 0),  # [CN-fork P-033] no CRLF translation on Windows
                      0o666 if mode is None else 0o600)
     except OSError as e:
         return f"{e.strerror or e}: {e.filename or target}"
@@ -78,7 +79,7 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
         if mode is not None:
             try:
                 os.fchmod(fd, mode)  # before any content: the bytes never sit in a wider file
-            except OSError:
+            except (OSError, AttributeError):  # [CN-fork P-033] no os.fchmod on Windows before 3.13
                 pass  # best effort, as in the shell script (the temp then stays 0o600)
         with open(fd, "wb") as fh:
             fh.write(data)

@@ -1,10 +1,11 @@
 """Tests for the computer_use toolset (cua-driver backend, universal schema)."""
-
 from __future__ import annotations
+
 
 import base64
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 from unittest.mock import MagicMock, patch
@@ -43,6 +44,13 @@ def noop_backend():
 
 
 class TestRegistration:
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="POSIX-only: resolves an extension-less executable script "
+        "(#!/bin/sh + chmod 0o755 + PATH=/usr/bin:/bin); shutil.which on "
+        "Windows requires a PATHEXT extension for X_OK mode, so an "
+        "extension-less driver path is not a Windows scenario",
+    )
     def test_cua_driver_cmd_env_override_is_resolved_dynamically(self, tmp_path, monkeypatch):
         from tools.computer_use import cua_backend
         from tools.computer_use import cua_backend_driver
@@ -1217,9 +1225,13 @@ class TestCuaDriverSessionReconnect:
         class FakeProc:
             returncode = 0
             stderr = ""
-            # Daemon returns a path, not inline base64.
-            stdout = ('{"element_count": 7, "tree_markdown": "- [0] AXButton",'
-                      f' "screenshot_file_path": "{shot!s}"}}')
+            # Daemon returns a path, not inline base64.  Build via json.dumps
+            # so Windows paths (C:\Users\...) are escaped as valid JSON.
+            stdout = json.dumps({
+                "element_count": 7,
+                "tree_markdown": "- [0] AXButton",
+                "screenshot_file_path": str(shot),
+            })
 
         import subprocess as _sp
         orig_run = _sp.run

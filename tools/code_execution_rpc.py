@@ -22,7 +22,11 @@ from tools.registry import tool_error
 logger = logging.getLogger("tools.code_execution_tool")
 
 # Terminal parameters that must not be used from ephemeral sandbox scripts.
-_TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release"}
+_TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release",
+                            # [CN-fork] P-061: execute_code's terminal contract is foreground-only — it must not
+                            # create, promote, watch, or continue persistent process sessions.
+                            "inactivity_timeout", "interactive", "mode", "process_id", "promote_on_timeout",
+                            "wait_for_pattern"}
 
 
 def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):

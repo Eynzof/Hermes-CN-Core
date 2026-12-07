@@ -22,11 +22,9 @@ from tools.tts_tool import (
 )
 from speech.synthesis.local import DEFAULT_PIPER_VOICE, _resolve_piper_voice_path
 
-
 # ---------------------------------------------------------------------------
 # Registry / constants
 # ---------------------------------------------------------------------------
-
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +50,6 @@ class TestResolvePiperVoicePath:
         (tmp_path / f"{DEFAULT_PIPER_VOICE}.onnx.json").write_text("{}")
         result = _resolve_piper_voice_path("", tmp_path)
         assert result.endswith(f"{DEFAULT_PIPER_VOICE}.onnx")
-
 
 # ---------------------------------------------------------------------------
 # _generate_piper_tts — stubbed so we don't need piper-tts installed
@@ -82,7 +79,6 @@ class _StubPiperVoice:
         wav_file.writeframes(b"\x00\x00" * 1024)
         _StubPiperVoice.calls.append((text, getattr(self, "model_path", ""), syn_config))
 
-
 @pytest.fixture(autouse=True)
 def _reset_piper_cache():
     """Clear the module-level voice cache between tests."""
@@ -91,7 +87,6 @@ def _reset_piper_cache():
     _StubPiperVoice.calls = []
     yield
     tts_tool_local._piper_voice_cache.clear()
-
 
 class TestGeneratePiperTts:
     def _prepare_voice_files(self, tmp_path, voice=DEFAULT_PIPER_VOICE):
@@ -165,7 +160,6 @@ class TestGeneratePiperTts:
         # Only one PiperVoice.load() call across four calls with different speakers.
         assert _StubPiperVoice.loaded == [str(model)]
 
-
 # ---------------------------------------------------------------------------
 # text_to_speech_tool end-to-end (provider == "piper")
 # ---------------------------------------------------------------------------
@@ -202,7 +196,6 @@ class TestTextToSpeechToolWithPiper:
 
         assert data["success"] is False
         assert "piper-tts" in data["error"]
-
 
 # ---------------------------------------------------------------------------
 # check_tts_requirements

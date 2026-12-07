@@ -74,3 +74,41 @@ def test_successful_synthesis_still_overwrites_existing_file(audio_dir, monkeypa
     assert result["file_path"] == str(existing)
     assert existing.read_bytes() == b"new-audio"
     assert sorted(p.name for p in audio_dir.iterdir()) == ["notes.mp3"]
+
+
+@pytest.mark.parametrize("empty_response", ["exception", "empty_file"])
+def test_edge_empty_audio_reports_voice_hint_and_preserves_file(audio_dir, monkeypatch, empty_response):
+    from types import SimpleNamespace
+
+    class NoAudioReceived(Exception):
+        pass
+
+    class Communicate:
+        def __init__(self, text, *, voice):
+            assert voice == "en-US-AriaNeural"
+
+        async def save(self, name):
+            Path(name).write_bytes(b"")
+            if empty_response == "exception":
+                raise NoAudioReceived
+
+    sdk = SimpleNamespace(Communicate=Communicate, exceptions=SimpleNamespace(NoAudioReceived=NoAudioReceived))
+    monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: sdk)
+    monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "edge", "edge": {"voice": "en-US-AriaNeural"}})
+    original = audio_dir / "existing.mp3"
+    original.write_bytes(b"existing audio")
+    result = json.loads(tts_tool.text_to_speech_tool("你好", output_path=str(original)))
+    assert result["success"] is False
+    assert "请检查音色" in result["error"]
+    assert original.read_bytes() == b"existing audio"
+    assert list(audio_dir.iterdir()) == [original]
+
+
+@pytest.mark.parametrize(("frozen", "voice"), [(False, "en-US-AriaNeural"), (True, "zh-CN-XiaoxiaoNeural")])
+def test_edge_default_depends_on_desktop_distribution(monkeypatch, frozen, voice):
+    import runpy
+    import sys
+    from hermes_cli import config_defaults_voice
+
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    assert runpy.run_path(config_defaults_voice.__file__)["DEFAULT_EDGE_VOICE"] == voice

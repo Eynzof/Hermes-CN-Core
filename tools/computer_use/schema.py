@@ -5,8 +5,8 @@ Model-agnostic: any tool-calling model can drive this. Vision-capable models
 should prefer `capture(mode='som')` then `click(element=N)` — much more reliable
 than pixel coordinates, which remain supported for models trained on them.
 """
-
 from __future__ import annotations
+
 
 from typing import Any, Dict
 

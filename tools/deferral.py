@@ -354,6 +354,10 @@ class ToolSearchConfig:
     max_search_limit: int
     listing: str = "auto"  # "auto"/"on" = embed the manifest when it fits; "off" = bare bridge
     listing_max_tokens: int = 4000  # budget = min(this, threshold_pct% of context)
+    # [CN-fork] P-089: per-server cap on per-tool lines. A server exposing more tools than this is
+    # always listed as one summary line (name, count, key topics): a 278-tool MCP server listed by
+    # name costs ~2.5k tokens on every turn even when it fits the budget. 0 = no cap.
+    listing_max_tools_per_group: int = 40
     # None = curated default; an explicit list replaces it wholesale ([] = defer no core tools).
     defer_tools: Optional[frozenset] = None
 
@@ -385,6 +389,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=_tri_state(raw.get("listing", "auto")),
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
+            listing_max_tools_per_group=_clamped_int(raw.get("listing_max_tools_per_group"), 40, 0, 10000),
             defer_tools=(frozenset(str(n).strip() for n in defer_raw if str(n).strip())
                          if isinstance(defer_raw, (list, tuple, set)) else None))
 
@@ -668,7 +673,8 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     listing_budget = listing_token_budget(config, context_length)
     if config.listing != "off":
         listing, listing_form = build_catalog_listing_with_form(
-            deferrable, max_tokens=listing_budget)
+            deferrable, max_tokens=listing_budget,
+            max_tools_per_group=config.listing_max_tools_per_group)  # [CN-fork] P-089
     bridge = bridge_tool_schemas(len(deferrable), listing=listing, listing_form=listing_form,
                                  connections_granted=connections_granted)
     tier = 1 if listing_form in ("full", "names", "mixed") else 2

@@ -221,8 +221,12 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
+    token_kill: bool = False, rtk_rewritten: bool = False, max_lines: Optional[int] = None,
 ) -> str:
-    """Turn a raw ``env.execute`` result into the tool's JSON result string."""
+    """Turn a raw ``env.execute`` result into the tool's JSON result string.
+    [CN-fork P-049] ``token_kill``/``rtk_rewritten``/``max_lines`` drive the token filter (dedup of
+    repeated lines when rtk is installed, head/tail line cap) before the byte cap; the unfiltered
+    original is saved and returned as ``original_path``."""
     from tools.terminal_tool import record_session_cwd
 
     # Record the cwd this command finished in as THIS session's durable cwd —
@@ -241,6 +245,13 @@ def finalize_foreground_result(
     returncode = result.get("returncode", 0)
     output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type, result.get("raw_signals", ()))
     output = _apply_output_transform_hook(command, output, returncode, effective_task_id, env_type)
+    original_path = None
+    if token_kill or max_lines is not None:  # [CN-fork P-049] token filter before the byte cap
+        with _quiet("terminal token filter"):
+            from tools.terminal_post_process import _token_filter_output, filter_output
+            post = _token_filter_output(filter_output(output), token_kill=token_kill,
+                                        rtk_rewritten=rtk_rewritten, max_lines=max_lines)
+            output, original_path = post.output, post.original_path
     output = _truncate_head_tail(output)
     # Strip ANSI so the model never copies escapes into file writes, then
     # redact secrets; redact_terminal_output is command-aware (env-dump
@@ -285,6 +296,11 @@ def finalize_foreground_result(
         ("hint", failure_hint or None),
         ("sudo_auth_failed", True if sudo_auth_failed else None),
         ("sudo_cache_cleared", True if sudo_cache_cleared else None),
+        # [CN-fork P-037/P-052/P-049/P-061]
+        ("pwsh_warnings", result.get("pwsh_warnings") or None),
+        ("bash_fix_warnings", result.get("bash_fix_warnings") or None),
+        ("original_path", original_path),
+        ("elapsed_seconds", result.get("elapsed_seconds")),
     ]
     for key, value in optional_fields:
         if value is not None:

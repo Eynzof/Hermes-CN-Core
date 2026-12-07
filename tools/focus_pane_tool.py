@@ -7,6 +7,7 @@ a background turn never moves the user's focus. URLs/files go through `desktop_p
 
 from tools import desktop_ui
 from tools.registry import registry, tool_error
+from utils import env_var_enabled
 
 PANES = ("chat", "files", "terminal", "review", "sessions")
 
@@ -45,3 +46,8 @@ registry.register(
     handler=lambda args, **kw: focus_pane_tool(pane=args.get("pane", "")),
     emoji="🪟",
 )
+
+
+def check_focus_pane_requirements() -> bool:
+    """Desktop GUI only — HERMES_DESKTOP is set on the gateway the app spawns (CN fork; used by tests/toolset gating)."""
+    return env_var_enabled("HERMES_DESKTOP")

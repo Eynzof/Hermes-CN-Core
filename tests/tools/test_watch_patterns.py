@@ -21,12 +21,10 @@ from terminal_backends.process_registry import (
     WATCH_GLOBAL_MAX_PER_WINDOW,
 )
 
-
 @pytest.fixture()
 def registry():
     """Create a fresh ProcessRegistry."""
     return ProcessRegistry()
-
 
 def _make_session(
     sid="proc_test_watch",
@@ -43,11 +41,9 @@ def _make_session(
     )
     return s
 
-
 # =========================================================================
 # ProcessSession field defaults
 # =========================================================================
-
 
 
 # =========================================================================
@@ -83,7 +79,6 @@ class TestCheckWatchPatterns:
         evt = registry.completion_queue.get_nowait()
         # Should only have 20 lines max
         assert evt["output"].count("\n") <= 20
-
 
 # =========================================================================
 # Per-session rate limiting: 1 notification per 15s, 3 strikes → disable
@@ -121,7 +116,6 @@ class TestPerSessionRateLimit:
         assert evt["type"] == "watch_match"
         assert evt["suppressed"] == 4
         assert session._watch_suppressed == 0  # reset after delivery
-
 
 # =========================================================================
 # Lifetime cap: sparsely-spaced matches never trip the consecutive-strike
@@ -255,7 +249,6 @@ class TestCheckpointPersistence:
         # Won't recover since PID is fake, but verify the code path doesn't crash
         assert count == 0
 
-
 # =========================================================================
 # Terminal tool schema + handler
 # =========================================================================
@@ -291,7 +284,6 @@ class TestCodeExecutionBlocked:
         from tools.code_execution_rpc import _TERMINAL_BLOCKED_PARAMS
         assert "watch_patterns" in _TERMINAL_BLOCKED_PARAMS
 
-
 # =========================================================================
 # Suppress-after-exit (anti-spam fix)
 # =========================================================================
@@ -314,7 +306,6 @@ class TestSuppressAfterExit:
         assert not registry.completion_queue.empty()
         evt = registry.completion_queue.get_nowait()
         assert evt["type"] == "watch_match"
-
 
 # =========================================================================
 # Mutual exclusion: notify_on_complete wins over watch_patterns
@@ -346,7 +337,6 @@ class TestMutualExclusion:
         )
         assert resolved == ["ERROR"]
         assert note == ""
-
 
 # =========================================================================
 # Global circuit breaker (cross-session overflow blocker)

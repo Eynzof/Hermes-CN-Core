@@ -166,8 +166,8 @@ def _plugin_skill_linked_files(skill_root: Path) -> dict[str, list[str]] | None:
     from utils.path_safety import validate_within_dir
     linked: dict[str, list[str]] = {}
     for category in _SUPPORT_DIRS:
-        files = [
-            str(path.relative_to(skill_root)) for path in sorted((skill_root / category).rglob("*"))
+        files = [  # [CN-fork] skill-relative logical path: "/" on Windows too
+            path.relative_to(skill_root).as_posix() for path in sorted((skill_root / category).rglob("*"))
             if path.is_file() and validate_within_dir(path, skill_root) is None]
         if files:
             linked[category] = files

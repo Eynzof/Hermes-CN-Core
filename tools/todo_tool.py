@@ -4,6 +4,10 @@ a monotonic revision so UI clients can reject stale updates. One ``todo_list`` t
 ``todos`` to write, omit to read; every call returns the full list. No system-prompt mutation."""
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 from typing import Any, Dict, List, Optional
 
 VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
@@ -16,6 +20,18 @@ MAX_TODO_ITEMS = 256
 # oversized result is dropped before parsing (AIAgent._hydrate_todo_store).
 MAX_TODO_RESULT_CHARS = 512_000
 _TRUNCATION_MARKER = "… [truncated]"
+# [CN-fork] Caps for the optional `notes` / `code` item fields (same rationale as the content cap).
+MAX_TODO_NOTES_CHARS = 16000
+MAX_TODO_CODE_CHARS = 16000
+# [CN-fork] Maximum number of archived (finished-and-dropped) todos kept in state; oldest dropped first.
+MAX_ARCHIVED_TODOS = 500
+# [CN-fork] Reminder surfaced as the result "message" once the list is non-empty and every item
+# is finished — exact Kimi TodoList wording.
+_ALL_DONE_REMINDER = (
+    "All todos are done. "
+    "Please review the requirements again to ensure nothing is left unfinished."
+)
+_TERMINAL_STATUSES = {"completed", "cancelled"}
 # Persisted as ordinary message content; ContextCompressor keys on this stable header to
 # tell the synthetic post-compaction row from a real user message.
 TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]"
@@ -28,20 +44,38 @@ _ACTIVE_STATUSES = {"pending", "in_progress"}
 
 class TodoStore:
     """In-memory todo list, one per AIAgent. List position is priority; items are
-    ``{id, content, status, parent?}`` — ``parent`` nests a subtask."""
+    ``{id, content, status, parent?, notes?, code?}`` — ``parent`` nests a subtask.
+
+    [CN-fork] ``notes`` is free-form detail (kept across merges when omitted); ``code`` is
+    verification run when the item is marked completed. Finished items dropped by a replace-mode
+    write move to ``_archived`` (bounded by MAX_ARCHIVED_TODOS). Warnings produced by the write
+    pipeline accumulate on ``_warnings`` and are surfaced via pop_warnings()."""
 
     def __init__(self):
         self._items: list[dict[str, str]] = []
+        self._archived: list[dict[str, str]] = []
+        self._warnings: list[str] = []
+        self._conflict_error: Optional[str] = None
         self._revision = 0
 
     def _fresh_items(self, todos: list[dict[str, Any]]) -> list[dict[str, str]]:
         """Validate, dedupe and order a whole new list (replace / restore)."""
         return self._normalize_order([self._validate(t) for t in self._dedupe_by_id(todos)])
 
-    def write(self, todos: list[dict[str, Any]], merge: bool = False) -> list[dict[str, str]]:
+    def write(self, todos: list[dict[str, Any]], merge: bool = False,
+              auto_fix: bool = True) -> list[dict[str, str]]:
         """Replace the list (default) or merge by id; returns the full list after writing.
-        Raises ValueError (leaving the list untouched) if any item is invalid."""
+        Raises ValueError (leaving the list untouched) if any item is invalid.
+
+        [CN-fork] ``auto_fix`` (default True): when more than one item is in_progress keep the
+        first and mark the extras completed; False leaves the conflict and records it for
+        pop_conflict_error(). Warnings accumulate on ``_warnings`` (pop_warnings())."""
         before = self.read()
+        self._warnings = []
+        self._conflict_error = None
+        old_items = [item.copy() for item in self._items]
+        old_statuses = {item["id"]: item["status"] for item in old_items}
+        incoming = self._dedupe_by_id(todos)
         try:
             if merge:
                 self._merge(todos)
@@ -50,6 +84,18 @@ class TodoStore:
         except ValueError:
             self._items = before  # rejected write must not leave a partial list behind
             raise
+        # [CN-fork] Non-blocking content guards (warnings only).
+        self._warnings.extend(self._detect_fuzzy_warnings(incoming, old_items))
+        self._warnings.extend(self._detect_duplicate_contents(incoming))
+        if not merge and old_items:
+            # Archive terminal items dropped by the replacement: finished work is preserved
+            # (bounded), abandoned pending/in_progress items are not.
+            kept_ids = {item["id"] for item in self._items}
+            self._archived.extend(item for item in old_items
+                                  if item["id"] not in kept_ids and item["status"] in _TERMINAL_STATUSES)
+        if len(self._archived) > MAX_ARCHIVED_TODOS:
+            self._archived = self._archived[-MAX_ARCHIVED_TODOS:]
+        self._apply_write_guards(old_statuses, auto_fix)
         self._settle()
         if self._items != before:
             self._revision += 1
@@ -60,6 +106,45 @@ class TodoStore:
         carry a dangling parent or cycle that hides its items from format_for_injection."""
         del self._items[MAX_TODO_ITEMS:]  # keep the priority head; replays can't grow unbounded
         self._sanitize_parents(self._items)
+
+    def _apply_write_guards(self, old_statuses: dict[str, str], auto_fix: bool) -> None:
+        """[CN-fork] Re-open clamp, completion verification and single-in_progress enforcement."""
+        # Terminal items (completed/cancelled) cannot be re-opened.
+        for item in self._items:
+            old_status = old_statuses.get(item["id"])
+            if old_status in _TERMINAL_STATUSES and item["status"] in _ACTIVE_STATUSES:
+                item["status"] = old_status
+                self._warnings.append(f"Item '{item['id']}' was {old_status} and cannot be "
+                                      f"re-opened; clamped back to {old_status}.")
+        # Verification gate: an item transitioning TO completed with code runs it; on failure it
+        # reverts to pending with the error recorded in notes. Never raises.
+        for item in self._items:
+            if item.get("code") and item["status"] == "completed" and old_statuses.get(item["id"]) != "completed":
+                self._verify_completed_transition(item, self._warnings)
+        in_progress_ids = [i["id"] for i in self._items if i["status"] == "in_progress"]
+        if len(in_progress_ids) <= 1:
+            return
+        if not auto_fix:
+            self._conflict_error = (
+                "Multiple items are in_progress: " + ", ".join(in_progress_ids)
+                + ". Only one item may be in_progress at a time; mark the current item completed "
+                "before starting another (or set auto_fix=True).")
+            return
+        for item in self._items:
+            if item["status"] == "in_progress" and item["id"] != in_progress_ids[0]:
+                item["status"] = "completed"
+        self._warnings.append(f"Auto-fixed {len(in_progress_ids) - 1} extra in_progress item(s) "
+                              "(only one item may be in_progress).")
+
+    def pop_warnings(self) -> list[str]:
+        """[CN-fork] Return and clear warnings accumulated by the last write."""
+        warnings, self._warnings = list(self._warnings), []
+        return warnings
+
+    def pop_conflict_error(self) -> Optional[str]:
+        """[CN-fork] Return and clear the auto_fix=False in_progress conflict error."""
+        conflict_error, self._conflict_error = self._conflict_error, None
+        return conflict_error
 
     def _merge(self, todos: list[dict[str, Any]]) -> None:
         """Update existing items only in the fields provided; append new ones (validated)."""
@@ -78,6 +163,11 @@ class TodoStore:
                 cur["content"] = self._cap_content(str(t["content"]).strip())
             if t.get("status") and str(t["status"]).strip().lower() in VALID_STATUSES:
                 cur["status"] = str(t["status"]).strip().lower()
+            # [CN-fork] notes/code update only when the incoming value is truthy.
+            if t.get("notes"):
+                cur["notes"] = self._cap_field(str(t["notes"]).strip(), MAX_TODO_NOTES_CHARS)
+            if t.get("code"):
+                cur["code"] = self._cap_field(str(t["code"]).strip(), MAX_TODO_CODE_CHARS)
             if "parent" in t:
                 parent = str(t["parent"] or "").strip()
                 if parent:
@@ -147,6 +237,13 @@ class TodoStore:
         return content
 
     @staticmethod
+    def _cap_field(value: str, limit: int) -> str:
+        """[CN-fork] Truncate an oversized optional field (notes/code) to ``limit`` chars."""
+        if len(value) > limit:
+            return value[:limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+        return value
+
+    @staticmethod
     def _validate(item: dict[str, Any]) -> dict[str, str]:
         """Normalize one item to ``{id, content, status, parent?}`` (placeholders when missing)."""
         if not isinstance(item, dict):
@@ -162,6 +259,10 @@ class TodoStore:
         result = {"id": item_id,
                   "content": TodoStore._cap_content(content),
                   "status": status if status in VALID_STATUSES else "pending"}
+        for field, cap in (("notes", MAX_TODO_NOTES_CHARS), ("code", MAX_TODO_CODE_CHARS)):  # [CN-fork]
+            value = str(item.get(field) or "").strip()
+            if value:
+                result[field] = TodoStore._cap_field(value, cap)
         parent = str(item.get("parent") or "").strip()
         if parent and parent != item_id:
             result["parent"] = parent
@@ -209,26 +310,188 @@ class TodoStore:
         normalized.insert(statuses.index("pending"), normalized.pop(active_index))
         return normalized
 
+    @staticmethod
+    def _detect_fuzzy_warnings(todos: list[Any], old_items: list[dict[str, str]]) -> list[str]:
+        """[CN-fork] Non-blocking warnings for incoming content that near-matches an existing item
+        (token-sort ratio on lowercased strings >= 75; first hit per new item only)."""
+        if not old_items:
+            return []
+        old_contents = [item["content"] for item in old_items]
+        old_content_set = set(old_contents)
+        warnings: list[str] = []
+        for t in todos:
+            if not isinstance(t, dict):
+                continue
+            content = str(t.get("content", "")).strip()
+            if not content or content in old_content_set:
+                continue
+            best = _best_fuzzy_match(content, old_contents)
+            if best is not None:
+                old = old_items[best]
+                warnings.append(f"'{content}' looks like existing '{old['content']}' (id {old['id']})")
+        return warnings
+
+    @staticmethod
+    def _detect_duplicate_contents(todos: list[Any]) -> list[str]:
+        """[CN-fork] Warn when incoming items share content but carry different ids."""
+        warnings: list[str] = []
+        first_id_by_content: dict[str, str] = {}
+        warned: set = set()
+        for t in todos:
+            if not isinstance(t, dict):
+                continue
+            content = str(t.get("content", "")).strip()
+            if not content:
+                continue
+            item_id = str(t.get("id", "")).strip() or "?"
+            first_id = first_id_by_content.setdefault(content, item_id)
+            if first_id != item_id and content not in warned:
+                warnings.append(f"Duplicate content across ids {first_id} and {item_id}: '{content}'")
+                warned.add(content)
+        return warnings
+
+    def _verify_completed_transition(self, item: dict[str, str], warnings: list[str]) -> None:
+        """[CN-fork] Run an item's verification code when it is marked completed. On failure the
+        item reverts to pending, the error is appended to notes (500 chars) and a warning recorded."""
+        try:
+            success, output = run_verification_code(item.get("code", ""))
+        except Exception as exc:
+            success, output = False, str(exc)
+        if success:
+            return
+        item["status"] = "pending"
+        note = "[verification failed] " + output[:500]
+        existing_notes = item.get("notes", "")
+        item["notes"] = existing_notes + "\n" + note if existing_notes else note
+        warnings.append(f"Item '{item['id']}' marked completed failed verification and was "
+                        f"reverted to pending: {output[:200]}")
+
+
+def _best_fuzzy_match(content: str, candidates: list[str], cutoff: float = 75.0) -> Optional[int]:
+    """[CN-fork] Index of the best token-sort match >= cutoff (rapidfuzz when installed, else difflib)."""
+    try:
+        import rapidfuzz
+        matches = rapidfuzz.process.extract(content, candidates, scorer=rapidfuzz.fuzz.token_sort_ratio,
+                                            limit=1, score_cutoff=cutoff, processor=str.lower)
+        return matches[0][2] if matches else None
+    except ImportError:
+        import difflib
+
+        def norm(text: str) -> str:
+            return " ".join(sorted(text.lower().split()))
+        target, best, best_score = norm(content), None, cutoff
+        for index, candidate in enumerate(candidates):
+            score = difflib.SequenceMatcher(None, target, norm(candidate)).ratio() * 100
+            if score >= best_score:
+                best, best_score = index, score
+        return best
+
+
+def _verification_argv(code: str) -> list[str]:
+    """[CN-fork] Resolve a non-shell code string to a subprocess argv: existing .py under
+    sys.executable, .sh under bash (fallback sh), .ps1 under powershell -File, else inline Python.
+    Under the frozen runtime python verification runs in-process (run_verification_code)."""
+    lowered = code.lower()
+    if lowered.endswith(".py") and os.path.isfile(code):
+        return [sys.executable, code]
+    if lowered.endswith(".sh") and os.path.isfile(code):
+        return [shutil.which("bash") and "bash" or (shutil.which("sh") and "sh") or "bash", code]
+    if lowered.endswith(".ps1") and os.path.isfile(code):
+        return ["powershell", "-File", code]
+    return [sys.executable, "-c", code]
+
+
+def run_verification_code(code: str, timeout: int = 30) -> tuple[bool, str]:
+    """[CN-fork] Run a todo item's verification code synchronously (Kimi TodoList semantics):
+    ``!``-prefixed code runs as a shell command; an existing .py/.sh/.ps1 path runs under the
+    matching interpreter; anything else runs as inline Python. Returns (success, output) with
+    stdout+stderr merged. Empty code is a no-op success. Never raises."""
+    stripped = str(code or "").strip()
+    if not stripped:
+        return True, ""
+    try:
+        if stripped.startswith("!"):
+            command = stripped[1:].strip()
+            if not command:
+                return True, ""
+            proc = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+        else:
+            is_py_file = stripped.lower().endswith(".py") and os.path.isfile(stripped)
+            # P-063: in the PyInstaller-frozen runtime sys.executable is the Hermes CLI binary;
+            # spawning it with a .py path or ``-c`` dies with argparse "invalid choice".
+            from tools.runtime_compat import is_frozen_runtime, run_python_script_in_process
+
+            if is_frozen_runtime() and (is_py_file or _verification_argv(stripped)[0] == sys.executable):
+                if is_py_file:
+                    exit_code, stdout, stderr = run_python_script_in_process(stripped, timeout)
+                else:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+                        tf.write(stripped)
+                        tmp_path = tf.name
+                    try:
+                        exit_code, stdout, stderr = run_python_script_in_process(tmp_path, timeout)
+                    finally:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                output = stdout or ""
+                if stderr:
+                    output = (output + "\n" + stderr) if output else stderr
+                if exit_code == 0:
+                    return True, output
+                return False, f"Code failed (exit code {exit_code}):\n{output}"
+            proc = subprocess.run(_verification_argv(stripped), capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return False, f"Code execution timed out after {timeout}s."
+    except Exception as exc:  # FileNotFoundError / OSError / anything else: report, never raise
+        return False, str(exc)
+    output = proc.stdout or ""
+    if proc.stderr:
+        output = (output + "\n" + proc.stderr) if output else proc.stderr
+    if proc.returncode == 0:
+        return True, output
+    return False, f"Code failed (exit code {proc.returncode}):\n{output}"
+
 
 def todo_tool(todos: Optional[list[dict[str, Any]]] = None, merge: bool = False,
-              store: Optional[TodoStore] = None) -> str:
-    """Write ``todos`` (replace, or ``merge`` by id) or read when None -> list + summary JSON."""
+              store: Optional[TodoStore] = None, auto_fix: bool = True) -> str:
+    """Write ``todos`` (replace, or ``merge`` by id) or read when None -> list + summary JSON.
+
+    [CN-fork] The result also carries ``warnings`` (non-blocking write feedback), the archived
+    count in ``summary`` and the all-done reminder in ``message`` (or null); ``auto_fix=False``
+    turns a multi-in_progress write into a hard error."""
     if store is None:
         return tool_error("TodoStore not initialized")
     if todos is None:
         items = store.read()
     else:
+        if isinstance(todos, str):  # [CN-fork] models sometimes send the list as a JSON string
+            try:
+                todos = json.loads(todos)
+            except (json.JSONDecodeError, TypeError):
+                return tool_error("todos must be a list of objects, got unparseable string")
         if not isinstance(todos, list):
             return tool_error(f"todos must be a list, got {type(todos).__name__}")
         try:
-            items = store.write(todos, merge)
+            items = store.write(todos, merge, auto_fix=auto_fix)
         except ValueError as e:
             return tool_error(str(e))
+        conflict_error = store.pop_conflict_error()
+        if conflict_error is not None:
+            return tool_error(conflict_error)
+    warnings = store.pop_warnings()
     summary = {"total": len(items)}
     for status in ("pending", "in_progress", "completed", "cancelled"):
         summary[status] = sum(1 for i in items if i["status"] == status)
+    summary["archived"] = len(store._archived)
+    message = (_ALL_DONE_REMINDER
+               if items and all(item["status"] in _TERMINAL_STATUSES for item in items) else None)
     return json.dumps({"todos": items, "revision": store.snapshot()["revision"],
-                       "summary": summary}, ensure_ascii=False)
+                       "summary": summary, "warnings": warnings, "message": message}, ensure_ascii=False)
 
 
 def check_todo_requirements() -> bool:
@@ -251,7 +514,12 @@ TODO_SCHEMA = {
         "Break large phases into subtasks via parent. "
         "Mark an item completed only after the work is verified done, never "
         "based on intent. If something fails, cancel it and add a revised "
-        "item. Always returns the full current list."
+        "item. Always returns the full current list.\n"
+        # [CN-fork] fork-only behaviour (notes/code verification, archive, warnings).
+        "Done items cannot be re-opened; replace-dropped done items are archived. Items with "
+        "`code` are verified on completion (failure reverts to pending, error in notes). "
+        "auto_fix=true (default) auto-completes extra in_progress items; false rejects the "
+        "write. Results carry 'warnings' and an all-done reminder in 'message'."
     ),
     "parameters": {
         "type": "object",
@@ -273,6 +541,16 @@ TODO_SCHEMA = {
                             "type": "string",
                             "enum": ["pending", "in_progress", "completed", "cancelled"]
                         },
+                        "notes": {
+                            "type": "string",
+                            "description": "Optional notes/details; updated on merge only when provided"
+                        },
+                        "code": {
+                            "type": "string",
+                            "description": ("Optional verification: inline Python, .py path, `!`-prefixed "
+                                            "shell command, or .sh/.ps1 path. Runs on completion; failure "
+                                            "reverts to pending")
+                        },
                         "parent": {
                             "type": "string",
                             "description": "Optional id of another item, making this a nested subtask. Omit for top-level."
@@ -288,6 +566,11 @@ TODO_SCHEMA = {
                     "false: replace the entire list with a fresh plan."
                 ),
                 "default": False
+            },
+            "auto_fix": {
+                "type": "boolean",
+                "default": True,
+                "description": "Auto-complete extra in_progress items (true, default) or error (false)"
             }
         },
         "required": []
@@ -344,5 +627,6 @@ from tools.registry import registry, tool_error
 registry.register(
     name="todo_list", toolset="todo", schema=TODO_SCHEMA, check_fn=check_todo_requirements,
     handler=lambda args, **kw: todo_tool(
-        todos=args.get("todos"), merge=args.get("merge", False), store=kw.get("store")),
+        todos=args.get("todos"), merge=args.get("merge", False), store=kw.get("store"),
+        auto_fix=args.get("auto_fix", True)),
     emoji="📋")

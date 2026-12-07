@@ -16,6 +16,11 @@ import shlex
 import sys
 from pathlib import Path
 
+
+
+if sys.platform == "win32":
+    pytest.skip("Live shell tests require a POSIX/bash environment", allow_module_level=True)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from terminal_backends.local import LocalEnvironment
@@ -196,6 +201,30 @@ class TestWriteFile:
         assert Path(path).read_text() == SIMPLE_CONTENT
 
 
+    # [CN-fork] 0c1c7a5024：write_file 写后校验——空内容、保留 CRLF、保留 BOM
+    def test_write_empty_content_verifies(self, ops, tmp_path):
+        path = str(tmp_path / "empty.txt")
+        result = ops.write_file(path, "")
+        assert result.error is None
+        assert result.bytes_written == 0
+        assert Path(path).exists()
+        assert Path(path).read_text() == ""
+
+    def test_write_crlf_preserved_and_verified(self, ops, tmp_path):
+        path = str(tmp_path / "crlf.txt")
+        Path(path).write_text("line1\r\nline2\r\n", encoding="utf-8")
+        result = ops.write_file(path, "new1\nnew2\n")
+        assert result.error is None
+        on_disk = Path(path).read_bytes()
+        assert on_disk == b"new1\r\nnew2\r\n"
+
+    def test_write_bom_preserved_and_verified(self, ops, tmp_path):
+        path = str(tmp_path / "bom.txt")
+        Path(path).write_bytes(b"\xef\xbb\xbfold\n")
+        result = ops.write_file(path, "new\n")
+        assert result.error is None
+        on_disk = Path(path).read_bytes()
+        assert on_disk == b"\xef\xbb\xbfnew\n"
 # ── patch_replace ────────────────────────────────────────────────────────
 
 class TestPatchReplace:

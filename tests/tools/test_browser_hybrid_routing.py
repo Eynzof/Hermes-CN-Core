@@ -38,6 +38,23 @@ def _reset_routing_state(monkeypatch):
     monkeypatch.setattr("bots.desktop.runtime.tool_placement", lambda: placement.GATEWAY)  # host browser
     monkeypatch.setattr(browser_launcher, "launch_chromium",
                         lambda key, **kw: (SimpleNamespace(cdp_url=_LOCAL_CDP, pid=4242), None))
+    # [CN-fork] Deterministic DNS: the routing oracle resolves hostnames live,
+    # and behind fake-ip DNS proxies (common on CN dev machines) every public
+    # hostname resolves to a private-range address. Pin "localhost" to
+    # loopback, keep IP literals as-is, and map everything else to a public IP
+    # so routing decisions are environment-independent.
+    import ipaddress
+    import socket
+
+    def _fake_getaddrinfo(host, port=0, *args, **kwargs):
+        try:
+            ip = str(ipaddress.ip_address(host))
+        except ValueError:
+            ip = "127.0.0.1" if host in ("localhost",) else "93.184.216.34"
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
 
 
 def _exec_session_key(task_id, url: str) -> str:

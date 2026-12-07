@@ -37,12 +37,10 @@ def _make_httpx_mock():
     httpx_mock.Proxy = Proxy  # Needed by telegram-bot library
     return httpx_mock
 
-
 @pytest.fixture(autouse=True)
 def inject_httpx(monkeypatch):
     """Inject mock httpx into sys.modules before imports."""
     monkeypatch.setitem(sys.modules, "httpx", _make_httpx_mock())
-
 
 class TestSendSignalMediaFiles:
     """Test that _send_signal correctly handles media_files parameter."""

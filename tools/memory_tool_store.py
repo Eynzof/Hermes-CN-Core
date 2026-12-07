@@ -18,6 +18,21 @@ from approval.threat_patterns import first_threat_message as _first_threat_messa
 
 logger = logging.getLogger("tools.memory_tool")
 
+# [CN-fork] One source for the built-in memory char limit; every runtime entry point
+# (config loaders, Desktop REST, tests) clamps through normalize_memory_char_limit.
+DEFAULT_MEMORY_CHAR_LIMIT = 2200
+MIN_MEMORY_CHAR_LIMIT = 1
+MAX_MEMORY_CHAR_LIMIT = 8000
+
+
+def normalize_memory_char_limit(value: Any) -> int:
+    """Return a safe built-in-memory limit for every runtime entry point."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MEMORY_CHAR_LIMIT
+    return max(MIN_MEMORY_CHAR_LIMIT, min(MAX_MEMORY_CHAR_LIMIT, parsed))
+
 # Block header prefixes rendered by _render_block; agent/conversation_compression.py
 # matches them to detect a leftover block for an emptied target — keep in lockstep.
 MEMORY_BLOCK_HEADERS = {
@@ -185,11 +200,12 @@ class MemoryStore:
     # See #42405.
     _MAX_CONSOLIDATION_FAILURES_PER_TURN = 3
 
-    def __init__(self, memory_char_limit: int = 2200, user_char_limit: int = 1375, *,
+    def __init__(self, memory_char_limit: int = DEFAULT_MEMORY_CHAR_LIMIT, user_char_limit: int = 1375, *,
                  memory_enabled: bool = True, user_profile_enabled: bool = True):
         self.memory_entries: list[str] = []
         self.user_entries: list[str] = []
-        self.memory_char_limit, self.user_char_limit = memory_char_limit, user_char_limit
+        self.memory_char_limit = normalize_memory_char_limit(memory_char_limit)  # [CN-fork]
+        self.user_char_limit = user_char_limit
         self.memory_enabled, self.user_profile_enabled = memory_enabled, user_profile_enabled
         self._system_prompt_snapshot: dict[str, str] = {"memory": "", "user": ""}
         self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
@@ -240,6 +256,9 @@ class MemoryStore:
                     f"Removed from system prompt; use memory(action=remove, target='{_store_target(filename)}') "
                     f"to delete the original.]")
 
+        # [CN-fork] Log the resolved directory so a "memory looks lost across restarts" report
+        # (GitHub #335) can be traced to HERMES_HOME / profile drift rather than a missing write.
+        logger.info("memory: loading from %s", self._path_for("memory").parent)
         for target in ("memory", "user"):
             path = self._path_for(target)
             from hermes_constants import mkdir_under_hermes_home
@@ -397,6 +416,7 @@ class MemoryStore:
             from hermes_constants import mkdir_under_hermes_home
 
             mkdir_under_hermes_home(path.parent)
+            logger.debug("memory: saving %s to %s", target, path)  # [CN-fork] GitHub #335 diagnostic
             self._write_file(path, result[0])
             return self._success_response(target, result[1], **extra_fields)
 

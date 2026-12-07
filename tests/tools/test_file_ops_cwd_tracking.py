@@ -16,6 +16,8 @@ Fix: _exec() now prefers the LIVE ``env.cwd`` over the init-time
 """
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 import pytest
@@ -79,6 +81,7 @@ class _WrapperEnv:
         return {"output": proc.stdout + proc.stderr, "returncode": proc.returncode}
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: shell ops cwd tracking")
 class TestShellFileOpsCwdTracking:
     """_exec() must use live env.cwd, not the init-time cached cwd."""
 

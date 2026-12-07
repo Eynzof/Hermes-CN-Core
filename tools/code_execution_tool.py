@@ -108,8 +108,26 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
         return None
 
 
+# [CN-fork] P-063: PyInstaller-frozen runtime (CN portable desktop): sys.executable is the Hermes
+# CLI binary and there is no standalone python to spawn as the sandbox child ([sys.executable,
+# script.py] would run `hermes script.py` and die with argparse "invalid choice"). The sandbox is an
+# isolation boundary and must stay a separate process, so under the frozen runtime execute_code
+# reports unavailable instead of degrading to in-process execution.
+def _sandbox_available() -> bool:
+    try:
+        from tools.runtime_compat import is_frozen_runtime
+    except Exception:
+        return True
+    return not is_frozen_runtime()
+
+
+SANDBOX_AVAILABLE = _sandbox_available()
+
+
 def check_sandbox_requirements() -> bool:
     """check_fn: available unless the vercel_sandbox backend fails its own checks."""
+    if not SANDBOX_AVAILABLE:  # [CN-fork] P-063
+        return False
     try:
         from tools.terminal_tool import _get_env_config
         from terminal_backends.backends import _check_vercel_sandbox_requirements
@@ -142,9 +160,10 @@ _TOOL_STUBS = {
     "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = None, patch: str = None, cross_profile: bool = False',
         '"""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
-    "terminal": ("command: str, timeout: int = None, workdir: str = None",
+    # [CN-fork] P-049: token_kill (rtk rewrite) and max_lines (output post-process) reach sandbox scripts too.
+    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None",
         '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
-        '{"command": command, "timeout": timeout, "workdir": workdir}'),
+        '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines}'),
 }
 
 
@@ -742,6 +761,9 @@ def execute_code(
     except Exception as refusal:
         return tool_error(f"execute_code refused: {refusal} "
                           "(profile terminal policy unresolved; fix the profile's config.yaml / .env and retry)")
+    if not SANDBOX_AVAILABLE:  # [CN-fork] P-063
+        return tool_error("execute_code sandbox is unavailable in this environment. "
+                          "Use normal tool calls (terminal, read_file, write_file, ...) instead.")
     if not code or not code.strip():
         return tool_error("No code provided. execute_code requires a non-empty 'code' "
                           "parameter containing Python source. To run shell commands, use terminal(command=...) instead.")

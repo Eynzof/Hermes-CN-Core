@@ -521,7 +521,9 @@ class TestStubSchemaDrift(unittest.TestCase):
             schema_props = entry.schema.get("parameters", {}).get("properties", {})
             schema_params = set(schema_props.keys()) - self._INTERNAL_PARAMS
             if tool_name == "terminal":
-                schema_params -= self._BLOCKED_TERMINAL_PARAMS
+                # [CN-fork] P-061: the runtime blocked set also drops the process-session params.
+                from tools.code_execution_rpc import _TERMINAL_BLOCKED_PARAMS
+                schema_params -= self._BLOCKED_TERMINAL_PARAMS | _TERMINAL_BLOCKED_PARAMS
 
             # Extract parameter names from the stub signature string
             # Match word before colon: "pattern: str, target: str = ..."
@@ -1018,6 +1020,7 @@ class TestHeadTailTruncation(unittest.TestCase):
         self.assertEqual(stat_mod.S_IMODE(os.stat(spill).st_mode), 0o600)
 
 
+@unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")  # [CN-fork]
 class TestRpcTokenAuthorization(unittest.TestCase):
     """The per-session RPC token must gate socket dispatch (fail-closed).
 

@@ -262,14 +262,44 @@ def hidden_declared_sources() -> list[dict[str, Any]]:
     return rows
 
 
+# [CN-fork] P-089: words too generic to describe what a server's tools are about.
+_TOPIC_STOPWORDS = frozenset({
+    "a", "an", "and", "by", "for", "from", "in", "of", "on", "or", "the", "to",
+    "with", "get", "set", "list", "read", "write", "create", "update", "delete",
+    "add", "remove", "run", "find", "search", "query", "fetch", "show", "make",
+    "tool", "tools", "mcp", "all", "one", "new", "info", "data", "id",
+})
+
+
+def _group_topics(names: list[str], label: str, limit: int = 8) -> list[str]:
+    """[CN-fork] P-089: most common words across a server's tool names, for its summary line.
+    ``mcp__rea__inspect_native_function`` contributes ``inspect``, ``native``, ``function``.
+    Ranked by how many tools use the word, then alphabetically (byte-stable per catalog)."""
+    import re as _re
+    label_tokens = set(_re.split(r"[^a-z0-9]+", label.lower()))
+    counts: dict[str, int] = {}
+    for name in names:
+        bare = name.split("__")[-1] if "__" in name else name
+        words = {w for w in _re.split(r"[^a-z0-9]+", bare.lower())
+                 if len(w) > 2 and w not in _TOPIC_STOPWORDS and w not in label_tokens and not w.isdigit()}
+        for w in words:
+            counts[w] = counts.get(w, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [w for w, c in ranked if c > 1][:limit]
+
+
 def build_catalog_listing_with_form(
-    deferrable: list[dict[str, Any]], *, max_tokens: int = 4000) -> tuple[Optional[str], str]:
+    deferrable: list[dict[str, Any]], *, max_tokens: int = 4000,
+    max_tools_per_group: int = 0) -> tuple[Optional[str], str]:
     """Render the deferred-catalog manifest: ``- name: short desc`` lines grouped per source.
     Returns ``(text, form)``; form is ``"full"``, ``"names"``, ``"mixed"`` (oversized servers
     collapsed to a name + count line), ``"groups"`` (every server summarized) or ``"none"``
     (over budget even summarized -> text is None). Ordering is deterministic (sorted groups
     and tools) so the block is byte-stable — the request prefix stays cacheable. Degradation
-    is PER SERVER, largest first: one huge server must not cost a small one its listing."""
+    is PER SERVER, largest first: one huge server must not cost a small one its listing.
+
+    [CN-fork] P-089: ``max_tools_per_group`` (>0) forces servers with more tools than that into
+    the summary form even when their names would fit the budget."""
     groups: dict[str, list[tuple[str, str]]] = {}
     for td in deferrable:
         fn = _fn(td)
@@ -286,8 +316,10 @@ def build_catalog_listing_with_form(
         """Render one server's block. mode: 'full' | 'names' | 'summary'."""
         tools = sorted(groups[label])
         if mode == "summary":
+            topics = _group_topics([name for name, _ in tools], label)  # [CN-fork] P-089
+            covers = f"covers: {', '.join(topics)}; " if topics else ""
             return (f"{label} ({len(tools)} tools — names not listed; "
-                    f"discover via `{TOOL_SEARCH_NAME}`)")
+                    f"{covers}discover via `{TOOL_SEARCH_NAME}`)")
         if mode == "full":
             lines = [f"- {name}: {desc}" if desc else f"- {name}" for name, desc in tools]
         else:
@@ -320,13 +352,18 @@ def build_catalog_listing_with_form(
         text = "\n".join([header] + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
+    # [CN-fork] P-089: oversized servers are summarized up front, whatever the budget.
+    forced = {lbl for lbl, tools in groups.items() if max_tools_per_group > 0 and len(tools) > max_tools_per_group}
     for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
-        text = assemble_if_fits({lbl: mode for lbl in groups})
+        modes = {lbl: "summary" if lbl in forced else mode for lbl in groups}
+        text = assemble_if_fits(modes)
         if text is not None:
+            if forced:
+                return text, "groups" if len(forced) == len(groups) else "mixed"
             return text, mode
     # 3. Collapse the LARGEST rendered groups first (deterministic: size then label); the servers
     # left uncollapsed get their full lines back when those fit, else names-only.
-    summarized: set[str] = set()
+    summarized: set[str] = set(forced)
     for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
         summarized.add(lbl)
         for rest in ("full", "names"):

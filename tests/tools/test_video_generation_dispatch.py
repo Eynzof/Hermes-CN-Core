@@ -1,5 +1,4 @@
 """Tests for the unified ``video_generate`` tool dispatch surface."""
-
 from __future__ import annotations
 
 import json
@@ -10,13 +9,11 @@ import pytest
 from agent import video_gen_registry
 from agent.video_gen_provider import VideoGenProvider
 
-
 @pytest.fixture(autouse=True)
 def _reset_registry():
     video_gen_registry._reset_for_tests()
     yield
     video_gen_registry._reset_for_tests()
-
 
 class _RecordingProvider(VideoGenProvider):
     """Captures the kwargs the tool layer hands it."""
@@ -52,7 +49,6 @@ class _RecordingProvider(VideoGenProvider):
             "provider": self._name,
         }
 
-
 class _RaisingProvider(VideoGenProvider):
     @property
     def name(self) -> str:
@@ -60,7 +56,6 @@ class _RaisingProvider(VideoGenProvider):
 
     def generate(self, prompt, **kwargs):
         raise RuntimeError("boom")
-
 
 class TestUnifiedDispatch:
     def _run(self, args: dict[str, Any], *, configured: Optional[str] = None) -> dict[str, Any]:

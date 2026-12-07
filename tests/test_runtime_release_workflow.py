@@ -1,0 +1,670 @@
+"""Regression tests for the signed desktop runtime release workflow.
+
+The desktop runtime is a frozen PyInstaller executable, so it CANNOT
+lazy-install dependencies at first use (no working pip inside the binary).
+Default desktop backends must therefore be bundled via the
+``cn-desktop`` aggregate extra and collected by PyInstaller. These tests pin
+that contract and the optional Hindsight wheel installation so a backend can't silently drop out of the build again — the
+failure mode behind issue #16 (MCP) and the 飞书/钉钉/企微/微信 desktop reports.
+"""
+
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import hermes_yaml as yaml
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
+
+import tomllib
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _workflow_text() -> str:
+    workflow = _repo_root() / ".github" / "workflows" / "release-runtime.yml"
+    return workflow.read_text(encoding="utf-8", errors="replace")
+
+
+def _workflow_step_script(job: str, name: str) -> str:
+    workflow = yaml.safe_load(_workflow_text())
+    return next(step["run"] for step in workflow["jobs"][job]["steps"] if step.get("name") == name)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+def test_runtime_dispatch_requires_signing_and_pins_artifact_tag(tmp_path):
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "INPUT_VERSION": "0.21.0-cn.14",
+        "INPUT_CHANNEL": "stable",
+        "INPUT_ARTIFACT_TAG": "",
+        "RUNTIME_ARTIFACT_BASE_URL": "https://downloads.example.test",
+        "RUNTIME_SIGN_PRIVATE_KEY_PEM": "",
+    }
+    script = _workflow_step_script("build", "Resolve runtime version + channel")
+    command = ["bash", "-e", "-o", "pipefail", "-c", script]
+    # This check happens before setup/build tooling; no unsigned candidate can
+    # get through just because a fork or environment omitted its secret.
+    result = subprocess.run(command, cwd=_repo_root(), env=env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "RUNTIME_SIGN_PRIVATE_KEY_PEM is required" in result.stdout
+    assert not output.exists()
+
+    env["RUNTIME_SIGN_PRIVATE_KEY_PEM"] = "preflight-presence-only"
+    (tmp_path / "pyproject.toml").write_text('version = "0.21.0"\n', encoding="utf-8")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "artifact_tag=runtime-v0.21.0-cn.14\n" in output.read_text(encoding="utf-8")
+
+    env["RUNTIME_ARTIFACT_BASE_URL"] = "http://downloads.example.test"
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "must use HTTPS" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("damage", [None, "missing-platform", "changed-archive", "mixed-source"])
+def test_runtime_release_rejects_incomplete_or_changed_archives(tmp_path, damage):
+    for platform, arch in (("win32", "x64"), ("darwin", "arm64"), ("darwin", "x64"), ("linux", "x64")):
+        directory = tmp_path / "dist" / f"runtime-{platform}-{arch}"
+        directory.mkdir(parents=True)
+        contents = f"candidate:{platform}/{arch}".encode()
+        archive = directory / f"hermes-agent-cn-runtime-{platform}-{arch}.zip"
+        archive.write_bytes(contents)
+        manifest = {
+            "schemaVersion": 2, "signature": "signed-by-earlier-step",
+            "platform": platform, "arch": arch, "runtimeVersion": "0.21.0-cn.14",
+            "channel": "stable", "sourceCommit": "same-source",
+            "sha256": hashlib.sha256(contents).hexdigest(),
+        }
+        if platform == "win32":
+            if damage == "missing-platform":
+                continue
+            if damage == "changed-archive":
+                archive.write_bytes(b"changed-after-signing")
+            if damage == "mixed-source":
+                manifest["sourceCommit"] = "another-source"
+        (directory / f"stable-{platform}-{arch}.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    script = _workflow_step_script("release", "Verify complete signed release set")
+    # Reuse this test's interpreter instead of whichever python3 happens to be
+    # first on the host PATH (the CI image has Python >= 3.11).
+    script = script.replace("python3 -", f"{shlex.quote(sys.executable)} -", 1)
+    result = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) == (damage is None), result.stdout + result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("exit_code,message,accepted", [
+    (1, "cua-driver: not installed", True),
+    (1, "ModuleNotFoundError: computer_use", False),
+    (2, "cua-driver: not installed", False),
+])
+def test_runtime_smoke_only_accepts_expected_missing_driver(tmp_path, exit_code, message, accepted):
+    binary = tmp_path / "dist/hermes-agent-cn-runtime-linux-x64/hermes-agent-cn-runtime-linux-x64"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(
+        '#!/usr/bin/env bash\nif [[ "$1" == computer-use ]]; then\n'
+        f"printf '%s\\n' {shlex.quote(message)}\nexit {exit_code}\nfi\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    script = _workflow_step_script("build", "Smoke-test the binary")
+    for key, value in (("platform", "linux"), ("arch", "x64"), ("ext", "")):
+        script = script.replace("${{ matrix." + key + " }}", value)
+    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+_PLUGIN_GATE = "Verify every bundled plugin imports in the frozen runtime"
+
+
+def _write_plugin(root: Path, relative: str, body: str = "def register(ctx):\n    pass\n", kind: str = "") -> None:
+    plugin = root / relative
+    plugin.mkdir(parents=True)
+    manifest = f"name: {plugin.name}-plugin\nversion: 1.0.0\n" + (f"kind: {kind}\n" if kind else "")
+    (plugin / "plugin.yaml").write_text(manifest, encoding="utf-8")
+    (plugin / "__init__.py").write_text(body, encoding="utf-8")
+
+
+def _plugin_tree(root: Path) -> Path:
+    root.mkdir(parents=True)
+    (root / "__init__.py").write_text("", encoding="utf-8")
+    _write_plugin(root, "standalone")
+    _write_plugin(root, "web/searchy")
+    _write_plugin(root, "platforms/chatty", kind="platform")
+    _write_plugin(root, "model-providers/acme", body="PROFILE = 'acme'\n")
+    _write_plugin(root, "memory/notes")
+    return root
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("damage,culprit", [
+    (None, None),
+    # P-092: what cn.25 shipped on Windows — plugins of an older build that
+    # import modules this runtime does not have, and a leftover that imports.
+    ("broken-platform", "platforms/chatty"),
+    ("broken-provider", "model-providers/acme"),
+    ("stale-plugin", "web/perplexity"),
+    ("dropped-plugin", "web/searchy"),
+])
+def test_release_gate_imports_every_bundled_plugin(tmp_path, damage, culprit):
+    name = "hermes-agent-cn-runtime-linux-x64"
+    source = _plugin_tree(tmp_path / "plugins")
+    if damage == "broken-platform":
+        (source / "platforms/chatty/__init__.py").write_text(
+            "from gateway.platforms._shared import cancel_task\n", encoding="utf-8"
+        )
+    if damage == "broken-provider":
+        (source / "model-providers/acme/__init__.py").write_text(
+            "from agent.reasoning_effort import generic_nested_reasoning\n", encoding="utf-8"
+        )
+    payload = tmp_path / "dist" / name / "_internal" / "plugins"
+    shutil.copytree(source, payload)
+    if damage == "stale-plugin":
+        _write_plugin(payload, "web/perplexity")
+    if damage == "dropped-plugin":
+        shutil.rmtree(payload / "web" / "searchy")
+
+    (tmp_path / "scripts").mkdir()
+    shutil.copy2(_repo_root() / "scripts" / "smoke_runtime_plugins.py", tmp_path / "scripts")
+    # Stand-in for the frozen runtime's hidden ``__run-script`` command.
+    binary = tmp_path / "dist" / name / name
+    binary.write_text(
+        '#!/usr/bin/env bash\n[[ "$1" == __run-script ]] || exit 64\n'
+        f"export PYTHONPATH={shlex.quote(str(_repo_root()))} HERMES_SMOKE_ALLOW_SOURCE=1\n"
+        f'exec {shlex.quote(sys.executable)} "$2"\n',
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+
+    script = _workflow_step_script("build", _PLUGIN_GATE)
+    for key, value in (("platform", "linux"), ("arch", "x64"), ("ext", "")):
+        script = script.replace("${{ matrix." + key + " }}", value)
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path / "runner-temp")}
+    env.pop("HERMES_BUNDLED_PLUGINS", None)
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+    )
+    output = result.stdout + result.stderr
+    if culprit is None:
+        assert result.returncode == 0, output
+        assert "5 imported, 0 skipped, 0 failed" in output
+    else:
+        assert result.returncode != 0, output
+        assert any(line.startswith("FAILED") and culprit in line for line in output.splitlines()), output
+
+
+def test_release_gate_checks_the_signed_payload_before_upload():
+    steps = [step.get("name") for step in yaml.safe_load(_workflow_text())["jobs"]["build"]["steps"]]
+    gate = steps.index(_PLUGIN_GATE)
+    assert steps.index("Sign macOS runtime payload") < gate < steps.index("Zip artifact")
+    script = _workflow_step_script("build", _PLUGIN_GATE)
+    assert 'HERMES_SMOKE_PLUGINS_DIR="dist/$NAME/_internal/plugins"' in script
+    assert "HERMES_SMOKE_PLUGINS_SOURCE=plugins" in script
+    assert "|| true" not in script and "continue-on-error" not in _workflow_text()
+
+
+def test_plugin_smoke_refuses_a_source_run_or_the_user_home(tmp_path):
+    script = _repo_root() / "scripts" / "smoke_runtime_plugins.py"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("HERMES_SMOKE_")}
+    env["PYTHONPATH"] = str(_repo_root())
+    env["HERMES_HOME"] = str(tmp_path)
+    result = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 2 and "frozen runtime" in result.stderr
+    env["HERMES_SMOKE_ALLOW_SOURCE"] = "1"
+    env.pop("HERMES_HOME")
+    result = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 2 and "HERMES_HOME" in result.stderr
+
+
+def _cn_desktop_extra() -> list[str]:
+    if tomllib is None:  # pragma: no cover
+        pytest.skip("tomllib unavailable")
+    data = tomllib.loads((_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
+    return data["project"]["optional-dependencies"]["cn-desktop"]
+
+
+def _frozen_verify_packages() -> set[str]:
+    """The package names whose dist-info the workflow asserts in the frozen output.
+
+    Parses the ``for pkg in ... ; do`` loop in the "Verify frozen runtime
+    backends" step (continuation backslashes stripped) into a set of names.
+    """
+    text = _workflow_text()
+    start = text.index("for pkg in ") + len("for pkg in ")
+    body = text[start : text.index("; do", start)]
+    return set(body.replace("\\", "").split())
+
+
+def test_runtime_workflow_installs_cn_desktop_extra_from_lock():
+    """The frozen runtime installs the locked cn-desktop aggregate extra.
+
+    cn-desktop is the single source of truth for "what the desktop ships".
+    Bare pip resolution is forbidden because it ignores ``[tool.uv]``
+    overrides and can silently select a different transitive dependency set.
+    """
+    workflow = _workflow_text()
+    sync_commands = [
+        shlex.split(line.strip())
+        for line in workflow.splitlines()
+        if line.strip().startswith("uv sync ")
+    ]
+
+    assert any(
+        "--locked" in command
+        and any(
+            command[index : index + 2] == ["--extra", "cn-desktop"]
+            for index in range(len(command) - 1)
+        )
+        for command in sync_commands
+    ), "release-runtime.yml must install the locked cn-desktop extra with uv"
+    assert 'pip install -e ".[cn-desktop]"' not in workflow
+
+
+def test_runtime_workflow_python_satisfies_project_requirement():
+    """The release builder must run a Python accepted by pyproject.toml."""
+    if tomllib is None:  # pragma: no cover
+        pytest.skip("tomllib unavailable")
+
+    project = tomllib.loads(
+        (_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+    )["project"]
+    match = re.search(
+        r"python-version:\s*[\"']([^\"']+)[\"']",
+        _workflow_text(),
+    )
+
+    assert match, "release-runtime.yml must configure actions/setup-python"
+    workflow_python = Version(match.group(1))
+    requires_python = SpecifierSet(project["requires-python"])
+    assert workflow_python in requires_python, (
+        f"release-runtime.yml uses Python {workflow_python}, which does not "
+        f"satisfy pyproject.toml requires-python {requires_python}"
+    )
+
+
+def test_cn_desktop_extra_bundles_every_desktop_backend():
+    """cn-desktop must pre-bake all backends the frozen runtime exposes."""
+    extra = _cn_desktop_extra()
+    blob = "\n".join(extra)
+    # Aggregated sub-extras
+    for sub in (
+        "web",
+        "anthropic",
+        "mcp",
+        "computer-use",
+        "exa",
+        "firecrawl",
+        "parallel-web",
+        "ddgs",
+        "feishu",
+        "dingtalk",
+        "wecom",
+    ):
+        assert f"[{sub}]" in blob, f"cn-desktop is missing the {sub} extra"
+    # 微信 (weixin) has no dedicated extra — its adapter deps are listed directly
+    assert any(e.startswith("aiohttp") for e in extra), "cn-desktop missing aiohttp (微信/feishu/wecom)"
+    assert any(e.startswith("qrcode") for e in extra), "cn-desktop missing qrcode (scan-login)"
+    assert any(e.startswith("cryptography") for e in extra), "cn-desktop missing cryptography (微信/wecom AES)"
+
+
+def test_runtime_workflow_freezes_anthropic_sdk_for_minimax_cn():
+    """MiniMax-CN rides the Anthropic Messages transport; the SDK must ship."""
+    workflow = _workflow_text()
+    assert any("[anthropic]" in e for e in _cn_desktop_extra())
+    assert "--collect-submodules anthropic" in workflow
+    assert "--copy-metadata anthropic" in workflow
+    assert "anthropic" in _frozen_verify_packages()
+
+
+def test_runtime_workflow_freezes_native_mcp_client():
+    """Issue #16: the native MCP client SDK must ship in the frozen runtime."""
+    workflow = _workflow_text()
+    assert any("[mcp]" in e for e in _cn_desktop_extra())
+    assert "--collect-submodules mcp" in workflow
+    assert "--copy-metadata mcp" in workflow
+    assert "mcp" in _frozen_verify_packages()
+
+
+def test_runtime_workflow_builds_and_verifies_web_dist():
+    """Issue #116: the frozen runtime must ship the dashboard SPA bundle."""
+    workflow = _workflow_text()
+    assert "Build web dashboard" in workflow
+    assert "hermes_cli/web_dist/index.html not built" in workflow
+    assert "--collect-data hermes_cli" in workflow
+    assert "Verify frozen runtime resources" in workflow
+    assert "hermes_cli/web_dist/index.html" in workflow
+
+
+def test_runtime_workflow_freezes_computer_use_tooling():
+    """Issue #106: Desktop-visible computer_use must be importable frozen."""
+    workflow = _workflow_text()
+    assert any("[computer-use]" in e for e in _cn_desktop_extra())
+    assert "--collect-submodules tools" in workflow
+    for mod in (
+        "tools.computer_use_tool",
+        "tools.computer_use.tool",
+        "tools.computer_use.doctor",
+        "tools.computer_use.cua_backend",
+    ):
+        assert mod in workflow
+    assert "tools/computer_use_tool.py" in workflow
+    assert "tools/computer_use/tool.py" in workflow
+    assert "computer-use status" in workflow
+    assert "cua-driver" not in "\n".join(_cn_desktop_extra())
+
+
+def test_runtime_workflow_freezes_web_search_providers():
+    """Issue #111: bundled Web providers and SDK metadata must ship frozen."""
+    workflow = _workflow_text()
+    extra = _cn_desktop_extra()
+    for sub in ("exa", "firecrawl", "parallel-web", "ddgs"):
+        assert any(f"[{sub}]" in e for e in extra), f"cn-desktop missing {sub}"
+    for mod in ("plugins.web", "ddgs", "exa_py", "firecrawl", "parallel"):
+        assert f"--collect-submodules {mod}" in workflow
+    for dist in ("ddgs", "exa-py", "firecrawl-py", "parallel-web"):
+        assert f"--copy-metadata {dist}" in workflow
+    for pkg in ("ddgs", "exa_py", "firecrawl_py", "parallel_web"):
+        assert pkg in _frozen_verify_packages()
+    for plugin in ("brave_free", "ddgs", "exa", "firecrawl", "parallel", "searxng", "xai"):
+        assert f"plugins.web.{plugin}" in workflow
+        assert "plugins/web/$p/plugin.yaml" in workflow
+
+
+def test_runtime_workflow_freezes_im_platform_backends():
+    """飞书/钉钉/企微/微信 adapters must ship — they can't lazy-install frozen."""
+    workflow = _workflow_text()
+    # Feishu / DingTalk SDKs collected by PyInstaller
+    for mod in ("lark_oapi", "dingtalk_stream", "alibabacloud_dingtalk"):
+        assert f"--collect-submodules {mod}" in workflow, f"missing --collect-submodules {mod}"
+    # Shared adapter deps (Feishu webhook / WeCom / 微信)
+    assert "--collect-submodules aiohttp" in workflow
+    assert "--collect-submodules qrcode" in workflow
+    # dist-info asserted in the frozen output
+    verified = _frozen_verify_packages()
+    for pkg in ("lark_oapi", "dingtalk_stream", "alibabacloud_dingtalk", "aiohttp", "qrcode", "defusedxml"):
+        assert pkg in verified, f"verify step doesn't assert {pkg} dist-info"
+
+
+def test_release_workflow_imports_migrated_platform_adapters_from_plugins():
+    """飞书/钉钉/企微 adapters migrated from gateway/platforms/*.py to bundled
+    plugins (plugins/platforms/<name>/) in the upstream sync — see P-035. The
+    build-env gate must import them from the new location; the old
+    gateway.platforms.<name> modules are gone. weixin (微信个人号, CN-only) stayed
+    in gateway.platforms. Guards the exact drift that broke runtime-v0.17.0-cn.3
+    (``ModuleNotFoundError: No module named 'gateway.platforms.feishu'``).
+    """
+    root = _repo_root()
+
+    # Filesystem reality: migrated out of gateway.platforms, into plugins.
+    for name in ("feishu", "dingtalk"):
+        assert (root / "plugins" / "platforms" / name / "adapter.py").exists()
+        assert not (root / "gateway" / "platforms" / f"{name}.py").exists()
+    assert (root / "plugins" / "platforms" / "wecom" / "adapter.py").exists()
+    assert (root / "plugins" / "platforms" / "wecom" / "callback_adapter.py").exists()
+    assert not (root / "gateway" / "platforms" / "wecom_callback.py").exists()
+    # weixin is CN-fork-only and was NOT migrated.
+    assert (root / "gateway" / "platforms" / "weixin.py").exists()
+
+    # The build-env gate must target the live locations, not the removed modules.
+    workflow = _workflow_text()
+    for dead in (
+        "gateway.platforms.feishu",
+        "gateway.platforms.dingtalk",
+        "gateway.platforms.wecom_callback",
+    ):
+        assert dead not in workflow, f"release-runtime.yml still imports removed module {dead}"
+    for live in (
+        "plugins.platforms.feishu.adapter",
+        "plugins.platforms.dingtalk.adapter",
+        "plugins.platforms.wecom.adapter",
+    ):
+        assert live in workflow, f"release-runtime.yml does not import {live}"
+
+    # The adapters import without the optional SDKs (deps wrapped in try/except)
+    # and expose the SDK-availability flags the gate reads. Asserting the flag
+    # attributes exist — not their truthiness — keeps this honest in any test env.
+    import importlib
+
+    fs = importlib.import_module("plugins.platforms.feishu.adapter")
+    dt = importlib.import_module("plugins.platforms.dingtalk.adapter")
+    wcm = importlib.import_module("plugins.platforms.wecom.adapter")
+    wc = importlib.import_module("plugins.platforms.wecom.callback_adapter")
+    wx = importlib.import_module("gateway.platforms.weixin")
+    assert hasattr(fs, "FEISHU_AVAILABLE")
+    assert hasattr(dt, "DINGTALK_STREAM_AVAILABLE") and hasattr(dt, "CARD_SDK_AVAILABLE")
+    assert hasattr(wcm, "AIOHTTP_AVAILABLE")
+    assert hasattr(wc, "DEFUSEDXML_AVAILABLE") and hasattr(wc, "AIOHTTP_AVAILABLE")
+    assert hasattr(wx, "AIOHTTP_AVAILABLE") and hasattr(wx, "CRYPTO_AVAILABLE")
+
+
+def test_runtime_workflow_verifies_backends_in_build_env_and_frozen_output():
+    """The workflow fails fast if a backend's SDK is missing.
+
+    Two gates: a build-env import smoke test (catches a missing extra dep) and a
+    dist-info assert over the frozen output (catches a PyInstaller collect miss).
+    """
+    workflow = _workflow_text()
+    assert "Verify platform backends importable (build env)" in workflow
+    assert "FEISHU_AVAILABLE" in workflow
+    # The gate must not import IM adapters from their pre-migration location.
+    assert "gateway.platforms.feishu" not in workflow
+    assert "Verify frozen runtime backends" in workflow
+    assert ".dist-info" in workflow
+
+
+def test_runtime_workflow_bundles_openviking_provider_without_server_sdk():
+    """OpenViking ships as an HTTP provider, not as the heavy server SDK.
+
+    The provider implementation talks to an existing OpenViking service via
+    httpx. The CN desktop runtime already ships httpx as a core dependency, so
+    bundling the provider must not pull in the full openviking package or the
+    local openviking-server dependency tree.
+    """
+    workflow = _workflow_text()
+    extra = _cn_desktop_extra()
+    pyproject = (_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+    provider = (
+        _repo_root() / "plugins" / "memory" / "openviking" / "__init__.py"
+    ).read_text(encoding="utf-8", errors="replace")
+    manifest = (
+        _repo_root() / "plugins" / "memory" / "openviking" / "plugin.yaml"
+    ).read_text(encoding="utf-8", errors="replace")
+
+    assert "name: openviking" in manifest
+    assert "pip_dependencies:" in manifest
+    assert "  - httpx" in manifest
+    assert "uses httpx to avoid requiring the openviking SDK" in provider
+    assert "import httpx" in provider
+    assert "import openviking" not in provider
+    assert "from openviking" not in provider
+
+    # The runtime must include bundled provider files, but not the full
+    # OpenViking server/CLI wheel. Pulling that package into cn-desktop would
+    # add hundreds of MB of transitive dependencies to every runtime artifact.
+    assert "--collect-data plugins" in workflow
+    assert 'httpx[socks]==0.28.1' in pyproject
+    assert not any("openviking" in dep.lower() for dep in extra), (
+        "cn-desktop should not install the full openviking server SDK; "
+        "the bundled provider only needs the core httpx dependency."
+    )
+    assert "--collect-submodules openviking" not in workflow
+    assert "--copy-metadata openviking" not in workflow
+
+
+def test_runtime_workflow_keeps_hindsight_optional():
+    workflow = _workflow_text()
+    assert not any("[hindsight]" in extra for extra in _cn_desktop_extra())
+    for module in ("hindsight_client", "hindsight_client_api", "aiohttp_retry"):
+        assert f"--exclude-module {module} " in workflow
+        assert f"--collect-submodules {module} " not in workflow
+    for dist in ("hindsight-client", "aiohttp-retry"):
+        assert f"--copy-metadata {dist}" not in workflow
+        assert dist.replace("-", "_") not in _frozen_verify_packages()
+    assert "scripts/verify_optional_desktop_components.py" in workflow
+
+
+def test_hindsight_extension_wheels_match_stable_lock():
+    root = _repo_root()
+    pins = json.loads((root / "tools/hindsight-wheels.json").read_text())
+    packages = tomllib.loads((root / "uv.lock").read_text())["package"]
+    expected = {}
+    for package in packages:
+        if package["name"] in {"aiohttp-retry", "hindsight-client"}:
+            wheel, = package["wheels"]
+            expected[wheel["url"].rsplit("/", 1)[-1]] = {
+                "url": wheel["url"], "size": wheel["size"],
+                "sha256": wheel["hash"].removeprefix("sha256:"),
+            }
+    assert len(expected) == 2
+    assert pins == expected
+
+
+def test_runtime_workflow_freezes_cloud_memory_provider_sdks():
+    """The CN desktop frozen runtime pre-bakes hosted memory provider SDKs."""
+    workflow = _workflow_text()
+    extra = _cn_desktop_extra()
+
+    for sub in ("supermemory", "mem0"):
+        assert any(f"[{sub}]" in e for e in extra), (
+            f"cn-desktop extra is missing hermes-agent[{sub}] "
+            "(frozen runtime cannot lazy-install memory provider SDKs)"
+        )
+
+    text = workflow
+    start = text.index("for m in (") + len("for m in (")
+    body = text[start : text.index("):", start)]
+    import_list = body.replace("\n", " ").replace('"', " ").split()
+    for mod in ("supermemory", "mem0"):
+        assert mod in import_list, (
+            f"release-runtime.yml build-env import smoke test does not "
+            f"check {mod}; PyInstaller may bundle a missing SDK."
+        )
+
+    assert "--collect-submodules supermemory" in workflow
+    assert "--collect-submodules mem0" in workflow
+    assert "--collect-submodules mem0ai" not in workflow, (
+        "mem0ai is the distribution name; the importable package is mem0."
+    )
+    assert "--copy-metadata supermemory" in workflow
+    assert "--copy-metadata mem0ai" in workflow
+
+    verified = _frozen_verify_packages()
+    for pkg in ("supermemory", "mem0ai"):
+        assert pkg in verified, (
+            f"frozen-output verify list does not assert {pkg} dist-info"
+        )
+
+
+def test_runtime_workflow_signs_and_preserves_macos_frameworks():
+    workflow = _workflow_text()
+
+    assert "Normalize macOS framework layout" in workflow
+    assert "scripts/normalize_macos_pyinstaller_runtime.py" in workflow
+    assert "Prepare macOS signing credentials" in workflow
+    assert "scripts/sign_macos_runtime_payload.sh" in workflow
+    assert "zip -r -y" in workflow
+
+
+def test_macos_runtime_executable_entitlements():
+    scripts = _repo_root() / "scripts"
+    assert plistlib.loads((scripts / "macos-runtime.entitlements.plist").read_bytes()) == {
+        "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    }
+    assert plistlib.loads((scripts / "macos-node.entitlements.plist").read_bytes()) == {
+        "com.apple.security.cs.allow-jit": True,
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The macOS signing script uses POSIX executable paths")
+@pytest.mark.parametrize(("fault", "error"), [
+    ("none", None),
+    ("missing-node", "Missing bundled Node executable"),
+    ("wrong-path", "Missing bundled Node executable"),
+    ("missing-jit", "Incorrect entitlements"),
+    ("extra-key", "Incorrect entitlements"),
+    ("entitled-library", "Unexpected entitlements"),
+])
+def test_macos_signer_checks_its_final_payload(tmp_path, fault, error):
+    """Mock signing for portable path/entitlement checks. Actual V8 needs hardened macOS."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required to exercise the signing script")
+
+    scripts = _repo_root() / "scripts"
+    runtime = tmp_path / "runtime"
+    node_bin = runtime / "node/bin"
+    node_bin.mkdir(parents=True)
+    main = runtime / "hermes-agent-cn-runtime-darwin-arm64"
+    library = runtime / "libhelper.dylib"
+    main.touch()
+    library.touch()
+    (runtime / "Helper.framework").mkdir()
+    log = tmp_path / "signatures.log"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+
+    def executable(path, body):
+        path.write_text(body)
+        path.chmod(0o755)
+
+    node = node_bin / "node"
+    if fault != "missing-node":
+        executable(runtime / "node-alternate" if fault == "wrong-path" else node,
+                   "#!/bin/sh\n/bin/cat > /dev/null\n")
+    for name in ("npm", "npx"):
+        executable(node_bin / name, "#!/bin/sh\nexit 0\n")
+    executable(tools / "file", "#!/bin/sh\necho Mach-O\n")
+    executable(tools / "codesign", f"#!{sys.executable}\n" + """
+import os, plistlib, sys
+from pathlib import Path
+args = sys.argv[1:]
+path = Path(args[-1])
+if args[0] == "--force":
+    with open(os.environ["CODESIGN_LOG"], "a") as log:
+        print(" ".join(args), file=log)
+    if "--entitlements" in args:
+        entitlement = Path(args[args.index("--entitlements") + 1])
+        (Path(os.environ["FAKE_STORE"]) / path.name).write_bytes(entitlement.read_bytes())
+elif args[0] == "-d":
+    record = Path(os.environ["FAKE_STORE"]) / path.name
+    values = plistlib.loads(record.read_bytes()) if record.exists() else {}
+    fault = os.environ["FAULT"]
+    if path.name == "node" and fault == "missing-jit":
+        values.clear()
+    if path.name == "node" and fault == "extra-key":
+        values["extra"] = True
+    if path.name == "libhelper.dylib" and fault == "entitled-library":
+        values["com.apple.security.cs.allow-jit"] = True
+    if values:
+        sys.stdout.buffer.write(plistlib.dumps(values))
+""")
+    store = tmp_path / "entitlements"
+    store.mkdir()
+    env = {**os.environ, "APPLE_SIGNING_IDENTITY": "-", "CODESIGN_LOG": str(log),
+           "FAKE_STORE": str(store), "FAULT": fault, "PATH": f"{tools}:{os.environ['PATH']}"}
+    result = subprocess.run([bash, str(scripts / "sign_macos_runtime_payload.sh"), str(runtime)],
+                            env=env, capture_output=True, text=True, check=False)
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in log.read_text().splitlines() if "--entitlements" in line]
+    assert set(calls) == {
+        f"--force --sign - --entitlements {scripts / 'macos-runtime.entitlements.plist'} {main}",
+        f"--force --sign - --options runtime --entitlements {scripts / 'macos-node.entitlements.plist'} {node}",
+    }

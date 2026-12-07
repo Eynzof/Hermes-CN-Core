@@ -22,7 +22,6 @@ Or as a pytest smoke test (skipped automatically when Pillow is absent):
 
     scripts/run_tests.sh tests/agent/repro_image_shrink_brick.py
 """
-
 from __future__ import annotations
 
 import base64

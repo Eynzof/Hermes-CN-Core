@@ -193,6 +193,17 @@ def normalize_model_response(
     # call/result rows before this turn's assistant message; no-op for ordinary providers.
     splice_provider_projection(agent, response, messages)
 
+    # [CN-fork] P-112: per-call stats for relay benchmarking.
+    try:
+        from agent import call_stats as _cn_call_stats
+        _cn_call_stats.record_call(
+            agent, ok=True, started_at=api_start_time, ended_at=api_start_time + api_duration,
+            output_tokens=_cn_call_stats.output_tokens_from_usage_summary(
+                agent._usage_summary_for_api_request_hook(response)),
+            finish_reason=finish_reason)
+    except Exception:
+        pass
+
     _fire_post_api_request_hook(
         agent, response, assistant_message, finish_reason, api_messages=api_messages,
         api_call_count=api_call_count, api_duration=api_duration, api_start_time=api_start_time,

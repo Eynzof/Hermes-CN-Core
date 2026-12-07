@@ -7,7 +7,6 @@ cost. Side-channel only: never enters the ``messages`` table, history or replay
 (references are advisory side-calls whose rows would corrupt role alternation).
 Off by default; when off the only overhead is the config read.
 """
-
 from __future__ import annotations
 
 import json

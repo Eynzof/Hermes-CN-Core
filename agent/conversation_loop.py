@@ -473,6 +473,7 @@ def _maybe_grow_local_window(agent: Any, compressor: Any,
 def _ra():
     """Lazy ``run_agent`` reference so patches on ``run_agent.*`` reach this code path."""
     import run_agent
+
     return run_agent
 
 
@@ -935,7 +936,8 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
             "Stored system prompt for session %s is %s; rebuilding from scratch this turn. Prefix "
             "cache will miss until the rebuild persists. Investigate the previous turn's "
             "update_system_prompt write path.",
-            agent.session_id, stored_state,
+            agent.session_id,
+            stored_state,
         )
 
     # First turn of a new session (or recovering from a broken stored prompt). Rebuilding an
@@ -1747,6 +1749,16 @@ def _run_conversation_turn(
     agent._ephemeral_reasoning_off = False
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
+    # [fork] Reminder registry: fan out turn-start hooks (system reminders such as the compact
+    # reminder are collected per API call in assemble_api_request).
+    _reminder_registry = getattr(agent, "_reminder_registry", None)
+    if _reminder_registry is not None:
+        try:
+            _reminder_registry.on_turn_start(agent)
+        except Exception:
+            logger.debug("reminder registry on_turn_start failed", exc_info=True)
+    # [fork P-017] Dedup tracker: no previous-step calls at turn start.
+    agent._prev_dedup_calls = []
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
@@ -1764,6 +1776,13 @@ def _run_conversation_turn(
     ):
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
+        # [fork P-017] Dedup tracker: begin this API-call step, seeded with the previous step's calls.
+        _dedup_tracker = getattr(agent, "_tool_dedup_tracker", None)
+        if _dedup_tracker is not None:
+            _dedup_tracker.begin_step(
+                previous_calls=getattr(agent, "_prev_dedup_calls", None) or [],
+                step_no=s.api_call_count, turn_id=s.turn_id,
+            )
         _run_phase(prepare_iteration, agent, s)
         _run_phase(route_change_offload, agent, s)
         _run_phase(assemble_api_request, agent, s)
@@ -1989,6 +2008,5 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
         agent._flush_messages_to_session_db(messages)
     except Exception:
         logger.debug("failed-turn boundary not written", exc_info=True)
-
 
 __all__ = ["run_conversation"]

@@ -16,8 +16,8 @@ moves the attempt into the normal event-idle phase. Small requests, explicit
 overrides, and compatible backends retain their first-parsed-event semantics.
 Raw SSE comments are outside this layer.
 """
-
 from __future__ import annotations
+
 
 import sys
 import time

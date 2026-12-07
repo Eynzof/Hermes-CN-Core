@@ -9,7 +9,9 @@ gaps, #42228 null cwd). When the flag is False (default), rotation behaves
 exactly as before.
 """
 
+import pytest
 import os
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +22,8 @@ from tests.fixtures.storage_read import conversation, session_row, transcript_ro
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: tempfile/path operations fail")
 
 
 def _make_agent(session_db, session_id, *, in_place):

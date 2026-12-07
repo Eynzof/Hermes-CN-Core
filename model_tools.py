@@ -7,7 +7,9 @@ release up to v0.23.5 imports some of these names inside functions after an upda
 plugins import the public ones.
 """
 
-from tools.arg_coercion import coerce_tool_args
+from tools.arg_coercion import (  # [CN-fork P-013/P-104] arg key repair + arguments unwrapping
+    TOOL_FIELD_ALIASES, TOOL_SPECIFIC_ALIASES, coerce_tool_args, get_arg_repair_callback, repair_tool_arg_keys,
+    set_arg_repair_callback, unwrap_nested_arguments)
 from tools.calls import (
     _AGENT_LOOP_TOOLS, _LEGACY_TOOL_ALIASES, _apply_transform_tool_result_hook, _approval_observability,
     _emit_post_tool_call_hook, handle_function_call, suppress_post_tool_call_hook)
@@ -18,3 +20,4 @@ from tools.schemas import (
     check_toolset_requirements, get_all_tool_names, get_available_toolsets, get_tool_definitions,
     get_toolset_for_tool)
 from tools.toolsets import _LEGACY_TOOLSET_MAP, _apply_toolset_selection, _select_tool_names
+from tools.schemas import warm_dispatch_path, _reset_dispatch_warm_state  # [CN-fork P-043]

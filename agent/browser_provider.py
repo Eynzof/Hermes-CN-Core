@@ -17,8 +17,8 @@ regardless of provider::
         "external_call_id": str,    # optional, managed-gateway billing key
     }
 """
-
 from __future__ import annotations
+
 
 import abc
 from typing import Dict

@@ -8,8 +8,8 @@ raises after a partial stream read). ``httpx.iter_bytes()`` blocks *inside* the 
 read runs on a daemon thread; on timeout we close the response (unblocking the read) and return the
 partial bytes. Used by the streaming error-body sites: native Gemini, Gemini Cloud Code, Antigravity.
 """
-
 from __future__ import annotations
+
 
 import logging
 import threading

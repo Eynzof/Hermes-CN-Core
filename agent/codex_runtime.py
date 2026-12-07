@@ -1293,6 +1293,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # wrapper around this callback already keeps a retired worker from overwriting a newer request.
         if getattr(agent, "_last_api_first_chunk_at", None) is None:
             agent._last_api_first_chunk_at = now
+            from agent import call_stats as _cn_call_stats
+            _cn_call_stats.note_first_chunk(agent, now)  # [CN-fork] P-112
         has_progress = _codex_event_has_content(event)
         first_event = first_progress = False
         if watchdog_state is not None:

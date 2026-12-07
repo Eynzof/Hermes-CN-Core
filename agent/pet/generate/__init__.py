@@ -5,8 +5,8 @@ Public surface for the gateway RPCs, ``hermes pets generate``, and tests:
 :class:`GenerationError`, and :mod:`atlas` (deterministic frame extraction +
 atlas composition/validation, testable without any API calls).
 """
-
 from __future__ import annotations
+
 
 from agent.pet.generate.imagegen import GenerationError
 from agent.pet.generate.orchestrate import HatchResult, generate_base_drafts, hatch_pet

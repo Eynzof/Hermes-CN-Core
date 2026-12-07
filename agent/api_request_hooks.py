@@ -167,6 +167,12 @@ class ApiRequestHooksMixin:
         max_retries: Optional[int] = None, retryable: Optional[bool] = None,
         reason: Optional[str] = None,
     ) -> None:
+        # [CN-fork] P-112: count every failed attempt for relay benchmarking, whether or not a plugin
+        # listens. Only the classified reason and HTTP status are kept, never the error text.
+        with suppress(Exception):
+            from agent import call_stats as _cn_call_stats
+            _cn_call_stats.record_call(self, ok=False, started_at=api_start_time, ended_at=time.time(),
+                                       reason=reason or error_type, status_code=status_code)
         # Lazy module import (not from-import) so tests can replace lifecycle dispatch at this call site.
         with suppress(Exception):
             from hermes_cli import lifecycle as _lifecycle

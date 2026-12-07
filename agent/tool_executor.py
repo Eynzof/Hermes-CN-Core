@@ -5,8 +5,8 @@ reached lazily via ``_ra()`` so ``run_agent._set_interrupt`` patches still work.
 call's identity travels as a ``_ToolCallRef``; both executors end in the same
 observe → commit → project pipeline so the tool-result wire shape is produced once.
 """
-
 from __future__ import annotations
+
 
 import concurrent.futures
 import contextlib
@@ -265,6 +265,7 @@ def _max_workers_for_tool_batch(runnable_calls) -> int:
 def _ra():
     """Lazy reference to ``run_agent`` so patches like ``run_agent._set_interrupt`` work."""
     import run_agent
+
     return run_agent
 
 
@@ -1128,6 +1129,9 @@ def _commit_tool_result(
             function_result = agent._append_guardrail_observation(
                 function_name, function_args, function_result, failed=is_error, tool_call_id=tool_call_id,
             )
+            # [CN-fork P-017] Dedup: flag consecutive identical tool calls across API iterations. Appended
+            # after the guardrail saw the raw result, so the reminder never reads as a changed result.
+            function_result = _apply_dedup_reminder(agent, function_name, function_args, function_result)
         if is_error:
             logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, error_preview(function_result))
         elif success_log_chars is not None:
@@ -1690,6 +1694,89 @@ def _delegate_spinner_label(function_args: dict) -> str:
     return f"🔀 {goal_preview} · (/agents to monitor)" if goal_preview else "🔀 delegating · (/agents to monitor)"
 
 
+def _apply_dedup_reminder(agent, function_name: str, function_args, result):
+    """[CN-fork P-017] Append the ToolDedupTracker reminder when this call repeats the
+    previous step's identical call. Best effort: a missing tracker or tracker error is a no-op."""
+    tracker = getattr(agent, "_tool_dedup_tracker", None)
+    if tracker is None or not isinstance(result, str):
+        return result
+    try:
+        dedup = tracker.check_and_register(function_name, function_args)
+    except Exception:
+        logger.debug("tool dedup check failed for %s", function_name, exc_info=True)
+        return result
+    reminder = getattr(dedup, "reminder_text", None)
+    return result + reminder if reminder else result
+
+
+def _agent_swarm_spinner_label(function_args: dict) -> str:
+    """[CN-fork] Spinner label for agent_swarm (🐝)."""
+    description_preview = (function_args.get("description") or "")[:30]
+    items = function_args.get("items") or []
+    resume_ids = function_args.get("resume_agent_ids") or {}
+    if items:
+        return f"🐝 swarm: {len(items)} subagents · {description_preview}"
+    if resume_ids:
+        return f"🐝 swarm: resuming {len(resume_ids)} subagents"
+    return "🐝 agent swarm"
+
+
+def _find_assistant_for_tool_call(messages: list, tool_call_id: str):
+    for msg in reversed(messages):
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, dict) and (tc.get("id") or "") == tool_call_id:
+                return msg
+    return None
+
+
+def _execute_compact_tool(agent, next_args: dict, messages: list, tool_call_id: str) -> str:
+    """[CN-fork] ``compact`` context-engine tool: validate via handle_tool_call, then force a
+    compression pass (``agent._compress_context(..., force=True, mode=...)``) in place.
+
+    ``_sanitize_tool_pairs()`` inside the compressor drops tool_calls whose results do not
+    exist yet, which would orphan the compact tool_call; restore that assistant message so
+    the tool result committed afterwards still has its matching tool_call."""
+    tc_id = tool_call_id or ""
+    compact_assistant_msg = _find_assistant_for_tool_call(messages, tc_id)
+    ack = agent.context_compressor.handle_tool_call("compact", next_args, messages=messages)
+    try:
+        ack_data = json.loads(ack) if isinstance(ack, str) else {}
+    except ValueError:
+        ack_data = {}
+    if isinstance(ack_data, dict) and ack_data.get("error"):
+        return ack
+    instruction = next_args.get("instruction", "")
+    mode = next_args.get("mode", "balanced")
+    pre_count = len(messages)
+    try:
+        system_message = getattr(agent, "_cached_system_prompt", "") or ""
+        compressed_messages, _new_system_prompt = agent._compress_context(
+            messages, system_message,
+            focus_topic=instruction or None, force=True, mode=mode,
+        )
+        if len(compressed_messages) == len(messages):
+            return json.dumps({
+                "status": "noop",
+                "message": (
+                    "Compression completed but no tokens were saved "
+                    "(context may already be compacted or too small to compress)."
+                ),
+            }, ensure_ascii=False)
+        messages.clear()
+        messages.extend(compressed_messages)
+        if compact_assistant_msg and _find_assistant_for_tool_call(messages, tc_id) is None:
+            messages.append(compact_assistant_msg)
+        return json.dumps({
+            "status": "completed",
+            "message": f"Context compressed. Reduced from {pre_count} to {len(compressed_messages)} messages.",
+            "compression_count": getattr(agent.context_compressor, "compression_count", 0),
+        }, ensure_ascii=False)
+    except Exception as comp_err:
+        return json.dumps({"error": f"Compaction failed: {comp_err}", "status": "error"}, ensure_ascii=False)
+
+
 @dataclass
 class _SequentialDispatch:
     """How one sequential call executes: the callable plus its spinner/error policy."""
@@ -1727,7 +1814,21 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
             lambda next_args: call_with_arg_checks(
                 registry.get_entry(function_name), next_args, agent._dispatch_delegate_task),
             spinner=spinner, is_delegate=True)
+    if function_name == "agent_swarm" and hasattr(agent, "_dispatch_agent_swarm"):
+        # [CN-fork] agent_swarm runs on the parent agent (like delegate_task), not via the registry.
+        return _SequentialDispatch(
+            lambda next_args: agent._dispatch_agent_swarm(next_args),
+            spinner=_start_quiet_tool_spinner(agent, function_name, function_args, label=_agent_swarm_spinner_label(function_args)),
+        )
     if is_context_engine_tool(agent, function_name):
+        if function_name == "compact":
+            # [CN-fork] compact forces an in-place compression pass (see _execute_compact_tool).
+            return _SequentialDispatch(
+                execute=lambda next_args: _execute_compact_tool(agent, next_args, messages, tool_call_id),
+                spinner=_start_quiet_tool_spinner(agent, function_name, function_args, gate=False),
+                error_result=lambda e: json.dumps({"error": f"Context engine tool '{function_name}' failed: {e}"}),
+                error_log="context_engine.handle_tool_call raised for %s: %s",
+            )
         return _SequentialDispatch(
             execute=lambda next_args: agent.context_compressor.handle_tool_call(function_name, next_args, messages=messages),
             spinner=_start_quiet_tool_spinner(agent, function_name, function_args, gate=False),

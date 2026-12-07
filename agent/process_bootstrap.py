@@ -6,7 +6,6 @@ Lazy OpenAI SDK import (``_OpenAIProxy`` keeps ``isinstance`` and
 runs sync httpx connects through the process-wide Happy Eyeballs racer
 (``hermes_bootstrap``).
 """
-
 from __future__ import annotations
 
 import functools

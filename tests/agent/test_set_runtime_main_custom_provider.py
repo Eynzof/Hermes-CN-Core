@@ -3,6 +3,7 @@ so that _resolve_auto_route() can route custom: providers in Step 1.
 
 Fixes https://github.com/NousResearch/hermes-agent/issues/34777
 """
+import pytest
 
 
 class TestResolveAutoCustomEndToEnd:
@@ -101,6 +102,7 @@ class TestResolveAutoCustomEndToEnd:
         finally:
             mod.clear_runtime_main()
 
+    @pytest.mark.requires_anthropic
     def test_named_custom_anthropic_messages_keeps_full_name_and_url(
             self, tmp_path, monkeypatch):
         """PR #36043: a ``custom:<name>`` main provider whose config entry

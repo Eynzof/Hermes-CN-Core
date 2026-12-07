@@ -122,6 +122,22 @@ class StatusOutputMixin:
         """Emit a lifecycle status message (CLI + gateway ``status_callback``)."""
         self._emit_status_kind("lifecycle", message, origin="_emit_status")
 
+    def _emit_phase(self, phase: str, **info) -> None:
+        """[CN-fork] P-096: report a coarse turn phase to ``phase_callback(phase, info)``.
+
+        Phases: ``connecting`` / ``waiting_first_token`` / ``streaming`` / ``retrying`` /
+        ``rate_limited``. Unlike ``_buffer_status`` this is never held back: it exists so UIs
+        (tui_gateway ``turn.phase``) can show a steady status line while nothing else streams.
+        Never raises.
+        """
+        cb = getattr(self, "phase_callback", None)
+        if cb is None:
+            return
+        try:
+            cb(str(phase), {k: v for k, v in info.items() if v is not None})
+        except Exception:
+            logger.debug("phase_callback error in _emit_phase", exc_info=True)
+
     def _emit_warning(self, message: str) -> None:
         """Emit a user-visible warning for degraded side paths where the turn continues but the user must know."""
         self._emit_status_kind("warn", message, origin="_emit_warning")

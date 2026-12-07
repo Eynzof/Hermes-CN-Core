@@ -7,8 +7,8 @@ built-in ``local_command`` path). :meth:`TranscriptionProvider.transcribe` envel
 ``success`` bool, ``transcript`` str (empty on failure), ``provider`` str, ``error`` str
 (only when success=False).
 """
-
 from __future__ import annotations
+
 
 import abc
 from typing import Any, Dict, Optional

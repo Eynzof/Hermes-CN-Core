@@ -313,7 +313,8 @@ class ACPClient:
 
     def _resolve_args(self) -> list[str]:
         override = os.getenv(self.args_env_var, "").strip() if self.args_env_var else ""
-        return shlex.split(override) or list(self.default_args)
+        # [CN-fork] Windows: non-POSIX split keeps backslash paths intact (282cfeeca).
+        return shlex.split(override, posix=os.name == "posix") or list(self.default_args)
 
     def _request_error(self, method: str, err: Any) -> str:
         text = f"{self.label} {method} failed: {(err.get('message') if isinstance(err, dict) else None) or err}"

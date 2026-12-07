@@ -661,7 +661,8 @@ def classify_sandbox_mirror_target(path: str) -> Optional[dict]:
     )
     if inner_idx is None:
         return None
-    inner = str(Path(*parts[inner_idx + 1:])) if inner_idx + 1 < len(parts) else ""
+    # [CN-fork] as_posix: inner_path is shown to the model as a HERMES_HOME-relative path (Windows-stable).
+    inner = Path(*parts[inner_idx + 1:]).as_posix() if inner_idx + 1 < len(parts) else ""
     return _mirror_info(target, Path(*parts[: inner_idx + 1]), inner)
 
 

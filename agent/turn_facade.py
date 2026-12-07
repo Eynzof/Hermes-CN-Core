@@ -12,6 +12,9 @@ from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
+# [fork] desktop update guard: a running conversation registers live work so the desktop does not
+# activate an update mid-turn (no-op unless HERMES_DESKTOP_UPDATE_REGISTRY is set).
+from hermes_cli.update_activity import track_update_activity
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -38,6 +41,7 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    @track_update_activity("conversation")
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,

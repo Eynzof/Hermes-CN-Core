@@ -10,6 +10,7 @@ import copy
 import functools
 import logging
 import threading
+from typing import Any
 
 from agent.session_activity import ActivityProvenance
 
@@ -221,6 +222,21 @@ def _rebind_caller_session_context(agent) -> None:
         logger.debug("post-compression session ContextVar rebind failed", exc_info=True)
 
 
+def _notify_reminders_after_compaction(agent: Any, compactions_before: Any) -> None:
+    """[fork] Tell reminder providers (compact reminder) that context was compacted, so their
+    cooldown/usage baselines reset. Only fires when a compaction actually happened."""
+    registry = getattr(agent, "_reminder_registry", None)
+    if registry is None:
+        return
+    after = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
+    if after is None or after == compactions_before:
+        return
+    try:
+        registry.on_context_compacted(agent)
+    except Exception:
+        logger.debug("reminder registry on_context_compacted failed", exc_info=True)
+
+
 class CompressionFacadeMixin:
     """``_compress_context`` (see module docstring)."""
 
@@ -229,6 +245,7 @@ class CompressionFacadeMixin:
         focus_topic: str | None = None, force: bool = False, bypass_cooldown: bool = False,
         defer_context_engine_notification: bool = False, commit_fence=None, verbatim_tail: list | None = None,
         trigger: str | None = None, snapshot_is_current=None, overflow_reason: str | None = None,
+        mode: str | None = None,
     ) -> tuple:
         """Forwarder — see ``agent.conversation_compression.compress_context``.
         ``force=True`` (manual /compress) bypasses the summary-failure cooldown; ``bypass_cooldown=True``
@@ -237,6 +254,9 @@ class CompressionFacadeMixin:
         ``force=True`` is passed by the manual ``/compress`` slash command so users can bypass the
         summary-failure cooldown after an auto-compress abort. Auto-compress callers use the default
         ``force=False``. See #100661.
+
+        [fork P-039] ``mode`` controls the summarizer style guidance ("balanced", "aggressive",
+        "retentive", "technical"); used by the model-invoked ``compact`` tool.
         """
         # Per-attempt timeout signal for turn-start preflight and in-loop consumers: a stalled
         # compression must not be mistaken for a structural no-op. Thread-local + per-agent lock.
@@ -289,11 +309,12 @@ class CompressionFacadeMixin:
                     bypass_cooldown=bypass_cooldown or same_turn_fallback_recovery,
                     defer_context_engine_notification=(defer_context_engine_notification), commit_fence=fence,
                     verbatim_tail=verbatim_tail, trigger=trigger, snapshot_is_current=snapshot_is_current,
-                    overflow_reason=overflow_reason,
+                    overflow_reason=overflow_reason, mode=mode,
                 )
 
             # Callers that already own a progress-aware wait (gateway session
             # hygiene) pass commit_fence and must not be double-wrapped.
+            _compactions_before = getattr(getattr(self, "context_compressor", None), "compression_count", None)
             direct_path = commit_fence is not None
             if not direct_path:
                 idle_timeout, total_ceiling = resolve_context_compression_timeouts()
@@ -309,6 +330,7 @@ class CompressionFacadeMixin:
                 )
             _mirror_result_onto_live_lists(self, result, messages, direct_path=direct_path)
             _rebind_caller_session_context(self)
+            _notify_reminders_after_compaction(self, _compactions_before)
             return result
         finally:
             # Remove only THIS attempt's registration. Completion order is not registration

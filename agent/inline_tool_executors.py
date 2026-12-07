@@ -352,6 +352,8 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
     "manage_catalog": _manage_catalog,
     "setup_mcp": _setup_mcp_shim,
     "delegate_task": lambda agent, args, ctx: agent._dispatch_delegate_task(args),
+    # [CN-fork] agent swarm (tools/agent_swarm.py, run_agent.AIAgent._dispatch_agent_swarm).
+    "agent_swarm": lambda agent, args, ctx: agent._dispatch_agent_swarm(args),
 }
 
 
@@ -390,6 +392,13 @@ def resolve_invoke_tool_executor(agent, function_name: str) -> Optional[InlineTo
         )
     if function_name == "message_agent":
         return None
+    # [CN-fork] P-039: context-engine tools (context_usage, compact, lcm_grep, ...) also dispatch on the
+    # concurrent path through the per-agent compressor, mirroring the memory-provider tools above. The
+    # ``compact`` tool only acknowledges here; the sequential path performs the compression inline.
+    if function_name not in INLINE_TOOL_EXECUTORS and is_context_engine_tool(agent, function_name):
+        return lambda agent, args, ctx: agent.context_compressor.handle_tool_call(
+            function_name, args, messages=ctx.messages or [],
+        )
     return INLINE_TOOL_EXECUTORS.get(function_name)
 
 

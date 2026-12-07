@@ -11,6 +11,10 @@ class _NonStreamRequest:
     instance; ``_abort_request`` may run from the poll (stranger) thread.
     """
 
+    # [CN-fork] provider-wait heartbeat defaults (disabled); __init__ arms them from the env.
+    wait_status_interval = 0.0
+    next_wait_status_at = float("inf")
+
     def __init__(self, agent, api_kwargs: dict):
         self.agent = agent
         self.api_kwargs = api_kwargs
@@ -43,6 +47,11 @@ class _NonStreamRequest:
         self.wait_notice_started_ts = None
         self.wait_notice = wn.WaitNoticeState()
         self.thread = None
+        # [CN-fork] Desktop/TUI provider-wait heartbeat (8ff0080ab2): a status_callback("provider_wait")
+        # every HERMES_PROVIDER_WAIT_STATUS_INTERVAL_SECONDS (default 30s, <=0 disables) so the Desktop
+        # stall watchdog sees activity while blocked inside a provider request. Messaging platforms skip it.
+        self.wait_status_interval = h.env_float("HERMES_PROVIDER_WAIT_STATUS_INTERVAL_SECONDS", 30.0)
+        self.next_wait_status_at = self.wait_status_interval if self.wait_status_interval > 0 else float("inf")
 
     def _install_codex_request_token(self) -> None:
         if self.codex_token is not None and not self.codex_retired:  # retired before start: don't re-publish
@@ -195,6 +204,8 @@ class _NonStreamRequest:
         agent._buffer_diagnostic_status(
             f"⚠️ No first stream event from provider in {int(elapsed)}s (codex stream, model: {self._model()}). "
             f"Reconnecting." + (f" {silent_hint}" if silent_hint else ""))
+        h._emit_provider_status(agent, "provider_retry",
+            f"模型连接 {h._format_elapsed_seconds(elapsed)} 未返回首字节，正在自动重连…")  # [CN-fork]
         self._abort_request("codex_ttfb_kill")
         agent._emit_diagnostic_wait(f"⚠ no response from provider in {int(elapsed)}s — reconnecting...")
         agent._touch_activity(f"codex stream killed after {int(elapsed)}s with no first stream event")
@@ -234,6 +245,8 @@ class _NonStreamRequest:
         agent._buffer_diagnostic_status(
             f"⚠️ Codex stream sent no events for {int(event_stale_elapsed)}s after {arm_point} "
             f"(model: {self._model()}). Reconnecting.")
+        h._emit_provider_status(agent, "provider_retry",
+            f"模型流 {h._format_elapsed_seconds(event_stale_elapsed)} 没有新事件，正在自动重连…")  # [CN-fork]
         self._abort_request("codex_stream_idle_kill")
         agent._touch_activity(f"codex stream killed after {int(event_stale_elapsed)}s with no SSE events")
         self._await_worker_after_kill(
@@ -291,6 +304,11 @@ class _NonStreamRequest:
             now = h.time.time()
             elapsed = now - self.call_start
             self._emit_wait_notice(elapsed, heartbeat=poll_count % 100 == 0)
+            if elapsed >= self.next_wait_status_at:  # [CN-fork] provider-wait heartbeat, see __init__
+                h._emit_provider_status(agent, "provider_wait",
+                    h._provider_wait_message(elapsed, self.api_kwargs.get("model")))
+                # A late wake advances by one interval instead of bursting catch-up heartbeats.
+                self.next_wait_status_at = elapsed + self.wait_status_interval
             last_event_ts, last_progress_ts, retry_started_ts, attempt_started_ts = self._codex_watchdog_snapshot()
             attempt_elapsed = now - attempt_started_ts
             if (wd.ttfb_enabled and last_event_ts is None and attempt_elapsed > wd.ttfb_timeout):

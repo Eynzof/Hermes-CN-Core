@@ -15,7 +15,6 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-
 # ---------------------------------------------------------------------------
 # 1. CLI _resolve_turn_agent_config includes credential_pool
 # ---------------------------------------------------------------------------
@@ -49,7 +48,6 @@ class TestCliTurnRoutePool:
         other_route = bound("test message")
         assert other_route["signature"] != route["signature"]
 
-
 # ---------------------------------------------------------------------------
 # 2. Gateway _resolve_turn_agent_config includes credential_pool
 # ---------------------------------------------------------------------------
@@ -77,7 +75,6 @@ class TestGatewayTurnRoutePool:
 
         assert route["runtime"]["credential_pool"] is fake_pool
         assert route["runtime"]["requested_provider"] == "openai-codex"
-
 
 # ---------------------------------------------------------------------------
 # 3 & 4. Eager fallback deferred/fires based on credential pool

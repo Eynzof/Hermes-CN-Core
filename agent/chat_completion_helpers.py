@@ -6,7 +6,6 @@ Each function takes the parent ``AIAgent`` as ``agent``; AIAgent keeps thin
 forwarders. Symbols tests patch on ``run_agent`` (``cleanup_vm`` /
 ``cleanup_browser``) are resolved through :func:`_ra` at call time.
 """
-
 from __future__ import annotations
 
 import contextlib
@@ -67,6 +66,9 @@ _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 # outer retry loop (up to ~3 attempts x backoff, well under 60s) so an outage doesn't
 # double traffic every attempt, while later turns re-arm automatically.
 _STREAM_5XX_PROBE_WINDOW_S = 60.0
+
+
+_PROVIDER_STATUS_PLATFORMS = {"desktop", "tui"}
 
 
 def _context_thread_target(callback):
@@ -532,6 +534,45 @@ def _estimate_chunk_bytes(chunk: Any) -> int:
             _add(getattr(chunk, "delta", None), "text", "partial_json")
     return size
 
+
+# [CN-fork] desktop/TUI provider wait/retry heartbeat (8ff0080ab2 修复桌面端模型等待误报).
+def _should_emit_provider_status(agent) -> bool:
+    """Return True when provider wait/retry status should reach a live UI.
+
+    Desktop/TUI have a persistent status rail and a stall watchdog driven by
+    gateway events, so they need periodic model-wait activity while the agent is
+    blocked inside a provider HTTP request. Messaging gateways route
+    ``status_callback`` to chat messages, so suppress these high-frequency
+    heartbeats there to avoid spamming users.
+    """
+    if not callable(getattr(agent, "status_callback", None)):
+        return False
+    platform = str(getattr(agent, "platform", "") or "").lower()
+    return platform in _PROVIDER_STATUS_PLATFORMS
+
+
+def _emit_provider_status(agent, kind: str, message: str) -> None:
+    if not _should_emit_provider_status(agent):
+        return
+    try:
+        agent.status_callback(kind, message)
+    except Exception:
+        logger.debug("provider status callback failed", exc_info=True)
+
+
+def _format_elapsed_seconds(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole} 秒"
+    minutes, sec = divmod(whole, 60)
+    if sec == 0:
+        return f"{minutes} 分钟"
+    return f"{minutes} 分 {sec} 秒"
+
+
+def _provider_wait_message(elapsed_s: float, model: Any) -> str:
+    model_text = str(model or "当前模型")
+    return f"仍在等待 {model_text} 响应（已 {_format_elapsed_seconds(elapsed_s)}）…"
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
 # A session wedged against an unresponsive provider would otherwise hit the
@@ -2735,9 +2776,12 @@ class _StreamingCall(StreamingWaitMonitor):
         )
 
     def _fire_first_delta(self):
-        if not self.first_delta_fired["done"] and self.on_first_delta:
+        if not self.first_delta_fired["done"]:
             self.first_delta_fired["done"] = True
-            self._quiet(self.on_first_delta)
+            # [CN-fork] P-096: first visible delta → turn phase "streaming".
+            self._quiet(self.agent._emit_phase, "streaming")
+            if self.on_first_delta:
+                self._quiet(self.on_first_delta)
 
     def _emit_text(self, text: str) -> None:
         self._fire_first_delta()
@@ -2779,6 +2823,8 @@ class _StreamingCall(StreamingWaitMonitor):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
+                from agent import call_stats as _cn_call_stats
+                _cn_call_stats.note_first_chunk(self.agent, self.last_chunk_time["t"])  # [CN-fork] P-112
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
@@ -2869,6 +2915,8 @@ class _StreamingCall(StreamingWaitMonitor):
             self.agent._create_request_openai_client(reason="chat_completion_stream_request", api_kwargs=stream_kwargs))
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("waiting for provider response (streaming)")
+        # [CN-fork] P-096: request about to open → turn phase "connecting".
+        self._quiet(lambda: self.agent._emit_phase("connecting", model=self.agent.model))
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
@@ -2876,6 +2924,8 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
+        # [CN-fork] P-096: stream opened → turn phase "waiting_first_token".
+        self._quiet(lambda: self.agent._emit_phase("waiting_first_token", model=self.agent.model))
         self.agent._capture_rate_limits(response)
         self.agent._capture_credits(response)
         self.agent._capture_nous_model_switch(response)
@@ -3239,6 +3289,8 @@ class _StreamingCall(StreamingWaitMonitor):
                 "call's arguments were still incomplete (tools=%s). The server or a proxy closed the stream "
                 "cleanly; not an output-length truncation.",
                 _dropped_names)
+            from agent import call_stats as _cn_call_stats
+            _cn_call_stats.note_stream_drop(self.agent)  # [CN-fork] P-112
             return _build_partial_stream_stub(
                 role, full_content, full_reasoning, model_name, usage_obj, dropped_tool_names=_dropped_names or None,
                 clean_eof=True)
@@ -3250,6 +3302,8 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.warning(
                 "Clean EOF, no finish_reason: server ended the stream (no transport exception) after delivering "
                 "text with no tool calls. The server or a proxy closed the stream cleanly.")
+            from agent import call_stats as _cn_call_stats
+            _cn_call_stats.note_stream_drop(self.agent)  # [CN-fork] P-112
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, clean_eof=True)
         effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
         provider_stream_error = _provider_stream_error_from_text(
@@ -3319,12 +3373,16 @@ class _StreamingCall(StreamingWaitMonitor):
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
+            # [CN-fork] P-096: request about to open → turn phase "connecting".
+            self._quiet(lambda: self.agent._emit_phase("connecting", model=self.agent.model))
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
             return normalize_stream_usage(manager.__enter__())
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream
+            # [CN-fork] P-096: stream opened → turn phase "waiting_first_token".
+            self._quiet(lambda: self.agent._emit_phase("waiting_first_token", model=self.agent.model))
             # Same wiring as the chat_completions wire: MessageStream exposes the httpx response,
             # so the interrupt/stale abort can shut down THIS attempt's socket (#98974).
             response = self._attempt_stream_response = getattr(raw_stream, "response", None)
@@ -3735,7 +3793,9 @@ class _StreamingCall(StreamingWaitMonitor):
             "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
             elapsed, self._stream_stale_timeout, self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
         )
-        self.agent._buffer_diagnostic_status(
+        # [CN-fork] P-022: emit LIVE (not buffered) — the buffered channel only flushes once the turn
+        # resolves, so a wedged worker would leave Desktop/TUI with no "provider not responding" signal.
+        self.agent._emit_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "
             f"context: ~{_est_ctx:,} tokens). Reconnecting...")
         # Captured BEFORE the cancel/abort: the pool sweep can miss a checked-out

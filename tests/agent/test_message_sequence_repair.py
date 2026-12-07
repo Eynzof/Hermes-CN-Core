@@ -95,14 +95,13 @@ def test_repair_marker_user_merge_keeps_plain_row_addressable():
 
     repairs = AIAgent._repair_message_sequence(agent, messages)
 
-    assert repairs == 1
-    assert len(messages) == 2
-    merged = messages[1]
-    assert merged["role"] == "user"
-    assert not merged.get("display_kind")
-    assert merged["_row_id"] == 12135
-    assert "the user's real prompt" in merged["content"]
-    assert "[System:" in merged["content"]
+    # [CN-fork] P-088: a model/personality pivot marker is never merged with a user ask in the
+    # durable history (the per-call wire copy still merges them), so both rows stay addressable
+    # under their own ids and the marker keeps its display classification.
+    assert repairs == 0
+    assert [m.get("_row_id") for m in messages[1:]] == [12134, 12135]
+    assert messages[1]["display_kind"] == "model_switch"
+    assert not messages[2].get("display_kind")
 
 
 def test_repair_plain_user_then_marker_stays_addressable():
@@ -123,18 +122,11 @@ def test_repair_plain_user_then_marker_stays_addressable():
 
     repairs = AIAgent._repair_message_sequence(agent, messages)
 
-    assert repairs == 1
-    assert len(messages) == 1
-    survivor = messages[0]
-    # The plain row keeps its own identity; the marker's id is retired onto
-    # the absorbed list and no display classification is resurrected.
-    assert survivor["role"] == "user"
-    assert survivor["_row_id"] == 12134
-    assert not survivor.get("display_kind")
-    assert survivor["content"] == (
-        "the user's real prompt\n\n[System: The active model for this chat has changed to ds4.]"
-    )
-    assert 12135 in (survivor.get("_absorbed_row_ids") or [])
+    # [CN-fork] P-088: no merge in the durable history; each row keeps its own id and content.
+    assert repairs == 0
+    assert [m.get("_row_id") for m in messages] == [12134, 12135]
+    assert messages[0]["content"] == "the user's real prompt"
+    assert not messages[0].get("display_kind")
 
 
 def test_repair_does_not_rewind_ongoing_dialog_tool_pair():

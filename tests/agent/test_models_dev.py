@@ -6,6 +6,8 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+import agent.models_dev as _md
+
 from agent.models_dev import (
     PROVIDER_TO_MODELS_DEV,
     _extract_context,
@@ -19,6 +21,30 @@ from agent.models_dev import (
     get_model_info,
     lookup_models_dev_context,
 )
+
+
+@pytest.fixture(autouse=True)
+def _restore_models_dev_cache():
+    """Many tests here poke ``_models_dev_cache`` / ``_models_dev_cache_time``
+    directly to simulate fresh/stale registries.  Left in place, the poisoned
+    in-memory registry leaks into later test files (e.g. test_vision_routing_
+    31179's capability lookups) that expect the real registry.  Snapshot and
+    restore the cache state around each test."""
+    saved_cache = _md._models_dev_cache
+    saved_time = _md._models_dev_cache_time
+    saved_retry_after = _md._models_dev_retry_after
+    saved_in_flight = _md._models_dev_refresh_in_flight
+    try:
+        yield
+    finally:
+        _md._models_dev_cache = saved_cache
+        _md._models_dev_cache_time = saved_time
+        # Also reset cross-test refresh state: a background worker started by
+        # an earlier test (or a stuck retry backoff) would otherwise consume
+        # later tests' mocked ``requests.get`` side effects or suppress their
+        # network calls (fork Windows/order-stability fix).
+        _md._models_dev_retry_after = saved_retry_after
+        _md._models_dev_refresh_in_flight = saved_in_flight
 
 
 SAMPLE_REGISTRY = {
@@ -315,7 +341,8 @@ class TestFetchModelsDev:
 
         md._models_dev_cache = cache
         md._models_dev_cache_time = cache_time(md)
-        with patch.object(md, "_load_disk_cache", return_value=disk_data):
+        with patch.object(md, "_load_disk_cache", return_value=disk_data), \
+             patch.object(md, "_load_bundled_snapshot", return_value={}):
             result = fetch_models_dev(allow_network=False)
 
         assert result == expected
@@ -325,6 +352,142 @@ class TestFetchModelsDev:
 
 
 
+
+
+class TestModelsDevOfflineFirst:
+    """P-028: offline-first bundled snapshot + non-blocking read mode.
+
+    These assert invariants (non-empty, no-network, fallback ordering) — never
+    snapshot contents, which would be a change-detector.
+    """
+
+    def _reset(self, md):
+        md._models_dev_cache = {}
+        md._models_dev_cache_time = 0
+        md._bundled_snapshot_cache = None
+        md._bundled_snapshot_loaded = False
+
+    @patch("agent.models_dev.requests.get")
+    def test_non_blocking_never_touches_network(self, mock_get):
+        """allow_network=False must serve cache/snapshot without any HTTP call."""
+        import agent.models_dev as md
+        self._reset(md)
+        with patch.object(md, "_disk_cache_age_seconds", return_value=None), \
+             patch.object(md, "_load_disk_cache", return_value={}), \
+             patch.object(md, "_load_bundled_snapshot", return_value=SAMPLE_REGISTRY):
+            result = fetch_models_dev(allow_network=False)
+        mock_get.assert_not_called()
+        assert "anthropic" in result  # served from snapshot, non-empty
+
+    @patch("agent.models_dev.requests.get")
+    def test_non_blocking_prefers_stale_disk_over_snapshot(self, mock_get):
+        """Offline fallback prefers a (stale) disk cache before the snapshot."""
+        import agent.models_dev as md
+        self._reset(md)
+        disk = {"deepseek": SAMPLE_REGISTRY["deepseek"]}
+        with patch.object(md, "_disk_cache_age_seconds",
+                          return_value=md._MODELS_DEV_CACHE_TTL + 999), \
+             patch.object(md, "_load_disk_cache", return_value=disk), \
+             patch.object(md, "_load_bundled_snapshot", return_value=SAMPLE_REGISTRY):
+            result = fetch_models_dev(allow_network=False)
+        mock_get.assert_not_called()
+        assert result == disk
+
+    @patch("agent.models_dev.requests.get")
+    def test_blocking_failure_falls_back_to_snapshot(self, mock_get):
+        """When the network fails AND disk is empty, the bundled snapshot
+        rescues an otherwise-empty result (the old behaviour returned {})."""
+        mock_get.side_effect = Exception("blocked (simulated China network)")
+        import agent.models_dev as md
+        self._reset(md)
+        with patch.object(md, "_disk_cache_age_seconds", return_value=None), \
+             patch.object(md, "_load_disk_cache", return_value={}), \
+             patch.object(md, "_load_bundled_snapshot", return_value=SAMPLE_REGISTRY):
+            fetch_models_dev(force_refresh=True)
+        mock_get.assert_called_once()
+
+    @patch("agent.models_dev.requests.get")
+    def test_force_refresh_bypasses_failure_backoff(self, mock_get):
+        import agent.models_dev as md
+
+        response = MagicMock()
+        response.json.return_value = SAMPLE_REGISTRY
+        mock_get.side_effect = [OSError("models.dev unreachable"), response]
+        # Order-independent (P-098): an earlier test may have hydrated the
+        # in-memory cache or the bundled snapshot, either of which would serve
+        # the first call instead of the failing fetch this test needs.
+        self._reset(md)
+
+        with patch.object(md, "_disk_cache_age_seconds", return_value=None), patch.object(
+            md, "_load_disk_cache", return_value={}
+        ), patch.object(md, "_save_disk_cache"), \
+             patch.object(md, "_load_bundled_snapshot", return_value={}), \
+             patch.object(md, "_load_etag", return_value=""), \
+             patch.object(md, "_save_etag"):
+            assert fetch_models_dev() == {}
+            assert fetch_models_dev(force_refresh=True) == SAMPLE_REGISTRY
+
+        assert mock_get.call_count == 2
+        assert md._models_dev_retry_after == 0
+
+    @pytest.mark.parametrize(
+        ("cache", "cache_time", "disk_data", "expected"),
+        [
+            (SAMPLE_REGISTRY, lambda md: time.time(), {}, SAMPLE_REGISTRY),
+            (
+                SAMPLE_REGISTRY,
+                lambda md: time.time() - md._MODELS_DEV_CACHE_TTL - 1,
+                {},
+                SAMPLE_REGISTRY,
+            ),
+            ({}, lambda _md: 0, {}, {}),
+        ],
+        ids=["fresh-memory", "stale-memory", "missing"],
+    )
+    @patch("agent.models_dev.requests.get")
+    def test_network_disabled_never_fetches(
+        self, mock_get, cache, cache_time, disk_data, expected
+    ):
+        import agent.models_dev as md
+
+        md._models_dev_cache = cache
+        md._models_dev_cache_time = cache_time(md)
+        with patch.object(md, "_load_disk_cache", return_value=disk_data), \
+            patch.object(md, "_load_bundled_snapshot", return_value={}):
+            result = fetch_models_dev(allow_network=False)
+
+        assert result == expected
+        mock_get.assert_not_called()
+
+
+
+
+
+
+    @patch("agent.models_dev.requests.get")
+    def test_capabilities_non_blocking(self, mock_get):
+        """get_model_capabilities(allow_network=False) resolves from snapshot
+        without any network call."""
+        import agent.models_dev as md
+        self._reset(md)
+        with patch.object(md, "_disk_cache_age_seconds", return_value=None), \
+             patch.object(md, "_load_disk_cache", return_value={}), \
+             patch.object(md, "_load_bundled_snapshot", return_value=SAMPLE_REGISTRY):
+            caps = get_model_capabilities(
+                "anthropic", "claude-opus-4-6", allow_network=False
+            )
+        mock_get.assert_not_called()
+        assert caps is not None
+        assert caps.context_window == 1000000
+
+    def test_bundled_snapshot_file_present_and_valid(self):
+        """The shipped agent/models_dev_snapshot.json must exist and parse to a
+        non-empty dict. Invariant only — no provider/model counts asserted."""
+        import agent.models_dev as md
+        md._bundled_snapshot_cache = None
+        md._bundled_snapshot_loaded = False
+        data = md._load_bundled_snapshot()
+        assert isinstance(data, dict) and data
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +875,19 @@ CAPS_REGISTRY = {
                 "modalities": {"input": ["text"]},
                 "limit": {"context": 128000, "output": 8192},
             },
+            "multimodal-open-reasoner": {
+                "id": "multimodal-open-reasoner",
+                "tool_call": True,
+                "reasoning": True,
+                "reasoning_options": [
+                    {"type": "effort", "values": ["low", "medium", "high"]}
+                ],
+                "open_weights": True,
+                "modalities": {
+                    "input": ["text", "image", "pdf", "audio", "video"]
+                },
+                "limit": {"context": 1000000, "output": 65536},
+            },
         },
     },
     "anthropic": {
@@ -740,6 +916,18 @@ class TestGetModelCapabilities:
 
 
 
+
+    def test_extended_picker_capabilities_from_models_dev_fields(self):
+        with patch("agent.models_dev.fetch_models_dev", return_value=CAPS_REGISTRY):
+            caps = get_model_capabilities("gemini", "multimodal-open-reasoner")
+
+        assert caps is not None
+        assert caps.supports_pdf is True
+        assert caps.supports_audio is True
+        assert caps.supports_video is True
+        assert caps.open_weights is True
+        assert caps.supports_reasoning_control is True
+        assert caps.context_window == 1000000
 
     def test_modalities_non_dict_handled(self):
         """Non-dict modalities field should not crash."""

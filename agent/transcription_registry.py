@@ -6,8 +6,8 @@ Central map of registered STT providers, populated by plugins via
 backend **when** ``stt.provider`` is not a built-in. Built-ins always win: a colliding name is
 rejected at registration with a warning (re-checked at dispatch time).
 """
-
 from __future__ import annotations
+
 
 import logging
 

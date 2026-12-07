@@ -6,8 +6,8 @@ paths) must carry the same product-attribution tags, sent in OpenAI-compatible
 The value comes from the canonical runtime identity's base version so build
 provenance never leaks into this compatibility tag.
 """
-
 from __future__ import annotations
+
 
 from contextvars import ContextVar
 from typing import List, Optional

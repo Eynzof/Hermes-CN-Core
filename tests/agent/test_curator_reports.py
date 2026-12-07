@@ -201,7 +201,3 @@ def test_curator_rewrites_cron_skills_when_skill_consolidated(curator_env_with_c
     md = (run_dir / "REPORT.md").read_text()
     assert "foo-watcher" in md
     assert "foo-umbrella" in md
-
-
-
-

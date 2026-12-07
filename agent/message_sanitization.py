@@ -4,6 +4,7 @@ Walk OpenAI-format message lists and structured payloads, repairing or stripping
 characters that would crash ``json.dumps`` in the OpenAI SDK or be rejected upstream.
 ``run_agent`` re-exports them for old imports.
 """
+from __future__ import annotations
 
 from __future__ import annotations
 

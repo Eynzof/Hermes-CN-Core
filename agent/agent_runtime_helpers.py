@@ -3,7 +3,6 @@ runtime restore, prompt-cache policy, client construction, model switching, tool
 Each function takes the parent ``AIAgent`` as ``agent`` except the stateless message helpers.
 ``_ra()`` resolves ``run_agent`` lazily so tests patching ``run_agent.X`` keep intercepting.
 """
-
 from __future__ import annotations
 import contextlib
 import copy
@@ -17,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli.timeouts import get_provider_request_timeout
+# [CN-fork] P-098: run_agent-free primitives for sanitize_api_messages (agent/message_utils.py).
+from agent.message_utils import VALID_API_ROLES, get_tool_call_id, get_tool_call_name, is_empty_content_droppable
 from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
@@ -38,6 +39,9 @@ from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
 logger = logging.getLogger(__name__)
+# P-098: sanitize_api_messages logs on run_agent's channel without importing
+# run_agent (it must stay importable from lightweight callers).
+_RUN_AGENT_LOG = logging.getLogger("run_agent")
 
 _TOOL_CALL_TAG_NAMES = ("tool_call", "tool_calls", "tool_result", "function_call", "function_calls", "toolcall")
 # Optional XML namespace prefix: some models serialize native tool calls as <ns:function_calls>.
@@ -79,9 +83,14 @@ _UNTERMINATED_TOOL_CALL_PATTERN = re.compile(
 )
 
 
+# [CN-fork] P-098: sanitize_api_messages logs on run_agent's channel without importing run_agent
+# (it must stay importable from lightweight callers).
+_RUN_AGENT_LOG = logging.getLogger("run_agent")
+
 def _ra():
     """Lazy ``run_agent`` reference for test-patch routing."""
     import run_agent
+
     return run_agent
 
 
@@ -89,7 +98,7 @@ AGENT_RUNTIME_POST_HOOK_TOOL_NAMES = frozenset({
     "todo_list", "session_search", "memory", "clarify", "read_terminal", "desktop_preview",
     "drive_preview", "annotate_preview", "read_window_below", "manage_connections", "manage_catalog", "setup_mcp",
     "gui_tour",
-    "delegate_task",
+    "delegate_task", "agent_swarm",  # [CN-fork] agent swarm
 })
 
 _TRAJECTORY_SYSTEM_PROMPT = (
@@ -192,8 +201,8 @@ def convert_to_trajectory_format(agent, messages: list[dict[str, Any]], user_que
         elif msg["role"] == "user":
             trajectory.append({"from": "human", "value": msg["content"]})
         i += 1
-    return trajectory
 
+    return trajectory
 
 def _prepend_corruption_marker(tool_msg: dict, marker: str) -> None:
     existing = tool_msg.get("content")
@@ -278,7 +287,7 @@ def sanitize_tool_call_arguments(
             # uses; bare ``id`` misses Codex call_id results and orphans a stub.
             # Keying on bare ``id`` here would fail to find a result built with ``call_id`` (Codex Responses
             # format) and insert a duplicate stub that itself becomes an orphan (#58168).
-            tool_call_id = _ra().AIAgent._get_tool_call_id_static(tool_call) or None
+            tool_call_id = get_tool_call_id(tool_call) or None  # P-098: no run_agent import
             function_name = function.get("name", "?")
             # Log the FULL (bounded) argument string: we are about to overwrite the only copy, which
             # may hold real user content from a truncated write_file/patch.
@@ -431,7 +440,6 @@ _THINK_STRIP_PATTERNS = (
     _UNTERMINATED_REASONING_BLOCK_PATTERN, _ORPHAN_REASONING_TAG_PATTERN,
     _STRAY_TOOL_CALL_CLOSER_PATTERN, _UNTERMINATED_TOOL_CALL_PATTERN,
 )
-
 
 def strip_think_blocks(agent, content: str) -> str:
     """Remove reasoning/thinking blocks from content, returning only visible text: closed tag
@@ -780,6 +788,7 @@ def _merge_user_content(prev_content: Any, cur_content: Any) -> Any:
         return ([{"type": "text", "text": prev_content}] if prev_content else []) + list(cur_content)
     return _UNMERGEABLE
 
+# ── End provider fallback ──────────────────────────────────────────────
 
 _UNMERGEABLE = object()
 
@@ -1013,7 +1022,6 @@ _INLINE_REASONING_PATTERNS = tuple(
     for tag in THINK_TAG_NAMES
 )
 
-
 def extract_reasoning(agent, assistant_message) -> Optional[str]:
     """Reasoning text from ``reasoning`` / ``reasoning_content`` / ``reasoning_details``
     (OpenRouter unified), else inline thinking blocks in the content; None when absent."""
@@ -1107,7 +1115,11 @@ def dump_api_request_debug(
         from agent.redact_structured import redact_structured
         _redacted_payload = redact_structured(dump_payload)
         atomic_json_write(dump_file, _redacted_payload, default=str)
-        agent._vprint(f"{agent.log_prefix}🧾 Request debug dump written to: {dump_file}")
+
+        agent._vprint(
+            f"{agent.log_prefix}🧾 Request debug dump written to: {dump_file}"
+        )
+
         if env_var_enabled("HERMES_DUMP_REQUEST_STDOUT"):
             print(json.dumps(_redacted_payload, ensure_ascii=False, indent=2, default=str))
         return dump_file
@@ -1880,7 +1892,8 @@ def _finish_switch(agent, new_provider, old_norm, new_norm) -> None:
     fallback_chain = list(getattr(agent, "_fallback_chain", []) or [])
     if old_norm and new_norm and old_norm != new_norm:
         fallback_chain = [
-            entry for entry in fallback_chain
+            entry
+            for entry in fallback_chain
             if (entry.get("provider") or "").strip().lower() not in {old_norm, new_norm}
         ]
     agent._fallback_chain = fallback_chain
@@ -2048,6 +2061,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 effective_task_id=effective_task_id, tool_call_id=tool_call_id, duration_ms=duration_ms,
             )
     else:
+
         def _execute(next_args: dict) -> Any:
             dispatch_kwargs = dict(
                 tool_call_id=tool_call_id, session_id=agent.session_id or "", conversation_id=hook_ids["conversation_id"],
@@ -2227,7 +2241,7 @@ def _log_empty_non_final_heal(healed: int) -> None:
                     "doctor` to capture diagnostics, or /new to start a clean session."
                 )
     if escalate:
-        _ra().logger.error(
+        _RUN_AGENT_LOG.error(
             "Pre-call sanitizer: repeated-heal escalation for session %s — "
             "healed %d empty non-final message(s) this send; heal pattern: "
             "%d heal events / %d messages healed this session "
@@ -2236,7 +2250,7 @@ def _log_empty_non_final_heal(healed: int) -> None:
             total_events, total_healed, count, threshold,
         )
         return
-    _ra().logger.warning(
+    _RUN_AGENT_LOG.warning(
         "Pre-call sanitizer: healed %d empty non-final message(s) by "
         "substituting placeholder content — an empty-content turn was in "
         "the transcript and would 400 the request ('messages must have "
@@ -2297,11 +2311,26 @@ def _classify_tool_call_orphans(messages: list[dict[str, Any]]):
 
 def _drop_invalid_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop messages whose role the API won't accept."""
-    valid = _ra().AIAgent._VALID_API_ROLES
+    valid = VALID_API_ROLES
     for msg in messages:
         if msg.get("role") not in valid:
-            _ra().logger.debug("Pre-call sanitizer: dropping message with invalid role %r", msg.get("role"))
+            _RUN_AGENT_LOG.debug("Pre-call sanitizer: dropping message with invalid role %r", msg.get("role"))
     return [m for m in messages if m.get("role") in valid]
+
+
+def _drop_empty_content_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """[CN-fork] P-024: drop ``content == ""`` assistant/user/function messages with no payload.
+
+    Assistant payloads that keep a row: ``tool_calls``, ``codex_reasoning_items``,
+    ``codex_message_items``, ``reasoning_content`` (see ``agent.message_utils``). System rows
+    and rows without a ``content`` key are left alone."""
+    kept = [m for m in messages if not is_empty_content_droppable(m)]
+    if len(kept) != len(messages):
+        _RUN_AGENT_LOG.debug(
+            "Pre-call sanitizer: removed %d empty-content message(s)", len(messages) - len(kept),
+        )
+        return kept
+    return messages
 
 
 def _drop_empty_tool_calls_arrays(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2339,7 +2368,7 @@ def _drop_empty_tool_calls_arrays(messages: list[dict[str, Any]]) -> list[dict[s
         normalized.append(msg)
     if not dropped:
         return messages
-    _ra().logger.debug(
+    _RUN_AGENT_LOG.debug(
         "Pre-call sanitizer: dropped empty/invalid tool_calls on %d assistant message(s)", dropped
     )
     return normalized
@@ -2367,9 +2396,9 @@ def _repair_invalid_tool_call_names(messages: list[dict[str, Any]]) -> None:
             coerced = coerce_tool_name(name)
             if coerced == name:
                 continue
-            _ra().logger.warning(
+            _RUN_AGENT_LOG.warning(
                 "Pre-call sanitizer: repairing tool_call with invalid function.name %r -> %r (id=%s)",
-                (name or "")[:80], coerced, _ra().AIAgent._get_tool_call_id_static(tc),
+                (name or "")[:80], coerced, get_tool_call_id(tc),
             )
             if tcs is msg.get("tool_calls"):
                 tcs = msg["tool_calls"] = list(tcs)
@@ -2379,7 +2408,7 @@ def _repair_invalid_tool_call_names(messages: list[dict[str, Any]]) -> None:
             else:
                 args = getattr(fn, "arguments", None) if fn is not None else None
                 tcs[idx] = {
-                    "id": _ra().AIAgent._get_tool_call_id_static(tc),
+                    "id": get_tool_call_id(tc),
                     "type": "function",
                     "function": {"name": coerced, "arguments": args if isinstance(args, str) else "{}"},
                 }
@@ -2394,7 +2423,7 @@ def _drop_results_without_ids(messages: list[dict[str, Any]]) -> list[dict[str, 
         if not (m.get("role") == "tool" and not (m.get("tool_call_id") or "").strip())
     ]
     if len(kept) != len(messages):
-        _ra().logger.debug(
+        _RUN_AGENT_LOG.debug(
             "Pre-call sanitizer: dropped %d tool result(s) with missing/empty tool_call_id",
             len(messages) - len(kept),
         )
@@ -2431,7 +2460,7 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
         for key in sorted(declared_calls):
             tc, _variants = declared_calls[key]
             paired.append({
-                "role": "tool", "name": _ra().AIAgent._get_tool_call_name_static(tc),
+                "role": "tool", "name": get_tool_call_name(tc),
                 "content": "[Result unavailable — see context summary above]",
                 "tool_call_id": coalesce_tool_call_id(tc) or key,
             })
@@ -2466,9 +2495,9 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
     # The transcript may end right after an unanswered assistant turn.
     _flush_unanswered_stubs()
     if dropped:
-        _ra().logger.debug("Pre-call sanitizer: removed %d positionally orphaned tool result(s)", dropped)
+        _RUN_AGENT_LOG.debug("Pre-call sanitizer: removed %d positionally orphaned tool result(s)", dropped)
     if stubs:
-        _ra().logger.debug(
+        _RUN_AGENT_LOG.debug(
             "Pre-call sanitizer: added %d stub tool result(s) for "
             "positionally unanswered tool call(s)", stubs,
         )
@@ -2541,7 +2570,7 @@ def _dedupe_tool_call_ids(messages: list[dict[str, Any]]) -> list[dict[str, Any]
         deduped.append(msg)
     if not removed:
         return messages
-    _ra().logger.debug(
+    _RUN_AGENT_LOG.debug(
         "Pre-call sanitizer: removed %d duplicate tool_call_id reference(s)", removed
     )
     return deduped
@@ -2571,8 +2600,8 @@ def _realign_tool_result_names(messages: list[dict[str, Any]]) -> list[dict[str,
         if msg.get("role") == "assistant":
             for tc in msg.get("tool_calls") or []:
                 # Strip on insert to match the lookup below so padded ids still pair.
-                cid = (_ra().AIAgent._get_tool_call_id_static(tc) or "").strip()
-                nm = _ra().AIAgent._get_tool_call_name_static(tc)
+                cid = (get_tool_call_id(tc) or "").strip()
+                nm = get_tool_call_name(tc)
                 if cid and nm:
                     call_names[cid] = nm
     realigned: list[tuple[str, str]] = []
@@ -2588,7 +2617,7 @@ def _realign_tool_result_names(messages: list[dict[str, Any]]) -> list[dict[str,
         aligned.append(msg)
     if not realigned:
         return messages
-    _ra().logger.debug(
+    _RUN_AGENT_LOG.debug(
         "Pre-call sanitizer: realigned %d tool result name(s) with their "
         "tool_call function name (%s)", len(realigned),
         ", ".join(f"{was} -> {now}" for was, now in realigned),
@@ -2601,6 +2630,10 @@ def sanitize_api_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     gated on the compressor). Order matters: empty non-final messages are healed first so the
     substituted turn participates in the pairing and dedup passes."""
     messages = _drop_invalid_roles(messages)
+    # [CN-fork] P-024: DROP empty-content assistant/user/function turns that carry no payload
+    # (MiMo "text is not set" / strict gateways) before the upstream heal pass substitutes
+    # placeholders for whatever empty non-final rows remain.
+    messages = _drop_empty_content_messages(messages)
     messages = repair_empty_non_final_messages(messages)
     messages = _drop_empty_tool_calls_arrays(messages)
     _repair_invalid_tool_call_names(messages)
@@ -2619,7 +2652,6 @@ _ACK_WORKSPACE_MARKERS = (
     "directory", "current directory", "current dir", "cwd", "repo", "repository", "codebase",
     "project", "folder", "filesystem", "file tree", "files", "path",
 )
-
 
 def looks_like_codex_intermediate_ack(
     agent, user_message: Any, assistant_content: str, messages: list[dict[str, Any]],

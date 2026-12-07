@@ -15,8 +15,8 @@ provider configured as ``web.extract_backend`` falls through):
 4. Keyless free-tier walk (``_KEYLESS_PREFERENCE``), last resort.
 5. ``None`` — the tool points the user at ``hermes tools``.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Optional

@@ -10,7 +10,9 @@ quarantined, never served as ``{}``. ``models_dev.url`` in config.yaml = mirror.
 import contextlib
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -24,18 +26,55 @@ from hermes_constants import openrouter_variant_base
 import requests
 
 logger = logging.getLogger(__name__)
-MODELS_DEV_URL = "https://models.dev/api.json"
+
+
+def _env_float(name: str, default: float) -> float:
+    """Parse a positive float from env var ``name``, else return ``default``."""
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+# [CN-fork] P-028: models.dev endpoint + whole-download deadline are env-overridable so a
+# China-side mirror can be injected (HERMES_MODELS_DEV_URL; the ``models_dev.url`` config key
+# still wins, see _get_models_dev_url) and the network probe bounded (HERMES_MODELS_DEV_TIMEOUT).
+# Hot paths (model save/switch, model info) read cache/snapshot non-blocking, so the deadline only
+# gates background/forced refreshes.
+MODELS_DEV_URL = os.getenv("HERMES_MODELS_DEV_URL", "https://models.dev/api.json")
 _MODELS_DEV_CACHE_TTL = 4 * 3600  # 4 hours — ETag conditional GET makes refresh cheap
 _MODELS_DEV_RETRY_DELAY = 300  # 5 minutes after a failed refresh
-_MODELS_DEV_FETCH_DEADLINE = 15.0  # whole download; ~600 KB gzipped fits at ~40 KB/s
+_MODELS_DEV_FETCH_DEADLINE = _env_float("HERMES_MODELS_DEV_TIMEOUT", 15.0)  # whole download; ~600 KB gzipped fits at ~40 KB/s
+# Short in-mem grace applied when we fall back to a stale disk cache or the
+# bundled snapshot, so the next call still serves instantly while the
+# background refresh retries the network soon instead of pinning stale data.
+_MODELS_DEV_FALLBACK_GRACE = 300  # 5 minutes
+
+# Offline-first snapshot shipped inside the package (see _load_bundled_snapshot).
+# Parsed once and memoised.
+_BUNDLED_SNAPSHOT_FILENAME = "models_dev_snapshot.json"
+_bundled_snapshot_cache: Optional[dict[str, Any]] = None
+_bundled_snapshot_loaded = False
 # In-memory cache
 _models_dev_cache: dict[str, Any] = {}
 _models_dev_cache_time: float = 0
+
+# Process-wide failure backoff + singleflight refresh guards (upstream #…).
+# After a failed refresh, automatic retries are suppressed for this long so
+# every caller doesn't hammer the same unreachable endpoint.
+_MODELS_DEV_RETRY_DELAY = 300  # 5 minutes
 _models_dev_retry_after: float = 0
 _models_dev_fetch_lock = threading.Lock()
 _models_dev_refresh_lock = threading.Lock()
 _models_dev_refresh_in_flight = False
 _models_dev_download_slot = threading.Lock()  # held by the one live download, abandoned or not
+
+# Process-level guard so the background prewarm runs at most once per process.
+_models_dev_prewarm_done = threading.Event()
 
 
 @dataclass
@@ -106,6 +145,12 @@ class ModelCapabilities:
     context_window: int = 200000
     max_output_tokens: Optional[int] = None
     model_family: str = ""
+    # [CN-fork] extra flags surfaced to the Desktop model inventory (hermes_cli/inventory.py).
+    supports_pdf: bool = False
+    supports_audio: bool = False
+    supports_video: bool = False
+    supports_reasoning_control: bool = False
+    open_weights: bool = False
 
 
 # Hermes provider names → models.dev provider IDs
@@ -334,6 +379,94 @@ def _save_disk_cache(data: dict[str, Any], etag: str = "") -> None:
         _save_etag(etag)
 
 
+def _bundled_snapshot_candidates() -> list[Path]:
+    """Candidate paths for the bundled snapshot across run modes.
+
+    Covers editable/source checkouts and wheel installs (the file sits next to
+    this module) and PyInstaller frozen runtimes (``sys._MEIPASS``).
+    ``importlib.resources`` is tried first so zip/namespace installs resolve.
+    """
+    candidates: list[Path] = []
+    try:
+        import importlib.resources as _res
+
+        candidates.append(
+            Path(str(_res.files("agent") / _BUNDLED_SNAPSHOT_FILENAME))
+        )
+    except Exception:
+        pass
+    candidates.append(Path(__file__).resolve().parent / _BUNDLED_SNAPSHOT_FILENAME)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "agent" / _BUNDLED_SNAPSHOT_FILENAME)
+    return candidates
+
+
+def _load_bundled_snapshot() -> dict[str, Any]:
+    """Load the package-bundled models.dev snapshot (offline-first fallback).
+
+    Parsed once and memoised. Returns the registry dict, or ``{}`` when the
+    snapshot is absent/unreadable. Never raises.
+    """
+    global _bundled_snapshot_cache, _bundled_snapshot_loaded
+    if _bundled_snapshot_loaded:
+        return _bundled_snapshot_cache or {}
+    _bundled_snapshot_loaded = True
+    for path in _bundled_snapshot_candidates():
+        try:
+            if path.is_file():
+                with open(path, encoding="utf-8-sig", errors="replace") as f:
+                    data = json.loads(f.read())
+                if isinstance(data, dict) and data:
+                    _bundled_snapshot_cache = data
+                    logger.debug(
+                        "Loaded bundled models.dev snapshot from %s (%d providers)",
+                        path, len(data),
+                    )
+                    return _bundled_snapshot_cache
+        except Exception as e:
+            logger.debug(
+                "Failed to load bundled models.dev snapshot %s: %s", path, e
+            )
+    _bundled_snapshot_cache = {}
+    return _bundled_snapshot_cache
+
+
+def _serve_offline_fallback() -> dict[str, Any]:
+    """Return the best available registry WITHOUT touching the network.
+
+    Order: live in-mem cache (even if stale) → disk cache (even if stale) →
+    bundled snapshot. A loaded fallback gets a short in-mem grace TTL so a
+    later call serves instantly while the background refresh retries the
+    network. Guarantees a non-empty dict whenever a snapshot ships with the
+    package — this is what keeps model save/switch off the 15s network stall.
+    """
+    global _models_dev_cache, _models_dev_cache_time
+    if _models_dev_cache:
+        return _models_dev_cache
+    disk_data = _load_disk_cache()
+    if disk_data:
+        _models_dev_cache = disk_data
+        _models_dev_cache_time = (
+            time.time() - _MODELS_DEV_CACHE_TTL + _MODELS_DEV_FALLBACK_GRACE
+        )
+        logger.debug(
+            "Served models.dev from disk cache (%d providers)", len(disk_data)
+        )
+        return _models_dev_cache
+    snapshot = _load_bundled_snapshot()
+    if snapshot:
+        _models_dev_cache = snapshot
+        _models_dev_cache_time = (
+            time.time() - _MODELS_DEV_CACHE_TTL + _MODELS_DEV_FALLBACK_GRACE
+        )
+        logger.debug(
+            "Served models.dev from bundled snapshot (%d providers)",
+            len(snapshot),
+        )
+    return _models_dev_cache
+
+
 # Network refresh: all state mutation happens under _models_dev_fetch_lock.
 class _NotModified(Exception):
     """Server returned 304 Not Modified — existing cache is still valid."""
@@ -495,14 +628,17 @@ def fetch_models_dev(force_refresh: bool = False, *, allow_network: bool = True)
     beats a foreground timeout) → disk of any age (stale triggers the same background refresh) →
     singleflight foreground fetch. A failed refresh suppresses automatic refreshes for 5 minutes.
     ``force_refresh=True`` bypasses the cache fast paths and the backoff, falling back to cached data
-    only if the call fails. ``allow_network=False`` returns any memory/disk cache and never makes a request."""
+    only if the call fails. ``allow_network=False`` returns any memory/disk cache and never makes a request.
+    [CN-fork] P-028: ``allow_network=False`` and a failed ``force_refresh`` fall back to the bundled
+    snapshot (in-mem → disk → snapshot), so the registry is never empty when the snapshot ships."""
     global _models_dev_cache, _models_dev_cache_time, _models_dev_retry_after
+
+    # Non-blocking mode: never touch the network. Serve the best offline data
+    # we have (stale in-mem / disk / bundled snapshot) so the caller — a model
+    # save/switch on the user's critical path — returns instantly even when
+    # models.dev is slow or blocked (China). Background refresh updates it.
     if not allow_network:
-        if not _models_dev_cache and (disk_data := _load_disk_cache()):
-            _models_dev_cache = disk_data
-            disk_age = _disk_cache_age_seconds()
-            _models_dev_cache_time = time.time() - disk_age if disk_age is not None else 0
-        return _models_dev_cache
+        return _serve_offline_fallback()
     if not force_refresh:
         # Stage 1: fresh in-memory cache — the hot path, no I/O.
         if _models_dev_cache and (time.time() - _models_dev_cache_time) < _MODELS_DEV_CACHE_TTL:
@@ -544,7 +680,40 @@ def fetch_models_dev(force_refresh: bool = False, *, allow_network: bool = True)
             _models_dev_cache_time = 0
             if _models_dev_cache:
                 logger.debug("Loaded stale models.dev disk cache (%d providers)", len(_models_dev_cache))
+        if force_refresh:
+            # [CN-fork] P-028: prewarm / `hermes config refresh` never leaves the registry empty.
+            return _serve_offline_fallback()
         return _models_dev_cache
+
+
+def prewarm_models_dev_async() -> Optional["threading.Thread"]:
+    """Refresh the models.dev cache in a background daemon thread.
+
+    Hot paths now read the registry non-blocking (``allow_network=False``), so
+    nothing on the user's critical path ever waits on models.dev. This warms
+    the in-mem + disk cache off-thread at startup (and could be re-armed on a
+    timer) so the served data is fresh whenever the network is reachable.
+
+    Fire-and-forget. Process-level ``Event`` guard ensures it runs at most
+    once. Fully exception-isolated — a slow/blocked models.dev can never affect
+    startup. Honours ``HERMES_DISABLE_MODELS_DEV_PREWARM=1`` (e.g. tests).
+    Returns the spawned thread (for tests) or None if skipped.
+    """
+    if os.getenv("HERMES_DISABLE_MODELS_DEV_PREWARM"):
+        return None
+    if _models_dev_prewarm_done.is_set():
+        return None
+    _models_dev_prewarm_done.set()
+
+    def _warm() -> None:
+        try:
+            fetch_models_dev(force_refresh=True)
+        except Exception:
+            logger.debug("models.dev prewarm failed", exc_info=True)
+
+    t = threading.Thread(target=_warm, daemon=True, name="models-dev-prewarm")
+    t.start()
+    return t
 
 
 def _registry_provider(mdev_id: str, allow_network: bool) -> Optional[dict[str, Any]]:
@@ -905,6 +1074,20 @@ def _entry_supports_vision(entry: dict[str, Any]) -> bool:
     return "image" in input_mods if isinstance(input_mods, list) else bool(entry.get("attachment", False))
 
 
+def _fork_extra_capabilities(raw: dict[str, Any]) -> dict[str, bool]:
+    """[CN-fork] PDF/audio/video input, reasoning-effort control and open-weights flags of a catalog entry."""
+    input_mods = _dict_or_empty(raw.get("modalities", {})).get("input")
+    mods = set(input_mods) if isinstance(input_mods, list) else set()
+    reasoning_options = raw.get("reasoning_options")
+    return {
+        "supports_pdf": "pdf" in mods,
+        "supports_audio": "audio" in mods,
+        "supports_video": "video" in mods,
+        "supports_reasoning_control": isinstance(reasoning_options, list) and len(reasoning_options) > 0,
+        "open_weights": bool(raw.get("open_weights", False)),
+    }
+
+
 def get_model_capabilities(
     provider: str, model: str, *, allow_network: bool = False, config: Optional[dict[str, Any]] = None,
 ) -> Optional[ModelCapabilities]:
@@ -916,6 +1099,9 @@ def get_model_capabilities(
     set. ``_default`` entries fill the gap only for models the catalog does not know — the supported
     self-unblock path for custom/local models (#8731) and for models with wrong metadata in models.dev
     (#84482).
+    [CN-fork] P-028: ``allow_network=False`` reads cache/snapshot only (non-blocking) for hot paths
+    like ``/api/model/info``. Extra fork fields: supports_pdf/audio/video (modalities.input),
+    supports_reasoning_control (reasoning_options), open_weights — read by hermes_cli/inventory.py.
     """
     models = _get_provider_models(provider, allow_network=allow_network, config=config)
     entry = _find_model_entry(models, model, provider) if models is not None else None
@@ -937,6 +1123,8 @@ def get_model_capabilities(
         context_window=_extract_limit(raw, "context") or 200000,
         max_output_tokens=_extract_limit(raw, "output"),
         model_family=raw.get("family", "") or "",
+        # [CN-fork] extra capability flags (hermes_cli/inventory.py → Desktop model list).
+        **_fork_extra_capabilities(raw),
     )
 
 

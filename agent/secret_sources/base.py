@@ -12,8 +12,8 @@ sources fetch, the orchestrator (``registry.apply_all``) applies.
 ``SECRET_SOURCE_API_VERSION`` gates plugin compatibility: additive optional
 hooks with defaults do NOT bump it; required-signature changes do.
 """
-
 from __future__ import annotations
+
 
 import os
 import re

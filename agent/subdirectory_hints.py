@@ -254,7 +254,7 @@ class SubdirectoryHintTracker:
     def _extract_paths_from_command(self, cmd: str, candidates: set[Path]):
         """Extract path-like tokens (contain / or .; not flags or URLs) from a shell command."""
         try:
-            tokens = shlex.split(cmd)
+            tokens = shlex.split(cmd, posix=os.name == "posix")
         except ValueError:
             tokens = cmd.split()
         # `cd backend && ls`: a bare directory name has no `/` or `.`, so the generic filter below drops

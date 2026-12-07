@@ -7,8 +7,8 @@ unreadable at terminal widths). Source: ``NousPortalAccountInfo.paid_service_acc
 (plan bar denominator) and ``current_period_end``. Fail-open: missing/non-finite fields
 degrade to fewer bars; logged-out / unreachable portal yields ``available=False``.
 """
-
 from __future__ import annotations
+
 
 import logging
 import math

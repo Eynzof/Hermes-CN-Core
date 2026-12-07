@@ -5,15 +5,14 @@ subprocess + client + an event loop. These tests pin the static
 contract: the module imports, the EXPOSED_TOOLS list is sane, and the
 build helper assembles a server when the SDK is present.
 """
-
 from __future__ import annotations
+
 
 import inspect
 
 from agent.transports.hermes_tools_mcp_server import (
     _signature_from_schema,
 )
-
 
 class TestSignatureFromSchema:
     """Test the JSON Schema -> Python signature conversion."""
@@ -160,7 +159,6 @@ class TestModuleSurface:
         from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS
         missing = set(EXPOSED_TOOLS) - set(tool_schemas.get_all_tool_names())
         assert not missing, f"EXPOSED_TOOLS names no core tool registers: {sorted(missing)}"
-
 
 class TestMain:
     def test_main_returns_2_when_mcp_unavailable(self, monkeypatch):

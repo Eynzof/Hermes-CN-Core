@@ -23,8 +23,20 @@ if "hermes_cli.main" not in sys.modules:
     if _early_recovery.restore_interrupted_pull():
         _early_recovery.relaunch_after_restore()
 
+# [fork P-045] Install the first-party import accelerator before this module's own (heavy) import
+# cascade, so Hermes top-level modules resolve via a dict lookup instead of a per-entry sys.path scan.
+# ``hermes_bootstrap`` normally installs it already; this idempotent call also covers the bootstrap-absent
+# fallback above and a direct ``from run_agent import AIAgent``.
+try:
+    import import_accelerator
+
+    import_accelerator.install()
+except Exception:
+    pass
+
 import json
 import logging
+
 logger = logging.getLogger(__name__)
 import os
 import re
@@ -140,6 +152,20 @@ from agent.tool_guardrails import (
 from hermes_cli.observability.shared_metrics_harness import record_guardrail_decision, record_guardrail_warnings
 from utils import base_url_host_matches, base_url_hostname, env_float
 
+# [fork P-045] Canonical, dependency-free home for the message primitives AIAgent re-exports below
+# (kept in a leaf module so the hot ``sanitize_api_messages`` path never imports this heavy module).
+from agent.message_utils import (
+    VALID_API_ROLES,
+    get_tool_call_id,
+    get_tool_call_name,
+)
+# [fork] Memory-bounded tool-result buffer with disk spill; re-exported so callers/tests can
+# ``from run_agent import ToolResultStore``.
+from agent.tool_result_store import (
+    ToolResultStore,
+    ToolCallResult,
+)
+
 
 _MAX_TOOL_WORKERS = 8
 
@@ -220,6 +246,11 @@ class AIAgent(
 ):
     """AI Agent with tool calling capabilities."""
 
+    # P-096: optional structured turn-phase callback ``(phase, info)``.
+    # Set as an attribute by front-ends (tui_gateway) after construction;
+    # ``None`` means no consumer and _emit_phase is a no-op.
+    phase_callback = None
+
     _TOOL_CALL_ARGUMENTS_CORRUPTION_MARKER = (
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
@@ -259,7 +290,9 @@ class AIAgent(
         theme_callback: Callable[..., Any] | None = None,
         setup_beat_callback: Callable[..., Any] | None = None,
         step_callback: Callable[..., Any] | None = None,
-        stream_delta_callback: Callable[..., Any] | None = None, interim_assistant_callback: Callable[..., Any] | None = None,
+        stream_delta_callback: Callable[..., Any] | None = None,
+        tool_calls_committed_callback: Callable[..., Any] | None = None,  # [fork P-041]
+        interim_assistant_callback: Callable[..., Any] | None = None,
         tool_gen_callback: Callable[..., Any] | None = None, status_callback: Callable[..., Any] | None = None,
         notice_callback: Callable[..., Any] | None = None, notice_clear_callback: Callable[..., Any] | None = None,
         event_callback: Optional[Callable[[str, dict], None]] = None,
@@ -289,10 +322,22 @@ class AIAgent(
         if tool_delay is not None:
             warnings.warn("tool_delay is deprecated and ignored; sequential tool calls "
                           "no longer sleep between executions.", DeprecationWarning, stacklevel=2)
-        from agent.agent_init import init_agent
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()  # no agent on this host for a profile a plugin runs elsewhere
-        init_agent(self, **init_kwargs)
+        # [fork] Run the allocation-heavy construction (incl. the first ``agent.agent_init`` import
+        # cascade) with automatic cyclic GC suppressed; one batched collect afterwards (re-entrant).
+        from agent.gc_tuning import gc_init_freeze
+        with gc_init_freeze():
+            from agent.agent_init import init_agent
+            init_agent(self, **init_kwargs)
+        self.swarm_mode = None  # [fork] CN swarm coordinator, created lazily by _init_swarm_mode()
+
+    def _init_swarm_mode(self):
+        """[fork] Lazy-init the CN swarm coordinator."""
+        if getattr(self, "swarm_mode", None) is None:
+            from agent.swarm_mode import SwarmMode
+            self.swarm_mode = SwarmMode()
+        return self.swarm_mode
 
     def _get_session_db_for_recall(self):
         """The agent's store for recall, opening the current home's store when no ``session_db`` was passed so the
@@ -588,6 +633,7 @@ class AIAgent(
         # Reasoning-model floor (cloud gateways idle-kill mid-think); not "implicit" so the local-endpoint
         # short-circuit does not disable stale detection here.
         from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
+
         reasoning_floor = get_reasoning_stale_timeout_floor(self.model)
         if reasoning_floor is not None:
             return reasoning_floor, False
@@ -662,6 +708,7 @@ class AIAgent(
 
     _anthropic_prompt_cache_policy = _forward("agent.agent_runtime_helpers", "anthropic_prompt_cache_policy")
     _direct_native_anthropic_tool_cache_capability = _forward("agent.agent_runtime_helpers", "_direct_native_anthropic_tool_cache_capability")
+
 
     @staticmethod
     def _model_requires_responses_api(model: str) -> bool:
@@ -1169,13 +1216,14 @@ class AIAgent(
 
     @staticmethod
     def _get_tool_call_name_static(tc) -> str:
-        """Function name of a tool_call entry (dict or object); Gemini requires it on every ``role: tool`` message."""
-        if isinstance(tc, dict):
-            fn = tc.get("function")
-            return (fn.get("name", "") or "") if isinstance(fn, dict) else ""
-        return getattr(getattr(tc, "function", None), "name", "") or ""
+        """Function name of a tool_call entry (dict or object); Gemini requires it on every ``role: tool`` message.
 
-    _VALID_API_ROLES = frozenset({"system", "user", "assistant", "tool", "function", "developer"})
+        [fork P-045] Thin forwarder — canonical implementation is ``agent.message_utils.get_tool_call_name``.
+        """
+        return get_tool_call_name(tc)
+
+    # [fork P-045] Canonical set lives in ``agent.message_utils``; aliased for ``AIAgent._VALID_API_ROLES`` readers.
+    _VALID_API_ROLES = VALID_API_ROLES
     _sanitize_api_messages = _forward_static("agent.agent_runtime_helpers", "sanitize_api_messages")
 
     @staticmethod
@@ -1369,6 +1417,21 @@ class AIAgent(
         targets, opted-in MCP) separated by sequential barriers, run in emission order.
         """
         tool_calls = assistant_message.tool_calls
+        # [fork] Exclusive-deny: agent_swarm must be the only tool call in a response.
+        tool_names = [get_tool_call_name(tc) for tc in tool_calls]
+        if "agent_swarm" in tool_names and len(tool_names) > 1:
+            error_msg = (
+                "AgentSwarm must be the only tool call in a response. "
+                "If multiple AgentSwarm calls are needed, issue them sequentially. "
+                "Do not combine AgentSwarm with other tools."
+            )
+            for tc in tool_calls:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": get_tool_call_id(tc),
+                    "content": json.dumps({"error": error_msg}, ensure_ascii=False),
+                })
+            return
         args = (assistant_message, messages, effective_task_id, api_call_count)
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
         try:
@@ -1414,6 +1477,39 @@ class AIAgent(
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
         )
+
+    def _dispatch_agent_swarm(self, function_args: dict) -> str:
+        """[fork] Single call site for agent_swarm dispatch (sequential, concurrent and inline paths)."""
+        from tools.agent_swarm import agent_swarm_handler
+        return agent_swarm_handler(
+            description=function_args.get("description"),
+            prompt_template=function_args.get("prompt_template"),
+            items=function_args.get("items"),
+            resume_agent_ids=function_args.get("resume_agent_ids"),
+            subagent_type=function_args.get("subagent_type"),
+            parent_agent=self,
+        )
+
+    def warmup(self, *, background: bool = True) -> "Optional[threading.Thread]":
+        """[fork P-043] Pre-warm this agent's tool-dispatch path (deferred discovery, schema catalog,
+        pre-serialized schemas) so the first tool call does not pay the cold start. Idempotent per toolset
+        fingerprint, thread-safe, never raises. Returns the daemon Thread (or None)."""
+        from model_tools import warm_dispatch_path
+
+        return warm_dispatch_path(
+            enabled_toolsets=self.enabled_toolsets,
+            disabled_toolsets=self.disabled_toolsets,
+            background=background,
+        )
+
+    async def awarmup(self) -> None:
+        """[fork P-043] Async wrapper for :meth:`warmup` (runs in a worker thread). Never raises."""
+        import asyncio
+
+        try:
+            await asyncio.to_thread(self.warmup, background=False)
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug("awarmup skipped: %s", e)
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")
 

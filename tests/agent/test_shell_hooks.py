@@ -5,12 +5,12 @@ JSON parsing, matcher behaviour, block-schema correctness, and the
 subprocess runner's graceful error handling.  Consent prompts are
 covered in ``test_shell_hooks_consent.py``.
 """
-
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
+
 
 import pytest
 
@@ -595,6 +595,7 @@ class TestEvaluateResult:
 # ── exit-2 / fail_closed end-to-end ──────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: .sh scripts cannot run on Windows")
 class TestFailSemanticsEndToEnd:
     def test_fail_closed_crashed_process_blocks(self, tmp_path):
         script = _write_script(

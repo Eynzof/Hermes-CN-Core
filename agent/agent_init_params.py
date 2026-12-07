@@ -27,6 +27,7 @@ _CALLBACK_PARAMS = (
     "read_terminal_callback", "read_preview_callback", "drive_preview_callback",
     "read_window_below_callback", "connection_callback", "tour_callback", "theme_callback",
     "setup_beat_callback", "step_callback", "stream_delta_callback",
+    "tool_calls_committed_callback",  # [fork P-041] assistant tool_calls committed before execution
     "interim_assistant_callback",
     "status_callback", "notice_callback", "notice_clear_callback",
     "event_callback", "reaction_callback", "tool_gen_callback",

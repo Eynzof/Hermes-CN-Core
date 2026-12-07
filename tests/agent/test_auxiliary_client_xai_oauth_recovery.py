@@ -55,13 +55,11 @@ class TestIsAuthErrorXaiOauth403:
         exc = Exception("unauthenticated request")
         assert self.is_auth_error(exc) is False
 
-
 # ── _recoverable_pool_provider ──────────────────────────────────────────────
 
 def _import_recoverable_pool_provider():
     from agent.auxiliary_client import _recoverable_pool_provider
     return _recoverable_pool_provider
-
 
 class TestRecoverablePoolProviderXaiOAuth:
     """Verify _recoverable_pool_provider maps api.x.ai to xai-oauth."""
@@ -91,13 +89,11 @@ class TestRecoverablePoolProviderXaiOAuth:
         result = self.recover("auto", MockClient())
         assert result is None
 
-
 # ── _refresh_provider_credentials (structure check) ─────────────────────────
 
 def _import_refresh_provider_credentials():
     from agent.auxiliary_client import _refresh_provider_credentials
     return _refresh_provider_credentials
-
 
 class TestRefreshProviderCredentialsXaiOAuth:
     """Verify _refresh_provider_credentials has xai-oauth branch.

@@ -9,8 +9,8 @@ decision is a ``steer`` that tells the model, inside the tool result, how many t
 made the call and that it must change approach or answer. The iteration budget is the
 backstop for a model that ignores it (#96247).
 """
-
 from __future__ import annotations
+
 
 import hashlib
 import json

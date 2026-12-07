@@ -164,7 +164,8 @@ def test_a_prebuilt_job_cannot_reach_a_route_served_before_the_registry(forks, p
         assert f"{name} was denied" in denied[f"{path}-{i}"], denied
 
 
-@pytest.mark.parametrize(("path", "context_route"), [("sequential", "context"), ("concurrent", "plugin")])
+# [CN-fork] P-039: context-engine tools dispatch through the compressor on the concurrent path too.
+@pytest.mark.parametrize(("path", "context_route"), [("sequential", "context"), ("concurrent", "context")])
 def test_unfenced_the_same_calls_reach_the_route_the_predicate_names(probe, path, context_route):
     """Control for the test above: outside a fork the same dispatcher sends the connector name to the
     connector and the memory name to the memory provider on both paths, and the context-engine name

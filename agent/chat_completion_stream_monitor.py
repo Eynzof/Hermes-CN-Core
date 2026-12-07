@@ -7,6 +7,7 @@ for a wedged inline call) and the shared "no visible text was delivered" check
 
 import contextlib
 import logging
+import os
 import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -19,7 +20,11 @@ from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, re
 logger = logging.getLogger(__name__)
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
-_STALE_ABANDON_KILLS = 3
+# [CN-fork] P-022: keep the fork's ``HERMES_STREAM_STALE_MAX_KILLS`` knob (default 3) for this budget.
+try:
+    _STALE_ABANDON_KILLS = max(1, int(os.getenv("HERMES_STREAM_STALE_MAX_KILLS", 3)))
+except (TypeError, ValueError):
+    _STALE_ABANDON_KILLS = 3
 
 
 class StreamingWaitMonitor:

@@ -8,8 +8,8 @@ explicit ``auxiliary.vision`` backend forces ``text`` even for vision-capable
 main models (``native`` is the absolute override); else ``supports_vision``
 (config override or catalog) decides. ``vision_analyze`` stays a tool regardless.
 """
-
 from __future__ import annotations
+
 
 import base64
 import logging
@@ -37,7 +37,8 @@ _IMAGE_EXT_PATTERN = "|".join(e.lstrip(".") for e in _IMAGE_EXTS)
 # (``C:\``), ignores matches inside URLs (the ``(?<![/:\w.])`` lookbehind), and
 # case-insensitive on the extension.
 _LOCAL_IMAGE_PATH_RE = re.compile(
-    r"(?<![/:\w.])(?:~/|/|[A-Za-z]:[\\/])(?:[\w.\-]+[\\/])*[\w.\-]+\.(?:"
+    # [CN-fork] also accept Windows ``~\`` / ``\`` roots (official covers drive letters).
+    r"(?<![/:\w.])(?:~[\\/]|[\\/]|[A-Za-z]:[\\/])(?:[\w.\-]+[\\/])*[\w.\-]+\.(?:"
     + _IMAGE_EXT_PATTERN
     + r")\b",
     re.IGNORECASE,
@@ -312,7 +313,10 @@ def _probe_models_dev(provider: str, model: str, cfg: Optional[dict[str, Any]]) 
         from agent.model_metadata import strip_codex_context_variant_suffix
 
         model = strip_codex_context_variant_suffix(model)
-    caps = get_model_capabilities(provider, model, allow_network=True)
+    # [CN-fork] P-028 offline-first: never block a turn on models.dev (slow/blocked from
+    # mainland China); cache → disk → bundled snapshot answers. Overrides the upstream
+    # allow_network=True rationale above.
+    caps = get_model_capabilities(provider, model, allow_network=False)
     return None if caps is None else caps.supports_vision
 
 
@@ -348,12 +352,94 @@ def _probe_ollama(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> O
 
 # Capability probes after the config override, in priority order; each returns
 # True/False or None (unknown → next probe). Exceptions are logged and treated as None.
+def _probe_first_party(provider: str, model: str, cfg: Optional[dict] = None) -> Optional[bool]:
+    """[CN-fork] P-091 verdict from the model vendor's first-party models.dev catalog."""
+    caps = _first_party_capabilities(provider, model, cfg)
+    return None if caps is None else bool(caps.supports_vision)
+
+
 _VISION_PROBES: tuple[tuple[str, Callable[..., Optional[bool]]], ...] = (
     ("managed-runtime caps lookup", _probe_managed_runtime),
     ("caps lookup", _probe_models_dev),
+    # [CN-fork] P-091: a relay (中转站) model missing from its catalog falls back to the vendor's own entry.
+    ("first-party caps lookup", lambda provider, model, cfg: _probe_first_party(provider, model)),
     ("nous catalog lookup", _probe_nous_catalog),
     ("ollama vision probe", _probe_ollama),
 )
+
+
+# Vendor (from the model name) -> provider id whose models.dev catalog is
+# authoritative for that vendor's own models.
+_FIRST_PARTY_CATALOG = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "google": "gemini",
+    "deepseek": "deepseek",
+    "x-ai": "xai",
+}
+_first_party_fallback_warned: set = set()
+
+
+def _model_declared_under_provider(cfg, provider: str, model: str) -> bool:
+    """[CN-fork] P-107: True when ``providers.<provider>.models`` names *model* (dict key or list item)."""
+    if not isinstance(cfg, dict):
+        return False
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    entry = providers.get(provider) or providers.get((provider or "").strip().lower())
+    models = entry.get("models") if isinstance(entry, dict) else None
+    if isinstance(models, dict):
+        return model in models
+    if isinstance(models, list):
+        return any((m == model) or (isinstance(m, dict) and m.get("id") == model) for m in models)
+    return False
+
+
+def _first_party_capabilities(provider: str, model: str, cfg: Optional[dict] = None):
+    """Capabilities of a well-known model served through a relay provider.
+
+    Relays (中转站) such as ``micu`` are absent from models.dev, so a model
+    the user did not list under ``providers.<relay>.models`` resolved to
+    "unknown" and was treated as text-only: images got stripped from a
+    Claude Opus turn. When the model name clearly belongs to a vendor whose
+    own catalog has the exact model, use that entry and say so once.
+    """
+    try:
+        from hermes_cli.model_normalize import detect_vendor
+        from agent.models_dev import get_model_capabilities
+
+        vendor = detect_vendor(model or "")
+        catalog = _FIRST_PARTY_CATALOG.get(vendor or "")
+        if not catalog or catalog == (provider or "").strip().lower():
+            return None
+        bare = model.split("/", 1)[1] if "/" in model else model
+        caps = get_model_capabilities(catalog, bare, allow_network=False)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("image_routing: first-party caps lookup failed for %s:%s — %s", provider, model, exc)
+        return None
+    if caps is None:
+        return None
+    key = ((provider or "").strip().lower(), model)
+    if key not in _first_party_fallback_warned:
+        _first_party_fallback_warned.add(key)
+        if _model_declared_under_provider(cfg, provider, model):
+            # [CN-fork] P-107: the model IS listed (e.g. only ``supports_tools: true``) but has
+            # no supports_vision; "not listed" sent users hunting for a typo in a correct config.
+            logger.info(
+                "No supports_vision declared for model %r under providers.%s.models "
+                "in config.yaml; using %s's catalog entry for it (vision=%s, tools=%s). "
+                "Set supports_vision there to override.",
+                model, provider, catalog, caps.supports_vision, caps.supports_tools,
+            )
+        else:
+            logger.warning(
+                "Model %r is not listed under providers.%s.models in config.yaml; "
+                "using %s's catalog entry for it (vision=%s, tools=%s). Add it there "
+                "to declare its capabilities explicitly.",
+                model, provider, catalog, caps.supports_vision, caps.supports_tools,
+            )
+    return caps
 
 
 def _lookup_supports_vision(

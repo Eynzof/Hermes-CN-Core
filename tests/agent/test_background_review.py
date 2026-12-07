@@ -1,5 +1,4 @@
 """Regression tests for background review agent cleanup."""
-
 from __future__ import annotations
 
 import threading
@@ -778,13 +777,11 @@ def _memory_add_review():
                     "id": "call_mem1",
                     "function": {
                         "name": "memory",
-                        "arguments": _json.dumps(
-                            {
+                        "arguments": _json.dumps({
                                 "action": "add",
                                 "target": "memory",
                                 "content": "User prefers terse replies",
-                            }
-                        ),
+                            }),
                     },
                 }
             ],
@@ -792,9 +789,7 @@ def _memory_add_review():
         {
             "role": "tool",
             "tool_call_id": "call_mem1",
-            "content": _json.dumps(
-                {"success": True, "message": "Entry added.", "target": "memory"}
-            ),
+            "content": _json.dumps({"success": True, "message": "Entry added.", "target": "memory"}),
         },
     ]
 
@@ -808,9 +803,7 @@ def _skill_patch_review():
                     "id": "call_skill1",
                     "function": {
                         "name": "skill_manage",
-                        "arguments": _json.dumps(
-                            {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
-                        ),
+                        "arguments": _json.dumps({"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}),
                     },
                 }
             ],
@@ -818,13 +811,11 @@ def _skill_patch_review():
         {
             "role": "tool",
             "tool_call_id": "call_skill1",
-            "content": _json.dumps(
-                {
+            "content": _json.dumps({
                     "success": True,
                     "message": "Patched SKILL.md in skill 'demo' (1 replacement).",
                     "_change": {"old": "a", "new": "b"},
-                }
-            ),
+                }),
         },
     ]
 

@@ -58,6 +58,8 @@ def test_cold_fetch_from_a_trickling_registry_returns_within_the_deadline(trickl
     # The failure arms the backoff, and a forced refresh (which skips the backoff) does not stack a
     # second transfer while the abandoned one is still trickling.
     assert md.fetch_models_dev() == {}
-    assert md.fetch_models_dev(force_refresh=True) == {}
+    # [CN-fork] P-028: a failed force_refresh never leaves the registry empty: it serves the
+    # bundled snapshot (still without a second transfer).
+    assert md.fetch_models_dev(force_refresh=True) == md._load_bundled_snapshot()
     assert trickling_registry.gets == 1
 

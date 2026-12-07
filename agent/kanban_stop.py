@@ -5,8 +5,8 @@ and stop with no tool calls; Hermes treats that as a clean exit → ``rc=0`` →
 ``protocol_violation``. Policy-only: return a bounded synthetic nudge so the loop continues
 instead of exiting.
 """
-
 from __future__ import annotations
+
 
 import os
 from typing import Any, Iterable, Optional

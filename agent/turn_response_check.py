@@ -346,6 +346,11 @@ def retry_invalid_response(
 
     wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
     agent._buffer_vprint(f"⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...")
+    # [fork P-096] structured phase for UIs that show a steady status line.
+    agent._emit_phase(
+        "retrying", attempt=retry_count, max_attempts=max_retries,
+        retry_in_s=round(float(wait_time), 1), reason=str(_failure_hint)[:120] or "invalid response",
+    )
     logger.warning("Invalid API response (retry %d/%d): %s | Provider: %s", retry_count, max_retries, ', '.join(error_details), provider_name)
 
     # A redirect cancels only the live request; the helper preserves the pending

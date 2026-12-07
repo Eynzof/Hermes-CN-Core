@@ -6,8 +6,8 @@ guidance rides on the evidence-based verification-stop nudge rather than a secon
 default stop gate, so default token cost stays tied to the "missing verification
 evidence" decision while ``pre_verify`` remains free for user/plugin policy.
 """
-
 from __future__ import annotations
+
 
 from typing import Any, Optional
 

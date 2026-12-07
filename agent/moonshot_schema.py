@@ -7,8 +7,8 @@ arrays under scalar types may not contain null / empty string; (4) every object
 schema carries a ``required`` array, even an empty one. The ``#/definitions/`` →
 ``#/$defs/`` rewrite lives in ``tools/mcp/client`` so it applies to all providers.
 """
-
 from __future__ import annotations
+
 
 import copy
 from typing import Any, Dict, List

@@ -4,7 +4,6 @@ from unittest.mock import patch
 
 
 
-
 class TestMinimaxM3StaleCacheGuard:
     """Pre-catalog builds resolved M3 via the generic 'minimax' catch-all
     (204,800) and persisted it before the 'minimax-m3' (1M) catalog entry
@@ -29,8 +28,6 @@ class TestMinimaxM3StaleCacheGuard:
             )
             assert ctx == 204_800, f"{slug} should stay 204800, got {ctx}"
 
-
-
 class TestMinimaxThinkingSupport:
     """Verify that MiniMax gets manual thinking (not adaptive).
 
@@ -54,7 +51,6 @@ class TestMinimaxThinkingSupport:
         assert "budget_tokens" in kwargs["thinking"]
         # MiniMax should NOT get adaptive thinking or output_config
         assert "output_config" not in kwargs
-
 
 
 
@@ -108,7 +104,6 @@ class TestMinimaxBetaHeaders:
 
 
 
-
 class TestMinimaxApiMode:
     """Verify determine_api_mode returns anthropic_messages for MiniMax providers.
 
@@ -121,7 +116,6 @@ class TestMinimaxApiMode:
     def test_minimax_returns_anthropic_messages(self):
         from hermes_cli.providers import determine_api_mode
         assert determine_api_mode("minimax") == "anthropic_messages"
-
 
 
 
@@ -153,7 +147,6 @@ class TestMinimaxPreserveDots:
     def test_normalize_preserves_m25_free_dot(self):
         from agent.anthropic_message_convert import normalize_model_name
         assert normalize_model_name("minimax-m2.5-free", preserve_dots=True) == "minimax-m2.5-free"
-
 
 
 

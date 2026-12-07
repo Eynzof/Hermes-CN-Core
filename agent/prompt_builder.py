@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import sys
 import threading
 from collections import OrderedDict
@@ -577,6 +578,9 @@ CONTROL_FRAME_OPENERS = (
 
 def format_steer_marker(steer_text: str) -> str:
     """Wrap a mid-turn steer in the self-describing marker (see note above)."""
+    # [CN-fork] /steer (888a947748): label the injected text so the model treats it as a user steer.
+    if not steer_text.startswith("User injection prompt:"):
+        steer_text = f"User injection prompt: {steer_text}"
     return f"\n\n{STEER_MARKER_OPEN}\n{steer_text}\n{STEER_MARKER_CLOSE}"
 
 
@@ -780,6 +784,60 @@ def _plugin_backend_is_remote(backend: str) -> bool:
                 and _plugin_backend_attr(backend, "is_remote", False))
 
 
+_WINDOWS_POWERSHELL_SHELL_HINT = (
+    "Shell: on this Windows host your `terminal` tool runs commands through "
+    "Windows PowerShell 5.1 (powershell.exe), NOT bash or cmd.exe. Use "
+    "PowerShell syntax. Key rules:\n"
+    "- Use `$env:VAR` for environment variables, not `$VAR`.\n"
+    "- Use `Get-ChildItem` (or `ls`/`dir`) for listing files.\n"
+    "- Use `Select-String` or `findstr` for searching, not `grep`.\n"
+    "- Use `Get-Content` (or `cat`/`type`) to read files.\n"
+    "- Cmdlets follow Verb-Noun naming: `Get-ChildItem`, `Set-Location`, `Copy-Item`, etc.\n"
+    "- The pipeline `|` passes .NET objects (not plain text); shape output with "
+    "`Where-Object`, `Select-Object`, `ForEach-Object`, `Sort-Object`.\n"
+    "- Comparison: `-eq` `-ne` `-gt` `-ge` `-lt` `-le`, `-like` (wildcard), "
+    "`-match` (regex), `-contains`, `-replace`. Logical: `-and` `-or` `-not`.\n"
+    "- Strings: single quotes (`'...'`) literal; double quotes (`\"...\"`) expand "
+    "`$variable` and `$(subexpression)`. Use `${name}_suffix` for variable boundaries.\n"
+    "- Splat parameters with `@{}`: `$p = @{Path='file.txt'; Destination='dir/'}; Copy-Item @p`.\n"
+    "- `$LASTEXITCODE` holds the last native command's exit code; `$?` is `$true`/`$false` "
+    "for the last command's success.\n"
+    "- Chain commands with `;` (always runs next); `&&`/`||`, ternary `?:`, "
+    "null-coalescing `??`, and null-conditional `?.`/`?[` are PS7+ only but "
+    "will be automatically down-leveled by the compatibility layer "
+    "(`pwsh_transform`) — use them freely and correct any warnings on your "
+    "next turn.\n"
+    "- Avoid backtick line continuation (`` ` ``); trailing space silently breaks. "
+    "Use natural breaks after pipes/commas/operators or `@()` arrays.\n"
+    "- Parameter value expressions must be parenthesized: `-Index (100..120)` "
+    "not `-Index 100..120`."
+)
+
+_WINDOWS_PWSH_SHELL_HINT = (
+    "Shell: on this Windows host your `terminal` tool runs commands through "
+    "PowerShell 7 (pwsh). Use PowerShell syntax. Key rules:\n"
+    "- Use `$env:VAR` for environment variables, not `$VAR`.\n"
+    "- Use `Get-ChildItem` (or `ls`/`dir`) for listing files.\n"
+    "- Use `Select-String` or `findstr` for searching, not `grep`.\n"
+    "- Use `Get-Content` (or `cat`/`type`) to read files.\n"
+    "- Cmdlets follow Verb-Noun naming: `Get-ChildItem`, `Set-Location`, `Copy-Item`, etc.\n"
+    "- The pipeline `|` passes .NET objects (not plain text); shape output with "
+    "`Where-Object`, `Select-Object`, `ForEach-Object`, `Sort-Object`.\n"
+    "- Comparison: `-eq` `-ne` `-gt` `-ge` `-lt` `-le`, `-like` (wildcard), "
+    "`-match` (regex), `-contains`, `-replace`. Logical: `-and` `-or` `-not`.\n"
+    "- Strings: single quotes (`'...'`) literal; double quotes (`\"...\"`) expand "
+    "`$variable` and `$(subexpression)`. Use `${name}_suffix` for variable boundaries.\n"
+    "- Splat parameters with `@{}`: `$p = @{Path='file.txt'; Destination='dir/'}; Copy-Item @p`.\n"
+    "- `$LASTEXITCODE` holds the last native command's exit code; `$?` is `$true`/`$false` "
+    "for the last command's success.\n"
+    "- PS7+ operators (ternary `?:`, null-coalescing `??`, pipeline chains "
+    "`&&`/`||`, null-conditional `?.`/`?[`) ARE supported natively — no "
+    "compatibility layer needed.\n"
+    "- Avoid backtick line continuation (`` ` ``); trailing space silently breaks. "
+    "Use natural breaks after pipes/commas/operators or `@()` arrays.\n"
+    "- Parameter value expressions must be parenthesized: `-Index (100..120)` "
+    "not `-Index 100..120`."
+)
 def _windows_marketing_version() -> str:
     """"10"/"11" (``platform.release()`` says 10 for both; 11 is build >= 22000).
 
@@ -793,6 +851,39 @@ def _windows_marketing_version() -> str:
     except Exception:
         import platform
         return platform.release()
+
+
+def _windows_local_shell_hint() -> str:
+    """[CN-fork] P-016/P-058 + f052c09e33: the Windows-local shell hint follows ``terminal.shell``.
+
+    ``bash`` → git-bash hint; ``powershell`` → Windows PowerShell hint; ``auto`` (default, or any
+    unknown value) → git-bash when a working install exists, else PowerShell 7 (pwsh), else
+    Windows PowerShell 5.1 — matching the fork's local terminal shell preference.
+    """
+    shell = "auto"
+    try:
+        from hermes_cli.config import load_config
+
+        shell = str((load_config().get("terminal", {}) or {}).get("shell", "auto")).strip().lower()
+    except Exception as e:
+        logger.debug("Could not read terminal.shell from config: %s", e)
+    if shell == "bash":
+        return _WINDOWS_BASH_SHELL_HINT
+    if shell == "powershell":
+        return _WINDOWS_POWERSHELL_SHELL_HINT
+    try:
+        from terminal_backends.local import _IS_WINDOWS, _find_bash
+
+        # Gate on local._IS_WINDOWS so the probe means "Git Bash" specifically (on non-Windows the
+        # discovery returns any POSIX bash, making CI results host-dependent).
+        has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
+    except Exception:
+        has_git_bash = False
+    if has_git_bash:
+        return _WINDOWS_BASH_SHELL_HINT
+    if shutil.which("pwsh") or shutil.which("pwsh.exe"):
+        return _WINDOWS_PWSH_SHELL_HINT
+    return _WINDOWS_POWERSHELL_SHELL_HINT
 
 
 _WINDOWS_BASH_SHELL_HINT = (
@@ -937,8 +1028,8 @@ def _local_host_hints() -> list[str]:
         "Note: on Windows, the machine hostname (e.g. from `hostname` or uname) is NOT the username. "
         "Use the 'User home directory' above to construct paths under C:\\Users\\<user>\\, never the hostname."
     )
-    # Windows-local terminal runs bash, not PowerShell — without this the model issues PowerShell syntax.
-    return ["\n".join(host_lines), _WINDOWS_BASH_SHELL_HINT]
+    # Windows-local terminal shell hint ([CN-fork]: bash, pwsh or Windows PowerShell — see _windows_local_shell_hint).
+    return ["\n".join(host_lines), _windows_local_shell_hint()]
 
 
 def bot_screen_note(running: bool, display: str | None, holder: str) -> str:
@@ -1538,6 +1629,7 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         return None
     try:
         from hermes_cli.config import ensure_hermes_home
+
         ensure_hermes_home()
     except Exception as e:
         logger.debug("Could not ensure HERMES_HOME before loading SOUL.md: %s", e)

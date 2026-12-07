@@ -171,10 +171,22 @@ def run_tool_round(
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
+    # [fork P-041] The assistant message carrying these tool calls is committed: tool-call-only
+    # turns use this boundary to move the UI from ``awaitingResponse`` to tool execution.
+    if getattr(agent, "tool_calls_committed_callback", None):
+        with suppress(Exception):
+            agent.tool_calls_committed_callback(assistant_msg)
+
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
+
+    # [fork P-017] Dedup tracker: end this API-call step (captures the calls made, advances the
+    # consecutive-identical streak seeded into the next begin_step()).
+    _dedup_tracker = getattr(agent, "_tool_dedup_tracker", None)
+    if _dedup_tracker is not None:
+        agent._prev_dedup_calls = _dedup_tracker.end_step()
 
     if getattr(agent, "_incremental_persistence_failed", False):
         # Tool result could not be made canonical: never send the in-memory result to

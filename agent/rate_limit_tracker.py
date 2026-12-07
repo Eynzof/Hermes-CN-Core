@@ -4,8 +4,8 @@ Captures ``x-ratelimit-{limit,remaining,reset}-{requests,tokens}[-1h]``
 headers (Nous Portal format, also used by OpenRouter / OpenAI-compatible APIs)
 and formats them for the /usage slash command. Reset values are seconds.
 """
-
 from __future__ import annotations
+
 
 import time
 from dataclasses import dataclass, field

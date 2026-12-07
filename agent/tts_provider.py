@@ -7,8 +7,8 @@ colliding names) nor a ``tts.providers.<name>: type: command`` entry (config is
 more local than a plugin install, so it wins). :meth:`TTSProvider.synthesize`
 should raise on failure — the dispatcher builds the ``{success: False}`` envelope.
 """
-
 from __future__ import annotations
+
 
 import abc
 import logging

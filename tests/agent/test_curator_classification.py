@@ -461,9 +461,3 @@ def test_rename_summary_mixed_consolidation_and_pruning(curator_env):
 # just landed against their library). The hint is gated on having at least
 # one umbrella destination — pruned-only runs skip it.
 # ---------------------------------------------------------------------------
-
-
-
-
-
-

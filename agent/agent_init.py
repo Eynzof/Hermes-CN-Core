@@ -6,8 +6,8 @@ context engine). Phase ORDER is load-bearing: later phases read attributes earli
 Symbols that tests patch on ``run_agent.*`` (``OpenAI``, ``get_tool_definitions``,
 ``logger``, …) are resolved through :func:`_ra` so the patch contract is preserved.
 """
-
 from __future__ import annotations
+
 
 import logging
 import os
@@ -26,6 +26,7 @@ from agent.context_compressor import ContextCompressor
 from agent.agent_init_fallback import bind_init_fallback_runtime, _init_fallback_chain, walk_init_fallback_chain
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.agent_runtime_helpers import _ra
+from agent.gc_tuning import gc_frozen_init
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
 from agent.memory_context import StreamingContextScrubber
 from agent.memory_provider import is_core_memory_provider
@@ -225,6 +226,50 @@ def _merge_custom_provider_extra_body(agent, custom_providers: list[dict[str, An
         merged_extra_body.update(existing_extra_body)
     overrides["extra_body"] = merged_extra_body
     agent.request_overrides = overrides
+
+
+def _merge_model_extra_body(agent, model_cfg: dict[str, Any]) -> None:
+    """[fork P-031] Forward the main ``model.extra_body`` config block into request overrides.
+
+    First-class providers (DeepSeek, etc.) build their own ``extra_body`` in the transport, but
+    nothing read a user's top-level ``model.extra_body`` (frequency_penalty, presence_penalty…),
+    so it was silently dropped for every built-in provider (GitHub #336). Delivered through
+    ``request_overrides['extra_body']`` (merged last by the chat-completions transport).
+    Precedence: caller > custom_providers > model.extra_body.
+    """
+    if not isinstance(model_cfg, dict):
+        return
+    extra_body = model_cfg.get("extra_body")
+    if not isinstance(extra_body, dict) or not extra_body:
+        return
+    overrides = dict(getattr(agent, "request_overrides", {}) or {})
+    merged_extra_body = dict(extra_body)
+    existing_extra_body = overrides.get("extra_body")
+    if isinstance(existing_extra_body, dict):
+        merged_extra_body.update(existing_extra_body)
+    overrides["extra_body"] = merged_extra_body
+    agent.request_overrides = overrides
+
+
+def _api_key_required(provider: str, api_key: Any, base_url: str) -> bool:
+    """[fork P-018] True when the provider genuinely needs a non-empty API key AND the key is empty."""
+    if api_key:
+        return False
+    # Azure Foundry Entra ID bearer provider — callable is valid auth
+    if callable(api_key) and not isinstance(api_key, str):
+        return False
+    if isinstance(api_key, str) and api_key in ("aws-sdk", "no-key-required"):
+        return False
+    # Bedrock uses the boto3 credential chain, not a literal API key string
+    if provider == "bedrock":
+        return False
+    return True
+
+
+def _raise_missing_api_key(api_key) -> None:
+    """[fork P-018] One actionable error instead of low-level SDK auth exceptions."""
+    _param_status = "param empty" if (api_key is not None and not str(api_key).strip()) else "param missing"
+    raise RuntimeError(f"no API key ({_param_status}, env vars unset)")
 
 
 def _normalize_run_budget_seconds(value) -> Optional[float]:
@@ -680,6 +725,9 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
+    # [fork P-018] never hand an empty API key to an SDK client unless the provider needs none.
+    if _api_key_required(agent.provider, effective_key, base_url) and not getattr(agent, "_cn_has_fallback", False):
+        _raise_missing_api_key(api_key)
     agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, provider=agent.provider)
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic native)")
@@ -892,6 +940,10 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
     _apply_openai_header_policy(agent, client_kwargs)
     agent.api_key = client_kwargs.get("api_key", "")
     agent.base_url = client_kwargs.get("base_url", agent.base_url)
+    # [fork P-018] never hand an empty API key to an SDK client unless the provider needs none.
+    if (_api_key_required(agent.provider, getattr(agent, "api_key", None), agent.base_url)
+            and not getattr(agent, "_cn_has_fallback", False)):
+        _raise_missing_api_key(api_key)
     try:
         agent.client = agent._create_openai_client(client_kwargs, reason="agent_init", shared=True)
         if not agent.quiet_mode:
@@ -911,6 +963,12 @@ def _build_client(agent, api_key, base_url, fallback_model):
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
+    # [fork P-018] the empty-key check stands down where upstream relies on a keyless primary:
+    # a fallback chain switches provider and key together (#139155), and a session-policy turn
+    # (Desktop session / managed worker) turns the primary's 401 into the structured auth card.
+    from agent.agent_init_fallback import _fallback_entries
+    from gateway.session_policy import active_policy
+    agent._cn_has_fallback = bool(_fallback_entries(fallback_model)) or active_policy() is not None
     if agent.api_mode == "anthropic_messages":
         _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
     elif agent.provider == "moa":
@@ -1005,6 +1063,7 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     # owning a task.
     from agent.delegation_context import owned_kanban_task
     from agent.prompt_builder import KANBAN_GUIDANCE
+
     agent._kanban_worker_guidance = (
         KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in agent.valid_tool_names else ""
     )
@@ -1076,6 +1135,7 @@ def _init_session_state(agent, session_id, session_db, parent_session_id, reason
 
     # In-memory todo list for task planning (one per agent/session)
     from tools.todo_tool import TodoStore
+
     agent._todo_store = TodoStore()
 
 
@@ -1184,7 +1244,10 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                         say=agent._emit_startup_warning, **_memory_provider_init_kwargs(agent, platform)):
                     _ra().logger.info("Memory provider '%s' activated", _mem_provider_name)
                 else:
-                    _ra().logger.debug("Memory provider '%s' not found or not available", _mem_provider_name)
+                    _ra().logger.debug(
+                        "Memory provider '%s' not found or not available",
+                        _mem_provider_name,
+                    )
                     agent._memory_manager = None
         except Exception as _mpe:
             _ra().logger.warning("Memory provider plugin init failed: %s", _mpe)
@@ -1289,6 +1352,7 @@ def _compression_threshold(agent, cfg: dict[str, Any]) -> tuple[float, bool]:
             _is_codex_gpt54_or_gpt55 as _is_codex_gpt54_or_gpt55_fn,
             _is_codex_spark as _is_codex_spark_fn,
         )
+
         _model_cthresh = _cthresh_fn(
             agent.model, agent.provider, allow_codex_gpt55_autoraise=autoraise,
         )
@@ -1666,6 +1730,7 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
     # Resolve custom_providers before route-scoping: a named provider may keep its URL here.
     try:
         from hermes_cli.config import get_compatible_custom_providers
+
         _custom_providers = get_compatible_custom_providers(_agent_cfg)
     except Exception:
         _custom_providers = _agent_cfg.get("custom_providers")
@@ -1682,10 +1747,15 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
     # Reused by _check_compression_model_feasibility (aux compression model detection).
     agent._custom_providers = _custom_providers
     _merge_custom_provider_extra_body(agent, _custom_providers)
+    # Main `model.extra_body` (frequency_penalty, presence_penalty, …) applies
+    # to built-in providers too; merge it after the custom-provider block so a
+    # custom_providers entry still wins on key conflicts (GitHub #336).
+    _merge_model_extra_body(agent, _model_cfg)
 
     if _config_context_length is None and _custom_providers:
         with suppress(Exception):
             from hermes_cli.config import get_custom_provider_context_length
+
             _cp_ctx_resolved = get_custom_provider_context_length(
                 model=agent.model, base_url=agent.base_url, custom_providers=_custom_providers
             )
@@ -1794,6 +1864,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         # gpt-5.5 autoraise above) only configures the built-in ContextCompressor and never reaches the
         # plugin, so the autoraise notice would announce a change that does not apply. (#44439)
         from agent.model_metadata import get_model_context_length
+
         _plugin_ctx_len = get_model_context_length(
             agent.model, base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
             config_context_length=_effective_context_length, provider=agent.provider,
@@ -1866,6 +1937,50 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     )
     agent.max_compression_attempts = cs.max_attempts
     agent.compression_idle_compact_after_seconds = cs.idle_compact_after_seconds
+
+
+def _init_reminder_registry(agent, _agent_cfg):
+    """[fork] compact_reminder config + system-reminder registry (CompactReminderProvider).
+
+    /steer itself now uses the official interrupt_control path, so only the
+    system provider is registered here; the steer_* attributes are kept for
+    config/UI compatibility.
+    """
+    _cr_cfg = _agent_cfg.get("compact_reminder", {}) if isinstance(_agent_cfg, dict) else {}
+    if not isinstance(_cr_cfg, dict):
+        _cr_cfg = {}
+    agent.compact_reminder_enabled = str(_cr_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
+    try:
+        agent.compact_reminder_threshold = float(_cr_cfg.get("threshold", 0.70))
+    except (TypeError, ValueError):
+        agent.compact_reminder_threshold = 0.70
+    try:
+        agent.compact_reminder_cooldown_steps = int(_cr_cfg.get("cooldown_steps", 5))
+    except (TypeError, ValueError):
+        agent.compact_reminder_cooldown_steps = 5
+    _steer_cfg = _agent_cfg.get("steer", {}) if isinstance(_agent_cfg, dict) else {}
+    if not isinstance(_steer_cfg, dict):
+        _steer_cfg = {}
+    agent.steer_enabled = str(_steer_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
+    _steer_max_length = _steer_cfg.get("max_length", 4000)
+    try:
+        agent.steer_max_length = 0 if _steer_max_length is None else int(_steer_max_length)
+    except (TypeError, ValueError):
+        agent.steer_max_length = 4000
+    try:
+        from agent.reminder_registry import ReminderRegistry
+        agent._reminder_registry = ReminderRegistry()
+        if agent.compact_reminder_enabled:
+            from agent.compact_reminder import CompactReminderProvider
+            agent._reminder_registry.register_system_provider(
+                CompactReminderProvider(
+                    threshold=agent.compact_reminder_threshold,
+                    cooldown_steps=agent.compact_reminder_cooldown_steps,
+                )
+            )
+    except Exception as exc:  # init must survive a reminder-provider failure
+        logger.debug("reminder registry init skipped: %s", exc)
+        agent._reminder_registry = None
 
 
 def _enforce_minimum_context(agent):
@@ -1941,13 +2056,25 @@ def _inject_context_engine_tools(agent):
     # `platform_toolsets: telegram: []` would still leak lcm_* tools into the tool surface and incur the
     # same local-model latency penalty.
     agent._context_engine_tool_names: set = set()
+    # [fork P-039] gate does not require agent.tools: registry context_engine tool names
+    # (context_usage / compact) must be registered for dispatch even with an empty tool list.
     if (
         agent.context_compressor
-        and agent.tools is not None
         and (agent.enabled_toolsets is None or "context_engine" in agent.enabled_toolsets)
     ):
+        # Seed with registry-registered context_engine tool names
+        try:
+            from tools.registry import registry as _ce_registry
+
+            agent._context_engine_tool_names.update(
+                _ce_registry.get_tool_names_for_toolset("context_engine")
+            )
+        except Exception:
+            pass
+
+        # Inject engine-specific tools not in the registry
         _existing_tool_names = {
-            t.get("function", {}).get("name") for t in agent.tools if isinstance(t, dict)
+            t.get("function", {}).get("name") for t in (agent.tools or []) if isinstance(t, dict)
         }
         from agent.memory_manager_tools import normalize_tool_schema
         for _raw_schema in agent.context_compressor.get_tool_schemas():
@@ -1962,9 +2089,10 @@ def _inject_context_engine_tools(agent):
                 )
                 continue
             _tname = _schema["name"]
-            if _tname in _existing_tool_names:
-                continue  # already registered via plugin/cache path
-            agent.tools.append({"type": "function", "function": _schema})
+            if _tname in _existing_tool_names or _tname in agent._context_engine_tool_names:
+                continue  # already registered via plugin/cache path or the context_engine toolset (fork)
+            if agent.tools is not None:
+                agent.tools.append({"type": "function", "function": _schema})
             for _names in (agent.valid_tool_names, agent._context_engine_tool_names, _existing_tool_names):
                 _names.add(_tname)
 
@@ -2019,6 +2147,7 @@ _USAGE_STATE: dict[str, Any] = {
 }
 
 
+@gc_frozen_init
 def init_agent(
     agent, base_url: str | None = None, api_key: str | None = None, provider: str | None = None, api_mode: str | None = None,
     acp_command: str | None = None, acp_args: list[str] | None = None, command: str | None = None,
@@ -2039,7 +2168,9 @@ def init_agent(
     tour_callback: Callable[..., Any] | None = None, theme_callback: Callable[..., Any] | None = None,
     setup_beat_callback: Callable[..., Any] | None = None,
     step_callback: Callable[..., Any] | None = None,
-    stream_delta_callback: Callable[..., Any] | None = None, interim_assistant_callback: Callable[..., Any] | None = None,
+    stream_delta_callback: Callable[..., Any] | None = None,
+    tool_calls_committed_callback: Callable[..., Any] | None = None,  # [fork P-041]
+    interim_assistant_callback: Callable[..., Any] | None = None,
     tool_gen_callback: Callable[..., Any] | None = None, status_callback: Callable[..., Any] | None = None,
     notice_callback: Callable[..., Any] | None = None, notice_clear_callback: Callable[..., Any] | None = None,
     event_callback: Optional[Callable[[str, dict], None]] = None,
@@ -2113,6 +2244,9 @@ def init_agent(
     agent.suppress_status_output = False
 
     _set_defaults(agent, _CONTROL_STATE)
+    # [fork P-017] detects consecutive identical tool calls across API iterations (loop guard).
+    from agent.tool_dedup import ToolDedupTracker
+    agent._tool_dedup_tracker = ToolDedupTracker()
 
     # Early config readers must reach the file handlers on first initialization.
     _setup_logging(agent)
@@ -2166,6 +2300,7 @@ def init_agent(
     )
     _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
                           persistence=persistence)
+    _init_reminder_registry(agent, _agent_cfg)
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)
@@ -2174,6 +2309,5 @@ def init_agent(
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)
-
 
 __all__ = ["init_agent"]

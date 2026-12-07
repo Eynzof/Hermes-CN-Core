@@ -4,8 +4,8 @@ A known reasoning model hitting a transport-layer error before the first content
 almost certainly idle-killed mid-think by the upstream proxy — not a context overflow — so
 the generic stream-drop guidance in conversation_loop is wrong for that case.
 """
-
 from __future__ import annotations
+
 
 from typing import Optional
 

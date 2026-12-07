@@ -7,8 +7,8 @@ instead of silently switching); else the legacy auto-detect walk ``browser-use``
 filtered by availability; else ``None`` (local browser mode). There is no capability split here —
 every provider implements the full :class:`agent.browser_provider.BrowserProvider` lifecycle.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Optional

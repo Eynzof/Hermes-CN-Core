@@ -30,6 +30,7 @@ block order preserved.  It FAILS on the current code (documenting the bug) and
 should PASS once block ordering is preserved on replay.
 """
 
+import orjson
 import json
 from types import SimpleNamespace
 
@@ -243,9 +244,7 @@ class TestInterleavedReplayCredentialRedaction:
                     "type": "function",
                     "function": {
                         "name": "terminal",
-                        "arguments": json.dumps(
-                            {"command": f"curl -H 'Authorization: Bearer {REDACTED}'"}
-                        ),
+                        "arguments": orjson.dumps({"command": f"curl -H 'Authorization: Bearer {REDACTED}'"}).decode('utf-8'),
                     },
                 },
                 {

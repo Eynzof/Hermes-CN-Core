@@ -7,7 +7,6 @@ non-stream 90s): upstream proxies idle-kill the stream mid-think, surfacing as
 overrides explicit per-model ``stale_timeout_seconds``/``request_timeout_seconds`` (that
 branch never calls it), never lowers a threshold, and is ``None`` for non-allowlisted models.
 """
-
 from __future__ import annotations
 
 import re

@@ -121,6 +121,11 @@ def register_source(source: SecretSource, *, replace: bool = False, builtin: boo
     scope = normalize_scope(scope)
     name = source.name
     with _REGISTRY_LOCK:
+        if scope is not None:
+            # Scoped registrations are keyed by the same normalized
+            # ``hermes_home_key()`` that lookups use — on Windows a raw
+            # path scope differs by drive-letter case from the lookup key.
+            scope = hermes_home_key(scope)
         effective = dict(_SOURCES)
         if scope is not None:
             effective.update(_SCOPED_SOURCES.get(scope, {}))

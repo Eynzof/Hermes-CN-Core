@@ -14,7 +14,6 @@ three pieces of state used to be lost or corrupted:
 
 These tests drive the real ``compress_context`` path against a real store.
 """
-
 from __future__ import annotations
 
 import copy

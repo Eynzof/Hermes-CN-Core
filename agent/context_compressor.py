@@ -1,6 +1,7 @@
 """Automatic context window compression: a cheap auxiliary model summarizes middle turns while head and
 tail are protected (iterative summaries, token-budget tail, tool-output pruning first, scaled budgets)."""
 
+import gc
 import contextlib
 import contextvars
 import hashlib
@@ -57,7 +58,6 @@ from agent.redact import redact_derived_text, redact_sensitive_text
 from session_rules import turns as _turns
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
-from tools.todo_tool import TODO_INJECTION_HEADER
 from tools.patch_parser import patch_shape
 from tools.results import strip_archive_list
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, user_originated_turn_view
@@ -76,6 +76,12 @@ from session_rules.turns import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _lazy_todo_header() -> str:
+    """Lazy import to preserve the P-043 lazy-tool-import invariant."""
+    from tools.todo_tool import TODO_INJECTION_HEADER
+    return TODO_INJECTION_HEADER
 
 
 # Summary-route pin lives in a ContextVar (not on the shared compressor) so the retry after a stalled
@@ -97,6 +103,14 @@ logger = logging.getLogger(__name__)
 # call a lean compaction attempt makes (#96603) — there are no sibling digest calls.
 _SUMMARY_ROUTE_PIN: contextvars.ContextVar[Optional[dict[str, Any]]] = (
     contextvars.ContextVar("hermes_summary_route_pin", default=None)
+)
+
+# [CN-fork] P-039: compaction mode ("balanced"/"aggressive"/"retentive"/"technical") requested by the
+# agent's ``compact`` tool. Carried in a ContextVar (same reasoning as the route pin above: the compressor
+# is shared with detached workers) and set only for the duration of one ``compress()`` call; read by
+# ``_build_summary_prompt`` to append the mode's style guidance after the focus topic.
+_COMPACTION_MODE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "hermes_compaction_mode", default=None
 )
 
 # ``timeout`` is included so a fallback entry keeps its own deadline.
@@ -1081,6 +1095,31 @@ _SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 _PATH_MENTION_RE = re.compile(r"(?:/|~/?|[A-Za-z]:\\)[^\s`'\")\]}<>]+")
 
+# Minimum number of messages a single compaction must drop before we force a
+# cyclic GC pass.  Compaction is infrequent and discards a large slice of the
+# transcript (message dicts, their tool-result strings) plus the transient
+# objects the summariser LLM call allocated, so one explicit collection here
+# reclaims that memory promptly instead of waiting for the generational
+# threshold to trip.  Small drops aren't worth a stop-the-world pause.
+_GC_AFTER_COMPACTION_DROP_THRESHOLD = 10
+
+
+def maybe_collect_after_compaction(
+    dropped_count: int,
+    threshold: int = _GC_AFTER_COMPACTION_DROP_THRESHOLD,
+) -> bool:
+    """Force a cyclic GC pass when a compaction dropped ``dropped_count`` messages.
+
+    Returns ``True`` when :func:`gc.collect` was invoked.  Kept as a module-level
+    helper (rather than an inline ``gc.collect()``) so the trigger policy is
+    unit-testable in isolation and callers can tune the threshold.  A
+    non-positive ``threshold`` disables the trigger entirely.
+    """
+    if threshold <= 0 or dropped_count < threshold:
+        return False
+    gc.collect()
+    return True
+
 # MEDIA directives must not reach the summarizer or they get re-emitted as active.
 # MEDIA delivery directives must not reach the summarizer — if one leaks into the summary, the downstream
 # model may re-emit it as an active directive on the next turn, triggering bogus attachment sends (#14665).
@@ -1572,8 +1611,8 @@ def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) ->
         return _summarize_tool_result_unguarded(tool_name, tool_args, tool_content)
     except Exception as exc:
         logger.debug("Tool-result summary failed for %s: %s", tool_name, exc)
-        _len = len(tool_content) if isinstance(tool_content, str) else 0
-        return f"[{tool_name}] ({_len:,} chars result)"
+        content_len = len(tool_content) if isinstance(tool_content, str) else 0
+        return f"[{tool_name}] ({content_len:,} chars result)"
 
 
 def _sum_terminal(name, args, content, content_len, line_count):
@@ -3678,6 +3717,14 @@ Use this exact structure:
 
 FOCUS TOPIC: "{focus_topic}"
 This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
+        # [CN-fork] P-039: inject mode guidance when the agent calls compact with a mode parameter.
+        # Goes after the focus topic to layer style guidance on top of topic focus.
+        _mode = _COMPACTION_MODE.get()
+        if _mode:
+            from agent.context_tools import get_guidance
+            _guidance = get_guidance(_mode)
+            if _guidance:
+                instructions += f"\n\n{_guidance}"
         return [{"role": "system", "content": instructions}, {"role": "user", "content": source_material}]
 
     @staticmethod
@@ -3930,7 +3977,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
             _LENGTH_CONTINUATION_OUTPUT_LIMIT,
         } or text.startswith((
-            _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, TODO_INJECTION_HEADER + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
+            _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, _lazy_todo_header() + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
         ))
 
     @staticmethod
@@ -4932,6 +4979,17 @@ Write only the summary body. Do not include any preamble or prefix."""
         self._record_compression_effect(n_messages, compressed, pre_estimate, pruned_count, _pruned_replay)
         self._last_compression_made_progress = True
 
+        # Reclaim the dropped transcript slice promptly. ``messages`` is still
+        # referenced by the caller here, but the summariser call, the pruned
+        # working copies, and any reference cycles created during summarisation
+        # are now unreachable; a single collection returns them (and their
+        # arena pages) instead of waiting on the generational threshold.
+        if maybe_collect_after_compaction(n_messages - len(compressed)) and not self.quiet_mode:
+            logger.debug(
+                "Post-compaction gc.collect() ran (%d -> %d messages)",
+                n_messages, len(compressed),
+            )
+
         # Compaction frees the biggest allocation: hand pages back to the OS (glibc/config-gated,
         # rate-limited, #70782). debug, not warning: compression must never fail because of a trim.
         try:
@@ -4951,6 +5009,20 @@ Write only the summary body. Do not include any preamble or prefix."""
         return compressed
 
     def compress(
+        self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
+        force: bool = False, memory_context: str = "", bypass_cooldown: bool = False, mode: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """[CN-fork] P-039 wrapper: ``mode`` (compact tool) scopes summarizer style guidance to this call."""
+        _mode_token = _COMPACTION_MODE.set(mode or None)
+        try:
+            return self._compress_impl(
+                messages, current_tokens=current_tokens, focus_topic=focus_topic, force=force,
+                memory_context=memory_context, bypass_cooldown=bypass_cooldown,
+            )
+        finally:
+            _COMPACTION_MODE.reset(_mode_token)
+
+    def _compress_impl(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
         force: bool = False, memory_context: str = "", bypass_cooldown: bool = False,
     ) -> list[dict[str, Any]]:
@@ -5007,7 +5079,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             )
             return canonical_messages
         prepared = self._take_prepared_summary(
-            messages, compress_start, fresh=bool(force or focus_topic or bypass_cooldown),
+            messages, compress_start, fresh=bool(force or focus_topic or bypass_cooldown or _COMPACTION_MODE.get()),
             provider_context=bool(memory_context.strip()),
         )
         compress_end = prepared.compress_end if prepared is not None else compress_end
@@ -5097,6 +5169,48 @@ Write only the summary body. Do not include any preamble or prefix."""
                 self._merge_summary_into_tail_row(msg, summary, summary_role, force_user_leading)
             compressed.append(msg)
         return compressed
+
+    # ------------------------------------------------------------------
+    # Context engine tools (context_usage, compact) — fork P-039 additions
+    # ------------------------------------------------------------------
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        """Return schemas for ``context_usage`` and ``compact`` tools."""
+        from agent.context_tools import get_compact_schema, get_context_usage_schema
+        return [get_context_usage_schema(), get_compact_schema()]
+
+    def handle_tool_call(self, name: str, args: dict, **kwargs) -> str:
+        """Handle context engine tool calls from the agent.
+
+        Supported tools:
+          - ``context_usage``: reports current usage status as JSON.
+          - ``compact``: validates and acknowledges a compaction request.
+            The actual compression is deferred to the tool executor layer
+            (tool_executor.py inline dispatch) which detects the compact
+            tool and calls ``_compress_context()`` with the acknowledged
+            parameters.
+        """
+        # get_usage_status() is the fork's ContextEngine addition (agent/context_engine.py, P-039);
+        # fall back to get_status() if a merge ever drops it.
+        _usage_fn = getattr(self, "get_usage_status", None) or self.get_status
+        if name == "context_usage":
+            return json.dumps(_usage_fn(), ensure_ascii=False)
+        if name == "compact":
+            instruction = args.get("instruction", "")
+            mode = args.get("mode", "balanced")
+            # Validate mode
+            from agent.context_tools import CompactMode
+            if mode not in [m.value for m in CompactMode]:
+                mode = CompactMode.BALANCED.value
+            return json.dumps({
+                "status": "acknowledged",
+                "message": (
+                    "Compaction request registered. "
+                    f"{'Focus: ' + instruction + '. ' if instruction else ''}"
+                    f"Mode: {mode}."
+                ),
+                "current_usage": _usage_fn(),
+            }, ensure_ascii=False)
+        return super().handle_tool_call(name, args, **kwargs)
 
 
 def is_user_originated_turn(message: Any) -> bool:

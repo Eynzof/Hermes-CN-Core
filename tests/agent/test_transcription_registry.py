@@ -11,8 +11,8 @@ Covers:
 - ABC contract: transcribe() must be implemented
 - Sync invariant: registry built-ins match speech/transcription/transcriber.py
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Optional

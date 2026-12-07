@@ -261,6 +261,40 @@ def _init_code_repo(path):
     (path / "main.py").write_text("print('hi')\n")
 
 
+class TestProfileScopeHint:
+    def test_named_profile_uses_exact_active_home(self, monkeypatch, tmp_path):
+        root = tmp_path / "hermes-root"
+        active_home = root / "profiles" / "coder"
+        monkeypatch.setenv("HERMES_HOME", str(active_home))
+        monkeypatch.delenv("HERMES_DESKTOP_MANAGED", raising=False)
+
+        # v0.23.6 carries the path-bearing profile line in the volatile tier (the stable prefix stays
+        # byte-identical across profiles), so read that tier here.
+        with (
+            patch("agent.prompt_builder.load_soul_md", return_value=""),
+            patch("agent.prompt_builder.build_environment_hints", return_value=""),
+            patch("agent.prompt_builder.build_context_files_prompt", return_value=""),
+        ):
+            volatile = build_system_prompt_parts(_make_agent())["volatile"]
+
+        assert f"This session reads and writes {active_home}/" in volatile
+        assert f"{active_home}/profiles/coder" not in volatile
+        assert f"The default profile's data lives at {root}/skills/" in volatile
+
+    def test_managed_desktop_pins_authoritative_home(self, monkeypatch, tmp_path):
+        active_home = tmp_path / "managed-runtime" / "hermes-home"
+        monkeypatch.setenv("HERMES_HOME", str(active_home))
+        monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+
+        stable = _stable_prompt(_make_agent(platform="desktop"))
+
+        assert f"{active_home} is the authoritative HERMES_HOME" in stable
+        assert "Do not inspect or modify the global ~/.hermes tree" in stable
+        assert "`hermes memory status`" in stable
+        assert "`/api/memory` provider config/status endpoints" in stable
+        assert "alone does not prove this managed profile is configured" in stable
+
+
 class TestCodingContextBlock:
     def test_injected_when_active(self, monkeypatch, tmp_path):
         _init_code_repo(tmp_path)
@@ -521,6 +555,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS", "HELP")
     monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "STEER")
     monkeypatch.setattr(system_prompt, "get_hermes_home", lambda: Path("/hermes"))
+    monkeypatch.setattr(system_prompt, "get_default_hermes_root", lambda: Path("/hermes"))
 
     # Production renders this as str(get_hermes_home()) + "/profiles/<name>/",
     # and str(Path("/hermes")) is platform-dependent (backslash on Windows) —

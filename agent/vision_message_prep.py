@@ -95,7 +95,7 @@ class VisionMessagePrepMixin:
         if cached:
             return cached
 
-        role_label = {"assistant": "assistant", "tool": "tool result"}.get(role, "user")
+        {"assistant": "assistant", "tool": "tool result"}.get(role, "user")
         analysis_prompt = (
             "Describe everything visible in this image in thorough detail. "
             "Include any text, code, UI, data, objects, people, layout, colors, "
@@ -123,7 +123,11 @@ class VisionMessagePrepMixin:
                 except OSError:
                     pass
 
-        note = f"[The {role_label} attached an image. Here's what it contains:\n{description or 'Image analysis failed.'}]"
+        # [fork] Desktop/CLI render this block as an image card (cli.py uses the same marker).
+        note = (
+            f"[Hermes UI Image]\nname=image\ndescription:\n{description or 'Image analysis failed.'}\n"
+            f"[/Hermes UI Image]"
+        )
         if vision_source and not is_data_url:
             note += f"\n[If you need a closer look, use vision_analyze with image_url: {vision_source}]"
 
@@ -135,10 +139,15 @@ class VisionMessagePrepMixin:
         > models.dev; see ``image_routing._supports_vision_override``)."""
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import _lookup_supports_vision
+            from agent.image_routing import _coerce_mode, _lookup_supports_vision
+            cfg = load_config()
+            # [fork] agent.image_input_mode: native forces native vision (desktop acceptance fix 253efacc0d).
+            if _coerce_mode((cfg.get("agent") or {}).get("image_input_mode")) == "native":
+                return True
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
-            return _lookup_supports_vision(provider, model, load_config()) is True
+            requested = (getattr(self, "requested_provider", "") or "").strip()
+            return _lookup_supports_vision(provider, model, cfg, requested_provider=requested) is True
         except Exception:
             return False
 

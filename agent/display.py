@@ -21,6 +21,15 @@ from agent.redact import redact_sensitive_text, sanitize_command_for_display
 from tools.results import (
     shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal)
 
+
+# [CN-fork] Hardcoded tool emoji lookup as a fallback between the skin/registry chain and
+# the generic "⚡" default.  These cover dynamically-injected context engine tools
+# (context_usage, compact) that are not registered in the static tool registry.
+_TOOL_EMOJIS: dict = {
+    "context_usage": "📊",
+    "compact": "🗜️",
+}
+
 logger = logging.getLogger(__name__)
 
 _ANSI_RESET = "\033[0m"
@@ -159,16 +168,20 @@ def get_skin_tool_prefix() -> str:
 
 
 def get_tool_emoji(tool_name: str, default: str = "⚡") -> str:
-    """Display emoji for a tool: skin ``tool_emojis`` override, then registry, then *default*."""
+    """Display emoji for a tool: skin ``tool_emojis`` override, then registry, then the
+    [CN-fork] hardcoded ``_TOOL_EMOJIS`` lookup (dynamically-injected tools), then *default*."""
     skin = _get_skin()
     override = skin.tool_emojis.get(tool_name) if skin and skin.tool_emojis else None
     if override:
         return override
     try:
         from tools.registry import registry
-        return registry.get_emoji(tool_name, default="") or default
+        emoji = registry.get_emoji(tool_name, default="")
+        if emoji:
+            return emoji
     except Exception:
-        return default
+        pass
+    return _TOOL_EMOJIS.get(tool_name) or default
 
 
 # ── Tool preview (one-line summary of a tool call's primary argument) ─────
@@ -1244,11 +1257,20 @@ def _cute_scroll(a: dict, _r) -> str:
     return _cute_row(f"{_SCROLL_ARROWS.get(direction, '↓')} ", "scroll", label)
 
 
+def _cute_terminal_command(a: dict, r) -> str:
+    """[CN-fork] The command actually executed (from the result; may carry the rtk prefix), else the arg."""
+    if r:
+        parsed = r if isinstance(r, dict) else safe_json_loads(r)
+        if isinstance(parsed, dict) and parsed.get("command"):
+            return parsed["command"]
+    return a.get("command", "")
+
+
 # Completion-line renderers: tool -> f(args, result) -> "┊ {emoji} {verb:9} {detail}" (duration appended by caller).
 _CUTE_LINES = {
     "web_search": lambda a, r: _cute_row("🔍", "search", _cute_trunc(a.get("query", ""))),
     "web_extract": _cute_web_extract,
-    "terminal": lambda a, r: _cute_row("💻", "terminal", _cute_trunc(build_tool_preview("terminal", a) or a.get("command", ""))),
+    "terminal": lambda a, r: _cute_row("💻", "terminal", _cute_trunc(build_tool_preview("terminal", a) or _cute_terminal_command(a, r))),
     "process_manage": _cute_process_manage,
     "read_file": lambda a, r: _cute_row("📖", "read", _cute_trunc(build_tool_preview("read_file", a) or a.get("path", ""))),
     "write_file": lambda a, r: _cute_row("✍️ ", "write", _cute_path(a.get("path", ""))),

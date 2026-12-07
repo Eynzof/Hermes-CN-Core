@@ -5,8 +5,8 @@ Common petdex/Codex pet geometry. ``pet.json`` usually only carries
 inferred from the atlas shape so Hermes renders both legacy 8-row sheets and
 current 9-row Codex sheets.
 """
-
 from __future__ import annotations
+
 
 from enum import Enum
 

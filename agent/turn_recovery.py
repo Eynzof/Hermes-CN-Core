@@ -1511,6 +1511,10 @@ def compute_error_backoff(
     if _retry_after is not None:
         _retry_after = min(_retry_after, RETRY_AFTER_CAP_S)
     wait_time = _retry_after if _retry_after is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
+    if is_rate_limited and _retry_after is None:
+        # [fork] 429 without Retry-After: short exponential default 1s → 2s → 4s (capped) before the
+        # adaptive policy below, so the provider gets a brief breather instead of a long stall.
+        wait_time = jittered_backoff(retry_count, base_delay=1.0, max_delay=4.0)
     _backoff_policy = None
     _adaptive = is_rate_limited or is_zai_coding_overload
     if _adaptive and _retry_after is None:
@@ -1544,6 +1548,15 @@ def compute_error_backoff(
         _live_reason = "the free model is busy —" if _free_busy else "waiting on provider —"
     agent._emit_diagnostic_wait(
         f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})"
+    )
+    # [fork P-096] structured phase: rate_limited for 429 / Z.AI overload, retrying otherwise.
+    _status_code = getattr(api_error, "status_code", None)
+    _emit_phase = getattr(agent, "_emit_phase", None) or (lambda *_a, **_k: None)
+    _emit_phase(
+        "rate_limited" if _adaptive else "retrying",
+        attempt=retry_count, max_attempts=max_retries, retry_in_s=round(float(wait_time), 1),
+        reason=(_wait_reason if _adaptive
+                else type(api_error).__name__ + (f" {_status_code}" if _status_code else "")),
     )
     logger.warning(
         "Retrying API call in %ss (attempt %s/%s) %s policy=%s error=%s",

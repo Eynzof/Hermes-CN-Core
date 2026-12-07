@@ -9,8 +9,8 @@ actually writes to.
 Pre-fix the helper didn't exist; xAI URL responses were returned bare
 and the gateway 404'd at ``send_photo`` time.
 """
-
 from __future__ import annotations
+
 
 import http.server
 import os
@@ -72,6 +72,22 @@ class _TinyImageHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args, **kw):
         return
+
+
+import sys as _sys
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_modules():
+    """http_server pops hermes_constants / agent.image_gen_provider modules so
+    they re-read HERMES_HOME. Restore the registry after each test so later
+    test files don't patch stale module objects (cross-test pollution)."""
+    snapshot = dict(_sys.modules)
+    try:
+        yield
+    finally:
+        _sys.modules.clear()
+        _sys.modules.update(snapshot)
 
 
 @pytest.fixture

@@ -110,6 +110,7 @@ class ContextEngine(ABC):
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None,
         focus_topic: Optional[str] = None, force: bool = False, memory_context: str = "",
+        mode: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Compact ``messages`` into a valid OpenAI-format list that fits the budget.
 
@@ -117,6 +118,8 @@ class ContextEngine(ABC):
         ``force`` asks to bypass an engine-owned cooldown; ``memory_context`` is provider
         text for the handoff prompt. Older engines may omit optional parameters — the
         host filters them by signature.
+        ``mode`` ([CN-fork] compact tool): optional compaction mode string ("balanced",
+        "aggressive", "retentive", "technical") controlling the summarizer style guidance.
         """
 
     def prune_tool_results_only(
@@ -225,6 +228,22 @@ class ContextEngine(ABC):
         """Handle a call to one of this engine's tools; must return a JSON string.
         kwargs may include ``messages`` (live in-memory list)."""
         return json.dumps({"error": f"Unknown context engine tool: {name}"})
+
+    # [CN-fork] Compact/ContextUsage tool: shared numeric usage state for the
+    # context_usage tool and compact_reminder (agent/compact_reminder.py).
+    def get_usage_status(self) -> dict[str, Any]:
+        """Return context usage status as a JSON-serializable dict (zeros when no data yet)."""
+        last_prompt = max(self.last_prompt_tokens, 0)
+        return {
+            "usage_percent": (
+                min(100.0, last_prompt / self.context_length * 100)
+                if self.context_length else 0.0
+            ),
+            "used_tokens": last_prompt,
+            "max_context_tokens": self.context_length,
+            "threshold_tokens": self.threshold_tokens,
+            "compression_count": self.compression_count,
+        }
 
     def get_status(self) -> dict[str, Any]:
         """Status dict with the standard fields run_agent.py expects."""

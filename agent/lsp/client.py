@@ -263,7 +263,9 @@ class LSPClient:
         from terminal_backends.local import hermes_subprocess_env
         cmd = self._command
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
-            cmd = ["cmd.exe", "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
+            # CreateProcess can't run .cmd/.bat shims directly. [CN-fork] (Core #90) quote cmd[0] so
+            # cmd.exe does not tokenize a path with spaces (``C:/Program Files/...``) at the space.
+            cmd = ["cmd.exe", "/c", f'"{cmd[0]}"', *cmd[1:]]
         try:
             # start_new_session=True gives the server its own process group; otherwise it inherits
             # the gateway's pgid and tools.mcp's orphan sweeper can killpg() the TUI parent with it.

@@ -8,8 +8,8 @@ fails closed. If unset, the single *available* registered provider is used
 so a box with credentials for only one backend auto-selects it; otherwise None
 and the tool points the user at ``hermes tools``.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Optional

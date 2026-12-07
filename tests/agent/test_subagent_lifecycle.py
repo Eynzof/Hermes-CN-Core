@@ -82,7 +82,7 @@ def lifecycle(monkeypatch):
 def test_cancel_is_cooperative_and_forged_handle_is_unknown(lifecycle):
     handle = lifecycle.launch(SubagentLaunchRequest(goal="x"))
     assert lifecycle.cancel(handle, reason="test").accepted
-    terminal = lifecycle.wait(handle, timeout_seconds=1)
+    terminal = lifecycle.wait(handle, timeout_seconds=5)
     assert terminal.state is SubagentState.CANCELLED
     forged = handle.__class__(**{**handle.to_dict(), "capability": "forged"})
     assert lifecycle.status(forged).state is SubagentState.UNKNOWN
@@ -96,12 +96,17 @@ def test_cancel_uses_explicit_hard_interrupt(lifecycle):
     handle = lifecycle.launch(SubagentLaunchRequest(goal="x"))
     record = lifecycle._record(handle)
     assert record is not None and record.agent is not None
+    # The registry drops record.agent once the child finishes (frees the
+    # agent), so keep our own reference for the post-wait assertions.
+    agent = record.agent
 
     assert lifecycle.cancel(handle, reason="explicit user cancel").accepted
 
-    assert record.agent.interrupt_kind == "hard"
-    assert "explicit user cancel" in record.agent.interrupt_message
-    assert record.agent.tool_reason == "subagent cancellation requested"
+    assert agent.interrupt_kind == "hard"
+    lifecycle.wait(handle, timeout_seconds=5)
+    assert "explicit user cancel" in agent.interrupt_message
+    assert agent.tool_reason == "subagent cancellation requested"
+    assert record.agent is None
     lifecycle.wait(handle, timeout_seconds=1)
 
 

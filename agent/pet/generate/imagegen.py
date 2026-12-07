@@ -5,8 +5,8 @@ doesn't expose: N variants and reference-image grounding (each animation row
 stays the same character as the chosen base). Grounding needs a ref-capable
 provider; we resolve to one or raise an actionable error rather than drift.
 """
-
 from __future__ import annotations
+
 
 import logging
 import os

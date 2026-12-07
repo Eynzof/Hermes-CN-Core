@@ -7,7 +7,6 @@ platform hints), ``context`` (workspace snapshot, caller ``system_message``,
 context files) and ``volatile`` (skills index, memory, USER.md, external memory
 provider, timestamp line).  See ``references/system-prompt-invariant.md``.
 """
-
 from __future__ import annotations
 
 import json
@@ -32,6 +31,7 @@ from hermes_constants import get_default_hermes_root, get_hermes_home
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
+
 _PLUGIN_SECTION_FRAME_RE = re.compile(
     r"^## Plugin Context: (?P<id>[a-z0-9][a-z0-9._-]{0,127})\n<!-- hermes-plugin-section-chars:(?P<chars>[0-9]{1,4}) -->\n\n",
     re.MULTILINE,
@@ -744,8 +744,31 @@ def _post_workspace_parts(agent: Any) -> list[str]:
             pass  # Probe failure must never block prompt build.
     if getattr(agent, "_bot_mode_protocol", True):
         parts.extend(_bot_mode_parts(agent))
+    managed = _desktop_managed_scope_line(agent)
+    if managed:
+        parts.append(managed)
     parts.append(platform_hint(agent))
     return parts
+
+
+def _desktop_managed_scope_line(agent: Any) -> str:
+    """[CN-fork] P-057: under the Desktop-managed runtime, pin all Hermes state to the
+    session's own HERMES_HOME (not the global ~/.hermes) and name the managed memory checks."""
+    if os.environ.get("HERMES_DESKTOP_MANAGED") != "1":
+        return ""
+    _home = _agent_home(agent)
+    _home_str = str(_home) if _home is not None else str(get_hermes_home())
+    return (
+        f"Managed Desktop scope: {_home_str} is the authoritative HERMES_HOME "
+        "for this session. Resolve config.yaml, .env, plugins/, memories/, and "
+        "all Hermes state from that exact directory. Do not inspect or modify "
+        "the global ~/.hermes tree unless the user explicitly asks to operate "
+        "outside the Desktop runtime. When configuring memory, verify the active "
+        "provider with `hermes memory status` and the managed Dashboard "
+        "`/api/memory` provider config/status endpoints; a direct health check of "
+        "OpenViking or another external service alone does not prove this managed "
+        "profile is configured."
+    )
 
 
 def _context_files_part(agent: Any, ctx_len: Optional[int], soul_loaded: bool) -> list[str]:

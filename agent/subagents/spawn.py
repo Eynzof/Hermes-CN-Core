@@ -400,6 +400,21 @@ def _build_child_agent(
         )
     return child
 
+def _run_child_turn(child, goal: str, abort_signal: Any = None) -> dict[str, Any]:
+    """[CN-fork agent_swarm] One turn of a pre-built child for ``tools.subagent_runner`` (shared by
+    ``delegate_task`` and ``agent_swarm``): ``_run_single_child`` with the parent taken from the child
+    and no batch index. ``abort_signal`` is accepted for the runner's calling convention; interrupts
+    still reach the child through the parent's interrupt propagation."""
+    ref = getattr(child, "_delegate_parent_ref", None)
+    parent_agent = ref() if callable(ref) else getattr(child, "_parent_agent", None)
+    return _run_single_child(task_index=-1, goal=goal, child=child, parent_agent=parent_agent)
+
+
+# [CN-fork agent_swarm] ``tools.subagent_runner`` imports these from ``tools.delegate_tool`` (now this module).
+_load_config = delegate_tool_config._load_config
+_resolve_delegation_credentials = delegate_tool_config._resolve_delegation_credentials
+
+
 def _run_single_child(
     task_index: int, goal: str, child=None, parent_agent=None, *, owner_session_id: Optional[str] = None,
     owner_transport: Any = None, owner_session_record: Any = None, **_kwargs,

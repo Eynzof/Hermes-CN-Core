@@ -3,8 +3,8 @@
 The one place the "what is the agent doing?" → "which row?" decision lives; CLI,
 TUI and Desktop (TS mirror of this priority order) feed it the signals they track.
 """
-
 from __future__ import annotations
+
 
 from collections.abc import Iterable
 from typing import Any

@@ -33,8 +33,11 @@ def _agent(**extra):
 
 def test_agent_init_never_fills_a_foundry_client_with_the_oauth_token(built):
     from agent.agent_init import _init_anthropic_client
-    _init_anthropic_client(_agent(), "", FOUNDRY_URL, None)
-    assert built and all(token != OAUTH_TOKEN for token, _url in built)
+    # [CN-fork] P-018: with no key of its own (and no fallback) agent init refuses to build an
+    # SDK client at all, so the OAuth token can never reach it.
+    with pytest.raises(RuntimeError, match="no API key"):
+        _init_anthropic_client(_agent(), "", FOUNDRY_URL, None)
+    assert all(token != OAUTH_TOKEN for token, _url in built)
 
 
 def test_fallback_activation_never_fills_a_foundry_client_with_the_oauth_token(built):

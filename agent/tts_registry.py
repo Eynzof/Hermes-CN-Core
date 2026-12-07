@@ -7,8 +7,8 @@ Built-ins always win: a colliding plugin name is rejected here with a warning
 (re-checked at dispatch). Command-providers-win-over-plugins is enforced by the
 dispatcher (a name in the user's config.yaml is more specific than a plugin).
 """
-
 from __future__ import annotations
+
 
 import logging
 

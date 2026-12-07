@@ -130,6 +130,35 @@ def plan_request_cache(agent: Any, api_messages: Any, tools: Any) -> Any:
         ),
     )
 
+def _inject_system_reminders(agent: Any, api_messages: list, messages: Any, current_turn_user_idx: Any) -> None:
+    """[fork] Append ephemeral system reminders (compact reminder etc.) as ``[{type}] {content}`` to
+    the API copy of the current turn's user message. ``messages`` (persisted history) is untouched.
+    User steers are NOT injected here: /steer uses the official interrupt_control path."""
+    registry = getattr(agent, "_reminder_registry", None)
+    if registry is None or not isinstance(current_turn_user_idx, int):
+        return
+    if not (0 <= current_turn_user_idx < len(messages)):
+        return
+    try:
+        reminders = registry.get_system_reminders(agent, getattr(agent, "_api_call_count", 0) or 0)
+    except Exception:
+        logger.debug("system reminder collection failed", exc_info=True)
+        return
+    injections = [f"[{r.type}] {r.content}" for r in reminders or []]
+    if not injections:
+        return
+    # build_api_messages maps history 1:1 and only prepends the system message.
+    idx = current_turn_user_idx + (len(api_messages) - len(messages))
+    if not (0 <= idx < len(api_messages)):
+        return
+    target = api_messages[idx]
+    if not isinstance(target, dict) or target.get("role") != "user":
+        return
+    base = target.get("content", "")
+    if isinstance(base, str):
+        target["content"] = base + "\n\n" + "\n\n".join(injections)
+
+
 def assemble_api_request(
     agent: Any, *, messages: Any, current_turn_user_idx: Any, _ext_prefetch_cache: Any,
     _plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
@@ -153,6 +182,7 @@ def assemble_api_request(
         ext_prefetch_cache=_ext_prefetch_cache, plugin_user_context=_plugin_user_context,
         moa_config=moa_config, active_system_prompt=active_system_prompt,
     )
+    _inject_system_reminders(agent, api_messages, messages, current_turn_user_idx)
 
     if moa_config:
         _append_moa_context(agent, api_messages, moa_config, original_user_message)

@@ -403,9 +403,17 @@ class TestResolveVisionCustomProvider:
     ``set_runtime_main()`` recorded for the turn.
     """
 
-    def test_custom_main_forwards_runtime_endpoint(self):
+    def test_custom_main_forwards_runtime_endpoint(self, monkeypatch):
         """custom main with recorded runtime endpoint → Step 1 builds a client."""
         import agent.auxiliary_client as aux
+
+        # [CN-fork] Custom endpoints have no catalog entry — capability is unknown, so
+        # the main-provider path must be taken (deterministic regardless of
+        # process-global catalog state left by other test modules).
+        monkeypatch.setattr(
+            "agent.image_routing._lookup_supports_vision",
+            lambda provider, model, config: None,
+        )
 
         with aux.scoped_runtime_main({"base_url": "https://my.endpoint.example/v1", "api_key": "sk-runtime-key", "api_mode": "anthropic_messages"}), patch(
             "agent.auxiliary_client._read_main_provider", return_value="custom",
@@ -434,9 +442,17 @@ class TestResolveVisionCustomProvider:
         assert kwargs.get("explicit_api_key") == "sk-runtime-key"
         assert kwargs.get("is_vision") is True
 
-    def test_custom_prefixed_main_forwards_runtime_endpoint(self):
+    def test_custom_prefixed_main_forwards_runtime_endpoint(self, monkeypatch):
         """A ``custom:<name>`` provider id also forwards the runtime endpoint."""
         import agent.auxiliary_client as aux
+
+        # [CN-fork] Custom endpoints have no catalog entry — capability is unknown, so
+        # the main-provider path must be taken (deterministic regardless of
+        # process-global catalog state left by other test modules).
+        monkeypatch.setattr(
+            "agent.image_routing._lookup_supports_vision",
+            lambda provider, model, config: None,
+        )
 
         with aux.scoped_runtime_main({"base_url": "https://named.example/v1", "api_key": "sk-named"}), patch(
             "agent.auxiliary_client._read_main_provider",

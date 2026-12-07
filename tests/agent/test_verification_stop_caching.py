@@ -44,8 +44,14 @@ def _restore_modules(saved):
 
 
 def _fresh_run_agent(hermes_home):
+    # NOTE: the root packages ("agent", "tools") must be evicted too —
+    # otherwise the fresh import registers the fresh submodules as attributes
+    # on the ORIGINAL package objects, leaving pkg.attr and
+    # sys.modules["pkg.mod"] pointing at different module generations after
+    # the autouse restore fixture puts the originals back.
     for mod in list(sys.modules):
-        if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
+        if (mod == "run_agent" or mod == "agent" or mod == "tools"
+                or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_")):
             del sys.modules[mod]
     import run_agent
     return sys.modules["run_agent"]

@@ -55,5 +55,7 @@ def test_quarantined_fallback_hands_over_to_the_next_configured_entry():
 
 def test_no_selected_main_provider_still_discovers(nous_is_the_only_working_provider):
     with patch.object(aux, "_read_main_provider", return_value="auto"):
-        client, model, label = aux._resolve_auto_route(main_runtime={"provider": "auto"}, task="compression")
-    assert client is not None and (model, label) == ("nous-model", "nous")
+        client, _model, _label = aux._resolve_auto_route(main_runtime={"provider": "auto"}, task="compression")
+    # [CN-fork] P-039: Nous Portal / OpenRouter are never implicit rungs of the discovery chain, so a
+    # logged-in Portal is not billed even when no main provider is selected.
+    assert client is None

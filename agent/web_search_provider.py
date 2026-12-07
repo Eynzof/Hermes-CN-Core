@@ -11,8 +11,8 @@ Response shapes (legacy contract, the tool wrapper does not translate)::
     extract: {"success": True, "data": [{"url", "title", "content", "raw_content", "metadata"}, ...]}
     failure: {"success": False, "error": str}
 """
-
 from __future__ import annotations
+
 
 import abc
 import os

@@ -877,21 +877,13 @@ class TestExpiredCodexFallback:
 
 
 
-    def test_expired_codex_openrouter_wins(self, tmp_path, monkeypatch):
-        """With expired Codex + OpenRouter key, OpenRouter should win (1st in chain)."""
+    def test_expired_codex_openrouter_key_is_not_implicit_fallback(self, tmp_path, monkeypatch):
+        """[CN-fork] P-039: an OpenRouter key alone must not make auto probe OpenRouter implicitly.
+
+        Replaces upstream ``test_expired_codex_openrouter_wins`` (OpenRouter 1st in chain).
+        """
         import base64
         import time as _time
-
-        # Belt-and-suspenders: _try_openrouter marks openrouter unhealthy
-        # when OPENROUTER_API_KEY is absent (which the preceding test in
-        # this class exercises).  The file-level _clean_env autouse fixture
-        # clears the cache, but fixture ordering with the conftest
-        # _hermetic_environment autouse can leave a narrow window where
-        # the mark reappears.  Explicitly clear here so this test is
-        # independent of run order.
-        import agent.auxiliary_client as _aux_mod
-        _aux_mod._aux_unhealthy_until.clear()
-        _aux_mod._aux_unhealthy_logged_at.clear()
 
         header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode()
         payload_data = json.dumps({"exp": int(_time.time()) - 3600}).encode()
@@ -911,13 +903,16 @@ class TestExpiredCodexFallback:
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
 
-        with patch("agent.auxiliary_client.OpenAI") as mock_openai:
-            mock_openai.return_value = MagicMock()
+        with patch("agent.auxiliary_client.OpenAI") as mock_openai, \
+             patch("agent.auxiliary_client._try_openrouter") as or_try, \
+             patch("agent.auxiliary_client._try_nous") as nous_try:
             from agent.auxiliary_client import _resolve_auto_route
-            client, _model, _provider = _resolve_auto_route()
-            assert client is not None
-            # OpenRouter is 1st in chain, should win
-            mock_openai.assert_called()
+            client, model, _provider = _resolve_auto_route()
+        assert client is None
+        assert model is None
+        mock_openai.assert_not_called()
+        or_try.assert_not_called()
+        nous_try.assert_not_called()
 
 
 
@@ -1150,13 +1145,19 @@ class TestGetTextAuxiliaryClient:
         monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        # [CN-fork] P-039: OpenRouter / Nous are never implicit auto rungs.
         with patch("agent.auxiliary_client._read_nous_auth", return_value=None), \
+             patch("agent.auxiliary_client._try_openrouter") as or_try, \
+             patch("agent.auxiliary_client._try_nous") as nous_try, \
+             patch("agent.auxiliary_client._try_custom_endpoint", return_value=(None, None)), \
              patch("agent.auxiliary_client._resolve_codex_credential_and_base",
                    return_value=(None, "https://chatgpt.com/backend-api/codex")), \
              patch("agent.auxiliary_client._resolve_api_key_provider", return_value=(None, None)):
             client, model = get_text_auxiliary_client()
         assert client is None
         assert model is None
+        or_try.assert_not_called()
+        nous_try.assert_not_called()
 
     def test_custom_endpoint_uses_codex_wrapper_when_runtime_requests_responses_api(self):
         with patch("agent.auxiliary_client._resolve_custom_runtime",
@@ -1396,15 +1397,19 @@ class TestTryPaymentFallback:
 
     def test_skips_failed_provider(self):
         """Discovery only walks with no selected main provider (``auto``); a selected provider that
-        fails never hops to another logged-in account (test_auxiliary_auto_never_guesses_provider)."""
+        fails never hops to another logged-in account (test_auxiliary_auto_never_guesses_provider).
+
+        [CN-fork] P-039: the chain is local/custom -> api-key only (no OpenRouter/Nous rungs).
+        """
         mock_client = MagicMock()
-        with patch("agent.auxiliary_client._try_openrouter", return_value=(None, None)), \
-             patch("agent.auxiliary_client._try_nous", return_value=(mock_client, "nous-model")), \
+        with patch("agent.auxiliary_client._try_custom_endpoint") as custom_try, \
+             patch("agent.auxiliary_client._resolve_api_key_provider", return_value=(mock_client, "api-model")), \
              patch("agent.auxiliary_client._read_main_provider", return_value="auto"):
-            client, model, label = _try_payment_fallback("openrouter", task="compression")
+            client, model, label = _try_payment_fallback("local/custom", task="compression")
         assert client is mock_client
-        assert model == "nous-model"
-        assert label == "nous"
+        assert model == "api-model"
+        assert label == "api-key"
+        custom_try.assert_not_called()
 
 
 
@@ -3426,10 +3431,13 @@ class TestCodexAdapterGithubResponsesMessageIdDrop:
 
 
 class TestVisionAutoSkipsKimiCodingCn:
-    """kimi-coding-cn stays on _PROVIDERS_WITHOUT_VISION: vision auto falls through to the aggregators."""
+    """kimi-coding-cn stays on _PROVIDERS_WITHOUT_VISION: vision auto falls through.
 
-    def test_kimi_coding_cn_skipped_falls_through_to_openrouter(self, monkeypatch):
-        fake_or_client = MagicMock(name="openrouter_client")
+    [CN-fork] P-039: vision auto only falls back to native Anthropic (not OpenRouter/Nous).
+    """
+
+    def test_kimi_coding_cn_skipped_falls_through_to_anthropic(self, monkeypatch):
+        fake_vision_client = MagicMock(name="anthropic_client")
 
         monkeypatch.setattr(
             "agent.auxiliary_client._read_main_provider", lambda: "kimi-coding-cn",
@@ -3445,10 +3453,8 @@ class TestVisionAutoSkipsKimiCodingCn:
         )
 
         def fake_strict(provider, model=None):
-            if provider == "openrouter":
-                return fake_or_client, "google/gemini-3-flash-preview"
-            if provider == "nous":
-                return None, None
+            if provider == "anthropic":
+                return fake_vision_client, "claude-haiku-4-5-20251001"
             raise AssertionError(
                 f"strict vision backend should not be called for {provider!r} "
                 "when main provider is kimi-coding-cn"
@@ -3459,9 +3465,9 @@ class TestVisionAutoSkipsKimiCodingCn:
         )
 
         provider, client, model = resolve_vision_provider_client()
-        assert provider == "openrouter"
-        assert client is fake_or_client
-        assert model == "google/gemini-3-flash-preview"
+        assert provider == "anthropic"
+        assert client is fake_vision_client
+        assert model == "claude-haiku-4-5-20251001"
 
 
 class TestCodexAuxiliaryAdapterTimeout:
@@ -4234,20 +4240,20 @@ class TestAuxUnhealthyCache:
             _try_payment_fallback,
             _mark_provider_unhealthy,
         )
-        nous_client = MagicMock()
-        # Mark BOTH the failed provider (openrouter) and a sibling (custom)
-        # unhealthy. The chain should still find nous.
+        api_client = MagicMock()
+        # [CN-fork] P-039: mark a sibling (custom) unhealthy; the chain should still find api-key.
         _mark_provider_unhealthy("local/custom")
         with patch("agent.auxiliary_client._read_main_provider", return_value="auto"), \
              patch("agent.auxiliary_client._try_openrouter") as or_try, \
-             patch("agent.auxiliary_client._try_nous", return_value=(nous_client, "n-model")), \
+             patch("agent.auxiliary_client._try_nous") as nous_try, \
              patch("agent.auxiliary_client._try_custom_endpoint") as custom_try, \
-             patch("agent.auxiliary_client._resolve_api_key_provider", return_value=(None, None)):
+             patch("agent.auxiliary_client._resolve_api_key_provider", return_value=(api_client, "api-model")):
             client, _model, label = _try_payment_fallback("openrouter", task="compression")
-        assert client is nous_client
-        assert label == "nous"
-        # OR is skipped via skip_chain_labels (failed provider), custom via unhealthy cache.
+        assert client is api_client
+        assert label == "api-key"
+        # OR/Nous are no longer implicit rungs; custom is skipped via unhealthy cache.
         or_try.assert_not_called()
+        nous_try.assert_not_called()
         custom_try.assert_not_called()
 
     def test_custom_health_url_identity_preserves_path_and_query_case(self):

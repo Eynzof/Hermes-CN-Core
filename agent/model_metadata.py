@@ -45,7 +45,34 @@ except Exception:
     def _list_providers():
         return []
 
-_PROVIDER_PREFIXES: frozenset[str] = frozenset(
+# Static curated prefixes — includes CN providers that are not registered in
+# the provider-profile registry (kimi-cn, moonshot-cn, stepfun, minimax,
+# alibaba, qwen, ...), merged with the live registry so bundled and user
+# plugins are recognised without a core catalog update.
+_PROVIDER_PREFIXES: frozenset[str] = frozenset({
+    "openrouter", "nous", "openai-codex", "copilot", "copilot-acp",
+    "gemini", "ollama-cloud", "zai", "kimi-coding", "kimi-coding-cn", "stepfun", "minimax", "minimax-oauth",
+    "opencode-zen", "opencode-go", "ai-gateway", "kilocode", "alibaba", "novita",
+    "qwen-oauth",
+    "xiaomi",
+    "arcee",
+    "gmi",
+    "tencent-tokenhub",
+    "custom", "local",
+    # Common aliases
+    "google", "google-gemini", "google-ai-studio",
+    "glm", "z-ai", "z.ai", "zhipu", "github", "github-copilot",
+    "github-models", "kimi", "moonshot", "kimi-cn", "moonshot-cn", "claude", "deep-seek", "deep-infra",
+    "ollama",
+    "opencode", "zen", "go", "vercel", "kilo", "dashscope", "aliyun", "qwen",
+    "mimo", "xiaomi-mimo",
+    "tencent", "tokenhub", "tencent-cloud", "tencentmaas",
+    "arcee-ai", "arceeai",
+    "gmi-cloud", "gmicloud",
+    "xai", "x-ai", "x.ai", "grok",
+    "nvidia", "nim", "nvidia-nim", "nemotron",
+    "qwen-portal", "novita-ai", "novitaai",
+}) | frozenset(
     value.lower()
     for profile in _list_providers()
     for value in (profile.name, *profile.aliases)
@@ -340,6 +367,8 @@ DEFAULT_CONTEXT_LENGTHS = {
     "glm-5.3": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5.3:batch": 1_048_576, "glm-5.3:us": 1_048_576,
     "glm-5.3-flash:batch": 1_048_576, "glm-5.3-flash:us": 1_048_576, "glm-5.3-flashx": 1_048_576,
     "glm-5.2": 1_048_576, "glm-5.2:free": 256_000,
+    # [CN-fork] P-086 GLM-5.4: 1M context / 128K max output per docs.z.ai/guides/llm/glm-5.4 (checked 2026-12-03).
+    "glm-5.4": 1_048_576,
     "glm-5.1": 204_800, "glm-5-turbo": 202752, "glm-5v-turbo": 202752, "glm-5": 204_800,
     "glm-4.7-flash": 202752, "glm-4.7": 204_800, "glm-4.6v": 131072, "glm-4.6": 204_800, "glm": 202752,
     # xAI — /v1/models returns no context_length, so these prevent probe-down on api.x.ai
@@ -2546,6 +2575,64 @@ def _wire_message_shadow(msg: dict[str, Any]) -> dict[str, Any]:
 def _estimate_message_tokens_without_images(msg: dict[str, Any]) -> int:
     """Token estimate for a message shadow with image payloads stripped."""
     return estimate_tokens_rough(str(_wire_message_shadow(msg) if isinstance(msg, dict) else msg))
+
+
+class IncrementalTokenEstimator:
+    """O(delta) rough token estimator for an append-mostly message list.
+
+    ``estimate_messages_tokens_rough`` re-stringifies every message on every
+    call.  On a long-lived conversation the per-turn pre-flight gate re-scans
+    the whole history even though only the last couple of messages are new —
+    an O(n) pass per turn, O(n^2) across a session.
+
+    This estimator memoises each message's ``(tokens, image_tokens)``
+    contribution keyed on the message object's identity, so re-estimating a
+    conversation that grew by a few messages only pays for the new ones.  A
+    strong reference to each still-present message is kept alongside its cached
+    contribution: it pins ``id()`` (guarding against identity reuse after GC)
+    and is revalidated with an ``is`` check on every hit.  Entries for messages
+    that dropped out of the list are discarded each call, so the cache tracks
+    the live conversation and never grows unbounded.
+
+    The result is byte-for-byte identical to the stateless function: each
+    message contributes ``estimate_tokens_rough(str(_wire_message_shadow(msg)))``
+    plus its flat image cost, the same per-message rounding the stateless path
+    uses.  It is intended only for the *rough* pre-flight estimate — if a
+    cached message is mutated in place the estimate drifts by a handful of
+    tokens, which is immaterial to a ~4-chars/token gate.
+    """
+
+    __slots__ = ("_cache",)
+
+    def __init__(self) -> None:
+        # id(msg) -> (msg, tokens, image_tokens)
+        self._cache: dict[int, Any] = {}
+
+    def estimate(self, messages: list[dict[str, Any]]) -> int:
+        """Return the rough token estimate for ``messages`` (cache-accelerated)."""
+        if not messages:
+            self._cache = {}
+            return 0
+        cache = self._cache
+        fresh: dict[int, Any] = {}
+        total = 0
+        for msg in messages:
+            key = id(msg)
+            entry = cache.get(key)
+            if entry is not None and entry[0] is msg:
+                tokens = entry[1]
+                imgs = entry[2]
+            else:
+                tokens = _estimate_message_tokens_without_images(msg)
+                imgs = _count_image_tokens(msg, 1500)
+            fresh[key] = (msg, tokens, imgs)
+            total += tokens + imgs
+        self._cache = fresh
+        return total
+
+    def invalidate(self) -> None:
+        """Drop all cached contributions (e.g. after a full history rebuild)."""
+        self._cache = {}
 
 
 def estimate_request_tokens_rough(

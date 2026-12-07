@@ -6,8 +6,8 @@ Single source of truth for the CLI pet, TUI heart and desktop hearts via
 ``AIAgent.reaction_callback``; :func:`detect_reaction` returns a *kind* string so new kinds
 can be added without touching callers.
 """
-
 from __future__ import annotations
+
 
 import re
 

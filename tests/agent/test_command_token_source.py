@@ -215,6 +215,7 @@ class TestCallableKeyGetsBearerAuth:
     SAME token value: static -> 401, callable -> 200.
     """
 
+    @pytest.mark.requires_anthropic
     def test_callable_takes_the_bearer_hook_path(self, monkeypatch):
         import agent.anthropic_adapter as aa
 

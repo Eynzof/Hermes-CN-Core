@@ -562,6 +562,19 @@ def build_anthropic_client(
         # get these from profile.default_headers, but this route never sees the profile.
         for k, v in _attribution_headers().items():
             headers.setdefault(k, v)
+    # [CN-fork] P-022: inject TCP keepalives (parity with the OpenAI-wire primary
+    # client) so the kernel surfaces a dead Anthropic streaming connection as a
+    # read error instead of leaving the worker thread blocked on recv() forever.
+    try:
+        from agent.httpx_clients import build_httpx_client, keepalive_socket_options
+
+        kwargs["http_client"] = build_httpx_client(
+            base_url=normalized_base_url,
+            timeout=kwargs.get("timeout"),
+            socket_options=keepalive_socket_options(),
+        )
+    except Exception:
+        pass
     return _new_sdk_client(sdk, kwargs, headers, route=base_url)
 
 

@@ -3,8 +3,8 @@
 Plugins ship in ``plugins/memory/<name>/``, activated via ``memory.provider`` (ONE external
 provider at a time). Lifecycle, driven by MemoryManager: initialize -> system_prompt_block /
 prefetch / sync_turn per turn -> tool dispatch -> shutdown, plus optional ``on_*`` hooks.
+[CN-fork] optional ``get_runtime_status() -> dict | None``: read-only backend health and metrics (dashboard).
 """
-
 from __future__ import annotations
 
 import contextvars
@@ -218,6 +218,16 @@ class MemoryProvider(ABC):
         (text | integer | number | boolean), ``minimum``/``maximum``/``step``, ``url``,
         ``env_var`` (explicit secret env var; default auto-generated)."""
         return []
+
+    def get_runtime_status(self) -> Optional[dict[str, Any]]:
+        """[CN-fork] Return a read-only backend status snapshot for the dashboard (Core #122).
+
+        Providers that support monitoring return common connection fields plus
+        a provider-specific ``details`` payload. The dashboard executes this
+        hook off the event loop. Returning ``None`` keeps existing providers
+        compatible and explicitly marks runtime monitoring as unsupported.
+        """
+        return None
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:
         """Write non-secret setup ``values`` to the provider's native config. Plugins MUST either

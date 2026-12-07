@@ -11,7 +11,6 @@ diagnosis), and the generic rest is served from :mod:`agent.acp_client`. The fir
 any of these names warns once per process. Remove no sooner than two minor releases after the
 deprecation (the plugin compat contract in ``plugins/AGENTS.md``).
 """
-
 from __future__ import annotations
 
 import os
@@ -83,7 +82,7 @@ def _former_resolve_command() -> str:
 
 
 def _former_resolve_args() -> list[str]:
-    return shlex.split(os.getenv(_ARGS_ENV_VAR, "").strip()) or ["--acp", "--stdio"]
+    return shlex.split(os.getenv(_ARGS_ENV_VAR, "").strip(), posix=os.name == "posix") or ["--acp", "--stdio"]
 
 
 def _former_enabled_id_list(entries: Any, key: str) -> list[str]:

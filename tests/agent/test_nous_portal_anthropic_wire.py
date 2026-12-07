@@ -189,6 +189,7 @@ class TestClientShape:
         assert not _requires_bearer_auth(spoofed)
 
 
+    @pytest.mark.requires_anthropic
     def test_portal_jwt_authenticates_with_bearer_not_x_api_key(self):
         """Portal validates the OAuth invoke JWT as a Bearer credential, the
         same way its /chat/completions route does. Sending it as x-api-key
@@ -200,6 +201,7 @@ class TestClientShape:
         assert client.auth_token == "portal-invoke-jwt"
         assert client.api_key is None
 
+    @pytest.mark.requires_anthropic
     def test_portal_bearer_does_not_also_send_env_anthropic_api_key(
         self, monkeypatch
     ):

@@ -6,8 +6,8 @@ fatal AttributeError on a partially-updated checkout, hot-reloaded gateway, duck
 test double (a cron job died this way). The fence may only drop a *provably* superseded stream,
 never the sole writer, so when it is unavailable or raises the degradation is "no fence".
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any

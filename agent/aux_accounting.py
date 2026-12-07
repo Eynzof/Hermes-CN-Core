@@ -7,8 +7,8 @@ historically discarded. The agent loop publishes its store, storage interface ha
 response-validation chokepoint. ContextVar semantics isolate concurrent agents, propagate
 to worker threads via ``tools.context`` and to asyncio tasks automatically.
 """
-
 from __future__ import annotations
+
 
 import logging
 from contextvars import ContextVar

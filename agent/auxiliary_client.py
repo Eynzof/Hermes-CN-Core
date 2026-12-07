@@ -1,11 +1,13 @@
 """Shared auxiliary client router for side tasks (compression, search, vision, ...).
 
-Text auto chain: main provider+model → OpenRouter → Nous Portal → custom endpoint →
-native Anthropic → direct API-key providers → None. Vision auto chain: main
-provider (if a supported vision backend) → OpenRouter → Nous → Anthropic → custom.
-``auxiliary.free_only`` restricts the OpenRouter lane to ``:free`` SKUs. Codex OAuth is
-in neither chain (undocumented, shifting allow-list): main provider or explicit
-``auxiliary.<task>.provider`` only. HTTP 402 in call_llm() falls through the chain.
+Text auto chain: main provider+model → custom endpoint → direct API-key providers → None.
+[CN-fork] P-039: OpenRouter and Nous Portal are never probed as implicit fallbacks (CN users
+usually cannot reach them); they are still used when they ARE the main provider or an explicit
+``auxiliary.<task>.provider``. Vision auto chain: main provider (if a supported vision backend
+and the model can see images) → native Anthropic → stop; OpenRouter/Nous/DeepInfra only when
+main or explicitly requested. ``auxiliary.free_only`` restricts the OpenRouter lane to ``:free``
+SKUs. Codex OAuth is in neither chain (undocumented, shifting allow-list): main provider or
+explicit ``auxiliary.<task>.provider`` only. HTTP 402 in call_llm() falls through the chain.
 """
 
 import contextlib
@@ -76,6 +78,24 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
+        # Copy once up front so we never mutate the caller's dict, then layer
+        # in auxiliary-wide defaults.
+        kwargs = dict(kwargs)
+        # Disable the OpenAI SDK's implicit retry/backoff (its default is
+        # max_retries=2). The auxiliary layer already has its own bounded
+        # retry-once-on-transient (call_llm) + multi-provider fallback +
+        # unhealthy-provider circuit breaker, so SDK-level retries are
+        # redundant and, worse, can block the calling thread for up to
+        # ``2 × timeout`` on 429s / connection stalls. setdefault preserves
+        # any explicit max_retries a caller passes.
+        kwargs.setdefault("max_retries", 0)
+        if "http_client" not in kwargs:
+            try:
+                from agent.httpx_clients import build_openai_http_client
+
+                kwargs["http_client"] = build_openai_http_client()
+            except Exception:
+                pass
         return _load_openai_cls()(*args, **kwargs)
 
     def __instancecheck__(self, obj):
@@ -871,10 +891,12 @@ def _resolve_provider_vision_default(provider: str) -> Optional[str]:
     except Exception:
         return None
 
-
 # Main providers vision auto skips to the aggregator chain without a per-model check. kimi-coding-cn
 # (api.moonshot.cn) stays here only because its image support is unverified; the rest are gated per model.
-_PROVIDERS_WITHOUT_VISION: frozenset = frozenset({"kimi-coding-cn"})
+# [CN-fork] minimax / minimax-cn / minimax-oauth: MiniMax M2.x Anthropic-compatible endpoints answer
+# image blocks with a text refusal ("I don't see an image") rather than an error, so auto mode must
+# never send vision there even when models.dev metadata is missing for the configured model.
+_PROVIDERS_WITHOUT_VISION: frozenset = frozenset({"kimi-coding-cn", "minimax", "minimax-cn", "minimax-oauth"})
 
 # OpenRouter app attribution (always sent). `X-Title` is what the dashboard reads.
 _OR_HEADERS_BASE = {
@@ -2307,8 +2329,9 @@ def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
     nous = _read_nous_auth()
     runtime = _resolve_nous_runtime_api(force_refresh=False)
     if runtime is None and not nous:
-        logger.debug("Auxiliary Nous client unavailable: no Nous authentication found (run: hermes auth).")
-        _mark_provider_unhealthy("nous", ttl=60, reason="no Nous authentication found", level=logging.DEBUG)
+        # [CN-fork] P-039 (bc40674acb): Nous is never an implicit aux rung here, so reaching this means the
+        # user picked Nous; say so loudly and do not quarantine it (a fresh `hermes auth` works at once).
+        logger.warning("Auxiliary Nous client unavailable: no Nous authentication found (run: hermes auth).")
         return None, None
     if runtime is None and nous:
         logger.debug("Auxiliary Nous: runtime JWT refresh failed; checking stored auth.json token.")
@@ -3066,9 +3089,11 @@ def _get_provider_chain() -> list[tuple]:
     """Ordered provider detection chain, built at call time so ``_try_*`` patches are picked up.
 
     ``openai-codex`` is deliberately absent (shifting allow-list breaks guessed-model fallback).
+    [CN-fork] P-039: OpenRouter and Nous Portal are also excluded from this implicit chain to avoid
+    surprise remote probes; they are still used as the main provider or when explicitly requested.
     """
     return [
-        ("openrouter", _try_openrouter), ("nous", _try_nous),
+        # [CN-fork] P-039: no implicit ("openrouter", _try_openrouter) / ("nous", _try_nous) rungs.
         ("local/custom", _try_custom_endpoint), ("api-key", _resolve_api_key_provider),
     ]
 
@@ -4423,7 +4448,7 @@ def _try_discovery_chain() -> tuple[Optional[OpenAI], Optional[str], str]:
         tried.append(label)
     logger.warning("Auxiliary auto-detect: no provider available (tried: %s). "
                    "Compression, summarization, and memory flush will not work. "
-                   "Set OPENROUTER_API_KEY or configure a local model in config.yaml.", ", ".join(tried))
+                   "Configure a local model or an explicit auxiliary provider in config.yaml.", ", ".join(tried))
     return None, None, ""
 
 
@@ -4524,6 +4549,15 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
     # Hermes owns the auxiliary retry/timeout budget; disable SDK-internal retries.
     # See #54465.
+    # [CN-fork] P-098: the keepalive client above (env-only proxy, per-URL verify) wins; the
+    # shared-SSL async client (P-044, agent/httpx_clients.py) is only a fallback.
+    if "http_client" not in async_kwargs:
+        try:
+            from agent.httpx_clients import build_openai_async_http_client
+
+            async_kwargs["http_client"] = build_openai_async_http_client()
+        except Exception:
+            pass
     async_kwargs.setdefault("max_retries", 0)
     return AsyncOpenAI(**async_kwargs), model
 
@@ -4934,6 +4968,17 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     custom_base = (req.explicit_base_url or custom_entry.get("base_url") or "").strip()
     custom_key = _normalize_api_key(req.explicit_api_key) or _named_custom_api_key(
         custom_entry, provider, custom_base, req.model, _normalize_main_runtime(req.main_runtime).get("api_key"))
+    # [CN-fork] P-098: a keyless named entry on the main model's own endpoint (legacy Desktop configs keep
+    # the key inline under ``model:``) inherits the main key, same-origin only; an anthropic_messages entry
+    # off loopback with still no key is refused instead of sending the placeholder (opaque 401).
+    if custom_key == "no-key-required" and custom_base:
+        custom_key = _read_main_api_key_if_same_origin(custom_base) or custom_key
+    _cn_mode = (req.api_mode or custom_entry.get("api_mode") or "").strip()
+    if (custom_key == "no-key-required" and custom_base and _cn_mode == "anthropic_messages"
+            and base_url_hostname(custom_base) not in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}):
+        logger.warning("resolve_provider_client: named custom provider %r has no resolvable "
+                       "api_key/key_env for anthropic_messages", custom_entry.get("name") or provider)
+        return None, None
     if custom_key == "no-key-required":
         logger.warning("resolve_provider_client: named custom provider %r has no resolvable "
                        "api_key — request will be sent with placeholder no-key-required "
@@ -5275,7 +5320,11 @@ def get_text_auxiliary_client(task: str = "", *, main_runtime: Optional[dict[str
     )
 
 
-_VISION_AUTO_PROVIDER_ORDER = ("openrouter", "nous", "deepinfra")
+# [CN-fork] P-039: providers whose strict vision backend is used when they are the main provider or
+# explicitly requested (``auxiliary.vision.provider``); only Anthropic is an implicit auto fallback —
+# OpenRouter / Nous / DeepInfra are never probed implicitly.
+_VISION_EXPLICIT_PROVIDER_ORDER = ("openrouter", "nous", "anthropic", "deepinfra")
+_VISION_AUTO_PROVIDER_ORDER = ("anthropic",)
 
 
 def _main_model_supports_vision(provider: str, model: Optional[str]) -> bool:
@@ -5327,14 +5376,21 @@ def get_available_vision_backends() -> list[str]:
     """Available vision backends in auto-selection order (active provider → OpenRouter → Nous → DeepInfra).
 
     Single source of truth for setup, tool gating, and runtime auto-routing.
+    [CN-fork] P-039 order: active provider (when its model can see images) → Anthropic → stop.
+    OpenRouter/Nous/DeepInfra appear only as the active provider or an explicit vision override.
     """
     available: list[str] = []
     main_provider = _read_main_provider()
-    if main_provider and main_provider not in {"auto", ""}:
-        if main_provider in _VISION_AUTO_PROVIDER_ORDER:
+    if (main_provider and main_provider not in {"auto", ""}
+            and main_provider not in _PROVIDERS_WITHOUT_VISION):
+        # [CN-fork] P-039: a known text-only main model is not a vision backend.
+        vision_model = _resolve_provider_vision_default(main_provider) or _read_main_model()
+        if not _main_model_supports_vision(main_provider, vision_model):
+            main_ok = False
+        elif main_provider in _VISION_EXPLICIT_PROVIDER_ORDER:
             main_ok = _resolve_strict_vision_backend(main_provider)[0] is not None
         else:
-            main_ok = resolve_provider_client(main_provider, _read_main_model())[0] is not None
+            main_ok = resolve_provider_client(main_provider, vision_model)[0] is not None
         if main_ok:
             available.append(main_provider)
     for p in _VISION_AUTO_PROVIDER_ORDER:  # skip if already covered by main provider
@@ -5378,6 +5434,15 @@ def _vision_main_provider_client(
         logger.debug("Vision auto-detect: skipping main provider %s (no vision support) — falling through to aggregator chain", main_provider)
         return None, None
     if not _main_model_supports_vision(main_provider, vision_model):
+        # [CN-fork] P-039: a main provider with its own strict vision backend (OpenRouter/Nous/
+        # Anthropic/DeepInfra) uses that backend's vision default rather than probing unrelated
+        # remote aggregators.
+        if main_provider in _VISION_EXPLICIT_PROVIDER_ORDER:
+            sync_client, default_model = _resolve_strict_vision_backend(main_provider)
+            if sync_client is not None:
+                logger.info("Vision auto-detect: using main provider %s vision backend (%s)",
+                            main_provider, default_model or resolved_model or vision_model)
+                return sync_client, default_model
         # Known text-only model. Log only the provider name (CodeQL clear-text-logging FPs).
         logger.debug(
             "Vision auto-detect: skipping main provider %s (reports no vision capability) — falling through to aggregator chain",
@@ -5465,7 +5530,7 @@ def resolve_vision_provider_client(
         return provider_for_base_override, client, (final_model if client is not None else None)
     if requested == "auto":
         return _vision_auto_route(runtime, resolved_model, resolved_api_mode, async_mode)
-    if requested in _VISION_AUTO_PROVIDER_ORDER:
+    if requested in _VISION_EXPLICIT_PROVIDER_ORDER:  # [CN-fork] P-039: explicit requests keep every strict backend
         sync_client, default_model = _resolve_strict_vision_backend(requested, resolved_model)
         return _finalize_vision_client(requested, sync_client, default_model, resolved_model, async_mode)
     if requested == "zai":
@@ -8113,6 +8178,8 @@ async def async_call_llm(
     finally:
         if semaphore is not None:
             semaphore.release()
+
+
 
 
 async def _async_call_llm_impl(

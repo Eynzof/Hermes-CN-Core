@@ -60,3 +60,36 @@ exit 1
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "iso" / "hermes-agent" / ".git").is_dir()
     assert not (tmp_path / ".hermes").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="install.sh is POSIX-only")
+def test_isolated_dir_rerun_keeps_the_pre_0236_layout(tmp_path: Path) -> None:
+    """An install made by the old fork (checkout at PATH, data in PATH/data) is updated in place."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "git.log"
+    (fake_bin / "git").write_text(
+        f"""#!/bin/sh
+printf '%s\\n' "$*" >> "{log}"
+[ "$1" = "--version" ] && {{ echo "git version 2.50.0"; exit 0; }}
+[ "$1" = "clone" ] && exit 1
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (fake_bin / "git").chmod(0o755)
+    old = tmp_path / "iso"
+    (old / ".git").mkdir(parents=True)
+    (old / "data").mkdir()
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", HOME=str(tmp_path))
+    env.pop("HERMES_HOME", None)
+    env.pop("HERMES_INSTALL_DIR", None)
+    env["HERMES_INSTALL_CHANNEL"] = "main"
+    subprocess.run(
+        ["bash", str(INSTALL_SH), "--stage", "repository", "--isolated-dir", "iso"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    assert not (old / "hermes-agent").exists()
+    assert not (old / "logs").exists()
+    calls = log.read_text(encoding="utf-8")
+    assert f"-C {old}" in calls and "clone" not in calls

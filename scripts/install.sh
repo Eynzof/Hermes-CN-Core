@@ -109,6 +109,12 @@ if [ "$ISOLATED_LAYOUT" = true ]; then
         /*) ;;
         *) HERMES_HOME="$PWD/$HERMES_HOME" ;;
     esac
+    # [CN-fork] 7df43dbba7: the pre-v0.23.6 fork put the checkout AT PATH and the data in PATH/data.
+    # A rerun on such an install keeps that layout instead of starting a second one in PATH/hermes-agent.
+    if [ -z "$INSTALL_DIR" ] && [ -d "$HERMES_HOME/.git" ] && [ -d "$HERMES_HOME/data" ]; then
+        INSTALL_DIR="$HERMES_HOME"
+        HERMES_HOME="$HERMES_HOME/data"
+    fi
     export UV_CACHE_DIR="${UV_CACHE_DIR:-$HERMES_HOME/cache/uv}"
     export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$HERMES_HOME/cache/pip}"
     export npm_config_cache="${npm_config_cache:-$HERMES_HOME/cache/npm}"

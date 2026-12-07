@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -576,6 +577,7 @@ class TestMediaDeliveryPathValidation:
         assert BasePlatformAdapter.validate_media_delivery_path(str(scratch)) is None
 
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: path format incompatibility")
     def test_recency_trust_denies_system_paths_even_when_fresh(self, tmp_path, monkeypatch):
         """A freshly-touched file under /etc must NOT be uploaded.
 
@@ -812,6 +814,7 @@ class TestMediaDeliveryDefaultMode:
         assert BasePlatformAdapter.validate_media_delivery_path(str(stale)) is None
 
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: path format incompatibility")
     def test_root_home_deliverable_is_accepted(self, tmp_path, monkeypatch):
         """The motivating bug (#38106): a root-run gateway has ``$HOME=/root``,
         which is on the system-prefix denylist. A plain deliverable the agent

@@ -4,8 +4,8 @@ Config: ``web.search_backend`` / ``web.backend: "brave-free"`` (hyphen form kept
 existing user configs). Env: ``BRAVE_SEARCH_API_KEY``. Pair with Firecrawl/Tavily/Exa
 for ``web_extract``.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Dict

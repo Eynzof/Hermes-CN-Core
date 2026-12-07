@@ -5,8 +5,8 @@ Message events flow into the consumer; tool events are formatted by the adapter 
 queue the gateway drains, so the two paths never race.  Synchronous: callable from
 the agent's worker thread.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Callable, Optional

@@ -6,7 +6,6 @@ model self-corrects next turn. Warn (not block) by default because patterns have
 rate (``eval(`` in a tokenizer, ECB in a test fixture); ``SECURITY_GUIDANCE_BLOCK=1`` refuses the write
 instead, ``SECURITY_GUIDANCE_DISABLE=1`` is a kill switch. Pattern data: ``patterns.py`` (Apache-2.0 fork).
 """
-
 from __future__ import annotations
 
 import json

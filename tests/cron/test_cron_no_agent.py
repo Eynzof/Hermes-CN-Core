@@ -10,6 +10,7 @@ Covers:
 """
 
 from __future__ import annotations
+import sys
 
 
 import pytest
@@ -204,6 +205,22 @@ def test_no_agent_script_of_launch_profile_keeps_its_own_env_credential(hermes_e
 # _run_job_script: shell-script support
 # ---------------------------------------------------------------------------
 
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Bash resolution")
+def test_unusable_windows_bash_returns_setup_guidance(hermes_env, monkeypatch):
+    # [CN-fork] Windows 定时脚本：WSL 的 bash.exe 不可用时给出 Git for Windows 指引
+    # (fork 159fa4acfb)。官方把 _run_job_script 搬到 cron/scheduler_script.py、
+    # Git Bash 查找改用 terminal_backends/local.py 的 _usable_git_bash（官方 pm.shell.bash）。
+    from cron import scheduler_script as scheduler
+    from terminal_backends import local
+
+    (hermes_env / "scripts" / "job.sh").write_text("echo hello", encoding="utf-8")
+    monkeypatch.setattr(local, "_usable_git_bash", lambda: None)
+    ok, output = scheduler._run_job_script("job.sh")
+
+    assert not ok
+    assert "Git for Windows" in output
+    assert "job.sh" in output
 
 
 

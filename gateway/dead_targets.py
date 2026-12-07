@@ -5,8 +5,8 @@ short-circuits targets proven dead and any later successful send clears the flag
 by retrying without ``reply_to``. Storage is a per-profile JSON file; reads/writes are best-effort (a
 corrupt or unwritable file degrades to in-memory-only rather than raising on the delivery path).
 """
-
 from __future__ import annotations
+
 
 import json
 import logging

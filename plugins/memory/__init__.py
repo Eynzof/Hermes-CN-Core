@@ -6,7 +6,6 @@ bundled wins, then user, project, entry point — a provider is activated by nam
 (``memory.provider``, one at a time), so a directory dropped into the working tree
 must never shadow a shipped provider. Changing this order is a breaking change.
 """
-
 from __future__ import annotations
 
 import ast
@@ -97,6 +96,42 @@ def _defines_memory_provider(path: Path) -> bool:
     return False
 
 
+def _bundled_module_is_importable(module_name: str) -> bool:
+    """Whether a bundled module has executable code available (CN fork, P-057).
+
+    PyInstaller stores Python modules in its frozen module graph while
+    ``--collect-data plugins`` stages manifests and README files on disk.  In
+    that layout ``plugins/memory/<name>/`` exists, but its ``__init__.py`` does
+    not.  ``find_spec`` bridges those two halves without importing the provider
+    during the cheap discovery pass.
+    """
+    cached = sys.modules.get(module_name)
+    if cached is not None and getattr(cached, "__file__", None):
+        return True
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, AttributeError, ValueError):
+        return False
+    return spec is not None and spec.loader is not None
+
+
+def _frozen_bundled_dirs() -> list[Path]:
+    """Bundled provider dirs without ``__init__.py`` whose module is frozen in (P-057)."""
+    if not _MEMORY_PLUGINS_DIR.is_dir():
+        return []
+    out: list[Path] = []
+    for child in sorted(_MEMORY_PLUGINS_DIR.iterdir()):
+        try:
+            if (child.name.startswith(("_", ".")) or not child.is_dir()
+                    or (child / "__init__.py").exists()):
+                continue
+        except OSError:
+            continue
+        if _bundled_module_is_importable(f"{__package__}.{child.name}"):
+            out.append(child)
+    return out
+
+
 def _is_bundled(provider_dir: Path) -> bool:
     return _loader.is_direct_child(provider_dir, _MEMORY_PLUGINS_DIR)
 
@@ -118,6 +153,8 @@ def _external_source_dirs() -> list[Path]:
 def _iter_provider_dirs() -> list[tuple[str, Path]]:
     """``(name, path)`` for bundled, then user-installed, then project-local; first-seen wins."""
     dirs = [(child.name, child) for child in _loader.iter_plugin_dirs(_MEMORY_PLUGINS_DIR)]
+    # CN frozen runtime (P-057): bundled providers live in the PyInstaller module graph.
+    dirs = sorted(dirs + [(c.name, c) for c in _frozen_bundled_dirs()], key=lambda d: d[0])
     seen = {name for name, _ in dirs}
     for source_dir in _external_source_dirs():
         for child in sorted(source_dir.iterdir()):
@@ -151,7 +188,10 @@ def find_provider_dir(name: str) -> Optional[Path]:
     provider silently loses its dashboard panel and ``hermes <provider>`` commands."""
     bundled = _loader.plugin_child_dir(_MEMORY_PLUGINS_DIR, name)
     if bundled is not None:
-        if bundled.is_dir() and (bundled / "__init__.py").exists():
+        if bundled.is_dir() and (
+            (bundled / "__init__.py").exists()
+            or _bundled_module_is_importable(f"{__package__}.{name}")  # P-057 frozen
+        ):
             return bundled
         for source_dir in _external_source_dirs():
             candidate = source_dir / name
@@ -290,6 +330,12 @@ def _load_package(provider_dir: Path, name: str):
     """Import the provider package at *provider_dir* under the module name the loader owns
     (``plugins.memory.<name>`` bundled, synthetic user namespace otherwise); None when refused,
     the package's own exception when it fails to import."""
+    if _is_bundled(provider_dir) and not (provider_dir / "__init__.py").exists():
+        # CN frozen runtime (P-057): code lives in the PyInstaller module graph.
+        module_name = _module_name(provider_dir, name)
+        if not _bundled_module_is_importable(module_name):
+            return None
+        return importlib.import_module(module_name)
     return _loader.load_plugin_module(
         _module_name(provider_dir, name), provider_dir,
         parents=(__package__.rpartition(".")[0], __package__),
@@ -664,7 +710,14 @@ def discover_plugin_cli_commands() -> list[dict]:
     argparse setup. At most one dict: name/help/description/setup_fn/handler_fn/plugin."""
     active_provider = _get_active_memory_provider() if _MEMORY_PLUGINS_DIR.is_dir() else None
     plugin_dir = find_provider_dir(active_provider) if active_provider else None
-    if not plugin_dir or not (plugin_dir / "cli.py").exists():
+    if not plugin_dir:
+        return []
+    frozen_cli = (
+        not (plugin_dir / "cli.py").exists()
+        and _is_bundled(plugin_dir)
+        and _bundled_module_is_importable(_module_name(plugin_dir, active_provider) + ".cli")
+    )  # CN frozen runtime (P-057)
+    if not (plugin_dir / "cli.py").exists() and not frozen_cli:
         return []
 
     module_name = _module_name(plugin_dir, active_provider) + ".cli"
@@ -674,6 +727,8 @@ def discover_plugin_cli_commands() -> list[dict]:
             return []
     try:
         cli_mod = sys.modules.get(module_name)
+        if cli_mod is None and frozen_cli:
+            cli_mod = importlib.import_module(module_name)
         if cli_mod is None:
             if not _is_bundled(plugin_dir):
                 # cli.py imports as _hermes_user_memory.<name>.cli, usually before the

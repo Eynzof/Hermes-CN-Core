@@ -1880,6 +1880,12 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     def _create_adapter(self, platform: Platform, config: Any) -> Optional[BasePlatformAdapter]:
         """Create an adapter bound to this runner (every lifecycle path goes through here so
         adapters can resolve inbound profile routes before handlers or connect())."""
+        # CN fork (9085490d66): a channel whose config block is invalid/unreadable is held — no new
+        # connection until the config is fixed and the gateway restarted.
+        from gateway.channel_config import channel_is_held
+        from hermes_constants import get_hermes_home
+        if channel_is_held(get_hermes_home(), platform.value):
+            return None
         adapter = self._instantiate_adapter(platform, config)
         if adapter is not None:
             adapter.gateway_runner = self

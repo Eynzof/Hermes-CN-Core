@@ -135,6 +135,11 @@ from persistence.conversation.messages import NewMessage, ReplaceMode, Transcrip
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
 
+from hermes_cli.update_activity import UpdateInProgress
+
+# Desktop update windows are short (the gate expires after five minutes).
+UPDATE_RETRY_AFTER_SECONDS = 60
+
 
 logger = logging.getLogger(__name__)
 
@@ -3739,6 +3744,24 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         # the agent's result, transcript, failure flags and usage intact.
                         result = {**result, "_notification_presentation_suppressed": True}
                     return result, usage
+                except UpdateInProgress as exc:
+                    # Desktop runtime update gate (#208): the turn never
+                    # started. Callers map this to HTTP 503 + Retry-After.
+                    logger.info("API turn refused for session=%s: runtime update in progress",
+                                session_id or "")
+                    return (
+                        {
+                            "final_response": "",
+                            "messages": [],
+                            "api_calls": 0,
+                            "tools": [],
+                            "failed": True,
+                            "completed": False,
+                            "update_in_progress": True,
+                            "error": str(exc),
+                        },
+                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                    )
                 except _ProviderAuthResolutionError as exc:
                     # Typed provider-auth failure only, handled once for every caller in
                     # run.py's response shape (text, no HTTP error).

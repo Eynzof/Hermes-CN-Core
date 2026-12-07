@@ -8,6 +8,9 @@ All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
 deletes each file on success), ``flush_agent_history_to_file`` (DB flush raised),
 ``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
 """
+from __future__ import annotations
+
+
 
 from __future__ import annotations
 

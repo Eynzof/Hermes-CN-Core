@@ -553,11 +553,25 @@ def load_yaml_layer(home: Path, gw_data: dict) -> None:
         _load_yaml_layer(home, gw_data)
 
 
+def _isolate_invalid_channel_blocks(yaml_cfg: dict) -> None:
+    """CN fork (9085490d66): an invalid channel block is replaced by ``{"enabled": False}`` in this
+    in-memory document, so its healthy siblings and the rest of config.yaml still load
+    (``gateway.config._channel_config_hold`` reports it). A document whose platform sections are
+    not mappings is left to the loader's own failure path."""
+    from gateway.channel_config import invalid_channel_blocks, isolate_invalid_blocks
+    try:
+        bad = invalid_channel_blocks(yaml_cfg)
+    except ValueError:
+        return
+    isolate_invalid_blocks(yaml_cfg, bad)
+
+
 def _load_yaml_layer(home: Path, gw_data: dict) -> None:
     """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
     yaml_cfg = read_yaml_layers(home)
     if not yaml_cfg:
         return
+    _isolate_invalid_channel_blocks(yaml_cfg)
 
     gateway_section = yaml_cfg.get("gateway")
     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
@@ -643,6 +657,7 @@ def _yaml_platform_blocks(home: Path, also: frozenset, gw_data: dict) -> dict:
     from hermes_cli import managed_scope
     yaml_cfg = read_yaml_layers(home)
     yaml_cfg = yaml_cfg if isinstance(yaml_cfg, dict) else {}
+    _isolate_invalid_channel_blocks(yaml_cfg)  # [CN-fork] 9085490d66: same view as _load_yaml_layer
     gateway_section = yaml_cfg.get("gateway")
     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
     shorthand = frozenset(k for k in (gateway_section if isinstance(gateway_section, dict) else {})

@@ -1,5 +1,6 @@
 """Tests for gateway/pairing.py — DM pairing security system."""
 
+import orjson
 import json
 import os
 import sys
@@ -383,15 +384,12 @@ class TestApprovalFlow:
 
         approved_path = tmp_path / "whatsapp-approved.json"
         approved_path.write_text(
-            json.dumps(
-                {
+            orjson.dumps({
                     "15551234567@s.whatsapp.net": {
                         "user_name": "Legacy Alice",
                         "approved_at": time.time(),
                     }
-                },
-                indent=2,
-            ),
+                }, option=orjson.OPT_INDENT_2).decode('utf-8'),
             encoding="utf-8",
         )
 

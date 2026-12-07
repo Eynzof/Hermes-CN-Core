@@ -7,8 +7,8 @@ startup so risky callers (e.g. ``/model`` switching) can refuse with a clear
 "restart the gateway" message.  If the revision can't be read (non-git install,
 IO error) the boot snapshot stays ``None`` and detection no-ops — never a false positive.
 """
-
 from __future__ import annotations
+
 
 from pathlib import Path
 

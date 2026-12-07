@@ -6,8 +6,8 @@ so they live on a mixin ``GatewayRunner`` inherits. Per-tick work lives in
 ``kanban_watchers_notifier`` / ``kanban_watchers_dispatcher``; shared plumbing
 in ``kanban_watchers_common``.
 """
-
 from __future__ import annotations
+
 
 import asyncio
 import os

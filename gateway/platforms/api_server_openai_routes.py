@@ -1031,6 +1031,16 @@ class OpenAICompatRoutesMixin:
         response_headers = {"X-Hermes-Session-Id": (provided_session_id or result.get("session_id", session_id))}
         if gateway_session_key:
             response_headers["X-Hermes-Session-Key"] = gateway_session_key
+        if result.get("update_in_progress"):
+            # CN fork (0755bc9cc3, #208): a Desktop runtime update refused the turn before it
+            # started -> 503 + Retry-After so the client resends instead of reporting a failure.
+            from gateway.platforms.api_server import UPDATE_RETRY_AFTER_SECONDS
+            response_headers["Retry-After"] = str(UPDATE_RETRY_AFTER_SECONDS)
+            return web.json_response(
+                _openai_error(
+                    err_msg or "Hermes runtime update in progress; retry shortly.",
+                    err_type="server_error", code="update_in_progress"),
+                status=503, headers=response_headers)
         # Hard fail (no usable text AND a real failure) -> 502 OpenAI error envelope so SDK
         # clients raise instead of rendering the failure string as message.content.
         if not final_response and (is_failed or is_partial):

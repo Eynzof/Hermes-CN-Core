@@ -8,8 +8,8 @@ connections (platform APIs rarely parallelise beyond this), 2.0s expiry.
 Override via ``HERMES_GATEWAY_HTTPX_KEEPALIVE_EXPIRY`` / ``HERMES_GATEWAY_HTTPX_MAX_KEEPALIVE``;
 ``HERMES_GATEWAY_HTTPX_MAX_KEEPALIVE=0`` disables keepalive (httpx keeps no idle connections).
 """
-
 from __future__ import annotations
+
 
 import os
 

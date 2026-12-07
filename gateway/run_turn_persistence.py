@@ -848,6 +848,13 @@ class GatewayTurnPersistenceMixin:
         turn once, and build the sanitized user-facing error reply."""
         # Retain Slack thread/workspace routing so a failed turn cannot leave its status visible.
         await self._hmwa_stop_typing_for_turn(event, source)
+        from gateway.run import UPDATE_IN_PROGRESS_REPLY, _is_update_in_progress
+        if _is_update_in_progress(e):
+            # CN fork (0755bc9cc3, #208): the Desktop is activating a runtime update. The turn never
+            # started, so nothing is persisted; tell the user when to resend instead of /retry or /reset.
+            logger.info("Turn refused for session %s: runtime update in progress", session_key)
+            from gateway.session_results import record_unexecuted_failure
+            return record_unexecuted_failure(UPDATE_IN_PROGRESS_REPLY)
         logger.exception("Agent error in session %s", session_key)
         status_code = getattr(e, "status_code", None)
         from gateway.run_turn_context_overflow import is_content_policy_exception, is_context_overflow_exception

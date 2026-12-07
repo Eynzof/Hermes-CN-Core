@@ -3425,7 +3425,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 ],
                 check=False,
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=5,
                 stdin=subprocess.DEVNULL,
             )

@@ -4562,8 +4562,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         try:
             # A user script under HERMES_HOME the agent can write: scrubbed like cron and quick-command scripts.
             from terminal_backends.local import build_subprocess_env
+            # CN fork: no console window flash on Windows.
+            from hermes_cli._subprocess_compat import IS_WINDOWS, windows_hide_flags
+            _subprocess_kwargs = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
             proc = await asyncio.create_subprocess_exec(
                 str(script_path), arg, *extra_args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                **_subprocess_kwargs,
                 env=build_subprocess_env(strip_launch_profile=True))
             _stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=60)
             if proc.returncode == 0:

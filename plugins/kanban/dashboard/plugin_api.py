@@ -1833,6 +1833,14 @@ async def stream_events(ws: WebSocket):
                 await ws.send_json({"events": events, "cursor": cursor})
     except WebSocketDisconnect:
         return
+    except FileNotFoundError:
+        # Normal lifecycle: the selected board was archived while this stream
+        # was open. Never recreate it and do not log a warning.
+        try:
+            await ws.close(code=1001)
+        except Exception:
+            pass
+        return
     except asyncio.CancelledError:
         return  # normal shutdown; CancelledError is a BaseException the handler below wouldn't quiet
     except Exception as exc:  # never crash the dashboard worker

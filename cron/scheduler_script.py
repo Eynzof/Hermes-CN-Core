@@ -411,6 +411,15 @@ def _resolve_cron_interpreter(interpreter: str) -> tuple[Optional[str], Optional
     return str(resolved), None
 
 
+def _cn_windows_bash() -> Optional[str]:
+    """CN fork P-019 (Windows cron): a bash that passes the terminal backend's start check, or
+    None (the caller turns None into the Git-for-Windows guidance)."""
+    from terminal_backends import local as _local
+
+    # The official discovery (``pm.shell.bash()``) smoke-tests each candidate and never raises.
+    return _local._usable_git_bash()
+
+
 def _script_argv(
     path: Path, interpreter: Optional[str] = None,
 ) -> tuple[Optional[list[str]], dict[str, str], Optional[str]]:
@@ -421,7 +430,12 @@ def _script_argv(
     may raise; callers run this inside their ``try``."""
     if path.suffix.lower() in {".sh", ".bash"}:
         # which() finds Git Bash on Windows; None there → clear error instead of a "[WinError 2]".
-        _bash = shutil.which("bash") or ("/bin/bash" if os.path.isfile("/bin/bash") else None)
+        # CN fork P-019 (Windows cron): on Windows resolve bash with the terminal's working-shell
+        # check — a WSL launcher can precede a working Git Bash on a scheduled job's PATH.
+        if sys.platform == "win32":
+            _bash = _cn_windows_bash()
+        else:
+            _bash = shutil.which("bash") or ("/bin/bash" if os.path.isfile("/bin/bash") else None)
         if _bash is None:
             return None, {}, (
                 f"Cannot run .sh/.bash script {path.name!r}: bash not found on PATH. "
@@ -434,6 +448,13 @@ def _script_argv(
         # exist to run Hermes' own dependency venv and would shadow the user's packages.
         python_exe, err = _resolve_cron_interpreter(interpreter)
         return ([python_exe, str(path)] if python_exe else None), {}, err
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+    if is_frozen_runtime():
+        # CN fork P-069: the PyInstaller-frozen CN runtime has no python.exe — sys.executable is
+        # the Hermes CLI itself. Run the script through the hidden ``__run-script`` CLI worker
+        # (hermes_cli/main.py) so timeout/cancel can still tree-kill it and its argv/stdio never
+        # touch the gateway process (Desktop #520 / Core #161).
+        return hermes_cli_argv("__run-script", str(path)), {}, None
     if sys.platform != "win32":
         argv, env_overlay = _posix_cron_script_argv(path)
         return argv, env_overlay, None

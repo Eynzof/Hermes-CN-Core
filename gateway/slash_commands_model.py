@@ -581,6 +581,9 @@ class GatewayModelCommandsMixin:
                 base_url=result.base_url or ctx.current_base_url or "",
                 api_key=result.api_key or ctx.current_api_key or "", model_info=result.model_info,
                 selection_context=selection_context_for_agent(self._cached_agent_for(ctx.session_key)),
+                # CN fork P-028: result.model_info + the models.dev cache/snapshot only — a /model
+                # switch must never block on the network.
+                allow_network=False,
             )
         except Exception:
             warning = None

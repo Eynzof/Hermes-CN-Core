@@ -4,8 +4,8 @@ The ``if _client is None: _client = Expensive()`` footgun: two threads pass the 
 build, the second leaks the first's connections. :func:`lazy_singleton` decorates a zero-arg
 accessor; :class:`SingletonSlot` is the manual slot when the instance depends on an argument.
 """
-
 from __future__ import annotations
+
 
 import functools
 import threading

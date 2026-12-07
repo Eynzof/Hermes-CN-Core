@@ -5,8 +5,8 @@ worker thread; ``GatewayStreamConsumer`` is the sink and the adapter decides ren
 Events describe *transport*, never *context*: whatever the gateway "eats" must never
 diverge from the agent-owned message history.
 """
-
 from __future__ import annotations
+
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Union

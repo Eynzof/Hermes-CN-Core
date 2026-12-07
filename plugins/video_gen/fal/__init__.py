@@ -5,8 +5,8 @@ The user picks a **model family** (e.g. "Pixverse v6"); the plugin routes to its
 tool ``model=`` → ``FAL_VIDEO_MODEL`` env → ``video_gen.fal.model`` → ``video_gen.model`` (family id or an endpoint
 path containing one) → ``DEFAULT_MODEL``. Auth via ``FAL_KEY`` or the managed Nous gateway; output is an HTTPS URL.
 """
-
 from __future__ import annotations
+
 
 import logging
 import threading

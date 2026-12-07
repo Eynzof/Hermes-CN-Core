@@ -636,7 +636,15 @@ def _ensure_cron_dir(cron_dir: Path) -> None:
 
 
 def ensure_dirs():
-    """Ensure cron directories exist with secure permissions."""
+    """Ensure cron directories exist with secure permissions.
+
+    Hot-path frugal: every ``_jobs_lock()`` acquisition, every ``save_jobs``,
+    and every ``load_jobs`` cache miss routes through here, and on Windows/NTFS
+    each mkdir+chmod syscall carries real overhead. Once the directories exist we
+    skip straight past on a single ``is_dir()`` stat, paying the create+harden
+    cost only when a directory is genuinely missing (fresh install, or a dir
+    removed mid-run — still recreated because the stat fails).
+    """
     store = _current_cron_store()
     _ensure_cron_dir(store.cron_dir)
     _ensure_cron_dir(store.output_dir)
@@ -3324,7 +3332,14 @@ def save_job_output(job_id: str, output: str):
     job_output_dir = _job_output_dir(job_id)
     _ensure_cron_dir(job_output_dir)
     _secure_dir(job_output_dir)
-    output_file = job_output_dir / f"{_hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+    # CN fork: never overwrite an earlier run's output that landed in the same second
+    # (Desktop acceptance, 253efacc0d). The first file keeps upstream's parseable
+    # ``%Y-%m-%d_%H-%M-%S.md`` stem (hermes_cli/web_routers/cron.py reads it back);
+    # only a same-second collision gets a short unique suffix.
+    stem = _hermes_now().strftime('%Y-%m-%d_%H-%M-%S')
+    output_file = job_output_dir / f"{stem}.md"
+    while output_file.exists():
+        output_file = job_output_dir / f"{stem}-{uuid.uuid4().hex[:8]}.md"
     atomic_write_text(output_file, output, tmp_prefix=".output_", mode=0o600)
     _secure_file(output_file)
     # Bound per-job output growth so long-running deploys don't fill the disk (#52383).

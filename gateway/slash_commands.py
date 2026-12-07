@@ -138,11 +138,19 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
     import subprocess
     if sys.platform == "win32":
         from hermes_cli._subprocess_compat import popen_detached
+        from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+        if is_frozen_runtime():
+            # CN fork: the PyInstaller-frozen CN runtime has no python for ``-c`` (sys.executable IS the
+            # Hermes CLI); the hidden ``__update-gateway-helper`` subcommand (hermes_cli/main.py) runs
+            # the same capture-output-and-exit-code logic.
+            helper_argv = hermes_cli_argv(
+                "__update-gateway-helper", str(output_path), str(exit_code_path),
+                "--", *hermes_cmd, "update", "--gateway")
+        else:
+            helper_argv = [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
+                           sys.executable, "-m", "hermes_cli.main", "update", "--gateway"]
         # detached-spawn: ok — /update runs `hermes update`, which must outlive the gateway it restarts
-        popen_detached(
-            [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
-             sys.executable, "-m", "hermes_cli.main", "update", "--gateway"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        popen_detached(helper_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
     hermes_cmd_str = " ".join(shlex.quote(part) for part in hermes_cmd)
     update_cmd = (

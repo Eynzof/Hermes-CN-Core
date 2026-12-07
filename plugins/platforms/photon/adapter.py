@@ -6,9 +6,9 @@ NDJSON over loopback ``GET /inbound`` (no webhook / public URL). Outbound: loopb
 POSTs to the sidecar's control endpoints with a shared bearer token.
 """
 from __future__ import annotations
+import base64
 
 import asyncio
-import base64
 import json
 import logging
 import os

@@ -4,8 +4,8 @@
 ``on_session_end`` runs :func:`disk_cleanup.quick` when any test file was tracked this turn;
 ``/disk-cleanup`` exposes status / dry-run / quick / deep / track / forget.
 """
-
 from __future__ import annotations
+
 
 import logging
 import os

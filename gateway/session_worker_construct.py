@@ -175,7 +175,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     with frozen_runtime_config(frozen):
         runtime = _resolve_named_custom_runtime(requested_provider=provider,
             explicit_api_key=key, explicit_base_url=launch_url,
-            target_model=model, config=frozen)
+            target_model=model, config=frozen, cn_require_key=False)  # [CN-fork] see the resolver
         if runtime is not None:
             return runtime, None
         # Only a bound launch key is explicit: the frozen ``model.api_key`` is config, which the

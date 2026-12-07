@@ -459,11 +459,11 @@ def test_build_message_event_no_auto_skill_without_binding():
 
 # ── _build_message_event: group_topics skill binding ──
 
-# The telegram mock sets sys.modules["telegram.constants"] = telegram_mod (root mock),
-# so `from telegram.constants import ChatType` in telegram.py resolves to
-# telegram_mod.ChatType — not telegram_mod.constants.ChatType.  We must use
-# the same ChatType object the production code sees so equality checks work.
-from telegram.constants import ChatType as _ChatType
+# chat.type values: PTB ChatType is a str enum; production compares against
+# the plain strings "group"/"supergroup", so use string literals here (see
+# note at the top of this module).
+_CHAT_TYPE_SUPERGROUP = "supergroup"
+_CHAT_TYPE_GROUP = "group"
 
 
 def test_group_topic_skill_binding():
@@ -482,7 +482,7 @@ def test_group_topic_skill_binding():
 
     msg = _make_mock_message(
         chat_id=-1001234567890,
-        chat_type=_ChatType.SUPERGROUP,
+        chat_type=_CHAT_TYPE_SUPERGROUP,
         thread_id=5,
         text="hello",
         is_topic_message=True,
@@ -510,7 +510,7 @@ def test_group_topic_skill_binding_second_topic():
 
     msg = _make_mock_message(
         chat_id=-1001234567890,
-        chat_type=_ChatType.SUPERGROUP,
+        chat_type=_CHAT_TYPE_SUPERGROUP,
         thread_id=12,
         text="deal update",
         is_topic_message=True,
@@ -578,7 +578,7 @@ def test_unrecovered_group_topic_message_keeps_its_prompt_inputs():
     ])
     adapter.config.extra["channel_prompts"] = {"5": "engineering prompt"}
     adapter.set_topic_recovery_fn(lambda source: None)
-    msg = _make_mock_message(chat_id=-1001234567890, chat_type=_ChatType.SUPERGROUP, thread_id=5,
+    msg = _make_mock_message(chat_id=-1001234567890, chat_type=_CHAT_TYPE_SUPERGROUP, thread_id=5,
                              is_topic_message=True, is_forum=True)
     event = adapter._build_message_event(msg, MessageType.TEXT)
 

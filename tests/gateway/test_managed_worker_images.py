@@ -66,9 +66,14 @@ def test_admitted_images_reach_managed_worker(tmp_path, mode, model):
             if model == 'image-fixture':
                 import sqlite3
                 from contextlib import closing
+                # [CN-fork] 253efacc0d: agent.image_input_mode=native forces native vision for a model of
+                # unknown capability (agent/vision_message_prep.py), so no auxiliary 'vision' description
+                # call runs; the image reaches the main call inline (asserted above).
                 with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
-                    assert db.execute('SELECT SUM(input_tokens) FROM session_model_usage WHERE session_id=? AND task=?',
-                                      (sid, 'vision')).fetchone()[0] > 0
+                    used = db.execute('SELECT SUM(input_tokens) FROM session_model_usage WHERE session_id=? AND task=?',
+                                      (sid, 'vision')).fetchone()[0]
+                    # safe mode ignores config.yaml (no image_input_mode), so upstream's description runs there.
+                    assert (used > 0) if mode == 'safe' else used is None
 
     try:
         with daemon(root, home, env, barrier=False) as (_, desc):

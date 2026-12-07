@@ -125,7 +125,9 @@ def test_pairing_reads_the_pin_the_gateway_bridge_gets_for_every_layout(tmp_path
     (home / "gateway.json").write_text(
         json.dumps({"platforms": {"whatsapp": {"enabled": True, "extra": {"web_version": "2.3000.333"}}}}), encoding="utf-8")
     assert agree({}) == "2.3000.333"
-    assert agree({"whatsapp": {"web_version": _PIN}, "platforms": {"telegram": {"extra": None}}}) == "2.3000.333"
+    # [CN-fork] 9085490d66: a malformed block of ANOTHER channel is isolated, not the whole config.yaml,
+    # so the user's whatsapp pin still wins over gateway.json (both readers still agree).
+    assert agree({"whatsapp": {"web_version": _PIN}, "platforms": {"telegram": {"extra": None}}}) == _PIN
 
 
 @pytest.mark.parametrize("value", ["٢.٣٠٠٠.١٢٣", "2.3000.4294967296", [2.3, 1, 0], [2, 3000, True], "2.3000"])

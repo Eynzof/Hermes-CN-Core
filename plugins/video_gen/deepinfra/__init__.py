@@ -5,8 +5,8 @@ DeepInfra serves video over the OpenAI-compatible ``/v1/openai/videos`` endpoint
 This plugin only declares identity, credentials, and live model discovery — no hardcoded model ids, so retired
 models drop out without a patch. Mirrors ``plugins/image_gen/deepinfra``.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Dict, List

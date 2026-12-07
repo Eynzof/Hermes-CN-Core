@@ -6,18 +6,20 @@ repo's host-native rule: never fake the platform).
 """
 
 import os
-import stat
 import sys
+import stat
 import tempfile
 import unittest
+
+import pytest
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 pytestmark = pytest.mark.platforms("posix")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix permission modes are not enforced on Windows")
 class TestCronFilePermissions(unittest.TestCase):
     """Verify cron files get secure permissions."""
 
@@ -84,6 +86,7 @@ class TestCronFilePermissions(unittest.TestCase):
             self.assertEqual(dir_mode, 0o700)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix permission modes are not enforced on Windows")
 class TestConfigFilePermissions(unittest.TestCase):
     """Verify config files get secure permissions."""
 

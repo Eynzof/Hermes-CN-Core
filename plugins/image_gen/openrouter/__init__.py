@@ -7,7 +7,6 @@ via :func:`hermes_cli.runtime_provider.resolve_runtime_provider`. OpenRouter alo
 has the Dedicated Image API (``POST /images/generations``, own catalog, exact ratios,
 up to 16 references) — see :func:`_select_surface`.
 """
-
 from __future__ import annotations
 
 import base64

@@ -77,6 +77,50 @@ def private_db_probe_cleanup(tmp_path):
                 os.close(fd)
 
 
+@pytest.fixture(autouse=True)
+def _close_api_server_stores(monkeypatch):
+    """Close SQLite stores opened by API server adapters built in a test.
+
+    Every ``APIServerAdapter`` opens ``response_store.db`` and
+    ``runs_idempotency.db``; production releases them in ``disconnect()``,
+    but tests build adapters directly and never disconnect them. Each test
+    then leaked ~3 descriptors, so a serial run of ``tests/gateway`` hit the
+    macOS default ``ulimit -n 256`` and every later test failed with
+    ``OSError: [Errno 24] Too many open files``.
+
+    Only patches modules that are already imported, so it adds no imports.
+    """
+    import sys
+
+    targets = []
+    api_server_mod = sys.modules.get("gateway.platforms.api_server")
+    if api_server_mod is not None and hasattr(api_server_mod, "ResponseStore"):
+        targets.append(api_server_mod.ResponseStore)
+    idem_mod = sys.modules.get("gateway.platforms.api_server_run_idempotency")
+    if idem_mod is not None and hasattr(idem_mod, "RunIdempotencyStore"):
+        targets.append(idem_mod.RunIdempotencyStore)
+
+    opened = []
+    for cls in targets:
+        original_init = cls.__init__
+
+        def _tracking_init(self, *args, _original_init=original_init, **kwargs):
+            _original_init(self, *args, **kwargs)
+            opened.append(self)
+
+        monkeypatch.setattr(cls, "__init__", _tracking_init)
+
+    yield
+
+    for store in opened:
+        try:
+            store.close()
+        except Exception:
+            pass
+
+
+
+
 class _FakeEnumMember(str):
     """A python-telegram-bot-faithful stand-in for a ``StrEnum`` member.
 

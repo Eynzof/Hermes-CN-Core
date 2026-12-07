@@ -1617,6 +1617,13 @@ def _deliver_standalone(
             target_errors.append(f"relay delivery to {t.where} failed")
         delivery_errors.extend(target_errors)
         return
+    # CN fork (9085490d66): while the channel config is unreadable/invalid, new channel connections
+    # are held — the standalone lane must not open one behind the gateway's back.
+    from gateway.channel_config import channel_is_held
+    from hermes_constants import get_hermes_home as current_profile_home
+    if channel_is_held(current_profile_home(), getattr(t.platform, "value", t.platform_name)):
+        delivery_errors.append("渠道配置不可用，已暂停新连接。")
+        return
     result, err = _standalone_send(t, content, media_files)
     partial = False
     if err is None and result and result.get("error"):

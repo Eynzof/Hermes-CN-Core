@@ -9,8 +9,8 @@ as ``end_reason='session_reset'``.
 These tests use a real store handle to verify the actual recovery contract in
 ``routing.latest_session_for_peer``, not just call counts on a MagicMock.
 """
-
 from __future__ import annotations
+
 
 import time
 from pathlib import Path

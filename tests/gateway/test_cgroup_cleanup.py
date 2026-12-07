@@ -1,6 +1,6 @@
 """Tests for the systemd ExecStopPost cgroup reaper (issue #37454)."""
-
 from __future__ import annotations
+
 
 import os
 from pathlib import Path
@@ -8,8 +8,10 @@ from pathlib import Path
 import pytest
 
 from gateway import cgroup_cleanup
+import sys
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="cgroups are Linux-only")
 class TestOwnCgroupPath:
     def test_parses_v2_cgroup_path(self, tmp_path, monkeypatch):
         proc_self = tmp_path / "cgroup"
@@ -23,6 +25,7 @@ class TestOwnCgroupPath:
         assert cgroup_cleanup._own_cgroup_path() == "/user.slice/user-1000.slice/hermes-gateway.service"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="cgroups are Linux-only")
 class TestReapCgroup:
     def test_noop_when_procs_file_missing(self, tmp_path, monkeypatch):
         cgroup_path = "/missing.slice/hermes-gateway.service"

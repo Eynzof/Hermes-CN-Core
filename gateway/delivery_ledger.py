@@ -9,8 +9,8 @@ rejected once, restart is a retry boundary, also marked; delivered = prune. Atte
 and stale rows expire, both -> 'abandoned' (kept briefly, then pruned). Everything is
 best-effort: ledger failures must never block a send; callers wrap every call in try/except.
 """
-
 from __future__ import annotations
+
 
 import hashlib
 import logging

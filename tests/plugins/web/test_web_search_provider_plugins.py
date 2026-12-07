@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +66,35 @@ def _ensure_plugins_loaded() -> None:
 def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts with a clean web-provider env."""
     _clear_web_env(monkeypatch)
+
+
+class TestCnBundledWebPlugins:
+    """[CN-fork] 官方删掉了 TestBundledPluginsRegister；保留 fork 的两条回归。"""
+
+    def test_plugin_entrypoints_import_provider_via_package_path(self) -> None:
+        """Bundled web plugins import their provider through the package path
+        so PyInstaller's module graph resolves them when the frozen runtime
+        collects ``plugins.web.*``."""
+        root = Path(__file__).resolve().parents[3]
+        for init_file in (root / "plugins" / "web").glob("*/__init__.py"):
+            text = init_file.read_text(encoding="utf-8", errors="replace")
+            assert "from plugins.web." in text
+            assert "from .provider import " not in text
+
+    def test_check_fn_triggers_plugin_discovery_before_availability(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Tool schema gating must see plugin-registered web providers (fork 9bd776a29d)."""
+        from tools import web_tools
+        from agent import web_search_registry
+
+        calls: list[str] = []
+
+        monkeypatch.setattr(web_tools, "_ensure_web_plugins_loaded", lambda: calls.append("loaded"))
+        monkeypatch.setattr(web_tools, "_load_web_config", lambda: {"backend": ""})
+        monkeypatch.setattr(web_tools, "_is_backend_available", lambda _backend: False)
+        monkeypatch.setattr(web_search_registry, "list_providers", list)
+
+        assert web_tools.check_web_api_key() is False
+        assert calls == ["loaded"]
 
 
 # ---------------------------------------------------------------------------

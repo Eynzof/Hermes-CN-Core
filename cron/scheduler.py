@@ -41,6 +41,8 @@ if str(_checkout_root) not in sys.path:
 
 from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
+# CN fork (1d28ab7991): desktop software-update guard + maintenance lock.
+from hermes_cli.update_activity import UpdateActivity, UpdateInProgress, track_update_activity
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -614,6 +616,8 @@ _running_worker_pids: dict[tuple, int] = {}
 # skips exactly this set — see ``get_restart_wait_cron_counts``.
 _scope_isolated_job_ids: set = set()
 _running_lock = threading.Lock()
+# CN fork (1d28ab7991): in-flight key -> desktop update-activity registration.
+_update_activities: dict[tuple, UpdateActivity] = {}
 
 # Per in-flight id: time.time() claim instant + the future owning its release (``_FUTURE_PENDING``
 # until pool.submit returns). Past-allowance with no live future = leak; the sweep force-releases.
@@ -804,6 +808,13 @@ def try_register_running_job(job_id: str, *, owner=None, future=_FUTURE_PENDING)
     with retirement.work() as admitted, _running_lock:
         if not admitted or key in _running_job_ids:
             return False
+        # CN fork (1d28ab7991): a job may not start while a Desktop update is being activated.
+        activity = UpdateActivity("cron", job_id)
+        try:
+            activity.__enter__()
+        except UpdateInProgress:
+            return False
+        _update_activities[key] = activity
         _running_job_ids.add(key)
         # Same critical section as the add: no window where an in-flight id lacks an age the sweep
         # can bound. Sentinel is replaced by the real future once ``pool.submit`` returns.
@@ -834,6 +845,15 @@ def release_running_job(
         _running_futures.pop(key, None)
         _running_worker_pids.pop(key, None)
         _scope_isolated_job_ids.discard(key)
+        _exit_update_activity(key)
+
+
+def _exit_update_activity(key) -> None:
+    """CN fork (1d28ab7991): drop the in-flight key's desktop update-activity entry. Caller holds
+    ``_running_lock``."""
+    activity = _update_activities.pop(key, None)
+    if activity is not None:
+        activity.__exit__()
 
 
 def _inflight_min_allowance_minutes() -> float:
@@ -1081,6 +1101,7 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
             _running_since.pop(key, None)
             _running_allowance_s.pop(key, None)
             _running_futures.pop(key, None)
+            _exit_update_activity(key)
             _forced_release_count += 1
             stale.append((job_id, age, allowance, fut, reason))
 
@@ -2671,6 +2692,7 @@ def _run_with_fire_claim_heartbeat(job: dict, run) -> bool:
         heartbeat_thread.join(timeout=1.0)
 
 
+@track_update_activity("cron")
 def run_one_job(
     job: dict, *, adapters=None, loop=None, verbose: bool = False,
     extra_prompt: Optional[str] = None, cancel_event: Optional[_CancelEventLike] = None,
@@ -4233,7 +4255,11 @@ def _sweep_mcp_orphans_when_all_done(futures: list) -> None:
         _f.add_done_callback(_on_done)
 
 
-from cron.scheduler_tick import tick
+from cron.scheduler_tick import tick as _tick_impl
+
+# CN fork (1d28ab7991): while a Desktop update is being activated a tick dispatches nothing
+# (returns 0); otherwise it is registered as live work so the update waits for it.
+tick = track_update_activity("cron", skip_during_update=True)(_tick_impl)
 
 
 # ---------------------------------------------------------------------------

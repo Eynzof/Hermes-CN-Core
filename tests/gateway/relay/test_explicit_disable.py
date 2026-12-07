@@ -139,8 +139,11 @@ def test_malformed_user_yaml_drops_the_yaml_layer_for_both_readers(profile, monk
     config = load_gateway_config()
 
     assert relay.relay_explicitly_disabled() is False
-    assert config.platforms[Platform.RELAY].enabled is True
-    assert relay.relay_url() == URL
+    # [CN-fork] 9085490d66: an unreadable channel config holds new channel connections (all but
+    # api_server/local) instead of re-enabling them from env. Both readers still agree: the
+    # loader leaves relay disabled and the predicate yields no URL, so nothing is half-registered.
+    assert config.platforms[Platform.RELAY].enabled is False
+    assert relay.relay_url() is None
 
 
 @pytest.mark.parametrize("extra", [None, [1]], ids=["null", "list"])
@@ -153,6 +156,8 @@ def test_malformed_platform_extra_drops_the_yaml_layer_for_both_readers(profile,
         f"  discord:\n    enabled: false\n    extra: {json.dumps(extra)}\n")
     config = load_gateway_config()
 
-    assert relay.relay_explicitly_disabled() is False
-    assert config.platforms[Platform.RELAY].enabled is True
-    assert relay.relay_url() == URL
+    # [CN-fork] 9085490d66: the loader isolates only the bad discord block and keeps config.yaml,
+    # so relay's own ``enabled: false`` stands; the predicate isolates the same way and agrees.
+    assert relay.relay_explicitly_disabled() is True
+    assert config.platforms[Platform.RELAY].enabled is False
+    assert relay.relay_url() is None

@@ -8,8 +8,8 @@ The "important-mail monitor" entry (``classify_items.py``: poll -> LLM-score urg
 above-threshold) is ONE catalog automation, not a standalone feature. New entries: append a
 CatalogEntry with a self-contained prompt (cron jobs run with no chat context).
 """
-
 from __future__ import annotations
+
 
 from dataclasses import dataclass
 from pathlib import Path

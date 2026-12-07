@@ -3507,6 +3507,7 @@ class TestSendMultipleImagesSSRFGuards:
             "all_proxy",
         ):
             monkeypatch.delenv(proxy_var, raising=False)
+        monkeypatch.setenv("NO_PROXY", "*")
 
         answers = iter(("93.184.216.34", "169.254.169.254"))
 

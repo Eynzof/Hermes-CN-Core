@@ -4,7 +4,6 @@ Mirrors ``test_openai_provider.py`` but targets the ChatGPT-OAuth-backed provide
 the Codex backend's native ``images/generations`` / ``images/edits`` endpoints (the route the
 official Codex client uses) — no chat host model, no hosted-tool SSE stream (#105398, #107076).
 """
-
 from __future__ import annotations
 
 import base64

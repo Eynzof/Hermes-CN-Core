@@ -75,12 +75,17 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
         ogg_path = output_path
     in_place = os.path.abspath(str(path)) == os.path.abspath(ogg_path)
     work_path = ogg_path + ".tmp.ogg" if in_place else ogg_path
+    # CN fork (Windows): no console window flash for the ffmpeg transcode.
+    hide = {}
+    if sys.platform == "win32":
+        from hermes_cli._subprocess_compat import windows_hide_flags
+        hide["creationflags"] = windows_hide_flags()
     try:
         result = subprocess.run(
             [ffmpeg, "-v", "error", "-y", "-i", str(path),
              "-acodec", "libopus", "-ac", "1", "-b:a", bitrate, "-vbr", "on",
              "-application", "voip", "-compression_level", "10", "-f", "ogg", work_path],
-            capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
+            capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False, **hide)
         if result.returncode == 0 and os.path.getsize(work_path) > 0:
             if in_place:
                 os.replace(work_path, ogg_path)
@@ -2063,11 +2068,22 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._write_runtime_status_safe(
                 "disconnected", platform_state="disconnected", error_code=None, error_message=None)
 
-    def _set_fatal_error(self, code: str, message: str, *, retryable: bool) -> None:
+    def _set_fatal_error(
+        self, code: str, message: str, *, retryable: bool, error_detail: Optional[dict] = None
+    ) -> None:
         self._running = False
         self._fatal_error_code, self._fatal_error_message = code, message
         self._fatal_error_retryable = retryable
-        self._write_runtime_status_safe("fatal", platform_state="fatal", error_code=code, error_message=message)
+        # ``error_detail`` carries structured conflict info (e.g. a port-in-use
+        # owner) so the desktop can offer a targeted "force takeover" action.
+        # Pass ``None`` explicitly to clear any stale detail from a prior fault.
+        self._write_runtime_status_safe(
+            "fatal",
+            platform_state="fatal",
+            error_code=code,
+            error_message=message,
+            error_detail=error_detail,
+        )
 
     def _write_runtime_status_safe(self, context: str, **kwargs) -> None:
         """Publish runtime status; log preparation failures without disrupting the adapter."""

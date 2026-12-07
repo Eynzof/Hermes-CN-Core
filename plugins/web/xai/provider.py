@@ -4,7 +4,6 @@ so rows match every other Hermes web provider. Config: ``web.backend: "xai"``; o
 ``model`` (default grok-build-0.1), ``allowed_domains`` / ``excluded_domains`` (max 5, mutually
 exclusive), ``timeout`` (default 90s). Auth: Grok OAuth via ``hermes auth``, else XAI_API_KEY.
 """
-
 from __future__ import annotations
 
 import json

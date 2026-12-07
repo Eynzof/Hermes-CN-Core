@@ -7,18 +7,18 @@ Tests cover:
 - Path resolution (absolute, relative to HERMES_HOME/scripts/)
 """
 
+import sys
+import pytest
 import json
 import os
 import re
 import subprocess
-import sys
 import textwrap
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-import pytest
 
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -435,6 +435,167 @@ class TestRunJobScript:
         assert success is True
         assert "backup done 🎉 日次" == output
 
+
+class TestRunJobScriptFrozenRuntime:
+    """PyInstaller-frozen CN portable runtime: ``sys.executable`` is the CLI.
+
+    Regression for the reported no_agent cron bug ("invalid choice:
+    'whitecat_inspect.py'"): the CN portable runtime ships as a
+    PyInstaller-frozen binary (``hermes-agent-cn-runtime-*.exe``) with no
+    standalone ``python.exe``. Inside it ``sys.executable`` IS the Hermes CLI
+    itself, so ``_run_job_script`` must NOT spawn ``sys.executable`` with the
+    script path — that would run ``hermes <script>.py`` and make argparse
+    reject the script path as an invalid subcommand. The script must instead
+    run through the internal CLI worker in an isolated process.
+
+    [CN-fork] P-034 冻结运行时（09113a1bf4 / 43e68066d2）。官方 v0.23.6 把 _run_job_script 搬到
+    cron/scheduler_script.py；fork 在那里按 tools.runtime_compat.is_frozen_runtime() 改走内部 CLI worker。
+    """
+
+    @pytest.fixture
+    def frozen_runtime(self, monkeypatch, tmp_path):
+        from cron import scheduler as sched_mod
+        from tools import runtime_compat
+
+        # Exercise the real hidden CLI parser/handler with a source Python.
+        # The OS and interpreter remain real, including process termination.
+        launcher = tmp_path / "worker.py"
+        launcher.write_text(
+            "import argparse, sys\n"
+            f"sys.path.insert(0, {str(Path(sched_mod.__file__).resolve().parents[1])!r})\n"
+            "from hermes_cli.main import _register_internal_worker_subcommands\n"
+            "parser = argparse.ArgumentParser()\n"
+            "_register_internal_worker_subcommands(parser.add_subparsers())\n"
+            "args = parser.parse_args()\n"
+            "args.func(args)\n"
+        )
+        from cron import scheduler_script
+
+        monkeypatch.setattr(scheduler_script, "_is_frozen_runtime", lambda: True, raising=False)
+        def worker_argv(*args):
+            assert args[0] == "__run-script"
+            return [sys.executable, str(launcher), *args]
+        monkeypatch.setattr(runtime_compat, "hermes_cli_argv", worker_argv)
+        return sched_mod
+
+    def test_frozen_runtime_py_script_uses_worker_without_changing_parent(
+        self, cron_env, frozen_runtime, monkeypatch
+    ):
+        """The worker captures output without replacing the gateway's streams."""
+        from cron.scheduler_script import _run_job_script
+
+        script = cron_env / "scripts" / "whitecat_inspect.py"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                import sys
+                print(f"argv0={sys.argv[0]!r}")
+                print("RAM 91% on host")
+                """
+            )
+        )
+
+        parent_argv, parent_stdout, parent_stderr = sys.argv, sys.stdout, sys.stderr
+        success, output = _run_job_script("whitecat_inspect.py")
+
+        assert success is True
+        assert "RAM 91% on host" in output
+        # sys.argv behaves like `python script.py` (argv[0] is the script).
+        assert "argv0=" in output
+        assert "whitecat_inspect.py" in output
+        assert sys.argv is parent_argv
+        assert sys.stdout is parent_stdout
+        assert sys.stderr is parent_stderr
+
+    def test_frozen_runtime_no_agent_job_runs_py_script(
+        self, cron_env, frozen_runtime, monkeypatch
+    ):
+        """End-to-end: a no_agent cron job with a .py script succeeds and its
+        stdout is delivered verbatim (the user-reported scenario)."""
+        from cron.jobs import create_job
+        from cron.scheduler import run_job
+
+        script = cron_env / "scripts" / "whitecat_inspect.py"
+        script.write_text('print("RAM 91% on host")\n')
+
+        job = create_job(
+            prompt=None,
+            schedule="every 5m",
+            script="whitecat_inspect.py",
+            no_agent=True,
+            deliver="local",
+        )
+        success, doc, final_response, error = run_job(job)
+        assert success is True
+        assert error is None
+        assert "RAM 91% on host" in final_response
+        assert "RAM 91% on host" in doc
+
+    def test_frozen_runtime_script_nonzero_exit_fails(self, cron_env, frozen_runtime):
+        """sys.exit(nonzero) + stderr -> failure with the same error shape as
+        the subprocess path."""
+        from cron.scheduler_script import _run_job_script
+
+        script = cron_env / "scripts" / "broken.py"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                import sys
+                print("partial")
+                print("oops", file=sys.stderr)
+                sys.exit(3)
+                """
+            )
+        )
+
+        success, output = _run_job_script("broken.py")
+        assert success is False
+        assert "exited with code 3" in output
+        assert "oops" in output
+        assert "partial" in output
+
+    def test_frozen_runtime_script_sys_exit_zero_succeeds(self, cron_env, frozen_runtime):
+        """sys.exit(0) is a clean success, like the subprocess path."""
+        from cron.scheduler_script import _run_job_script
+
+        script = cron_env / "scripts" / "clean_exit.py"
+        script.write_text('import sys\nprint("clean")\nsys.exit(0)\n')
+
+        success, output = _run_job_script("clean_exit.py")
+        assert success is True
+        assert output == "clean"
+
+    def test_frozen_runtime_script_timeout(self, cron_env, frozen_runtime, monkeypatch):
+        """Timeout kills the script process instead of leaving a live thread."""
+        from cron import scheduler as sched_mod
+        from cron.scheduler_script import _run_job_script
+
+        monkeypatch.setattr(sched_mod, "_SCRIPT_TIMEOUT", 1)
+
+        script = cron_env / "scripts" / "slow.py"
+        pid_file = cron_env / "script.pid"
+        script.write_text(
+            "import os, time\nfrom pathlib import Path\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(30)\n"
+        )
+
+        success, output = _run_job_script("slow.py")
+        assert success is False
+        assert "timed out" in output.lower()
+        import psutil
+        assert not psutil.pid_exists(int(pid_file.read_text()))
+
+    def test_frozen_runtime_workdir_and_sibling_import(self, cron_env, frozen_runtime):
+        from cron.scheduler_script import _run_job_script
+
+        (cron_env / "scripts" / "sibling.py").write_text('VALUE = "sibling-loaded"\n')
+        (cron_env / "scripts" / "cwd.py").write_text(
+            'import os, sibling\nprint(sibling.VALUE)\nprint(os.getcwd())\n'
+        )
+        success, output = _run_job_script("cwd.py", workdir=str(cron_env))
+        assert success is True
+        assert output.splitlines() == ["sibling-loaded", str(cron_env)]
 
 
 class TestBuildJobPromptWithScript:

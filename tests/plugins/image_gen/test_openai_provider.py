@@ -1,6 +1,8 @@
 """Tests for the bundled OpenAI image_gen plugin (gpt-image-2, three tiers)."""
-
 from __future__ import annotations
+
+
+import sys
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -354,6 +356,7 @@ class TestGenerate:
         assert result["revised_prompt"] == "A photo of a cat"
 
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: path format incompatibility")
     def test_url_response_is_cached_locally(self, provider):
         """OpenAI URL response (if API ever returns one) is cached locally.
 

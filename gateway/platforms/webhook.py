@@ -44,6 +44,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.tcp_site import start_tcp_site
 from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
+from hermes_cli.port_lock import try_claim_port
 from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
@@ -223,6 +224,7 @@ class WebhookAdapter(BasePlatformAdapter):
         self._dynamic_routes_stat: Optional[tuple] = None
         self._routes: dict[str, dict] = dict(self._static_routes)
         self._runner = None
+        self._port_lock = None  # CN fork: cross-instance port claim (hermes_cli/port_lock.py)
         self._v1_signature_warned: set[str] = set()  # routes already warned about legacy V1 (once per route)
         # Keyed by session chat_id; read by EVERY send() (interim status messages AND the final
         # response) so never pop on send(). TTL-pruned on each POST.
@@ -291,6 +293,25 @@ class WebhookAdapter(BasePlatformAdapter):
         # Without an api_server listener this port is the shared listener: forward a secondary's
         # inbound-port platforms (Twilio, LINE, Teams, ...) registered in shared-listener mode.
         app.router.add_route("*", "/p/{profile}/{tail:.*}", self._handle_profile_ingress)
+
+        # CN fork (9dc6ca18fa): fail fast on a port already in use, and coordinate with other Hermes
+        # instances (gateway / desktop / CLI sharing HERMES_HOME) through the shared port-lock file.
+        # The lock is held for the listener's lifetime and released in disconnect().
+        import socket as _socket
+        try:
+            with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as _s:
+                _s.settimeout(1)
+                _s.connect(('127.0.0.1', self._port))
+            logger.error('[webhook] Port %d already in use. Set a different port in config.yaml: platforms.webhook.port', self._port)
+            return False
+        except (ConnectionRefusedError, OSError):
+            pass  # port is free
+        self._port_lock = try_claim_port(self._port)
+        if self._port_lock is None:
+            logger.error(
+                '[webhook] Port %d is already claimed by another Hermes instance. '
+                'Set a different port in config.yaml: platforms.webhook.port', self._port)
+            return False
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         try:
@@ -298,6 +319,9 @@ class WebhookAdapter(BasePlatformAdapter):
         except OSError as exc:
             await self._runner.cleanup()
             self._runner = None
+            if self._port_lock is not None:
+                self._port_lock.release()
+                self._port_lock = None
             logger.error("[webhook] Could not bind %s:%d: %s. Set a different host or port in config.yaml under "
                          "platforms.webhook.extra.", self._host or "all IPv4+IPv6 interfaces", self._port, exc)
             return False
@@ -313,6 +337,9 @@ class WebhookAdapter(BasePlatformAdapter):
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+        if self._port_lock is not None:
+            self._port_lock.release()
+            self._port_lock = None
         self._mark_disconnected()
         logger.info("[webhook] Disconnected")
 
@@ -957,8 +984,6 @@ class WebhookAdapter(BasePlatformAdapter):
             key = match.group(1)
             if key == "__raw__":
                 return json.dumps(payload, indent=2)[:4000]
-            if key == "event_type":
-                return event_type
             value: Any = payload
             for part in key.split("."):
                 if not isinstance(value, dict):

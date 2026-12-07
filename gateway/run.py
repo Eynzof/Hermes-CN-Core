@@ -1703,6 +1703,11 @@ def load_gateway_config_for_runner() -> "GatewayConfig":
     """
     from hermes_cli.gateway_multiplex_mode import log_multiplex_decision, resolve_multiplex_mode
     cfg = load_gateway_config()
+    # CN fork (9085490d66): an unreadable channel config never multiplexes other profiles.
+    from gateway.channel_config import UNREADABLE
+    if cfg.channel_config_notice == UNREADABLE:
+        cfg.multiplex_profiles = False
+        return cfg
     log_multiplex_decision(resolve_multiplex_mode(cfg))
     if not cfg.multiplex_profiles:
         return cfg
@@ -2059,6 +2064,26 @@ from gateway.restart import (
 
 
 logger = logging.getLogger(__name__)
+
+
+# CN fork (0755bc9cc3): user-facing reply when a Desktop runtime update refuses a turn.
+UPDATE_IN_PROGRESS_REPLY = "⏳ Hermes 内核正在更新，这条消息还没有处理。请一两分钟后重新发送。"
+
+
+def _is_update_in_progress(exc: BaseException) -> bool:
+    """True when ``exc`` (or anything it wraps) is the desktop update gate (CN fork, 0755bc9cc3)."""
+    try:
+        from hermes_cli.update_activity import UpdateInProgress
+    except Exception:
+        return False
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, UpdateInProgress):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _best_effort(fn: Callable[[], Any], debug_msg: Optional[str] = None) -> Any:
@@ -2423,10 +2448,15 @@ async def _probe_audio_duration(path: str) -> Optional[str]:
         except Exception:
             pass
     try:
+        # CN fork (Windows): no console window flash for the ffprobe probe.
+        _subprocess_kwargs = {}
+        if sys.platform == "win32":
+            from hermes_cli._subprocess_compat import windows_hide_flags
+            _subprocess_kwargs["creationflags"] = windows_hide_flags()
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", path,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **_subprocess_kwargs)
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         if proc.returncode == 0:
             return _format_duration(float(stdout.decode().strip()))
@@ -2764,7 +2794,10 @@ def _resolve_hermes_bin() -> Optional[list[str]]:
     try:
         import importlib.util
         if importlib.util.find_spec("hermes_cli") is not None:
-            return [sys.executable, "-m", "hermes_cli.main"]
+            # CN fork: in the PyInstaller-frozen CN runtime sys.executable IS the Hermes CLI, so
+            # ``-m hermes_cli.main`` must be dropped (argparse "invalid choice").
+            from tools.runtime_compat import hermes_cli_argv
+            return hermes_cli_argv()
     except Exception:
         pass
     import shutil
@@ -3483,6 +3516,8 @@ class GatewayRunner(
         active_work = self._describe_active_work() if gateway_state == "draining" else None
         _write_runtime_status_quiet(
             gateway_state=gateway_state, exit_reason=exit_reason,
+            # CN fork (9085490d66): Desktop shows "channels held" while the channel config is bad.
+            channel_start_held=bool(getattr(self, "_running", False) and getattr(self.config, "channel_config_notice", None)),
             restart_requested=self._restart_requested, active_agents=self._active_work_count(),
             active_work=active_work)
 

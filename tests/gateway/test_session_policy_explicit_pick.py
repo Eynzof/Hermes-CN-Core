@@ -16,8 +16,13 @@ def extensions(tmp_path, monkeypatch):
     return {'platform_toolsets': {'cli': ['hermes-cli']}, 'mcp_servers': servers}
 
 
+# [CN-fork] P-039: the context_engine toolset (context_usage / compact) rides every selection except an
+# explicit empty one (tools/toolsets._get_platform_tools); these upstream cases compare the rest.
+_CN_ALWAYS = {'context_engine'}
+
+
 def _toolsets(tmp_path, cfg, pick):
-    return set(build_policy({'source': 'cli', 'cwd': str(tmp_path), 'toolsets': pick}, cfg).toolsets)
+    return set(build_policy({'source': 'cli', 'cwd': str(tmp_path), 'toolsets': pick}, cfg).toolsets) - _CN_ALWAYS
 
 
 def test_a_pick_without_extensions_gets_no_plugin_toolset_or_mcp_server(tmp_path, extensions):
@@ -60,7 +65,7 @@ def builtin_named_plugin_keys(monkeypatch):
 @pytest.mark.parametrize('source', ['cli', 'tui', 'gui', 'acp'])
 def test_a_plugin_key_named_like_a_builtin_does_not_ride_along(tmp_path, builtin_named_plugin_keys, source):
     params = {'source': source, 'cwd': str(tmp_path), 'toolsets': ['session_search']}
-    assert set(build_policy(params, builtin_named_plugin_keys).toolsets) == {'session_search'}
+    assert set(build_policy(params, builtin_named_plugin_keys).toolsets) - _CN_ALWAYS == {'session_search'}
 
 
 def test_a_builtin_named_plugin_key_stays_when_picked(tmp_path, builtin_named_plugin_keys):

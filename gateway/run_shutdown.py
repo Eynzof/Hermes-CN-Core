@@ -1421,11 +1421,20 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # `hermes gateway restart` child inherits; a console-less watcher makes every descendant allocate a
         # visible conhost (#54220/#56747).
         from hermes_cli._launchers import runtime_command
-        if hermes_cmd[1:] == ["-m", "hermes_cli.main"]:  # bootstrap drops PYTHONPATH: bind the respawn to this checkout too
-            hermes_cmd = runtime_command(project_root, python=hermes_cmd[0])
-        watcher_argv = runtime_command(project_root,
-            [str(current_pid), str(restart_after_s), *hermes_cmd, "gateway", "restart"],
-            code=_WINDOWS_RESTART_WATCHER)
+        from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+        if is_frozen_runtime():
+            # CN fork: the PyInstaller-frozen CN runtime has no python to run ``-c`` — sys.executable
+            # IS the Hermes CLI. The hidden ``__gateway-restart-watch`` subcommand (hermes_cli/main.py)
+            # runs the same poll-old-PID-then-respawn logic.
+            watcher_argv = hermes_cli_argv(
+                "__gateway-restart-watch", "--deadline", str(restart_after_s), str(current_pid),
+                "--", *hermes_cmd, "gateway", "restart")
+        else:
+            if hermes_cmd[1:] == ["-m", "hermes_cli.main"]:  # bootstrap drops PYTHONPATH: bind the respawn to this checkout too
+                hermes_cmd = runtime_command(project_root, python=hermes_cmd[0])
+            watcher_argv = runtime_command(project_root,
+                [str(current_pid), str(restart_after_s), *hermes_cmd, "gateway", "restart"],
+                code=_WINDOWS_RESTART_WATCHER)
         watcher_python = watcher_argv[0]
         popen_kwargs = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=watcher_env)
         # Break away from the parent CLI's job object or be reaped when the CLI exits; a job without

@@ -5,6 +5,7 @@ Future the HTTP handler blocks on. No token configured => binds 127.0.0.1 only."
 
 from __future__ import annotations
 
+
 import asyncio
 import contextlib
 import contextvars
@@ -497,6 +498,12 @@ class A2AAdapter(BasePlatformAdapter):
             allowed = set(configured or []) or None
             mapping = {n: tool_registry.get_tool_names_for_toolset(n)
                        for n in tool_registry.get_registered_toolset_names() if allowed is None or n in allowed}
+            # Explicitly configured capabilities must be advertised even when the
+            # live registry has no toolset of that name (fork behaviour); otherwise
+            # an empty/partial registry silently drops them from the Agent Card.
+            if allowed:
+                for n in sorted(allowed):
+                    mapping.setdefault(n, [])
             if mapping:
                 return protocol.skills_from_toolsets(mapping)
         except Exception:

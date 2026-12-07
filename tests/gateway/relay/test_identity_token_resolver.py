@@ -15,8 +15,8 @@ Three modes:
 The HTTP calls and the Nous resolver are monkeypatched; these prove the mode
 SELECTION, the request shapes, and the fail-closed paths.
 """
-
 from __future__ import annotations
+
 
 import io
 import json

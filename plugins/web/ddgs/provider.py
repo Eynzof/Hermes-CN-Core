@@ -4,7 +4,6 @@ install it. Isolation: ``ddgs``/``primp`` can block inside native code while hol
 thread-pool ``future.result(timeout=…)`` cap can never fire and Ctrl+C/SIGTERM freeze the process —
 each search runs in a disposable child process the parent can terminate/kill.
 """
-
 from __future__ import annotations
 
 import concurrent.futures as cf
@@ -114,8 +113,13 @@ def _spawn_worker(env: dict[str, str]) -> subprocess.Popen:
     extra_kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
     # stdin/stdout/stderr stay explicit keyword args so scripts/check_subprocess_stdin.py sees them
     # (TUI gateway inherits stdin). stderr=DEVNULL: a chatty child would deadlock a stdout-only drain.
+    # PyInstaller-frozen runtime (CN desktop): sys.executable is the Hermes CLI
+    # binary, so ``[sys.executable, worker.py]`` ran ``hermes worker.py`` and
+    # argparse exited with code 2 (#620). Use the hidden ``__run-script`` entry.
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+    worker_argv = hermes_cli_argv("__run-script", worker_path) if is_frozen_runtime() else [sys.executable, worker_path]
     return subprocess.Popen(
-        [sys.executable, worker_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        worker_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=env, text=True, encoding="utf-8", errors="replace", **extra_kwargs,
     )
 
@@ -128,7 +132,12 @@ def _parse_envelope(raw: str, proc: subprocess.Popen) -> list[dict[str, Any]]:
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"DDGS worker returned invalid JSON: {raw[:200]!r}") from exc
+        # The worker writes its envelope last; anything a frozen CLI startup
+        # printed before it must not hide the result (#620).
+        try:
+            envelope = json.loads(raw.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            raise RuntimeError(f"DDGS worker returned invalid JSON: {raw[:200]!r}") from exc
     if not isinstance(envelope, dict):
         raise RuntimeError(f"DDGS worker returned an invalid envelope: {envelope!r}")
     if not envelope.get("ok"):

@@ -761,6 +761,9 @@ class GatewayConfig:
     # the profile home's config.yaml/.env. Explicit ``gateway --config <file>`` and programmatic configs
     # leave it False so the home-file reconcile watcher never replaces their platforms.
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
+    # CN fork (9085490d66): set when config.yaml's channel blocks are unreadable/invalid; the held
+    # channels are disabled for this load and the runner reports ``channel_start_held``.
+    channel_config_notice: Optional[str] = field(default=None, init=False, repr=False)
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
@@ -972,10 +975,52 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
         abort_yaml_env_refresh()
         return gw_data
 
+    notice, bad = _channel_config_hold(_home, strict)
     config = GatewayConfig.from_dict(config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict))
     _apply_env_overrides(config)
+    if notice:
+        _apply_channel_config_hold(config, notice, bad)
     _validate_gateway_config(config)
     return config
+
+
+def _channel_config_hold(_home: Path, strict: bool) -> tuple[Optional[str], set]:
+    """CN fork (9085490d66): ``(notice, bad_channel_names)`` for the profile's channel config.
+
+    An unreadable user/managed config.yaml holds every new channel except local/api_server; an
+    invalid channel block holds just that channel (``config_loader`` isolates it so its healthy
+    siblings still load). ``strict`` re-raises instead, like the upstream loader."""
+    from gateway.channel_config import UNREADABLE, invalid_channel_blocks, partial_notice, read_channel_layers
+    from hermes_cli.config import _deep_merge
+    try:
+        user, managed = read_channel_layers(_home)
+        bad = invalid_channel_blocks(_deep_merge(user, managed) if managed else user)
+    except Exception:
+        if strict:
+            raise
+        return UNREADABLE, set()
+    if bad:
+        if strict:
+            raise TypeError("Invalid channel configuration block")
+        return partial_notice(bad), bad
+    return None, set()
+
+
+def _apply_channel_config_hold(config: "GatewayConfig", notice: str, bad: set) -> None:
+    """CN fork (9085490d66): disable the held channels on this load only (files are never rewritten)."""
+    from gateway.channel_config import UNREADABLE
+    logger.warning("%s", notice)
+    config.channel_config_notice = notice
+    for name in bad:
+        try:
+            config.platforms.setdefault(Platform(name), PlatformConfig(enabled=False))
+        except ValueError:
+            continue
+    for platform, settings in config.platforms.items():
+        if platform.value in bad or (
+            notice == UNREADABLE and platform not in {Platform.LOCAL, Platform.API_SERVER}
+        ):
+            settings.enabled = False
 
 
 def _validate_gateway_config(config: GatewayConfig) -> None:

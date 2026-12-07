@@ -145,6 +145,10 @@ def relay_explicitly_disabled() -> bool:
         cfg = read_yaml_layers(home)
         if not isinstance(cfg, dict):
             return False
+        # [CN-fork] 9085490d66: isolate invalid channel blocks exactly as the loader does, so a bad
+        # sibling block (``extra: null``) keeps this relay block's veto instead of dropping it.
+        from gateway.config_loader import _isolate_invalid_channel_blocks
+        _isolate_invalid_channel_blocks(cfg)
         gateway = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
         platforms = merge_platform_sections(cfg, gateway, {})
         bridge_platform_shared_keys(cfg, gateway.get("platforms"), {}, platforms, [Platform.RELAY])
@@ -157,9 +161,16 @@ def relay_explicitly_disabled() -> bool:
     return with_yaml_fallback(home, explicitly_disabled, lambda: False)
 
 
+def _relay_channel_held() -> bool:
+    """CN fork (9085490d66): the relay channel is held while its channel config is invalid/unreadable."""
+    from gateway.channel_config import channel_is_held
+    from hermes_constants import get_hermes_home
+    return channel_is_held(get_hermes_home(), "relay")
+
+
 def relay_url() -> Optional[str]:
     """Effective connector URL; an explicit platform disable vetoes even an env URL."""
-    if relay_explicitly_disabled():
+    if relay_explicitly_disabled() or _relay_channel_held():
         return None
     return _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
 
@@ -829,6 +840,8 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
     With a URL the factory builds a live ``WebSocketRelayTransport``; the adapter
     negotiates the real ``CapabilityDescriptor`` at ``connect()``."""
     if relay_explicitly_disabled():
+        return False
+    if (force or url is not None) and _relay_channel_held():
         return False
     resolved_url = url if url is not None else relay_url()
     if not (force or resolved_url):

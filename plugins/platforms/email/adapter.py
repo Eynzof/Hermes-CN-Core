@@ -1,14 +1,14 @@
 """Email platform adapter for the Hermes gateway: users talk to Hermes by sending email; IMAP (polled)
 receives, SMTP sends. Configured via EMAIL_* env vars or ``platforms.email`` in config.yaml (see website docs)."""
 
+from __future__ import annotations  # P-087: annotations name imaplib/smtplib, which may be None
+
 import asyncio
 import email as email_lib
 from contextlib import contextmanager, suppress
-import imaplib
 import logging
 import os
 import re
-import smtplib
 import socket
 import ssl
 import string
@@ -22,6 +22,42 @@ from email.utils import formatdate, getaddresses, parseaddr
 from email import encoders
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# [CN-fork] P-087: ``connect()`` uses the module-level ``imaplib`` / ``smtplib``
+# names (IMAP4_SSL, IMAP4.error, SMTPAuthenticationError, ...). The import must
+# stay tolerant of a runtime that ships without them — ``_check_dependencies``
+# reports that case at plugin registration — but it must bind the names when
+# they exist, or every connect fails with ``NameError: name 'imaplib' is not
+# defined`` and the adapter is marked fatally broken.
+try:
+    import imaplib
+except ImportError:  # pragma: no cover - reported by _check_dependencies()
+    imaplib = None  # type: ignore[assignment]
+try:
+    import smtplib
+except ImportError:  # pragma: no cover - reported by _check_dependencies()
+    smtplib = None  # type: ignore[assignment]
+
+
+def _check_dependencies() -> None:
+    """Verify that the Python stdlib modules required by this plugin are available.
+
+    The packaged desktop runtime may not include imaplib/smtplib.  Failing
+    early with a clear message lets the plugin loader mark the plugin as
+    unavailable instead of surfacing a raw ``No module named 'imaplib'``.
+    """
+    missing = []
+    for mod in ("imaplib", "smtplib"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if missing:
+        raise RuntimeError(
+            "The email-platform plugin requires the Python standard library modules "
+            f"{', '.join(missing)}, which are not available in this runtime."
+        )
+
 
 from agent.async_utils import safe_schedule_threadsafe
 from agent.i18n import t
@@ -159,14 +195,16 @@ def _create_ipv4_connection(host: str, port: int, timeout: float, source_address
     raise last_error if last_error is not None else OSError(f"No IPv4 address found for {host}:{port}")
 
 
-class _IPv4SMTP(smtplib.SMTP):
-    def _get_socket(self, host, port, timeout):  # type: ignore[override]
-        return _create_ipv4_connection(host, port, timeout, source_address=self.source_address)
+if smtplib is not None:  # P-087: module must import without smtplib; register() reports it
+    class _IPv4SMTP(smtplib.SMTP):
+        def _get_socket(self, host, port, timeout):  # type: ignore[override]
+            return _create_ipv4_connection(host, port, timeout, source_address=self.source_address)
 
-
-class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
-    def _get_socket(self, host, port, timeout):  # type: ignore[override]
-        return self.context.wrap_socket(_create_ipv4_connection(host, port, timeout, source_address=self.source_address), server_hostname=getattr(self, "_host", host))
+    class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+        def _get_socket(self, host, port, timeout):  # type: ignore[override]
+            return self.context.wrap_socket(_create_ipv4_connection(host, port, timeout, source_address=self.source_address), server_hostname=getattr(self, "_host", host))
+else:  # pragma: no cover
+    _IPv4SMTP = _IPv4SMTP_SSL = None  # type: ignore[assignment,misc]
 
 
 def _open_smtp(host: str, port: int, security: str, ctx: ssl.SSLContext, smtp_cls: type, smtp_ssl_cls: type, **kwargs: Any) -> smtplib.SMTP:
@@ -1028,6 +1066,7 @@ _SEND_TARGET_RE = re.compile(r"^\s*[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,
 
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
+    _check_dependencies()  # P-087
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
     ctx.register_platform(
         target_ref_syntax_fn=regex_stripped_parser(_SEND_TARGET_RE),

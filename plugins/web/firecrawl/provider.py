@@ -3,8 +3,8 @@
 Config: ``web.backend`` / ``web.search_backend`` / ``web.extract_backend: firecrawl``.
 Env: FIRECRAWL_API_KEY, FIRECRAWL_API_URL (self-hosted), FIRECRAWL_GATEWAY_URL / TOOL_GATEWAY_*.
 """
-
 from __future__ import annotations
+
 
 import asyncio
 import logging

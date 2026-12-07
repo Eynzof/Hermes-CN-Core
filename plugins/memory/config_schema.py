@@ -8,8 +8,8 @@ Only ``STORAGE_PROVIDER`` reads/writes load the provider itself (in the plugin h
 core reads and writes, or ``provider``, where the provider's ``read_config_fields`` /
 ``write_config_fields`` own the file layout (``agent.memory_provider.MemoryProvider``).
 """
-
 from __future__ import annotations
+
 
 import importlib.util
 import logging

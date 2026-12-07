@@ -10,8 +10,8 @@ Covers the agent half of Shape A (gateway-gateway D-Q1.5b.1 / D-Q1.5c):
 
 The connector HTTP is monkeypatched; the cross-repo E2E exercises the real path.
 """
-
 from __future__ import annotations
+import orjson
 
 import json
 
@@ -43,12 +43,10 @@ def test_identities_multi_platform_keyed_map(monkeypatch):
     monkeypatch.setenv("GATEWAY_RELAY_PLATFORMS", "discord, telegram")
     monkeypatch.setenv(
         "GATEWAY_RELAY_BOT_IDS",
-        json.dumps(
-            {
+        orjson.dumps({
                 "discord": {"botId": "app-1"},
                 "telegram": {"botId": "bot-9", "username": "@my_bot"},
-            }
-        ),
+            }).decode('utf-8'),
     )
     # Order preserved; whitespace in the list trimmed.
     assert relay.relay_platform_identities() == [("discord", "app-1"), ("telegram", "bot-9")]

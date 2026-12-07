@@ -231,7 +231,9 @@ async def test_follow_session_runs_the_profiles_current_toolsets_and_a_frozen_on
         # The toolsets the turn's agent is built with (``_run_agent_display_settings``).
         assert set(policy.current_toolsets(policy.config(authority))) == before['follow'] - {'web'}
         with policy_scope(policy_for_source(runner, pinned.source), authority=authority):
-            assert set(active_policy().toolsets) == before['pinned'] == {'web'}
+            # [CN-fork] P-039: the context_engine toolset (context_usage / compact) rides every session.
+            assert set(active_policy().toolsets) == before['pinned']
+            assert before['pinned'] - {'context_engine'} == {'web'}
     finally:
         await owner.close()
         store.close_all_db_handles()

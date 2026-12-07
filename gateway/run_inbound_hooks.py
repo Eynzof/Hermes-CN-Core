@@ -51,9 +51,15 @@ def _spawn_exec_shell(exec_cmd: str, cwd: Optional[str]) -> subprocess.Popen:
     API key in os.environ), in its own process group so cleanup reaches what the shell starts
     (POSIX; Windows ignores it and _stop_exec_tree walks the tree with taskkill /T)."""
     from terminal_backends.local import build_subprocess_env
+    # CN fork (Windows): no console window flash for a quick command's shell.
+    hide = {}
+    if sys.platform == "win32":
+        from hermes_cli._subprocess_compat import windows_hide_flags
+        hide["creationflags"] = windows_hide_flags()
     return subprocess.Popen(
         exec_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=build_subprocess_env(), cwd=cwd,
         start_new_session=True,  # detached-spawn: ok — awaited; the timeout/cancel path kills its group
+        **hide,
     )
 
 

@@ -387,3 +387,54 @@ async def test_failure_exit_still_stops_cron_housekeeping_and_mcp(monkeypatch):
     for thread in threads + [watcher]:
         thread.join(timeout=2)
         assert not thread.is_alive()
+
+
+# [CN-fork] 8fd322f21f：网关重启后 cron 线程随之启停，排空(draining)时 can_dispatch 为 False。
+# v0.23.6 起 cron 启动在 gateway/run_bootstrap._start_gateway_start_cron_and_housekeeping，官方已传
+# can_dispatch，源码与 fork 等价。原测试走完整 start_gateway，官方新增的会话权威/控制 socket 让桩
+# runner 无法启动，改为直接测这个函数：每次（重新）启动都起一个 ticker，停止事件能让它退出。
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draining", [True, False])
+async def test_start_gateway_starts_and_stops_cron_on_relaunch(
+    tmp_path, monkeypatch, draining
+):
+    """Each (re)launch starts the in-process ticker with the drain gate; the stop event ends it."""
+    import threading
+    from cron.scheduler_provider import InProcessCronScheduler
+    from gateway.run_bootstrap import _start_gateway_start_cron_and_housekeeping
+
+    calls = []
+    started = threading.Event()
+
+    class Runner:
+        def __init__(self):
+            self.config = GatewayConfig()
+            self.adapters = {}
+            self._draining = draining
+            self._external_drain_active = False
+            self._primary_profile_name = "default"
+
+    def run_scheduler(self, stop_event, **kwargs):
+        calls.append(kwargs)
+        started.set()
+        stop_event.wait(5)
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", InProcessCronScheduler)
+    monkeypatch.setattr(InProcessCronScheduler, "start", run_scheduler)
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda stop, **kwargs: stop.wait(5))
+
+    for _ in range(2):
+        started.clear()
+        runner = Runner()
+        cron_stop, _provider, cron_thread, housekeeping = _start_gateway_start_cron_and_housekeeping(runner)
+        assert await asyncio.to_thread(started.wait, 5)
+        cron_stop.set()
+        cron_thread.join(timeout=5)
+        housekeeping.join(timeout=5)
+        assert not cron_thread.is_alive()
+        assert not housekeeping.is_alive()
+
+    assert len(calls) == 2
+    for kwargs in calls:
+        assert kwargs["can_dispatch"]() is (not draining)

@@ -92,8 +92,13 @@ def test_a_non_strict_load_that_fails_mid_bridge_restores_the_last_good_env(home
     assert good["DISCORD_ALLOWED_USERS"][0] == "111" and good["DISCORD_ALLOWED_ROLES"][0] == "2"
     # The Discord list bridges, then the boolean ``telegram:`` block raises later in the same YAML stage.
     _write(home, {"discord": {"allow_from": ["222"]}, "require_mention": True, "telegram": True})
-    load_gateway_config()
-    assert {name: (os.environ.get(name), os.environ.get(bridged_env_marker(name))) for name in good} == good
+    config = load_gateway_config()
+    # [CN-fork] channel-config hold (9085490d66): the invalid ``telegram:`` block holds only Telegram for this
+    # load, so the healthy Discord block is applied as written (new list bridged, dropped roles retracted).
+    assert config.channel_config_notice
+    assert os.environ.get("DISCORD_ALLOWED_USERS") == "222"
+    assert os.environ.get(bridged_env_marker("DISCORD_ALLOWED_USERS")) != good["DISCORD_ALLOWED_USERS"][1]
+    assert "DISCORD_ALLOWED_ROLES" not in os.environ
 
 
 @pytest.mark.parametrize("platform,var", [(Platform.TELEGRAM, "TELEGRAM_REPLY_TO_MODE"),
@@ -107,9 +112,11 @@ def test_a_removed_setting_leftover_never_shapes_the_load_that_retracts_it(home,
     monkeypatch.setenv(bridged_env_marker(var), bridged_env_digest("all"))
     broken = {"enabled": True, "home_channel": {"name": "x"}}  # fails typed construction after the YAML layer
     _write(home, {"platforms": {platform.value: broken}})
-    with pytest.raises(Exception):
-        load_gateway_config()
-    assert (os.environ.get(var), os.environ.get(bridged_env_marker(var))) == ("all", bridged_env_digest("all"))
+    # [CN-fork] channel-config hold (9085490d66): the broken block holds that channel for this load instead
+    # of failing it, and the leftover still never shapes the load.
+    held = load_gateway_config()
+    assert held.channel_config_notice and not held.platforms[platform].enabled
+    assert held.platforms[platform].reply_to_mode != "all"
     _write(home, {"platforms": {platform.value: {"enabled": True}}})
     assert load_gateway_config().platforms[platform].reply_to_mode != "all"
     assert var not in os.environ and bridged_env_marker(var) not in os.environ

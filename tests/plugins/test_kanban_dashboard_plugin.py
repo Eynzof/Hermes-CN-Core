@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+import asyncio
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -170,6 +171,27 @@ def test_tenant_filter(client):
     r = client.get("/api/plugins/kanban/board?tenant=t2")
     total = sum(len(c["tasks"]) for c in r.json()["columns"])
     assert total == 1
+
+
+def test_dashboard_permanent_delete_pins_the_selected_board():
+    """Single and bulk trash deletes must not fall through to Core's current board."""
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bundle = repo_root / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
+    js = bundle.read_text(encoding="utf-8")
+
+    assert (
+        'SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(taskId)}`, board), {'
+        in js
+    )
+    assert (
+        'SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(id)}`, board), '
+        '{ method: "DELETE" })'
+        in js
+    )
+    assert 'SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(taskId)}`, {' not in js
+    assert 'SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(id)}`, { method: "DELETE" })' not in js
+
 
 # ---------------------------------------------------------------------------
 # GET /tasks/:id returns body + comments + events + links
@@ -582,6 +604,44 @@ def test_ws_events_applies_the_dashboard_host_origin_guard(kanban_home, monkeypa
         headers={"host": "127.0.0.1:9119", "origin": "http://127.0.0.1:9119"},
     ) as ws:
         assert ws is not None
+
+
+def test_idle_ws_event_stream_observes_client_disconnect(kanban_home, monkeypatch):
+    """An idle board must still consume the ASGI disconnect frame."""
+    router = _load_plugin_router()
+    endpoint = next(route.endpoint for route in router.routes if route.path == "/events")
+    module = sys.modules[endpoint.__module__]
+    monkeypatch.setattr(module, "_ws_upgrade_authorized", lambda _ws: True)
+    monkeypatch.setattr(module, "_EVENT_POLL_SECONDS", 0.01)
+
+    class FakeWebSocket:
+        query_params = {"since": "0"}
+
+        def __init__(self):
+            self.accepted = False
+            self.receive_calls = 0
+
+        async def accept(self):
+            self.accepted = True
+
+        async def receive(self):
+            self.receive_calls += 1
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send_json(self, _payload):
+            raise AssertionError("an empty board must not send an event payload")
+
+        async def close(self, **_kwargs):
+            return None
+
+    ws = FakeWebSocket()
+
+    async def exercise():
+        await asyncio.wait_for(endpoint(ws), timeout=0.1)
+
+    asyncio.run(exercise())
+    assert ws.accepted is True
+    assert ws.receive_calls == 1
 
 
 # ---------------------------------------------------------------------------

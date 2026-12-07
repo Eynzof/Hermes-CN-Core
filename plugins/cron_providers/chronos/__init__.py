@@ -6,8 +6,8 @@ spawns a periodic wake; reconcile runs only on a warm process (start / on_jobs_c
 Holds no scheduler credentials — speaks only to NAS ``agent-cron`` endpoints with the Nous token.
 Inert unless ``cron.provider: chronos``. Wire contract: ``website/docs/developer-guide/chronos-managed-cron-contract.md``.
 """
-
 from __future__ import annotations
+
 
 import logging
 import threading

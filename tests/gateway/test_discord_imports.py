@@ -16,6 +16,20 @@ class TestDiscordImportSafety:
 
         # Purge the cached module so the import below actually re-runs the
         # module body with discord.py simulated-missing.
+        #
+        # The re-import also rebinds ``plugins.platforms.discord`` on the
+        # parent package. Register that attribute with monkeypatch too, or
+        # after teardown ``import plugins.platforms.discord.adapter as m``
+        # (which walks package attributes) keeps returning this
+        # discord-less copy and later tests see ``m.discord is None``.
+        import plugins.platforms
+
+        monkeypatch.setattr(
+            plugins.platforms,
+            "discord",
+            getattr(plugins.platforms, "discord", None),
+            raising=False,
+        )
         monkeypatch.delitem(sys.modules, "plugins.platforms.discord.adapter", raising=False)
         monkeypatch.delitem(sys.modules, "plugins.platforms.discord", raising=False)
         monkeypatch.setattr(builtins, "__import__", fake_import)

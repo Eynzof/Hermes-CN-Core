@@ -3,8 +3,8 @@
 Env: ``EXA_API_KEY`` (https://exa.ai). Both methods are sync — Exa's SDK is
 sync-only; the dispatcher threads extract when the caller is async.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Dict, List

@@ -4,7 +4,6 @@ natively: dashboard form (``blueprint_form_schema``), pre-filled ``/blueprint`` 
 values into ``cron.jobs.create_job`` kwargs — there is no second job engine. Users never type raw
 cron: ``schedule_template`` fixes the recurrence; only human parts (time, weekdays) are slots.
 """
-
 from __future__ import annotations
 
 import re

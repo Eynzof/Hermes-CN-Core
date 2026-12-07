@@ -347,7 +347,9 @@ def _terminate_bridge_process(proc, *, force: bool = False) -> None:
         try:
             result = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T"] + (["/F"] if force else []),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+                # CN fork: taskkill prints in the OEM/ANSI codepage (GBK on zh-CN
+                # Windows) — locale decode + replace, never strict utf-8.
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=10,
                 check=False,
             )
         except FileNotFoundError:

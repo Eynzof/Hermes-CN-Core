@@ -17,11 +17,10 @@ Refs:
   - PR #6082: M2.7-highspeed → M2.7 for aux model (half-price fix)
   - Commit 773a0faca: same profile-layer fix pattern for `deepseek`
 """
-
 from __future__ import annotations
 
-import pytest
 
+import pytest
 
 @pytest.fixture(params=["minimax", "minimax-cn", "minimax-oauth"])
 def minimax_profile(request):
@@ -37,7 +36,6 @@ def minimax_profile(request):
     profile = providers.get_provider_profile(request.param)
     assert profile is not None, f"{request.param} provider profile must be registered"
     return profile, request.param
-
 
 class TestMinimaxAuxModelM3:
     """MiniMax profile aux model is the new frontier M3, not the stale M2.7.
@@ -69,7 +67,6 @@ class TestMinimaxAuxModelM3:
             f"{resolved!r} but profile advertises {profile.default_aux_model!r} "
             "— the consumer API and the profile have drifted out of sync"
         )
-
 
 
 

@@ -5,8 +5,8 @@ envelope ``{"ok": true, "results": [...]}`` / ``{"ok": false, "error": str}`` to
 stdout, exits. Test hooks (``"test_hook": "sleep"|"gil"|"empty"``) are honored only
 when ``HERMES_DDGS_ALLOW_TEST_HOOKS=1``.
 """
-
 from __future__ import annotations
+
 
 import json
 import os

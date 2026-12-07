@@ -4,8 +4,8 @@ NAS POSTs ``/api/cron/fire`` with a short-lived NAS-minted JWT, verified via PyJ
 hand-rolled) before any job runs. ``get_fire_verifier`` is the pluggable seam so an alternative
 auth mode (direct per-job cron-key) can swap in without a handler change.
 """
-
 from __future__ import annotations
+
 
 import logging
 import threading

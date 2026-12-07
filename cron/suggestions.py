@@ -7,8 +7,8 @@ of source: ``catalog`` (curated starters), ``blueprint`` (skill ``blueprint:`` b
 Accepting calls ``cron.jobs.create_job`` with the stored ``job_spec`` — no second job engine;
 nothing auto-creates (consent-first). Storage mirrors ``cron/jobs.py`` (atomic replace, 0600).
 """
-
 from __future__ import annotations
+
 
 import json
 import logging

@@ -6,7 +6,6 @@ must match the connector's ``relayAuthToken.ts`` ``makeToken`` exactly:
 ``base64url(f"{payload}:{exp}:{sig}")`` with ``sig = HMAC_SHA256(f"{payload}:{exp}",
 secret).hexdigest()``. The connector verifies against a multi-secret rotation list.
 """
-
 from __future__ import annotations
 
 import base64

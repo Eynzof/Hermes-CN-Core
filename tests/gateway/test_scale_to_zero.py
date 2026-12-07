@@ -8,6 +8,8 @@ test without a live gateway.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from gateway.scale_to_zero import (
@@ -180,6 +182,7 @@ def test_not_idle_with_running_agent():
     assert is_idle(**_idle_kwargs(active_work_count=1)) is False
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: AF_UNIX unix-socket flaps stub not available")
 def test_idle_exactly_at_threshold():
     # >= timeout is idle (boundary).
     assert is_idle(**_idle_kwargs(seconds_since_last_inbound=300.0)) is True

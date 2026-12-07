@@ -913,6 +913,8 @@ Windows 平台现在要求使用 PowerShell 7（`pwsh`）或 Windows PowerShell�
   - `d3ccdbdac6`：`scripts/build_model_catalog.py` 的中文镜像地址（运行时地址本来就在）。
 - P-013 的模糊键名修复跳过工具在 registry 里声明的 `compat_args`。官方 `patch` 在静态 schema 之外接受 V4A 的 `mode`/`patch`；修复把 `patch` 改名成 `path`，经 `handle_function_call` 的 V4A 补丁全部失败（回归测试 `test_patch_compat_args_are_never_renamed`）。
 - `scripts/ci` 的 docs-drift 基线按 fork 的配置键和 `/swarm` 重新生成；`tests/ci/test_workflow_job_graph.py` 豁免 P-067 `release-runtime.yml` 的 `runtime-v*-cn.*` tag 触发。
+- P-110 镜像：根目录 `.gitignore` 的 `examples/` 把 OpenViking 插件（固定版本树里位于 `examples/hermes-plugin`）挡在提交之外；加 `!cn_plugin_mirror/**/examples/` 例外后 `cn_vendor_plugins.py --check` 通过。fork 的 release-runtime 测试改按 v0.23.6 结构：IM 适配器和记忆插件来自镜像；钉钉、企微、supermemory、mem0 的依赖直接列在 `cn-desktop`；构建用 pm/lock.json 固定的 Python。
+- 未决：冻结运行时仍安装固定的 `hindsight-client` 0.6.1（`tools/hindsight-wheels.json`），而镜像里 v0.23.6 的 hindsight 插件要求 `>=0.10.1`。先用 strict xfail 测试标出，等决定。
 - P-017 的重复调用提醒改到守卫观察原始结果之后再拼接（两条路径）。之前拼在前面，相同的重放看起来像“结果变了”，抵消了官方的连续成功重放守卫（#137170）。
 - 按 CN 既定行为调整的官方测试（都加了 `[CN-fork] P-NNN` 注释）：P-018（Foundry 没有 key 直接报错）、P-028（强制刷新失败返回内置快照）、P-039（不隐式用 Nous/OpenRouter；恢复 fork 版 `provider_parity` 用例）、P-088（切换标记不合并）、P-090/P-094（check_fn 抛异常记 DEBUG）、P-104（包裹的参数被拆开）、9085490d66（坏渠道块挂起、兄弟渠道照常加载）；官方 `/steer` 改为独立的带外 user 消息（保留 fork 前缀）、clarify 改收 `questions`、`todo` 改名 `todo_list`。
 - 上面之外未移植的：P-061 poll 的 `exit_code_meaning` 和 process 等待的 `block` 别名；全仓 `errors="replace"` 扫改（307028f7e1，机械改动，子进程部分由 P-051 覆盖）。按 D-0038 不移植：jobs 读缓存、单趟合并 sanitize（“Giant optimization”），相应测试已移除。

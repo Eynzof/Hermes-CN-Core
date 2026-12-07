@@ -1036,6 +1036,8 @@ def test_auth_remove_copilot_suppresses_all_variants(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes"
     hermes_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    # [CN-fork] P-113: Copilot auto-discovery needs an explicit Copilot choice.
+    monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda p: True)
 
     # The copilot pool entry is no longer persisted directly in auth.json —
     # `(copilot, gh_cli)` is borrowed and stripped by

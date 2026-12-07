@@ -1389,6 +1389,8 @@ def test_load_pool_does_not_seed_claude_code_when_anthropic_not_configured(tmp_p
 def test_load_pool_seeds_copilot_via_gh_auth_token(tmp_path, monkeypatch):
     """Copilot credentials from `gh auth token` should be seeded into the pool."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # [CN-fork] P-113: Copilot auto-discovery needs an explicit Copilot choice.
+    monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda p: True)
     _write_auth_store(tmp_path, {"version": 1, "credential_pool": {}})
 
     monkeypatch.setattr(
@@ -1501,6 +1503,8 @@ def test_load_pool_gh_cli_suppression_does_not_block_env_tokens(tmp_path, monkey
     suppressing the CLI path also silently dropped env tokens.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # [CN-fork] P-113: Copilot auto-discovery needs an explicit Copilot choice.
+    monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda p: True)
     _write_auth_store(
         tmp_path,
         {

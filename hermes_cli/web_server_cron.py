@@ -360,6 +360,8 @@ def _create_cron_job_sync(body: CronJobCreate, profile: Optional[str] = None):
             timezone=_cron_optional_text(body.timezone),
             grace_minutes=body.grace_minutes,
             wrap_response=body.wrap_response,
+            # CN fork: Desktop cron monitor URL (web_models.CronJobCreate.monitor_url).
+            monitor_url=_cron_optional_text(getattr(body, "monitor_url", None)),
             **{key: getattr(body, key) for key in ("paused", "paused_reason", "catch_up")
                if key in body.model_fields_set})
     except HTTPException:

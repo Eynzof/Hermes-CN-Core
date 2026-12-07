@@ -183,8 +183,9 @@ def test_scoped_onepassword_credential_counts_only_when_the_source_is_enabled(
 
 class TestProfileScopedMessagingReads:
     def test_scoped_read_does_not_show_root_credentials(
-        self, client, isolated_profiles
+        self, client, isolated_profiles, monkeypatch
     ):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "root-process-token")
         resp = client.get(
             "/api/messaging/platforms", params={"profile": "worker_alpha"}
         )
@@ -266,6 +267,80 @@ class TestProfileScopedMessagingReads:
             "all configured messaging platforms failed to connect"
         )
 
+
+
+class TestMessagingDiskCredentials:
+    @pytest.mark.parametrize(
+        "platform,credentials",
+        [
+            # v0.23.6: DingTalk, Feishu, WeCom (+callback) and Weixin left core for catalog plugins
+            # (P-110 mirror); their credential rules ship and are tested with the plugins.
+            ("telegram", {"TELEGRAM_BOT_TOKEN": _VALID_WORKER_BOT_TOKEN}),
+        ],
+    )
+    @pytest.mark.parametrize("explicit_enabled", [None, False])
+    def test_disk_credentials_follow_gateway_enablement(
+        self, client, isolated_profiles, monkeypatch, platform, credentials, explicit_enabled
+    ):
+        import os
+        from agent.secret_scope import current_secret_scope
+        # v0.23.6: importing gateway.run loads the launch home's .env into os.environ (an upstream
+        # module side effect, reached here through the relay view). Take it before .env holds the
+        # credentials so the assertion below still pins the status path itself.
+        import gateway.run  # noqa: F401
+
+        home = isolated_profiles["default"]
+        (home / ".env").write_text(
+            "".join(f"{key}={value}\n" for key, value in credentials.items()),
+            encoding="utf-8",
+        )
+        for key in credentials:
+            monkeypatch.delenv(key, raising=False)
+        if explicit_enabled is not None:
+            (home / "config.yaml").write_text(
+                yaml.safe_dump({"platforms": {platform: {"enabled": explicit_enabled}}}),
+                encoding="utf-8",
+            )
+        previous_scope = current_secret_scope()
+        resp = client.get("/api/messaging/platforms")
+        assert resp.status_code == 200
+        status = next(p for p in resp.json()["platforms"] if p["id"] == platform)
+        assert status["configured"] is True
+        assert status["enabled"] is (explicit_enabled is not False)
+        assert (status["state"] == "disabled") is (explicit_enabled is False)
+        assert all(key not in os.environ for key in credentials)
+        assert current_secret_scope() is previous_scope
+
+    @pytest.mark.skip(reason="v0.23.6: Weixin is a catalog plugin (P-110 mirror); its rules are tested there")
+    def test_partial_weixin_credentials_are_not_configured(self, client, isolated_profiles):
+        home = isolated_profiles["default"]
+        (home / ".env").write_text("WEIXIN_TOKEN=test-token\n", encoding="utf-8")
+        resp = client.get("/api/messaging/platforms")
+        status = next(p for p in resp.json()["platforms"] if p["id"] == "weixin")
+        assert status["configured"] is False
+
+    def test_empty_required_env_keeps_plugin_connection_check(
+        self, client, monkeypatch
+    ):
+        from types import SimpleNamespace
+        import gateway.config as gateway_config
+        from gateway.config import Platform
+        from hermes_cli.web_routers import messaging as messaging_router  # v0.23.6 route module
+
+        entry = {
+            "id": "telegram", "name": "Test", "description": "",
+            "docs_url": "", "env_vars": (), "required_env": (),
+        }
+        monkeypatch.setattr(messaging_router, "_messaging_platform_catalog", lambda: [entry])
+        fake = SimpleNamespace(
+            platforms={Platform.TELEGRAM: SimpleNamespace(enabled=True, home_channel=None)},
+            _is_platform_connected=lambda *args: False,
+        )
+        monkeypatch.setattr(gateway_config, "load_gateway_config", lambda *a, **k: fake)
+        status = client.get("/api/messaging/platforms").json()["platforms"][0]
+        assert status["enabled"] is True
+        assert status["configured"] is False
+        assert status["state"] == "not_configured"
 
 class TestProfileScopedMessagingWrites:
     def test_scoped_write_lands_in_target_profile_env(

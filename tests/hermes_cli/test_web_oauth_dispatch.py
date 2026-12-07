@@ -112,8 +112,6 @@ def test_minimax_login_does_not_launch_anthropic_flow():
     assert body["expires_in"] == 600
 
 
-
-
 def test_minimax_start_route_honors_poller_mock_on_owning_module(tmp_path, monkeypatch):
     """A monkeypatch on ``web_server_oauth._minimax_poller`` must intercept the
     background thread the /start route spawns.
@@ -372,10 +370,6 @@ def test_oauth_session_cannot_be_polled_or_cancelled_from_another_profile(
         _web_server_oauth._oauth_sessions.pop(session_id, None)
 
 
-
-
-
-
 def test_codex_dashboard_worker_stops_polling_after_cancel(tmp_path, monkeypatch):
     """A real DELETE mid-poll must stop the worker before it exchanges/saves tokens.
 
@@ -569,8 +563,6 @@ def test_codex_worker_final_save_is_atomic_with_cancel_delete(tmp_path, monkeypa
     assert sid not in _web_server_oauth._oauth_sessions
 
 
-
-
 def test_anthropic_dashboard_oauth_is_removed_and_external():
     """Anthropic subscription OAuth is not minted by the dashboard anymore."""
 
@@ -613,10 +605,6 @@ def test_accounts_offers_every_oauth_provider_from_catalog():
                 f"{d.slug} is an accounts-tab provider in `hermes model` but is "
                 f"missing from the desktop Accounts tab (/api/providers/oauth)"
             )
-
-
-
-
 
 
 def test_external_oauth_disconnect_rejected_before_auth_mutation(monkeypatch):
@@ -740,10 +728,6 @@ def test_xai_dashboard_poller_seeds_single_entry_and_clears_suppression(tmp_path
     )
 
 
-
-
-
-
 def test_status_falls_through_to_generic_dispatcher_for_catalog_only_provider():
     """Accounts-tab providers with no hardcoded branch reflect REAL status.
 
@@ -796,10 +780,6 @@ def test_qwen_status_card_carries_the_getter_expiry_token_and_auth_file():
     assert out["token_preview"] and "qwen-access-token-secret-xyz" not in out["token_preview"]
 
 
-
-
-
-
 @pytest.mark.parametrize("provider", ["xai-oauth", "minimax-oauth"])
 @pytest.mark.parametrize("event", ["cancel", "expire"])
 def test_dashboard_poller_saves_only_into_the_profile_the_login_started_in(tmp_path, monkeypatch, provider, event):
@@ -844,3 +824,38 @@ def test_dashboard_poller_saves_only_into_the_profile_the_login_started_in(tmp_p
         _web_server_oauth._oauth_sessions.pop(sid, None)
 
     assert saved_into == ([] if event == "cancel" else [str(coder_home)])
+
+
+# --- P-025: OAuth provider-status cache helpers -----------------------------
+
+def test_oauth_status_cache_key_normalizes_profile():
+    """None / "" / whitespace / "current" all collapse to the launch profile key."""
+    import hermes_cli.web_routers.oauth as ws  # v0.23.6: P-025 cache lives with the OAuth routes
+
+    assert ws._oauth_cache_key(None) == "current"
+    assert ws._oauth_cache_key("") == "current"
+    assert ws._oauth_cache_key("   ") == "current"
+    assert ws._oauth_cache_key("current") == "current"
+    assert ws._oauth_cache_key("Coder") == "coder"
+
+
+def test_oauth_status_cache_get_put_ttl_and_invalidate(monkeypatch):
+    """Put is readable within the TTL; expiry and explicit invalidation miss."""
+    import hermes_cli.web_routers.oauth as ws  # v0.23.6: P-025 cache lives with the OAuth routes
+
+    ws._invalidate_oauth_status_cache()
+    payload = [{"id": "fake", "status": {"logged_in": True}}]
+    ws._oauth_status_cache_put("current", payload)
+    assert ws._oauth_status_cache_get("current") == payload
+
+    # Past the TTL the entry is treated as a miss (not returned).
+    monkeypatch.setattr(ws, "_OAUTH_STATUS_TTL_SECONDS", 0.0)
+    assert ws._oauth_status_cache_get("current") is None
+
+    # A healthy TTL serves the entry again; explicit invalidation then drops it
+    # (this is what the connect/disconnect endpoints call).
+    monkeypatch.setattr(ws, "_OAUTH_STATUS_TTL_SECONDS", 20.0)
+    ws._oauth_status_cache_put("current", payload)
+    assert ws._oauth_status_cache_get("current") == payload
+    ws._invalidate_oauth_status_cache()
+    assert ws._oauth_status_cache_get("current") is None

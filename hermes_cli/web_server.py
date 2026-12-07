@@ -210,6 +210,11 @@ def _get_pty_active_session_files(app: FastAPI) -> dict[str, Path]:
     return _app_state_default(app, "pty_active_session_files", dict)
 
 
+# CN fork: Desktop update-activity tracking (hermes_cli/update_activity.py).
+from hermes_cli.update_activity import initialize_update_activity
+
+initialize_update_activity()
+
 app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lifespan=app_lifespan)
 
 from hermes_cli.dashboard_auth.body_limit import AuthBodyLimitMiddleware
@@ -318,7 +323,9 @@ def _has_valid_session_token(request: Request) -> bool:
 # instead (``web_server_file_tickets``), so the session token never lands in
 # their download history or a copyable media URL. The OAuth gate still requires
 # its session cookie; query credentials are only accepted by the loopback gate.
-_QUERY_TOKEN_API_PATHS: frozenset[str] = frozenset({"/api/files/download"})
+# CN fork (P-059): ``/api/media/file`` streams a gateway-local video into the Desktop's
+# ``<video src>``, which cannot set the session header.
+_QUERY_TOKEN_API_PATHS: frozenset[str] = frozenset({"/api/files/download", "/api/media/file"})
 
 
 def _has_valid_query_token(request: Request, path: str) -> bool:
@@ -704,7 +711,32 @@ GATEWAY_RESTART_COOLDOWN_SECONDS = 10.0
 _LAST_GATEWAY_RESTART: Optional[tuple[float, subprocess.Popen, tuple[str, ...]]] = None
 
 
-def _spawn_gateway_restart(profile: Optional[str] = None, *, interrupt: bool = False) -> tuple[subprocess.Popen, bool]:
+def _restart_child_is_serving(proc, command) -> bool:
+    """CN fork: a manual restart child can become the gateway and stay alive indefinitely —
+    it is then the serving gateway, not an in-flight restart to reuse."""
+    if not command:
+        return False
+    from gateway.status import get_runtime_status_running_pid, read_runtime_status
+
+    # A managed runtime writes its state in its own runtime directory, including
+    # when a profile was selected. Plain named profiles write in their own home.
+    home = None
+    path = None
+    if command[0] == "-p":
+        from hermes_cli.profiles import get_profile_dir
+
+        home = get_profile_dir(command[1])
+        if not os.environ.get("HERMES_GATEWAY_RUNTIME_DIR"):
+            path = home / "gateway_state.json"
+    state = read_runtime_status(path)
+    return bool(
+        state and state.get("gateway_state") == "running" and state.get("pid") == proc.pid
+        and get_runtime_status_running_pid(state, expected_home=home) == proc.pid
+    )
+
+
+def _spawn_gateway_restart(profile: Optional[str] = None, *, interrupt: bool = False,
+                           extra_env: Optional[dict[str, str]] = None) -> tuple[subprocess.Popen, bool]:
     """Spawn ``hermes gateway restart``, reusing an in-flight or recent restart.
 
     Concurrent children race each other on the kill-and-start path, so a live
@@ -722,8 +754,12 @@ def _spawn_gateway_restart(profile: Optional[str] = None, *, interrupt: bool = F
     # child refuses while sessions are live.
     subcommand = _gateway_mod._gateway_subcommand(profile, "restart") + ["--interrupt"] * interrupt
     existing = _gateway_mod._ACTION_PROCS.get("gateway-restart")
-    if existing is not None and existing.poll() is None:
-        existing_command = _gateway_mod._ACTION_COMMANDS.get("gateway-restart")
+    existing_command = _gateway_mod._ACTION_COMMANDS.get("gateway-restart")
+    if (existing is not None and existing.poll() is None
+            and not _restart_child_is_serving(existing, existing_command)):
+        if extra_env:
+            # CN fork: a desktop force-takeover must not coalesce onto a plain restart.
+            raise RuntimeError("gateway restart already in progress")
         if existing_command is None or existing_command == tuple(subcommand):
             return existing, True
         raise RuntimeError("gateway restart already in progress for another profile")
@@ -742,7 +778,10 @@ def _spawn_gateway_restart(profile: Optional[str] = None, *, interrupt: bool = F
             )
             return recent_proc, True
 
-    proc = _gateway_mod._spawn_hermes_action(subcommand, "gateway-restart")
+    # CN fork: ``extra_env`` carries the one-shot HERMES_GATEWAY_FORCE_TAKEOVER=1 of a
+    # desktop-initiated takeover (hermes_cli/gateway.py _cmd_restart, issue #168).
+    proc = (_gateway_mod._spawn_hermes_action(subcommand, "gateway-restart") if not extra_env
+            else _gateway_mod._spawn_hermes_action(subcommand, "gateway-restart", env_overrides=extra_env))
     _LAST_GATEWAY_RESTART = (time.monotonic(), proc, tuple(subcommand))
     return proc, False
 
@@ -827,9 +866,20 @@ from hermes_cli.web_routers import (
 
 import hermes_cli.web_routers.desktop_plugins as _desktop_plugin_routes
 import hermes_cli.web_routers.uploads as _upload_routes
+import hermes_cli.web_routers.cn_fork as _cn_fork_routes
+import hermes_cli.web_routers.cn_media as _cn_media_routes
 from fastapi import Depends as _Depends
 from hermes_cli.web_server_surface import route_on as _route_on
 
+# CN fork (P-059): image+video /api/media and /api/media/file — registered before files.py so
+# these handlers win the /api/media path over upstream's image-only one.
+app.include_router(_cn_media_routes.router)
+# CN fork (P-059): drop upstream's shadowed GET /api/media so the app (and the
+# serve-handler ledger) carries exactly one handler for the path.
+_files_routes.router.routes[:] = [
+    _r for _r in _files_routes.router.routes
+    if not (getattr(_r, "path", None) == "/api/media" and "GET" in (getattr(_r, "methods", None) or ()))
+]
 app.include_router(_files_routes.router)
 # The Webapp's routes exist only on the surfaces whose policy names them (404 elsewhere).
 app.include_router(_upload_routes.router, dependencies=[_Depends(_route_on("browser_files"))])
@@ -875,6 +925,8 @@ app.include_router(_webapp_access_routes.router, dependencies=[_Depends(_route_o
 app.include_router(_ui_preferences_routes.router, dependencies=[_Depends(_route_on("ui_preferences"))])
 app.include_router(_gateway_connections_routes.router, dependencies=[_Depends(_route_on("gateway_connections"))])
 app.include_router(_gateway_connections_reach_routes.router, dependencies=[_Depends(_route_on("gateway_connections"))])
+# CN fork: /api/version, /api/upload (P-002), /api/mcp-servers (P-005), /api/v2/events + /api/v2/rpc (P-009).
+app.include_router(_cn_fork_routes.router)
 
 # Plugin API routes and the dashboard auth routes (/login, /auth/*, /api/auth/*)
 # mount before the SPA catch-all so /{full_path:path} doesn't swallow them. Auth
@@ -1579,3 +1631,77 @@ def _start_server_runtime(
                 await server.shutdown()
 
     _run_serve(_serve, config, host, port, headless=headless)
+
+
+# CN fork (P-088 / P-102): history-content normalization used by
+# web_routers/sessions.py GET /api/sessions/{id}/messages.
+_METADATA_MODEL_SWITCH_PREFIXES = (
+    "[System: The active model for this chat has changed to",
+    "[Note: model was just switched",
+)
+
+_MODEL_SWITCH_MARKER_END = "about what model/provider is active.]"
+
+_IMAGE_METADATA_RE = re.compile(
+    r"^\[The user attached an image[\s\S]*?\]\n?"
+    r"\[(?:If you need a closer look, use |You can examine it with )"
+    r"vision_analyze (?:with |using )?image_url: [^\]\n]+\]",
+    re.MULTILINE,
+)
+
+
+def _strip_leading_model_switch_marker(text: str) -> str:
+    """Return what follows a leading model-switch marker ("" when nothing)."""
+    end = text.find(_MODEL_SWITCH_MARKER_END)
+    if end >= 0:
+        return text[end + len(_MODEL_SWITCH_MARKER_END):].strip()
+    end = text.find("]\n")
+    if end >= 0:
+        return text[end + 1:].strip()
+    return ""
+
+
+def _normalize_message_content(content: Any) -> Any:
+    """Strip internal metadata prefixes from persisted message content.
+
+    Returns None for metadata-only messages (to be dropped entirely),
+    or the original/clean content for normal messages.
+
+    CN fork (P-102, Desktop #739): multimodal user rows are stored as
+    ``\x00json:[...]`` and come back from ``SessionDB`` as a list of parts.
+    Calling ``.strip()`` on that list made ``GET /api/sessions/{id}/messages``
+    return 500 for the whole session. Normalize each text part instead and
+    pass any other non-string content through unchanged.
+    """
+    if not content:
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                text = _normalize_message_content(part["text"])
+                if not text:
+                    continue
+                if text != part["text"]:
+                    part = {**part, "text": text}
+            parts.append(part)
+        return parts or None
+    if not isinstance(content, str):
+        return content
+    stripped = content.strip()
+    # Check for model-switch markers
+    for prefix in _METADATA_MODEL_SWITCH_PREFIXES:
+        if stripped.startswith(prefix):
+            # CN fork (P-088): before the fix, the alternation repair merged
+            # the marker and the next user ask into one row ("marker\n\nask").
+            # Show the ask instead of dropping the user's message with it.
+            remainder = _strip_leading_model_switch_marker(stripped)
+            return remainder or None
+    # Check for image pre-analysis metadata
+    if _IMAGE_METADATA_RE.match(stripped):
+        return None  # drop entirely
+    return content

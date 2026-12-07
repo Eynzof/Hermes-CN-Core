@@ -10,8 +10,8 @@ Covered: the gateway warmup import completes before the lifespan yields
 state.db reconcile worker, and /api/status runs its slow drain-timeout resolution off
 the event loop so a concurrent fast endpoint (/api/version) still responds.
 """
-
 from __future__ import annotations
+
 
 import asyncio
 import time

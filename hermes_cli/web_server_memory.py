@@ -71,8 +71,6 @@ def _memory_provider_setup_manifest(name: str) -> tuple[dict, dict]:
 
 
 def _memory_provider_setup_info(name: str) -> dict[str, Any]:
-    import pm
-
     try:
         setup, inputs = _memory_provider_setup_manifest(name)
     except Exception:
@@ -80,7 +78,18 @@ def _memory_provider_setup_info(name: str) -> dict[str, Any]:
         return {"pip_dependencies": [], "python_dependencies_declared": True,
                 "external_dependencies": [], "required_env": [], "dependencies_installed": False}
     try:
-        python_ready = not inputs or pm.venv_is_current(**inputs)
+        if getattr(__import__("sys"), "frozen", False):
+            # CN fork (P-015): the frozen Desktop runtime has no PM venv; deps are pre-baked,
+            # except the on-demand Hindsight component, which is ready once it verifies.
+            if name == "hindsight":
+                from tools.frozen_hindsight import activate
+                python_ready = activate()
+            else:
+                python_ready = True
+        else:
+            import pm
+
+            python_ready = not inputs or pm.venv_is_current(**inputs)
     except Exception:
         _log.debug("Could not read dependency state for %s", name, exc_info=True)
         python_ready = False

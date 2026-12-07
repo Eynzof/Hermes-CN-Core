@@ -1,10 +1,12 @@
 """Tests for hermes_cli.web_server and related config utilities."""
 
 import asyncio
-import os
+import io
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -114,6 +116,9 @@ def _install_example_plugin(_isolate_hermes_home):
     #      and start serving requests against a torn-down HERMES_HOME.
     app = web_server.app
     original_routes = list(app.router.routes)
+    # ``include_router`` also wraps ``app.router.lifespan_context`` with the
+    # plugin router's lifespan; restore it too so mounts don't stack up.
+    original_lifespan = app.router.lifespan_context
 
     # Bust the module-level cache and re-discover so the example plugin
     # shows up in `_get_dashboard_plugins()`. `_mount_plugin_api_routes`
@@ -149,6 +154,7 @@ def _install_example_plugin(_isolate_hermes_home):
         # routes so the next test sees a clean app — and clear the
         # cache for the same reason.
         app.router.routes[:] = original_routes
+        app.router.lifespan_context = original_lifespan
         web_server._dashboard_plugins_cache = None
 
 
@@ -199,8 +205,6 @@ class TestRedactKey:
 
     def test_short_key_fully_masked(self):
         assert redact_key("short") == "***"
-
-
 
 
     def test_session_token_resolution_preserves_loaded_app_auth(self, monkeypatch):
@@ -2556,6 +2560,7 @@ class TestConfigRoundTrip:
             "Shallow-merge regression: agent.x_dashboard_invisible_test_key " \
             "was wiped when the frontend sent a partial agent dict."
 
+
     def test_schema_types_match_config_values(self):
         """Every schema field should have a matching-type value in the config."""
         config = self.client.get("/api/config").json()
@@ -3104,7 +3109,6 @@ class TestDesktopHostRendezvousIsolation:
         """A Desktop child must not block a separately supervised public dashboard, yet a
         terminal `hermes plugins install` on a Desktop-only box must still find it (#119644):
         it publishes under its OWN role, which the attach ladder never reads."""
-        import io
         import urllib.request
         from gateway import host_rendezvous as hr
         from hermes_cli import web_server
@@ -3326,6 +3330,7 @@ class TestModelContextLength:
         assert isinstance(result["model"], dict)
         assert result["model"]["context_length"] == 100000
         assert "model_context_length" not in result  # virtual field removed
+
 
     def test_denormalize_context_length_alone_is_applied(self):
         """The Settings autosave now sends a diff, not the full draft: editing

@@ -86,9 +86,14 @@ async def get_config(profile: Optional[str] = None, include_defaults: bool = Tru
     # the whole gateway for >1s. asyncio.to_thread copies the contextvar
     # context, so the profile override stays scoped to the worker thread.
     # Opt in to saved values so clients can distinguish user choices from defaults.
-    config = await scoped_to_thread(
-        profile, lambda: _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
-    )
+    def _read():
+        # CN fork: first Desktop launch materialises the starter config.yaml.
+        from hermes_cli.config import ensure_starter_config_file
+        with contextlib.suppress(Exception):
+            ensure_starter_config_file()
+        return _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
+
+    config = await scoped_to_thread(profile, _read)
     # Strip internal keys that the frontend shouldn't see or send back
     return {k: v for k, v in config.items() if not k.startswith("_")}
 
@@ -153,7 +158,18 @@ async def update_config(
                 # would save the PUT body alone over the whole file.
                 existing = require_readable_config_before_write()
                 incoming = _denormalize_config_from_web(body.config)
-                merged = _deep_merge(existing, incoming)
+                # CN fork: the Desktop memory page writes memory.memory_char_limit directly.
+                incoming_memory = incoming.get("memory")
+                if isinstance(incoming_memory, dict) and "memory_char_limit" in incoming_memory:
+                    memory_char_limit = incoming_memory["memory_char_limit"]
+                    if (isinstance(memory_char_limit, bool) or not isinstance(memory_char_limit, int)
+                            or not 1 <= memory_char_limit <= 8000):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="memory.memory_char_limit must be an integer between 1 and 8000")
+                # CN fork: ``providers`` is replaced wholesale so a provider the Desktop removed
+                # does not survive the merge (config._deep_merge replace_keys).
+                merged = _deep_merge(existing, incoming, replace_keys={"providers"})
                 _drop_carried_route_state(existing, merged)
                 # Compare normalized approvals.mode across the in-memory
                 # documents, not config blocks and not cache re-reads: the page
@@ -288,10 +304,21 @@ async def get_env_vars(profile: Optional[str] = None):
 
 
 def _get_env_vars_sync(profile: Optional[str] = None):
+    from hermes_cli.web_server_profiles import _is_other_profile
+    catalog_meta = _catalog_provider_env_metadata()
+    use_process_environment = not _is_other_profile(profile)
     with _profile_scope(profile):
         env_on_disk = load_env()
+        # CN fork: the running Core can authenticate with process-environment credentials
+        # (Desktop-injected). Report those known settings too, without borrowing another
+        # profile's process environment or persisting secrets into the profile file.
+        if use_process_environment:
+            from hermes_cli.config import get_env_value
+            for key in set(OPTIONAL_ENV_VARS) | set(catalog_meta):
+                value = get_env_value(key)
+                if value:
+                    env_on_disk[key] = value
     channel_keys = _channel_managed_env_keys()
-    catalog_meta = _catalog_provider_env_metadata()
 
     def _row(var_name: str, info: dict, *, custom: bool = False) -> dict:
         value = env_on_disk.get(var_name)

@@ -808,7 +808,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True)):
+    include_compacted: bool = Query(False), inline_images: bool = Query(True),
+    include_failed_turns: bool = Query(False)):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
 
@@ -831,15 +832,63 @@ async def get_session_messages(
         rows = store.messages.read_transcript(sid, TranscriptRead(
             view=TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE, limit=_limit,
             offset=offset, latest=latest_page, include_lineage=True))
-        return sid, _limit, [row.as_wire_row() for row in rows]
+        failures = None
+        if include_failed_turns:
+            # CN fork (P-100): failed turns of this session, merged below
+            # as status="error" messages. Page edges: a failure anchored
+            # before the first row belongs to the oldest page, one after
+            # the last row to the newest page.
+            import hermes_state_turns
+
+            reached_end = len(rows) < _limit
+            failures = (
+                hermes_state_turns.get_turn_failures(store, [sid]),
+                reached_end if latest_page else offset == 0,
+                offset == 0 if latest_page else reached_end,
+            )
+        return sid, _limit, [row.as_wire_row() for row in rows], failures
 
     result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, messages = result
+    sid, _limit, messages, turn_failures = result
+    # CN fork: strip internal metadata prefixes (model-switch notices,
+    # image pre-analysis stubs) from persisted user content (P-102 lives in
+    # web_server._normalize_message_content: multimodal list content).
+    from hermes_cli.web_server import _normalize_message_content
+    normalized = []
+    for msg in messages:
+        if msg.get("role") == "user" and msg.get("content"):
+            content = _normalize_message_content(msg["content"])
+            if content is None:
+                continue
+            if content != msg["content"] and msg.get("display_kind") == "model_switch":
+                # A pre-P-088 merged marker+ask row: what is left is the
+                # user's own message, not a timeline marker.
+                msg = {**msg, "display_kind": None}
+            msg = {**msg, "content": content}
+        normalized.append(msg)
+    messages = normalized
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
+    # CN fork (P-100): every row carries its turn identity at the top level
+    # (turn_id, message_id, client_message_id, session_seq / seq_epoch /
+    # seq_session_id; None when unknown), so a client merges live events and
+    # history by id. Failed turns join only with include_failed_turns=true.
+    import hermes_state_turns
+
+    projected_messages = [
+        hermes_state_turns.promote_turn_identity(m) for m in projected_messages
+    ]
+    if turn_failures is not None:
+        failures, is_oldest_page, is_newest_page = turn_failures
+        projected_messages = hermes_state_turns.merge_turn_failures(
+            projected_messages,
+            failures,
+            include_before_first=is_oldest_page,
+            include_after_last=is_newest_page,
+        )
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the

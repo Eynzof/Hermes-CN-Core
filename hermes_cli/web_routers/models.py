@@ -426,7 +426,9 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
                 from hermes_cli.model_selection_guards import combined_selection_warning
 
                 # Pricing lookup can hit models.dev / a /models endpoint on a cache miss — off the loop.
-                warning = await asyncio.to_thread(combined_selection_warning, model, provider=provider, base_url=base_url)
+                # CN fork (P-028): cache/bundled snapshot only — never block a model-set on the network.
+                warning = await asyncio.to_thread(combined_selection_warning, model, provider=provider, base_url=base_url,
+                                                  allow_network=False)
             except Exception:
                 warning = None
             if warning is not None:

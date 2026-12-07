@@ -27,6 +27,7 @@ from hermes_cli.web_routers._common import scoped_to_thread
 from plugins.memory.config_schema import (
     STORAGE_FLAT_JSON, STORAGE_PROVIDER, ProviderConfigSchema, ProviderField, get_provider_config_schema,
 )
+from datetime import UTC
 
 _log = logging.getLogger("hermes_cli.web_server")
 router = APIRouter()
@@ -517,6 +518,50 @@ async def get_memory_provider_config(name: str, surface: Optional[str] = None, p
         return await scoped_to_thread(profile, _run)
 
 
+@router.get("/api/memory/providers/{name}/status")
+async def get_memory_provider_runtime_status(name: str, profile: Optional[str] = None):
+    """CN fork (P-055): read-only runtime status of one memory backend (Desktop memory page).
+
+    Uses the optional ``MemoryProvider.get_runtime_status()`` hook; providers without it
+    report "not supported". The response shape is fixed so the Desktop can render any
+    provider uniformly."""
+    _require_valid_memory_provider_name(name)
+
+    def _run():
+        from datetime import datetime, timezone
+        from hermes_cli.web_server_memory import _normalize_memory_provider_name
+
+        provider = _load_memory_provider(name)
+        if provider is None:
+            if not _memory_provider_manifest(name):
+                raise _unknown_provider(name)
+            snapshot = None
+        else:
+            try:
+                snapshot = provider.get_runtime_status()
+            except Exception as exc:
+                _log.warning("Memory provider status probe failed for %s: %s", name, exc)
+                snapshot = {"configured": provider.is_available(), "reachable": False,
+                            "healthy": False, "error": str(exc)}
+        memory_config = load_config().get("memory")
+        active = (_normalize_memory_provider_name(memory_config.get("provider"))
+                  if isinstance(memory_config, dict) else "")
+        common = {
+            "provider": name, "active": active == name, "configured": False, "reachable": False,
+            "healthy": False, "endpoint": "", "console_url": "", "version": "",
+            "checked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "error": "Runtime monitoring is not supported by this provider.", "details": None,
+        }
+        if isinstance(snapshot, dict):
+            for key in ("configured", "reachable", "healthy", "endpoint", "console_url",
+                        "version", "error", "details"):
+                if key in snapshot:
+                    common[key] = snapshot[key]
+        return common
+
+    return await scoped_to_thread(profile, _run)
+
+
 @router.post("/api/memory/providers/{name}/setup")
 async def setup_memory_provider(name: str, body: MemoryProviderSetupRequest,
                                 profile: Optional[str] = None):
@@ -559,6 +604,13 @@ async def update_memory_provider_config(
         if provider is None:
             raise _unknown_provider(name)
         _write_memory_provider_config_values(name, provider, values)
+        if not getattr(body, "activate", True):
+            # CN fork: Desktop saves a provider's settings without switching the active
+            # memory backend (``activate: false``); report whichever provider stays active.
+            from hermes_cli.web_server_memory import _normalize_memory_provider_name
+            _invalidate_plugins_hub_cache()
+            active = _normalize_memory_provider_name(_memory_section(load_config()).get("provider"))
+            return {"ok": True, "active": active}
         _require_memory_provider_ready(name)
         with CONFIG_MUTATION_LOCK:  # RMW span vs. the dashboard's config autosave
             config = load_config()

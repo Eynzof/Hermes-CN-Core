@@ -1,10 +1,19 @@
 """Web launch keeps freshness/serialization but never masks a failed build."""
 import os
 import time
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+# POSIX-only: /usr/bin/npm path assertions and fcntl flock serialization.
+# On Windows npm resolves from the real PATH (find_node_executable_on_path scans
+# PATH directly, bypassing the shutil.which mock) and fcntl does not exist.
+win32_posix_web_build = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX-only: /usr/bin/npm path assertion + fcntl flock",
+)
 
 from hermes_cli.main_web_build import _build_web_ui, _web_ui_build_needed
 from tests.hermes_cli.test_source_build import stamp_product, copy_freshness_scripts, use_host_node_as_pm_node

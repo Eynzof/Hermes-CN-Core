@@ -12,6 +12,17 @@ from hermes_cli.pty_session import run_reaper
 logger = logging.getLogger("hermes_cli.web_server")
 
 
+def _warm_platform_registry() -> None:
+    """[CN-fork] P-040: ``platform_registry.plugin_entries()`` imports every bundled IM adapter module
+    on first call (discord.py alone can take 10s+ on a cold install) and the Desktop calls
+    /api/messaging/platforms during its first boot paint. Lifespan fires this off-thread; never raises."""
+    try:
+        from gateway.platform_registry import platform_registry
+
+        platform_registry.plugin_entries()
+    except Exception:
+        pass
+
 def _unlink_pty_markers(app: FastAPI) -> None:
     """Second pass after ``PTY_REGISTRY.close_all()``: drop channel markers left in app state,
     including stale paths from sessions reaped earlier (``PtySession.close()`` only removes
@@ -62,6 +73,19 @@ async def standalone_lifespan(app: "FastAPI"):
     # import holds the GIL, so run_in_executor still froze the loop 15-22s and
     # the Desktop's 10s ready-probe timed out (GH-73083).
     _warm_gateway_module()
+
+    # [CN-fork] P-040: pre-resolve the platform plugin registry off-thread (see _warm_platform_registry).
+    threading.Thread(target=_warm_platform_registry, name="cn-platform-registry-warm", daemon=True).start()
+
+    # [CN-fork] P-028: warm the models.dev registry off-thread. Hot paths read it
+    # non-blocking (cache/bundled snapshot); this only refreshes the shared disk cache.
+    # Honours HERMES_DISABLE_MODELS_DEV_PREWARM (tests).
+    try:
+        from agent.models_dev import prewarm_models_dev_async
+
+        prewarm_models_dev_async()
+    except Exception:
+        pass
 
     # Snapshot the checkout revision so lazy-import paths (model picker) can
     # refuse with "restart required" after `hermes update` replaced the code

@@ -191,6 +191,41 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             "0 disables the deadline; values above 600 are clamped."
         ),
     },
+    # --- CN fork: Desktop settings fields ---
+    "memory.memory_char_limit": {
+        "type": "number", "description": "MEMORY.md character limit (1-8000)", "minimum": 1, "maximum": 8000,
+    },
+    "display.theme": {
+        "type": "select", "description": "UI color mode (auto = detect from terminal)",
+        "options": ["auto", "light", "dark"],
+    },
+    # Voice provider fields (options are UI guidance; the runtime accepts any value).
+    "stt.local.language": {
+        "type": "string", "description": "Local Whisper language hint (blank = auto-detect; e.g. zh, en)",
+    },
+    "stt.elevenlabs.language_code": {
+        "type": "string", "description": "ElevenLabs Scribe language code (blank = auto-detect; e.g. eng, zho)",
+    },
+    "stt.elevenlabs.tag_audio_events": {
+        "type": "boolean", "description": "Tag audio events (music, laughter, etc.) in Scribe transcripts",
+    },
+    "stt.elevenlabs.diarize": {"type": "boolean", "description": "Speaker diarization for ElevenLabs Scribe"},
+    "tts.edge.voice": {"type": "string", "description": "Edge TTS voice name (e.g. zh-CN-XiaoxiaoNeural)"},
+    "tts.openai.model": {
+        "type": "select", "description": "OpenAI TTS model",
+        "options": ["gpt-4o-mini-tts", "gpt-4o-tts", "tts-1", "tts-1-hd"],
+    },
+    "tts.openai.voice": {
+        "type": "select", "description": "OpenAI TTS voice",
+        "options": ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable",
+                    "marin", "nova", "onyx", "sage", "shimmer", "verse"],
+    },
+    "tts.elevenlabs.voice_id": {
+        "type": "string", "description": "ElevenLabs voice ID (dynamic list via /api/audio/elevenlabs/voices)",
+    },
+    "tts.elevenlabs.model_id": {"type": "string", "description": "ElevenLabs TTS model (e.g. eleven_multilingual_v2)"},
+    "tts.neutts.device": {"type": "select", "description": "NeuTTS inference device", "options": ["cpu", "cuda", "mps"]},
+    "tts.xai.speed": {"type": "number", "description": "xAI playback speed (0.7-1.5)", "minimum": 0.7, "maximum": 1.5},
 }
 
 # Small categories fold into a bigger tab to avoid one-field orphan tabs. Several sources
@@ -931,6 +966,16 @@ def _denormalize_config_from_web(config: dict[str, Any]) -> dict[str, Any]:
             ctx_override = 0
 
     model_val = config.get("model")
+    if isinstance(model_val, dict):
+        # CN fork: the Desktop sends ``model`` as a dict; keep it and apply the context override.
+        model_dict = dict(model_val)
+        if ctx_sent:
+            if ctx_override > 0:
+                model_dict["context_length"] = ctx_override
+            else:
+                model_dict.pop("context_length", None)
+        config["model"] = model_dict
+        return config
     has_model = isinstance(model_val, str) and bool(model_val)
     if not (has_model or ctx_sent):
         return config

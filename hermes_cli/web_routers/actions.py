@@ -158,11 +158,15 @@ def _persisted_action_id(log_dir: Path, name: str) -> Optional[str]:
 
 
 @router.post("/api/gateway/restart")
-async def restart_gateway(profile: Optional[str] = None):
+async def restart_gateway(force: bool = False, profile: Optional[str] = None):
     """Kick off a ``hermes gateway restart --interrupt`` in the background: the user-commanded force
-    path that supersedes a drain (D6, 19b26244046), so live sessions do not refuse it."""
+    path that supersedes a drain (D6, 19b26244046), so live sessions do not refuse it.
+
+    CN fork: ``force=1`` requests a desktop-managed takeover of a foreign Windows gateway
+    service (HERMES_GATEWAY_FORCE_TAKEOVER=1 on the child, issue #168)."""
+    extra_env = {"HERMES_GATEWAY_FORCE_TAKEOVER": "1"} if force else None
     with http_failure("Failed to spawn gateway restart", 500, "Failed to restart gateway"):
-        proc, _reused = _spawn_gateway_restart(profile, interrupt=True)
+        proc, _reused = _spawn_gateway_restart(profile, interrupt=True, extra_env=extra_env)
     return {"ok": True, "pid": proc.pid, "name": "gateway-restart"}
 
 

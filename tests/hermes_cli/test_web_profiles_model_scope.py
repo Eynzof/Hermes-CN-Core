@@ -58,6 +58,10 @@ def probe(monkeypatch):
 
     import hermes_cli.models_validate as mv
     monkeypatch.setattr(mv, "validate_requested_model", _fake_validate)
+    # [CN-fork] P-101: a config-declared model (``acme/mini`` here) skips the live validation the
+    # probe sits on; turn that short-circuit off so the scoped key still reaches the probe.
+    import hermes_cli.model_switch as ms
+    monkeypatch.setattr(ms, "_declared_model_for_provider", lambda *a, **k: False)
     return captured
 
 

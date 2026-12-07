@@ -680,14 +680,87 @@ def _profile_account_row(d) -> Optional[dict[str, Any]]:
     }
 
 
+# ---------------------------------------------------------------------------
+# OAuth status cache (CN fork P-025) — keep the Desktop Models page responsive.
+# Assembling the Accounts-tab list calls each provider's auth-status helper, and a
+# few touch the network/subprocess; the Desktop fetched it on every open AND every
+# window refocus. Cache the assembled payload briefly per profile, run the
+# per-provider checks concurrently, and bust the cache on any connect/disconnect.
+# ``refresh=true`` bypasses the cache.
+# ---------------------------------------------------------------------------
+_OAUTH_STATUS_TTL_SECONDS = 20.0
+_OAUTH_STATUS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_OAUTH_STATUS_CACHE_LOCK = __import__("threading").Lock()
+
+
+def _oauth_cache_key(profile: Optional[str]) -> str:
+    requested = (profile or "").strip().lower()
+    return requested or "current"
+
+
+def _oauth_status_cache_get(key: str) -> Optional[list[dict[str, Any]]]:
+    with _OAUTH_STATUS_CACHE_LOCK:
+        hit = _OAUTH_STATUS_CACHE.get(key)
+        if hit is not None and (time.monotonic() - hit[0]) < _OAUTH_STATUS_TTL_SECONDS:
+            return hit[1]
+    return None
+
+
+def _oauth_status_cache_put(key: str, providers: list[dict[str, Any]]) -> None:
+    with _OAUTH_STATUS_CACHE_LOCK:
+        _OAUTH_STATUS_CACHE[key] = (time.monotonic(), providers)
+
+
+def _invalidate_oauth_status_cache() -> None:
+    """Drop cached OAuth status so the next GET reflects a connect/disconnect."""
+    with _OAUTH_STATUS_CACHE_LOCK:
+        _OAUTH_STATUS_CACHE.clear()
+
+
+def _resolve_provider_statuses(catalog: list[dict[str, Any]]) -> list[Any]:
+    """Each provider's status, resolved concurrently (P-025); a failure becomes a not-logged-in row."""
+    import concurrent.futures
+    import contextvars
+
+    if len(catalog) <= 1:
+        out = []
+        for p in catalog:
+            try:
+                out.append(_resolve_provider_status(p["id"], p.get("status_fn")))
+            except Exception as exc:
+                out.append({"logged_in": False, "error": str(exc)})
+        return out
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(catalog)),
+                                               thread_name_prefix="oauth-status") as pool:
+        # copy_context per task: the profile override is a contextvar of this worker thread.
+        futures = [pool.submit(contextvars.copy_context().run, _resolve_provider_status, p["id"], p.get("status_fn"))
+                   for p in catalog]
+        out = []
+        for fut in futures:
+            try:
+                out.append(fut.result())
+            except Exception as exc:
+                out.append({"logged_in": False, "error": str(exc)})
+        return out
+
+
 @router.get("/api/providers/oauth")
-async def list_oauth_providers(profile: Optional[str] = None):
+async def list_oauth_providers(profile: Optional[str] = None, refresh: bool = False):
     """Every OAuth-capable provider with current status (token_preview is the last
     N chars, never the full token; disconnect_command only for external providers)."""
+    # The module-level TestClient app is shared across tests; each test gets its own
+    # HERMES_HOME under the same "current" key, so skip the cache under pytest.
+    cache_enabled = not os.environ.get("PYTEST_CURRENT_TEST")
+    cache_key = _oauth_cache_key(profile)
+    if cache_enabled and not refresh:
+        cached = _oauth_status_cache_get(cache_key)
+        if cached is not None:
+            return {"providers": cached}
+
     def _run():
         providers = []
-        for p in _build_oauth_catalog():
-            status = _resolve_provider_status(p["id"], p.get("status_fn"))
+        catalog = _build_oauth_catalog()
+        for p, status in zip(catalog, _resolve_provider_statuses(catalog)):
             disconnect_hint = _oauth_provider_disconnect_hint(p, status)
             providers.append({
                 "id": p["id"], "name": p["name"], "flow": p["flow"],
@@ -700,7 +773,10 @@ async def list_oauth_providers(profile: Optional[str] = None):
             })
         return {"providers": providers}
 
-    return await scoped_to_thread(profile, _run)
+    result = await scoped_to_thread(profile, _run)
+    if cache_enabled:
+        _oauth_status_cache_put(cache_key, result["providers"])
+    return result
 
 
 def _reject_if_not_disconnectable(provider: dict[str, Any], status: dict[str, Any]) -> None:
@@ -761,6 +837,7 @@ async def disconnect_oauth_provider(
 ):
     """Disconnect an OAuth provider. Token-protected (matches /env/reveal)."""
     _require_token(request)
+    _invalidate_oauth_status_cache()  # CN fork P-025
 
     def _run():
         from providers import get_provider_profile
@@ -944,6 +1021,10 @@ async def poll_oauth_session(provider_id: str, session_id: str, profile: Optiona
 
     # The poller thread writes the session dict, so watching it costs no network.
     await _long_poll(_status, lambda status: status != "pending", wait, tick=0.25)
+    if sess.get("status") == "approved":
+        # CN fork P-025: a background sign-in just completed; drop the cached status so
+        # the UI's follow-up refetch shows it as connected.
+        _invalidate_oauth_status_cache()
     return {
         "session_id": session_id, "status": sess["status"],
         "error_message": sess.get("error_message"), "expires_at": sess.get("expires_at"),

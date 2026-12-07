@@ -685,6 +685,19 @@ async def get_status(profile: Optional[str] = None,
         status["gateway_mode"] = topology["gateway_mode"]
         status["multiplex_standalone_reason"] = topology.get("multiplex_standalone_reason")
 
+        # CN fork: channel-config read notice (gateway/channel_config.py — a failed channel config
+        # read pauses new connections and keeps the running settings). Verified callers only.
+        if verified or not auth["auth_required"]:
+            try:
+                from gateway.channel_config import channel_config_notice
+                home = profile_dir if profile_dir else get_hermes_home()
+                record = gateway["runtime"] or {}
+                owner_held = bool(gateway_running and record.get("channel_start_held")
+                                  and record.get("hermes_home") == str(Path(home).resolve()))
+                status["gateway_channel_notice"] = await run_in_threadpool(channel_config_notice, home, owner_held)
+            except Exception:
+                logging.getLogger(__name__).debug("channel config notice failed", exc_info=True)
+
         # Host paths, gateway PID, internal health URL and per-gateway ports are deployment
         # recon a liveness probe never needs, and on a gated bind *any* unauthenticated caller
         # reaches this endpoint — surface them only on a loopback / ``--insecure`` bind.

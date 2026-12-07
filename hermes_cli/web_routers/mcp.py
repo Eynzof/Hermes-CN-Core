@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_mcp import _mcp_oauth_flows, _mcp_server_summary, normalize_mcp_server_create
 from hermes_cli.web_models import MCPCatalogInstall, MCPEnabledToggle, MCPServerCreate, MCPServersReplace
@@ -54,6 +55,22 @@ def _secret_scoped(profile: Optional[str], fn):
         with _profile_secret_scope(profile):
             return fn()
     return _run
+
+
+async def _wait_for_flow_worker(flow, timeout: float = 30.0) -> bool:
+    """CN fork: wait (off-loop) until the flow's OAuth worker has finished; False on timeout.
+
+    Upstream's ``DashboardOAuthFlow`` exposes ``worker_done`` but not the fork's former
+    ``wait_for_worker()``; poll the flag instead of patching ``tools/mcp/dashboard_oauth.py``."""
+    waiter = getattr(flow, "wait_for_worker", None)
+    if callable(waiter):
+        return bool(await waiter(timeout))
+    deadline = time.monotonic() + timeout
+    while not getattr(flow, "worker_done", True):
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
 
 
 def _gc_mcp_oauth_flows() -> None:
@@ -309,6 +326,35 @@ async def auth_mcp_server(name: str, request: Request, profile: Optional[str] = 
     return flow.snapshot()
 
 
+@router.delete("/api/mcp/servers/{name}/auth")
+async def logout_mcp_server(name: str, request: Request, profile: Optional[str] = None):
+    """Clear this profile's local OAuth credentials and disable the server."""
+    _require_token(request)
+
+    def _run():
+        from hermes_constants import get_hermes_home
+        from tools.mcp.oauth_manager import get_manager
+
+        with _profile_scope(profile), CONFIG_MUTATION_LOCK:
+            home = str(get_hermes_home().expanduser().resolve(strict=False))
+            with _mcp_oauth_flows_lock:
+                if any(flow.server_name == name and flow.hermes_home == home and not flow.worker_done
+                       for flow in _mcp_oauth_flows.values()):
+                    raise HTTPException(status_code=409, detail="Cancel the active authorization before logging out")
+            cfg = load_config()
+            server = (cfg.get("mcp_servers") or {}).get(name)
+            if not isinstance(server, dict):
+                raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
+            if server.get("auth") != "oauth":
+                raise HTTPException(status_code=400, detail="Server does not use OAuth")
+            server["enabled"] = False
+            save_config(cfg)
+            get_manager().remove(name, hermes_home=home)
+        return {"ok": True, "name": name, "enabled": False}
+
+    return await asyncio.to_thread(_run)
+
+
 @router.get("/api/mcp/oauth/flows/{flow_id}")
 async def mcp_oauth_flow_status(flow_id: str, request: Request):
     _require_token(request)
@@ -332,6 +378,10 @@ async def cancel_mcp_oauth_flow(flow_id: str, request: Request):
     if flow is None:  # expired/GC'd is the goal state of a cancel — not an error
         return {"ok": True, "status": "expired"}
     flow.mark_error("Cancelled by user", cancelled=True)
+    # CN fork: Desktop re-enables the Connect button as soon as cancel returns, so wait until the
+    # worker has really released the flow (otherwise a fast retry races the dying worker).
+    if not await _wait_for_flow_worker(flow):
+        raise HTTPException(status_code=504, detail="MCP OAuth cancellation is still cleaning up; retry cancellation shortly")
     return {"ok": True, "status": flow.snapshot()["status"]}
 
 
@@ -525,11 +575,15 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
 
     # No git step — install synchronously; install_entry goes through the
     # call-time config/env resolvers so the profile scope covers it.
+    # CN fork: serialize with other config writers and never prompt on stdin / probe the server
+    # (Desktop install must not block the terminal; connection test + OAuth are separate actions).
+    def _install_locked():
+        with CONFIG_MUTATION_LOCK:
+            mcp_catalog.install_entry(entry, enable=body.enable, preloaded_env=body.env or None,
+                                      interactive=False)
+
     try:
-        await scoped_to_thread(
-            effective_profile,
-            lambda: mcp_catalog.install_entry(entry, enable=body.enable, preloaded_env=body.env or None),
-        )
+        await scoped_to_thread(effective_profile, _install_locked)
     except HTTPException:
         raise
     except Exception as exc:

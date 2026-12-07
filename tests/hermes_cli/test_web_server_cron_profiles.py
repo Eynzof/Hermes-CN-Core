@@ -1998,3 +1998,23 @@ def test_dashboard_normalizer_rejects_a_non_list_context_from(tmp_path):
 
     assert exc.value.status_code == 400
     assert "context_from" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_desktop_monitor_and_continuity_roundtrip(isolated_profiles):
+    # [CN-fork] Desktop 定时任务的 monitor_url / context_from 往返（Desktop REST /api/cron/*）。
+    # 官方 v0.23.6 的 web_models.CronJobCreate 没有 monitor_url 字段；fork 已在 web_models.py / web_routers/cron.py 补上。
+    job = await _rt_cron.create_cron_job(_web_models.CronJobCreate(
+        name="持续跟进", prompt="报告更新", schedule="every 1h",
+        context_from=["self"], monitor_url="https://example.com/updates",
+    ), profile="worker_alpha")
+    stored = _web_server_cron._call_cron_for_profile("worker_alpha", "get_job", job["id"])
+    assert stored["context_from"] == ["self"]
+    assert stored["monitor_url"] == "https://example.com/updates"
+    updated = await _rt_cron.update_cron_job(job["id"], _web_models.CronJobUpdate(
+        updates={"prompt": "新的任务要求", "context_from": [], "monitor_url": None},
+    ), profile="worker_alpha")
+    assert updated["prompt"] == "新的任务要求"
+    assert not updated["context_from"]
+    assert updated["monitor_url"] is None
+    assert not _web_server_cron._call_cron_for_profile("default", "get_job", job["id"])

@@ -183,6 +183,12 @@ def _platform_enablement(
             _log.debug("Profile-scoped status for %s failed", platform_id, exc_info=True)
             enabled, home_channel = False, None
         return enabled, configured, home_channel
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    # [CN-fork] 8fd322f21f: onboarding can save .env after the dashboard started. Judge with the
+    # gateway's own credential rules over the latest disk values, without touching the process
+    # environment other requests see.
+    secret_token = set_secret_scope({**os.environ, **env_on_disk})
     try:
         from gateway.config import Platform, load_gateway_config
 
@@ -194,7 +200,10 @@ def _platform_enablement(
         home_channel = platform_config.home_channel.to_dict() if platform_config and platform_config.home_channel else None
     except Exception:
         enabled, home_channel = False, None
-        configured = all(env_on_disk.get(key) or os.getenv(key, "") for key in required)
+        # [CN-fork] 8fd322f21f: an entry with no required env is not "configured" by vacuous truth.
+        configured = bool(required) and all(env_on_disk.get(key) or os.getenv(key, "") for key in required)
+    finally:
+        reset_secret_scope(secret_token)
     return enabled, configured, home_channel
 
 
@@ -282,6 +291,15 @@ def _messaging_platform_payload(
 
     error_code = runtime_platform.get("error_code")
     error_message = runtime_platform.get("error_message")
+    error_detail = runtime_platform.get("error_detail")
+    # CN fork (issue #168): a gateway-level conflict (a foreign Windows service the Desktop
+    # declined to restart) is not tied to one platform's runtime record, so surface it on each
+    # enabled+configured platform without its own error — drives the Desktop's one-click takeover.
+    gateway_conflict = rt.get("gateway_conflict") if isinstance(rt, dict) else None
+    if enabled and configured and not error_code and isinstance(gateway_conflict, dict):
+        error_code = f"gateway_conflict_{gateway_conflict.get('kind') or 'service'}"
+        error_message = gateway_conflict.get("message") or error_message
+        error_detail = gateway_conflict
     if state == "startup_failed":
         error_code = error_code or "startup_failed"
         error_message = error_message or rt.get("exit_reason")
@@ -290,7 +308,8 @@ def _messaging_platform_payload(
         "id": platform_id, "name": entry["name"], "description": entry["description"],
         "docs_url": entry["docs_url"], "enabled": enabled, "configured": configured,
         "gateway_running": gateway_running, "state": state, "error_code": error_code,
-        "error_message": error_message, "updated_at": runtime_platform.get("updated_at"),
+        "error_message": error_message, "error_detail": error_detail,  # CN fork
+        "updated_at": runtime_platform.get("updated_at"),
         "home_channel": home_channel, "env_vars": env_vars,
         "disabled_by_relay": not enabled and platform_id in relay_disabled,
         # Team Gateway's shared bot carries this platform: setup is linking an account to it, and a

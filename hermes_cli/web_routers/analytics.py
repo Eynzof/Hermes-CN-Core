@@ -99,7 +99,23 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
         totals = analytics.session_usage_totals(started_after=cutoff)
         usage = InsightsEngine(None, persistence=persistence).get_usage_breakdown(days=days)
 
+        # CN fork: the Desktop analytics page compares against the previous equal-length window.
+        # The storage interface only filters by ``started_after``, so the previous window is the
+        # 2x-window totals minus this window's.
+        previous_totals: dict = {}
+        try:
+            wider = analytics.session_usage_totals(started_after=cutoff - (days * 86400))
+            if isinstance(wider, dict) and isinstance(totals, dict):
+                for key, value in wider.items():
+                    current = totals.get(key, 0)
+                    if isinstance(value, (int, float)) and isinstance(current, (int, float)) \
+                            and not isinstance(value, bool):
+                        previous_totals[key] = value - current
+        except Exception:
+            previous_totals = {}
+
         return {
+            "comparison": {"previous_totals": previous_totals},
             "daily": daily,
             "by_model": by_model,
             "by_task": _aux_task_summary(aux_rows),  # "what is compression costing me"

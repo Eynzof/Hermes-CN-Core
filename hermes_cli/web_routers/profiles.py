@@ -105,7 +105,8 @@ def _profile_to_dict(info) -> dict[str, Any]:
 def _profile_setup_command(name: str) -> str:
     """Return the shell command used to configure a profile in the CLI."""
     _resolve_profile_dir(name)
-    return "hermes setup" if name == "default" else f"{name} setup"
+    # CN fork: the Desktop runtime installs no per-profile wrapper alias.
+    return "hermes setup" if name == "default" else f"hermes setup --profile {name}"
 
 
 # Returned by the offloaded file readers below to mean "the file is not there", which a plain
@@ -824,12 +825,17 @@ async def get_active_profile_endpoint():
                 return on_error
         # A dashboard that cannot name its own home must not read as the machine
         # dashboard: "default" is exactly what lets the SPA adopt the sticky profile.
-        return {"active": _or_default(profiles_mod.get_active_profile),
+        active = _or_default(profiles_mod.get_active_profile)
+        # [CN-fork] P-008 compat: the hermes-agent-cn desktop reads `.name` from this
+        # response (its ActiveProfileResponse schema requires `name: string`). Upstream
+        # ships only `{active, current}`; keep `name` mirroring the sticky `active`.
+        return {"name": active, "active": active,
                 "current": _or_default(profiles_mod.get_active_profile_name, on_error="custom")}
 
     return await run_in_threadpool(_run)
 
 
+@router.put("/api/profiles/active")
 @router.post("/api/profiles/active")
 async def set_active_profile_endpoint(body: ProfileActiveUpdate):
     """Set the sticky active profile (mirrors ``hermes profile use``); does not retarget the
@@ -868,7 +874,15 @@ async def open_profile_terminal_endpoint(name: str):
         command = _profile_setup_command(name)
 
         if sys.platform.startswith("win"):
-            subprocess.Popen(["cmd.exe", "/c", "start", "", command])  # noqa: ASYNC220 -- fire-and-forget spawn; Popen returns immediately and callers need the Popen object
+            # Use list argv to avoid cmd.exe re-tokenization of paths with
+            # spaces. creationflags suppresses parent console flash ([CN-fork]
+            # issue #90, #378; P-038).
+            from hermes_cli._subprocess_compat import windows_hide_flags
+            subprocess.Popen(  # noqa: ASYNC220 -- fire-and-forget spawn
+                ["cmd.exe", "/c", "start", "Hermes Profile Setup",
+                 "hermes", "setup", "--profile", name],
+                creationflags=windows_hide_flags(),
+            )
         elif sys.platform == "darwin":
             escaped = command.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(["osascript", "-e",  # noqa: ASYNC220 -- fire-and-forget spawn; Popen returns immediately and callers need the Popen object

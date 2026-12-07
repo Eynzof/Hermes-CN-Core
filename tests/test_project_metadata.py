@@ -27,8 +27,11 @@ def test_wake_dependencies_and_runtime_gate_agree_on_supported_targets():
         ("win32", "Windows", "ARM64", False),
     ]
     for system, platform_system, machine, supported in targets:
+        # [CN-fork] D-0039: the wake engines are gated to CPython < 3.15 (no 3.15 wheels yet);
+        # judge the platform matrix on 3.14 and the 3.15 gate below.
         environment = {**default_environment(), "sys_platform": system,
-                       "platform_system": platform_system, "platform_machine": machine}
+                       "platform_system": platform_system, "platform_machine": machine,
+                       "python_version": "3.14", "python_full_version": "3.14.0"}
         for extra in ("wake", "wake-openwakeword"):
             requirement = next(req for spec in optional[extra]
                                if (req := Requirement(spec)).name == "pyopen-wakeword")
@@ -70,16 +73,24 @@ def test_direct_overrides_preserve_the_declared_exact_version():
         assert versions and all(version in requirement.specifier for version in versions)
 
 
-def _load_py_modules():
-    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    with pyproject_path.open("rb") as handle:
-        tool = tomllib.load(handle)["tool"]
-    return tool["setuptools"]["py-modules"]
+def test_wake_sherpa_is_gated_off_on_python_315():
+    """[CN-fork] D-0039: sherpa-onnx has no CPython 3.15 wheel, so the extra must not resolve there."""
+    from packaging.markers import Marker, default_environment
+
+    root = Path(__file__).resolve().parents[1]
+    gates = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))["tool"]["hermes"]["extras-platforms"]
+    env = {**default_environment(), "python_version": "3.15", "python_full_version": "3.15.2"}
+    assert Marker(gates["wake-sherpa"]).evaluate(env) is False
 
 
 def test_plugin_registration_lifecycle_is_packaged():
-    """The sealed wheel must contain every top-level plugin-loader import."""
-    assert "registration_lifecycle" in _load_py_modules()
+    """The sealed wheel must contain every top-level plugin-loader import.
+
+    [CN-fork] v0.23.6 derives the root modules from the tree (setup.py ``_root_py_modules``)
+    instead of a static ``py-modules`` list."""
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "registration_lifecycle.py").is_file()
+    assert "_root_py_modules" in (root / "setup.py").read_text(encoding="utf-8")
 
 
 def test_matrix_extra_not_in_all():

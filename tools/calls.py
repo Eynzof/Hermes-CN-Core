@@ -240,7 +240,10 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration."""
     dispatch_kwargs: dict[str, Any] = {
-        "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
+        "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id,
+        # [CN-fork] P-054: terminal keys foreground live output (delegation.cli.output) by the call id;
+        # dispatch drops it for handlers whose signature does not take it.
+        "tool_call_id": ids.tool_call_id}
     if function_name == "execute_code":
         dispatch_kwargs["turn_id"] = ids.turn_id
         # Prefer the caller's list so subagents can't overwrite the parent's

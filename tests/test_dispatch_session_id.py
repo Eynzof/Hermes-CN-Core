@@ -47,10 +47,11 @@ class TestSessionIdForwarding:
 
 class TestToolCallIdForwarding:
 
+    # [CN-fork] P-047: v0.23.6 moved dispatch to tools.calls.
     def test_standard_path_forwards_tool_call_id(self):
         captured = {}
-        with patch("model_tools.registry", _make_registry(captured)):
-            from model_tools import handle_function_call
+        with patch("tools.calls.registry", _make_registry(captured)):
+            from tools.calls import handle_function_call
             handle_function_call(
                 "web_search",
                 {"query": "test"},
@@ -62,8 +63,8 @@ class TestToolCallIdForwarding:
 
     def test_execute_code_path_forwards_tool_call_id(self):
         captured = {}
-        with patch("model_tools.registry", _make_registry(captured)):
-            from model_tools import handle_function_call
+        with patch("tools.calls.registry", _make_registry(captured)):
+            from tools.calls import handle_function_call
             handle_function_call(
                 "execute_code",
                 {"code": "print(1)"},

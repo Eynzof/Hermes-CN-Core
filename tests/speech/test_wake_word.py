@@ -85,7 +85,9 @@ def test_loaded_wake_defaults_resolve_supported_provider(tmp_path, monkeypatch, 
         path.write_text(saved, encoding="utf-8")
     cfg = ww.load_wake_word_config()
     assert cfg["provider"] == "auto"
-    supported = partial(extra_supported, environment={"sys_platform": system, "platform_machine": machine},
+    # [CN-fork] D-0039: wake-sherpa is gated to CPython < 3.15; judge the matrix on 3.14.
+    supported = partial(extra_supported, environment={"sys_platform": system, "platform_machine": machine,
+                                                      "python_version": "3.14", "python_full_version": "3.14.0"},
                         importable=lambda _: False)
     assert ww._provider(cfg, supported=supported) == expected
     assert ww._provider({}, supported=supported) == expected
@@ -236,7 +238,9 @@ def test_loaded_provider_requirements_preserve_choices_and_require_keys(tmp_path
     path = tmp_path / "config.yaml"
     path.write_text(saved, encoding="utf-8")
     cfg = ww.load_wake_word_config()
-    supported = partial(extra_supported, environment={"sys_platform": system, "platform_machine": machine},
+    # [CN-fork] D-0039: wake-sherpa is gated to CPython < 3.15; judge the matrix on 3.14.
+    supported = partial(extra_supported, environment={"sys_platform": system, "platform_machine": machine,
+                                                      "python_version": "3.14", "python_full_version": "3.14.0"},
                         importable=lambda _: False)
     monkeypatch.setattr(pm, "available", lambda _: False)
     monkeypatch.setattr(pm_ensure, "lazy_installs_allowed", lambda: True)

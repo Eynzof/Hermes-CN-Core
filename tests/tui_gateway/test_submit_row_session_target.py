@@ -180,6 +180,8 @@ def test_model_switch_marker_lands_in_the_live_session(monkeypatch, tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     sid, key, session, _agent, child = _rotated_session(monkeypatch, db)
     try:
+        # [CN-fork] P-088: a switch before any assistant turn writes no marker; this session has one.
+        session.setdefault("history", []).append({"role": "assistant", "content": "earlier reply"})
         server._append_model_switch_marker(session, model="test-model-2", provider="test-provider")
         prefix = server._MODEL_SWITCH_MARKER_PREFIX
         assert [r for r in _full_rows(db, child) if prefix in r[1]], f"marker not in the live session: {_full_rows(db, child)}"
@@ -205,6 +207,8 @@ def test_model_switch_markers_do_not_accumulate_across_switches(monkeypatch, tmp
         assert server._ensure_session_db_row(session) is not False
         agent = _flush_agent(db, key)
         session["agent"] = agent
+        # [CN-fork] P-088: a switch before any assistant turn writes no marker; this session has one.
+        session.setdefault("history", []).append({"role": "assistant", "content": "earlier reply"})
         for i in range(3):
             server._append_model_switch_marker(session, model=f"model-{i}", provider="test-provider")
         prefix = server._MODEL_SWITCH_MARKER_PREFIX

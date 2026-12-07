@@ -468,6 +468,138 @@ def _fail_inflight_turn(session: dict, error: Any, error_surface: Optional[dict]
     session.pop("_submit_user_row", None)
 
 
+# ── CN fork (P-100): turn identity on persisted rows + failed-turn records ──
+# Live events carry turn_id/message_id (event_envelope + official stream_segments). These helpers give
+# the durable side the same identity: the rows a turn wrote are labelled with its turn_id/message_id
+# (inside display_metadata) and a turn that ends in error leaves a ``turn_failures`` record that
+# history reads return as a ``status: "error"`` message. Best-effort; never raise into the turn path.
+
+
+def _turn_envelope():
+    from tui_gateway import event_envelope
+    return event_envelope
+
+
+def _bind_inflight_turn_id(sid: str, session: dict) -> str | None:
+    """The in-flight turn's id: the one prompt.submit bound (resumed), else a fresh one. Caller may hold
+    history_lock. Returns None when there is no in-flight turn."""
+    turn = session.get("inflight_turn")
+    if not isinstance(turn, dict):
+        return None
+    envelope = _turn_envelope()
+    if isinstance(turn.get("turn_id"), str) and turn["turn_id"]:
+        envelope.resume_turn(sid, turn["turn_id"], turn.get("client_message_id"))
+    else:
+        turn["turn_id"] = envelope.begin_turn(sid, turn.get("client_message_id"))
+    return turn["turn_id"]
+
+
+def _turn_store(db):
+    """The SQLite holder hermes_state_turns needs (``_read_ctx`` / ``_execute_write``): the handle itself
+    when it exposes them, else the bound SQLite store's holder (a ``Persistence`` handle forwards only the
+    storage interface). None when neither is reachable (non-SQLite backend, fake store)."""
+    if db is None:
+        return None
+    # One resolver for every handle shape (holder, SQLiteStore, Persistence, hermes_state.SessionDB).
+    with contextlib.suppress(Exception):
+        from hermes_state_turns import _holder
+        holder = _holder(db)
+        if callable(getattr(holder, "_read_ctx", None)) and callable(getattr(holder, "_execute_write", None)):
+            return holder
+    return None
+
+
+def _turn_lineage(holder, session_key: str) -> list:
+    """Root..tip session ids of ``session_key`` (compression continuations), ``[session_key]`` on failure."""
+    try:
+        from persistence.sqlite.conversation._store.sessions import _session_lineage_root_to_tip
+        return list(_session_lineage_root_to_tip(holder, session_key)) or [session_key]
+    except Exception:
+        return [session_key]
+
+
+def _with_turn_db(session: dict, fn: Callable[[Any], Any]) -> Any:
+    """Run ``fn(holder)`` on the store that owns this session's rows; never raises."""
+    try:
+        agent = session.get("agent")
+        holder = _turn_store(getattr(agent, "_session_db", None) if agent is not None else None)
+        if holder is not None:
+            return fn(holder)
+        with _session_db(session) as db:
+            holder = _turn_store(db)
+            return None if holder is None else fn(holder)
+    except Exception:
+        logger.debug("turn record write skipped", exc_info=True)
+        return None
+
+
+def _note_turn_db_watermark(session: dict) -> None:
+    """Remember the newest message row id before this turn writes any."""
+    turn = session.get("inflight_turn")
+    if not isinstance(turn, dict) or not turn.get("turn_id") or "db_watermark" in turn:
+        return
+    key = str(session.get("session_key") or "")
+    if not key:
+        return
+    from hermes_state_turns import max_message_id
+    watermark = _with_turn_db(session, lambda db: max_message_id(db, key))
+    # Official prompt.submit persists the user row before the turn thread starts
+    # (``_submit_user_row``): keep it inside the turn so it gets the client_message_id label.
+    staged = session.get("_submit_user_row") or {}
+    if isinstance(watermark, int) and isinstance(staged.get("_row_id"), int) and staged["_row_id"] <= watermark:
+        watermark = staged["_row_id"] - 1
+    if isinstance(watermark, int):
+        turn["db_watermark"] = watermark
+        turn["db_session_key"] = key
+
+
+def _record_turn_outcome(
+    session: dict, *, sid: str = "", status: str, error: Any = None,
+    error_surface: Optional[dict] = None, display_text: str = "",
+) -> None:
+    """Label the turn's persisted rows and, for a failed turn, store the failure. Call before the turn's
+    terminal frame so a client that refetches history on ``message.complete`` already sees both. ``sid``
+    is the runtime session whose event numbering the rows' ``session_seq`` watermark refers to."""
+    turn = session.get("inflight_turn")
+    if not isinstance(turn, dict):
+        return
+    turn_id = turn.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id or turn.get("outcome_recorded"):
+        return
+    key = str(session.get("session_key") or "")
+    if not key:
+        return
+    turn["outcome_recorded"] = True
+    import hermes_state_turns
+    watermark = turn.get("db_watermark")
+    start_key = str(turn.get("db_session_key") or key)
+    started_at = turn.get("started_at")
+    client_message_id = turn.get("client_message_id") or None
+    seq = None
+    if sid:
+        from tui_gateway import event_replay
+        seq = {"session_seq": event_replay.latest_seq(sid), "seq_epoch": event_replay.replay_epoch(),
+               "seq_session_id": sid}
+    message = ""
+    if status == "error":
+        message = ((str(error) or type(error).__name__) if isinstance(error, BaseException)
+                   else str(error or "")) or str(turn.get("error") or "") or "turn failed"
+
+    def _write(db) -> None:
+        if isinstance(watermark, int):
+            hermes_state_turns.tag_turn_messages(
+                db, [start_key, key], turn_id, after_id=watermark,
+                min_timestamp=(float(started_at) - 5.0) if started_at else None,
+                client_message_id=client_message_id, seq=seq)
+        if status == "error":
+            hermes_state_turns.record_turn_failure(
+                db, session_id=key, turn_id=turn_id, error=message, error_surface=error_surface,
+                partial_text=str(turn.get("assistant") or ""), user_text=str(turn.get("user") or ""),
+                display_text=display_text, client_message_id=client_message_id, seq=seq)
+
+    _with_turn_db(session, _write)
+
+
 _TURN_FAILURE_DETAIL_LIMIT = 240
 # Shortest prompt run counting as a quote-back: above shared boilerplate, below a quoted sentence.
 _TURN_PROMPT_ECHO_WINDOW = 24

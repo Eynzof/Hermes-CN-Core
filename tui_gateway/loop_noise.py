@@ -7,8 +7,8 @@ operations, asyncio logs a traceback per pending ``_call_connection_lost`` callb
 before our writes drained, so the handler here collapses exactly that class to one debug line and
 forwards everything else to the previous handler unchanged.
 """
-
 from __future__ import annotations
+
 
 import asyncio
 import contextlib

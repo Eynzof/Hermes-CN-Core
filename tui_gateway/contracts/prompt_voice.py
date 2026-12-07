@@ -45,6 +45,9 @@ class PromptSubmitParams(SessionParams):
     confirm_empty_truncate: bool | None = None
     confirm_deep_truncate: bool | None = None  # send when the cut archives >1 user turn (enforced next release)
     rebind_survivor_row_ids: list[int] | None = None
+    # CN fork (P-100): opaque client id for this prompt (1-128 printable chars), echoed in the result,
+    # on every frame of the turn (params level) and on the persisted user row.
+    client_message_id: str | None = None
     # In-process only: injected by the hosted-room / bot-relay handlers, never accepted from a
     # client (a client dict for ``_turn_author`` answers 4124). Excluded from the rendered wire.
     hosted_task: JsonValue | None = Field(default=None, exclude=True, alias="_hosted_task")
@@ -78,6 +81,10 @@ class PromptSubmitResult(Result):
     # the OWNER's FIFO (``status: queued``) and runs there after the current turn; nothing runs here.
     admission_id: str | None = None
     forwarded: bool | None = None
+    # CN fork (P-100): echoed only when the client sent ``client_message_id``.
+    client_message_id: str | None = None
+    turn_id: str | None = None
+    message_id: str | None = None
 
 
 method("prompt.submit", params=PromptSubmitParams, result=PromptSubmitResult,

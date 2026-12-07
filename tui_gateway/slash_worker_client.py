@@ -55,7 +55,12 @@ class _SlashWorker:
         # worker re-resolves provider from config, so a MoA session (provider=moa, model=<preset>)
         # dispatched its preset NAME to the configured real provider and 402/503'd (#57283). ``--base-url``
         # likewise: else the worker seeds model.base_url, the default provider's endpoint (#141953).
-        argv = [sys.executable, "-P", "-m", "tui_gateway.slash_worker", "--session-key", session_key] \
+        # CN fork: under the PyInstaller-frozen runtime sys.executable is the Hermes CLI binary,
+        # so route through the hidden ``__slash-worker`` subcommand.
+        from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+        _head = (hermes_cli_argv("__slash-worker") if is_frozen_runtime()
+                 else [sys.executable, "-P", "-m", "tui_gateway.slash_worker"])
+        argv = _head + ["--session-key", session_key] \
             + (["--model", model] if model else []) \
             + (["--provider", provider] if provider else []) \
             + (["--base-url", base_url] if base_url else [])

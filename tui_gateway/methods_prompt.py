@@ -859,6 +859,14 @@ def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
+    # CN fork (P-100): an opaque id the client minted for this prompt, echoed in the result, on every
+    # frame of the turn it opens and on the persisted user row, so the client binds its optimistic
+    # bubble by id, not by text.
+    client_message_id = params.get("client_message_id")
+    if client_message_id is not None and (
+            not isinstance(client_message_id, str) or not 0 < len(client_message_id) <= 128
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in client_message_id)):
+        return _err(rid, 4002, "client_message_id must be a string of 1-128 printable characters")
     # Off-screen sends (widget intents) type the row so no client renders a bubble;
     # whitelisted to "hidden" — this RPC must not mint kinds.
     display_kind = "hidden" if params.get("display_kind") == "hidden" else None
@@ -996,6 +1004,22 @@ def _(rid, params: dict) -> dict:
     staged_user = session.get("_submit_user_row") or {}
     if isinstance(staged_user.get("_row_id"), int):
         survivor_fields["user_row_id"] = staged_user["_row_id"]
+    # CN fork (P-100): bind the turn now, so an agent-init failure or a cancel before the agent is
+    # ready is still attributed to this prompt. prompt_turn adopts this id for the turn's
+    # TurnSegments, so the official message.* stamps and the envelope name the same turn.
+    from tui_gateway.event_envelope import assistant_message_id, begin_turn
+    with session["history_lock"]:
+        inflight = session.get("inflight_turn")
+        if isinstance(inflight, dict):
+            if client_message_id:
+                inflight["client_message_id"] = client_message_id
+            inflight["turn_id"] = begin_turn(sid, client_message_id)
+    # Echoed only to a client that sent client_message_id: older clients keep the shape they had.
+    if client_message_id:
+        survivor_fields["client_message_id"] = client_message_id
+        if isinstance(inflight, dict) and inflight.get("turn_id"):
+            survivor_fields["turn_id"] = inflight["turn_id"]
+            survivor_fields["message_id"] = assistant_message_id(inflight["turn_id"])
     # A completed FAILED build must not wedge the session: rebuild, don't replay it.
     if not _restart_completed_failed_agent_build(sid, session, session.get("agent_ready")):
         _start_agent_build(sid, session)
@@ -1081,6 +1105,12 @@ def _(rid, params: dict) -> dict:
     ext_hint = str(params.get("ext", "") or "").strip().lower()
     if ext_hint and not ext_hint.startswith("."):
         ext_hint = "." + ext_hint
+    # CN fork: validate the CONTENT, not just the client-supplied filename — a ``.png`` hint used to
+    # short-circuit the sniff, so arbitrary bytes named ``fake.png`` reached the model as an image.
+    head = img_bytes[:16]
+    if not ((head.startswith(b"RIFF") and head[8:12] == b"WEBP")
+            or any(head.startswith(sig) for sig, _ in _IMAGE_MAGIC)):
+        return _err(rid, 4016, "unrecognized magic bytes")
     ext = _sniff_image_ext(img_bytes, filename or (f"x{ext_hint}" if ext_hint else ""))
     if ext not in _allowed_image_extensions():
         return _err(rid, 4016, f"unsupported image extension: {ext}")

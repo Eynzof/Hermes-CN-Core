@@ -534,26 +534,42 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     if _desktop_automatic_cleanup and not session_id:
         _release_active_session_slot(session)
     # ``_lease_taken_over``: a new runtime for the same chat owns the row and its delegations now.
-    _lifecycle_guard = (_other_runtime_lease_guard(session_id, session)
-                        if _desktop_automatic_cleanup and session_id
-                        else contextlib.nullcontext(bool(session.get("_lease_taken_over"))))
-    with _lifecycle_guard as _other_runtime_owns_lifecycle:
-        _tui_owns_lifecycle = not _other_runtime_owns_lifecycle
-        if _other_runtime_owns_lifecycle:
-            logger.info("Preserving session %s during %s: another backend owns an active lease", session_id, end_reason)
+    # CN fork (P-072): open the session's state.db and read its source BEFORE taking the
+    # active-session registry lock. Opening a profile SessionDB runs the full schema init (and may
+    # wait out write contention); holding the cross-process registry lock across that froze every
+    # other lease operation -- new sessions, the idle reaper, status snapshots -- behind one slow
+    # database. Only the ownership check and the end write sit under the lock.
+    with contextlib.ExitStack() as _db_stack:
+        persistence = None
+        source = ""
         if session_id:
-            # The *session's* profile state.db (app-global remote mode), not the launch profile's.
-            with contextlib.suppress(Exception), _session_db(session) as db, _persistence_for(db) as persistence:
+            try:
+                # The *session's* profile state.db (app-global remote mode), not the launch profile's.
+                db = _db_stack.enter_context(_session_db(session))
+                persistence = _db_stack.enter_context(_persistence_for(db))
                 if persistence is not None:
-                    # Never end gateway-originated sessions: Groundhog Day loop (gateway self-heals to the parent,
-                    # compression splits back to the reaped child, forever).
-                    if _is_gateway_owned_source(getattr(persistence.sessions.get(session_id), "source", "")):
-                        _tui_owns_lifecycle = False
-                    elif _tui_owns_lifecycle and not _desktop_automatic_cleanup:
-                        # Automatic Desktop cleanup (ws_orphan_reap, idle_timeout, etc.) reclaims
-                        # runtime but must not end the durable row — the conversation stays open
-                        # and resumable until the user explicitly closes or archives it.  #105588
-                        # A turn the gateway's ledger still holds keeps the row open too (#140642).
+                    source = getattr(persistence.sessions.get(session_id), "source", "")
+            except Exception:
+                persistence = None
+        # ``_lease_taken_over``: a new runtime for the same chat owns the row and its delegations now.
+        _lifecycle_guard = (_other_runtime_lease_guard(session_id, session)
+                            if _desktop_automatic_cleanup and session_id
+                            else contextlib.nullcontext(bool(session.get("_lease_taken_over"))))
+        with _lifecycle_guard as _other_runtime_owns_lifecycle:
+            _tui_owns_lifecycle = not _other_runtime_owns_lifecycle
+            if _other_runtime_owns_lifecycle:
+                logger.info("Preserving session %s during %s: another backend owns an active lease", session_id, end_reason)
+            if persistence is not None:
+                # Never end gateway-originated sessions: Groundhog Day loop (gateway self-heals to the parent,
+                # compression splits back to the reaped child, forever).
+                if _is_gateway_owned_source(source):
+                    _tui_owns_lifecycle = False
+                elif _tui_owns_lifecycle and not _desktop_automatic_cleanup:
+                    # Automatic Desktop cleanup (ws_orphan_reap, idle_timeout, etc.) reclaims
+                    # runtime but must not end the durable row — the conversation stays open
+                    # and resumable until the user explicitly closes or archives it.  #105588
+                    # A turn the gateway's ledger still holds keeps the row open too (#140642).
+                    with contextlib.suppress(Exception):
                         if not _end_unless_ledger_busy(persistence, session_id, session_key, end_reason):
                             _tui_owns_lifecycle = False
     # ``_teardown_session`` follows with ``agent.close()``, whose ``_finalize_owned_session_row`` ends the row as

@@ -19,6 +19,7 @@ from tools.toolsets import TOOLSETS
 
 GUI_TOOLS = {
     "annotate_preview",
+    "apply_layout",
     "desktop_preview",
     "drive_preview",
     "close_terminal",
@@ -37,6 +38,9 @@ def no_desktop_env(monkeypatch):
     monkeypatch.delenv("HERMES_DESKTOP", raising=False)
     monkeypatch.delenv("HERMES_DESKTOP_TERMINAL", raising=False)
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
+    # CN fork (P-079): desktop_ui is opt-in; these upstream tests exercise
+    # the surface plumbing for a client that implements the bridge.
+    monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")
     return monkeypatch
 
 
@@ -153,3 +157,16 @@ class TestExplicitEmptySelection:
         assert result is not None
         assert "memory" in result
         assert "terminal" not in result
+
+
+class TestCnDesktopOptIn:
+    """Core #195: Hermes CN Desktop answers none of the desktop_ui bridges."""
+
+    def test_desktop_session_does_not_get_them_by_default(self, no_desktop_env):
+        no_desktop_env.delenv("HERMES_DESKTOP_UI_TOOLS")
+        no_desktop_env.setenv("HERMES_DESKTOP", "1")
+        assert "desktop_ui" not in server._gui_surface_toolsets("desktop")
+        assert "project" in server._gui_surface_toolsets("desktop")
+
+    def test_opt_in_restores_them(self, no_desktop_env):
+        assert "desktop_ui" in server._gui_surface_toolsets("desktop")

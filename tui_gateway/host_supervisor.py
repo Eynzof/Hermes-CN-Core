@@ -23,6 +23,7 @@ from hermes_constants import get_hermes_home
 from hermes_cli._startup_fast import project_root_str
 from hermes_platform.resolver.git import inspect_git
 from terminal_backends.local import hermes_subprocess_env
+from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,9 @@ def _pid_command(pid: int) -> str:
 
 
 def is_compute_host_identity(pid: int) -> bool:
-    return "tui_gateway.compute_host" in _pid_command(pid)
+    command = _pid_command(pid)
+    # CN fork: the PyInstaller-frozen runtime launches the host as ``<runtime> __compute-host``.
+    return "tui_gateway.compute_host" in command or "__compute-host" in command
 
 
 class HostSupervisor:
@@ -154,7 +157,11 @@ class HostSupervisor:
         self.registry_path = (
             Path(registry_path) if registry_path is not None
             else get_hermes_home() / "state" / _REGISTRY_NAME)
-        self.argv = argv or [sys.executable, "-m", "tui_gateway.compute_host"]
+        # CN fork: under the frozen runtime sys.executable is the Hermes CLI binary (no ``-m``),
+        # so route through the hidden ``__compute-host`` subcommand.
+        self.argv = argv or (
+            hermes_cli_argv("__compute-host") if is_frozen_runtime()
+            else [sys.executable, "-m", "tui_gateway.compute_host"])
         self.cwd = Path(cwd) if cwd is not None else _repo_root()
         self.env = env
         self.rpc_sink = rpc_sink or (lambda _obj: None)

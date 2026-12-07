@@ -19,6 +19,7 @@ from tui_gateway._env import env_float
 from tui_gateway._stdin_recovery import handle_spurious_eof
 
 from tui_gateway import server
+from tui_gateway.event_envelope import CN_EVENT_PROTOCOL
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.server import _CRASH_LOG, _err, dispatch, resolve_skin, write_json
 from tui_gateway.transport import TeeTransport
@@ -372,7 +373,9 @@ def _serve():
     _write_or_exit({
         "jsonrpc": "2.0", "method": "event",
         "params": {"type": "gateway.ready", "payload": {
-            "skin": resolve_skin(), "change_events": True, "replay_epoch": replay_epoch()}}},
+            "skin": resolve_skin(), "change_events": True, "replay_epoch": replay_epoch(),
+            # CN fork (P-100): CN event contract version (see ws.py).
+            "cn_event_protocol": CN_EVENT_PROTOCOL}}},
         "startup write failed (broken stdout pipe before first event)")
 
     # Live-apply skins Hermes activates mid-conversation.
@@ -384,6 +387,12 @@ def _serve():
         prewarm_picker_cache_async()
     except Exception:
         logger.debug("picker cache prewarm (tui) failed to start", exc_info=True)
+    # P-095: warm the first agent build (imports, plugins, tools, context
+    # window) off-thread so the first prompt doesn't pay for it.
+    try:
+        server._start_first_turn_prewarm()
+    except Exception:
+        logger.debug("first-turn prewarm (tui) failed to start", exc_info=True)
 
     while True:
         raw = sys.stdin.readline()

@@ -484,6 +484,425 @@ export interface ProjectFacts {
   verifyCommands: string[]
   contextFiles: string[]
 }
+/** ``text`` is normally a string; the relay / hosted paths may hand a structured (parts list) payload, and the busy path renders it. Truncation (rewind / edit / regenerate) needs explicit consent: ``confirm_truncate`` plus one durable target (``truncate_before_row_id`` preferred, ``truncate_before_message_id``, or the legacy ``truncate_before_user_ordinal``). */
+export interface PromptSubmitParams {
+  session_id: string
+  profile?: string | null
+  text?: unknown
+  display_kind?: string | null
+  interrupted?: boolean | null
+  queued?: boolean | null
+  surface?: string | null
+  voice_context?: string | null
+  voice_turn?: boolean | null
+  title_preview?: string | null
+  truncate_before_user_ordinal?: number | null
+  truncate_before_row_id?: number | null
+  truncate_before_message_id?: string | null
+  confirm_truncate?: boolean | null
+  confirm_empty_truncate?: boolean | null
+  confirm_deep_truncate?: boolean | null
+  rebind_survivor_row_ids?: number[] | null
+  client_message_id?: string | null
+}
+/** ``status`` is absent only on the typed-stop-phrase reply (``voice_stopped``). After a truncation the survivor row ids let the client rebind its cached ``rowId``s (``None`` map entries: drop the cached id). ``turn_isolation`` marks a compute-host dispatch. */
+export interface PromptSubmitResult {
+  status?: PromptSubmitStatus | null
+  voice_stopped?: boolean | null
+  user_row_id?: number | null
+  survivor_user_row_ids?: (number | null)[] | null
+  survivor_row_id_map?: Record<string, number | null> | null
+  turn_isolation?: boolean | null
+  admission_id?: string | null
+  forwarded?: boolean | null
+  client_message_id?: string | null
+  turn_id?: string | null
+  message_id?: string | null
+}
+export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected'
+export interface ClipboardPasteParams {
+  session_id: string
+  profile?: string | null
+}
+/** ``methods_prompt.py::_attached_image_result``: the image is queued for the next turn. */
+export interface AttachedImageResult {
+  name?: string | null
+  width?: number | null
+  height?: number | null
+  token_estimate?: number | null
+  attached: boolean
+  path?: string | null
+  count?: number | null
+  remainder?: string | null
+  text?: string | null
+  bytes?: number | null
+  message?: string | null
+}
+export interface ImageAttachParams {
+  session_id: string
+  profile?: string | null
+  path: string
+}
+/** ``content_base64`` (or the ``data`` alias) carries the bytes; ``filename`` / ``ext`` only hint the extension — magic bytes decide. */
+export interface ImageAttachBytesParams {
+  session_id: string
+  profile?: string | null
+  content_base64?: string | null
+  data?: string | null
+  filename?: string | null
+  ext?: string | null
+}
+/** Host ``path`` or base64 ``content_base64`` / ``data``; ``first_page`` / ``last_page`` bound the render (per-call page cap enforced server-side). */
+export interface PdfAttachParams {
+  session_id: string
+  profile?: string | null
+  path?: string | null
+  content_base64?: string | null
+  data?: string | null
+  filename?: string | null
+  first_page?: number | null
+  last_page?: number | null
+}
+export interface PdfAttachResult {
+  attached: boolean
+  filename: string
+  pages_attached: number
+  pages: PdfPage[]
+  count: number
+  text: string
+}
+export interface PdfPage {
+  name?: string | null
+  width?: number | null
+  height?: number | null
+  token_estimate?: number | null
+  path: string
+  page: number
+}
+/** ``path`` when the file is gateway-visible, else ``data_url`` carries the bytes; ``name`` labels an uploaded file. */
+export interface FileAttachParams {
+  session_id: string
+  profile?: string | null
+  path?: string | null
+  data_url?: string | null
+  name?: string | null
+  staged_upload?: StagedFileUpload | null
+}
+/** Source identity returned by the browser upload route, checked against the live profile. */
+export interface StagedFileUpload {
+  install_id: string
+  path: string
+  profile_home: string
+}
+export interface FileAttachResult {
+  attached: boolean
+  name: string
+  path: string
+  ref_path: string
+  ref_text: string
+  uploaded: boolean
+}
+export interface ImageDetachParams {
+  session_id: string
+  profile?: string | null
+  path: string
+}
+export interface ImageDetachResult {
+  detached: boolean
+  count: number
+}
+export interface InputDetectDropParams {
+  session_id: string
+  profile?: string | null
+  text?: string | null
+}
+/** ``matched: false`` alone when the text is not a drop; an image drop is queued immediately (``is_image`` + ``count``), a file drop only yields the ``text`` to insert. */
+export interface InputDetectDropResult {
+  name?: string | null
+  width?: number | null
+  height?: number | null
+  token_estimate?: number | null
+  matched: boolean
+  is_image?: boolean | null
+  path?: string | null
+  count?: number | null
+  text?: string | null
+}
+export interface SideAgentParams {
+  session_id: string
+  profile?: string | null
+  text: string
+}
+/** The side agent runs detached; its answer lands on the parent session as an event carrying this ``task_id``. */
+export interface TaskIdResult {
+  task_id: string
+}
+export interface PreviewRestartParams {
+  session_id: string
+  profile?: string | null
+  url: string
+  cwd?: string | null
+  context?: string | null
+}
+export interface ClarifyLockParams {
+  request_id: string
+  question_id: string
+  answer?: unknown
+  profile?: string | null
+}
+/** ``remaining`` lists the qids still unanswered; the lock that empties it resolves the request. ``expired``: the wait already ended (timeout / cancel) — not an error. */
+export interface ClarifyLockResult {
+  status: ClarifyLockStatus
+  remaining?: string[] | null
+}
+export type ClarifyLockStatus = 'ok' | 'expired'
+export interface RequestAnswerParams {
+  id: string
+  result: Record<string, unknown>
+  profile?: string | null
+}
+export interface RequestAnswerResult {
+  status: ClarifyLockStatus
+}
+export interface ApprovalPendingParams {
+  session_id: string
+  profile?: string | null
+}
+export interface ApprovalPendingResult {
+  approvals: PendingApproval[]
+}
+/** One unresolved ``approval/gate.py`` gateway queue entry as ``server._approval_request_payload`` renders it (command redacted; ``choices`` precomputed). The key set is owned by the approval tool. */
+export interface PendingApproval {
+  request_id?: string | null
+  command?: string | null
+  description?: string | null
+  pattern_key?: string | null
+  pattern_keys?: string[] | null
+  allow_permanent?: boolean | null
+  allow_session?: boolean | null
+  smart_denied?: boolean | null
+  choices?: string[] | null
+  tool_name?: string | null
+  [key: string]: unknown
+}
+export interface ApprovalReceivedParams {
+  session_id: string
+  profile?: string | null
+  request_id: string
+}
+export interface ApprovalReceivedResult {
+  acknowledged: boolean
+}
+/** ``choice`` is one of the offered ``approval`` choices (once / session / always / deny); ``all`` resolves every pending approval, ``request_id`` a specific one, neither the oldest. ``reason`` is why the user denied an ``access`` or ``network`` card; command approvals ignore it. */
+export interface ApprovalRespondParams {
+  session_id: string
+  profile?: string | null
+  choice?: string | null
+  all?: boolean | null
+  request_id?: string | null
+  reason?: string | null
+}
+export interface ApprovalRespondResult {
+  resolved: number
+}
+export interface VoiceToggleParams {
+  action?: VoiceToggleAction
+  profile?: string | null
+}
+export type VoiceToggleAction = 'status' | 'on' | 'off' | 'tts'
+/** ``methods_voice.py::_voice_status_payload`` (+ the requirements probe on ``status``, the spoken stop hint on ``on``). */
+export interface VoiceToggleResult {
+  enabled: boolean
+  record_key: string
+  tts: boolean
+  stop_hint?: string | null
+  available?: boolean | null
+  audio_available?: boolean | null
+  stt_available?: boolean | null
+  details?: string | null
+}
+export interface VoiceRecordParams {
+  action?: VoiceRecordAction
+  session_id?: string | null
+  profile?: string | null
+}
+export type VoiceRecordAction = 'start' | 'stop'
+export interface VoiceRecordResult {
+  status: VoiceRecordStatus
+  reason?: string | null
+}
+export type VoiceRecordStatus = 'recording' | 'stopped' | 'busy'
+export interface VoiceTtsParams {
+  text: string
+  profile?: string | null
+}
+export interface VoiceTtsResult {
+  status: string
+}
+/** ``surface`` names the caller ("tui" | "gui"); ``persist`` is the explicit gesture that also flips ``wake_word.enabled`` on; ``client_capture`` asks for PCM streamed via wake.feed. */
+export interface WakeStartParams {
+  surface?: string | null
+  persist?: boolean | null
+  client_capture?: boolean | null
+  session_id?: string | null
+  profile?: string | null
+}
+/** ``started: false`` carries ``reason`` (unavailable / disabled / disabled_for_surface / owned); ``sample_rate`` / ``frame_length`` describe the PCM frames the armed detector expects. */
+export interface WakeStartResult {
+  started: boolean
+  reason?: string | null
+  hint?: string | null
+  phrase?: string | null
+  provider?: string | null
+  owner_surface?: string | null
+  enabled_persisted?: boolean | null
+  capture?: string | null
+  sample_rate?: number | null
+  frame_length?: number | null
+}
+export interface WakeStopParams {
+  persist?: boolean | null
+  profile?: string | null
+}
+export interface WakeStopResult {
+  reason?: string | null
+  stopped: boolean
+  disabled_persisted: boolean
+}
+export interface WakeControlParams {
+  profile?: string | null
+}
+export interface WakePauseResult {
+  reason?: string | null
+  paused: boolean
+}
+export interface WakeResumeResult {
+  reason?: string | null
+  resumed: boolean
+}
+export interface WakeStatusParams {
+  surface?: string | null
+  client_capture?: boolean | null
+  profile?: string | null
+}
+/** ``enabled`` is config truth; ``listening`` is this caller's armed detector; ``audio_silent`` means armed but deaf (see ``hint``). */
+export interface WakeStatusResult {
+  listening: boolean
+  owned_by_caller: boolean
+  owner_surface?: string | null
+  phrase: string
+  provider: string
+  configured_surface: string
+  input_device: WakeInputDevice
+  available: boolean
+  hint: string
+  enabled: boolean
+  audio_silent: boolean
+  capture: string
+  local_input_available: boolean
+  sample_rate: number
+  frame_length: number
+}
+/** ``speech/wake_word/listener.py::_describe_input_device`` — PortAudio diagnostics for the configured mic. */
+export interface WakeInputDevice {
+  selector?: number | string | null
+  name?: string | null
+  error?: string | null
+  max_input_channels?: number | null
+  default_samplerate?: number | null
+  hostapi_index?: number | null
+  hostapi?: string | null
+  [key: string]: unknown
+}
+/** ``pcm`` (or the ``pcm_b64`` alias): base64 int16 mono little-endian, 16 kHz only. */
+export interface WakeFeedParams {
+  pcm?: string | null
+  pcm_b64?: string | null
+  sample_rate?: number | null
+  profile?: string | null
+}
+export interface WakeFeedResult {
+  reason?: string | null
+  fed: boolean
+}
+/** ``methods_complete`` provider.probe / provider.models: ``provider`` slug (any non-empty placeholder for a custom provider), optional ``api_key`` / ``base_url`` overrides (else PROVIDER_REGISTRY / saved config), ``api_mode="anthropic_messages"`` for Anthropic-protocol relays. */
+export interface ProviderListingParams {
+  profile?: string | null
+  provider?: string | null
+  api_key?: string | null
+  base_url?: string | null
+  api_mode?: string | null
+  timeout_ms?: number | null
+  session_id?: string | null
+}
+/** Failures are data (``ok: false`` + ``error_kind``: auth / timeout / http / network), not RPC errors. */
+export interface ProviderProbeResult {
+  ok: boolean
+  latency_ms: number
+  model_count: number
+  sample_models: string[]
+  status_code?: number | null
+  error?: string | null
+  error_kind?: string | null
+}
+export interface ProviderModelsResult {
+  ok: boolean
+  models: string[]
+  model_count: number
+  status_code?: number | null
+  error?: string | null
+  error_kind?: string | null
+}
+export interface SessionRegenerateParams {
+  session_id: string
+  profile?: string | null
+}
+export interface SessionRegenerateResult {
+  status?: PromptSubmitStatus | null
+  voice_stopped?: boolean | null
+  user_row_id?: number | null
+  survivor_user_row_ids?: (number | null)[] | null
+  survivor_row_id_map?: Record<string, number | null> | null
+  turn_isolation?: boolean | null
+  admission_id?: string | null
+  forwarded?: boolean | null
+  client_message_id?: string | null
+  turn_id?: string | null
+  message_id?: string | null
+  regenerated: boolean
+  removed: number
+  text: string
+}
+export interface SessionEditParams {
+  session_id: string
+  profile?: string | null
+  row_id: number
+  text: string
+  keep_original?: boolean | null
+  branch_name?: string | null
+  truncate_before_user_ordinal?: number | null
+  rebind_survivor_row_ids?: number[] | null
+}
+export interface SessionEditResult {
+  status?: PromptSubmitStatus | null
+  voice_stopped?: boolean | null
+  user_row_id?: number | null
+  survivor_user_row_ids?: (number | null)[] | null
+  survivor_row_id_map?: Record<string, number | null> | null
+  turn_isolation?: boolean | null
+  admission_id?: string | null
+  forwarded?: boolean | null
+  client_message_id?: string | null
+  turn_id?: string | null
+  message_id?: string | null
+  edited: boolean
+  original?: SessionEditOriginal | null
+}
+export interface SessionEditOriginal {
+  stored_session_id?: string | null
+  title?: string | null
+  message_count?: number | null
+}
 /** ``key`` selects one getter from ``_CONFIG_GETTERS``; ``cwd`` feeds the ``project`` getter, ``session_id`` lets ``reasoning`` / ``fast`` answer with the session's live pin. */
 export interface ConfigGetParams {
   profile?: string | null
@@ -830,6 +1249,7 @@ export interface ModelOptionsParams {
   explicit_only?: boolean
   include_unconfigured?: boolean
   refresh?: boolean
+  slug_filter?: string[] | null
 }
 export interface ModelOptionsResult {
   providers: ModelOptionProvider[]
@@ -2921,343 +3341,6 @@ export interface PetScaleResult {
   ok: boolean
   scale: number
 }
-/** ``text`` is normally a string; the relay / hosted paths may hand a structured (parts list) payload, and the busy path renders it. Truncation (rewind / edit / regenerate) needs explicit consent: ``confirm_truncate`` plus one durable target (``truncate_before_row_id`` preferred, ``truncate_before_message_id``, or the legacy ``truncate_before_user_ordinal``). */
-export interface PromptSubmitParams {
-  session_id: string
-  profile?: string | null
-  text?: unknown
-  display_kind?: string | null
-  interrupted?: boolean | null
-  queued?: boolean | null
-  surface?: string | null
-  voice_context?: string | null
-  voice_turn?: boolean | null
-  title_preview?: string | null
-  truncate_before_user_ordinal?: number | null
-  truncate_before_row_id?: number | null
-  truncate_before_message_id?: string | null
-  confirm_truncate?: boolean | null
-  confirm_empty_truncate?: boolean | null
-  confirm_deep_truncate?: boolean | null
-  rebind_survivor_row_ids?: number[] | null
-}
-/** ``status`` is absent only on the typed-stop-phrase reply (``voice_stopped``). After a truncation the survivor row ids let the client rebind its cached ``rowId``s (``None`` map entries: drop the cached id). ``turn_isolation`` marks a compute-host dispatch. */
-export interface PromptSubmitResult {
-  status?: PromptSubmitStatus | null
-  voice_stopped?: boolean | null
-  user_row_id?: number | null
-  survivor_user_row_ids?: (number | null)[] | null
-  survivor_row_id_map?: Record<string, number | null> | null
-  turn_isolation?: boolean | null
-  admission_id?: string | null
-  forwarded?: boolean | null
-}
-export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected'
-export interface ClipboardPasteParams {
-  session_id: string
-  profile?: string | null
-}
-/** ``methods_prompt.py::_attached_image_result``: the image is queued for the next turn. */
-export interface AttachedImageResult {
-  name?: string | null
-  width?: number | null
-  height?: number | null
-  token_estimate?: number | null
-  attached: boolean
-  path?: string | null
-  count?: number | null
-  remainder?: string | null
-  text?: string | null
-  bytes?: number | null
-  message?: string | null
-}
-export interface ImageAttachParams {
-  session_id: string
-  profile?: string | null
-  path: string
-}
-/** ``content_base64`` (or the ``data`` alias) carries the bytes; ``filename`` / ``ext`` only hint the extension — magic bytes decide. */
-export interface ImageAttachBytesParams {
-  session_id: string
-  profile?: string | null
-  content_base64?: string | null
-  data?: string | null
-  filename?: string | null
-  ext?: string | null
-}
-/** Host ``path`` or base64 ``content_base64`` / ``data``; ``first_page`` / ``last_page`` bound the render (per-call page cap enforced server-side). */
-export interface PdfAttachParams {
-  session_id: string
-  profile?: string | null
-  path?: string | null
-  content_base64?: string | null
-  data?: string | null
-  filename?: string | null
-  first_page?: number | null
-  last_page?: number | null
-}
-export interface PdfAttachResult {
-  attached: boolean
-  filename: string
-  pages_attached: number
-  pages: PdfPage[]
-  count: number
-  text: string
-}
-export interface PdfPage {
-  name?: string | null
-  width?: number | null
-  height?: number | null
-  token_estimate?: number | null
-  path: string
-  page: number
-}
-/** ``path`` when the file is gateway-visible, else ``data_url`` carries the bytes; ``name`` labels an uploaded file. */
-export interface FileAttachParams {
-  session_id: string
-  profile?: string | null
-  path?: string | null
-  data_url?: string | null
-  name?: string | null
-  staged_upload?: StagedFileUpload | null
-}
-/** Source identity returned by the browser upload route, checked against the live profile. */
-export interface StagedFileUpload {
-  install_id: string
-  path: string
-  profile_home: string
-}
-export interface FileAttachResult {
-  attached: boolean
-  name: string
-  path: string
-  ref_path: string
-  ref_text: string
-  uploaded: boolean
-}
-export interface ImageDetachParams {
-  session_id: string
-  profile?: string | null
-  path: string
-}
-export interface ImageDetachResult {
-  detached: boolean
-  count: number
-}
-export interface InputDetectDropParams {
-  session_id: string
-  profile?: string | null
-  text?: string | null
-}
-/** ``matched: false`` alone when the text is not a drop; an image drop is queued immediately (``is_image`` + ``count``), a file drop only yields the ``text`` to insert. */
-export interface InputDetectDropResult {
-  name?: string | null
-  width?: number | null
-  height?: number | null
-  token_estimate?: number | null
-  matched: boolean
-  is_image?: boolean | null
-  path?: string | null
-  count?: number | null
-  text?: string | null
-}
-export interface SideAgentParams {
-  session_id: string
-  profile?: string | null
-  text: string
-}
-/** The side agent runs detached; its answer lands on the parent session as an event carrying this ``task_id``. */
-export interface TaskIdResult {
-  task_id: string
-}
-export interface PreviewRestartParams {
-  session_id: string
-  profile?: string | null
-  url: string
-  cwd?: string | null
-  context?: string | null
-}
-export interface ClarifyLockParams {
-  request_id: string
-  question_id: string
-  answer?: unknown
-  profile?: string | null
-}
-/** ``remaining`` lists the qids still unanswered; the lock that empties it resolves the request. ``expired``: the wait already ended (timeout / cancel) — not an error. */
-export interface ClarifyLockResult {
-  status: ClarifyLockStatus
-  remaining?: string[] | null
-}
-export type ClarifyLockStatus = 'ok' | 'expired'
-export interface RequestAnswerParams {
-  id: string
-  result: Record<string, unknown>
-  profile?: string | null
-}
-export interface RequestAnswerResult {
-  status: ClarifyLockStatus
-}
-export interface ApprovalPendingParams {
-  session_id: string
-  profile?: string | null
-}
-export interface ApprovalPendingResult {
-  approvals: PendingApproval[]
-}
-/** One unresolved ``approval/gate.py`` gateway queue entry as ``server._approval_request_payload`` renders it (command redacted; ``choices`` precomputed). The key set is owned by the approval tool. */
-export interface PendingApproval {
-  request_id?: string | null
-  command?: string | null
-  description?: string | null
-  pattern_key?: string | null
-  pattern_keys?: string[] | null
-  allow_permanent?: boolean | null
-  allow_session?: boolean | null
-  smart_denied?: boolean | null
-  choices?: string[] | null
-  tool_name?: string | null
-  [key: string]: unknown
-}
-export interface ApprovalReceivedParams {
-  session_id: string
-  profile?: string | null
-  request_id: string
-}
-export interface ApprovalReceivedResult {
-  acknowledged: boolean
-}
-/** ``choice`` is one of the offered ``approval`` choices (once / session / always / deny); ``all`` resolves every pending approval, ``request_id`` a specific one, neither the oldest. ``reason`` is why the user denied an ``access`` or ``network`` card; command approvals ignore it. */
-export interface ApprovalRespondParams {
-  session_id: string
-  profile?: string | null
-  choice?: string | null
-  all?: boolean | null
-  request_id?: string | null
-  reason?: string | null
-}
-export interface ApprovalRespondResult {
-  resolved: number
-}
-export interface VoiceToggleParams {
-  action?: VoiceToggleAction
-  profile?: string | null
-}
-export type VoiceToggleAction = 'status' | 'on' | 'off' | 'tts'
-/** ``methods_voice.py::_voice_status_payload`` (+ the requirements probe on ``status``, the spoken stop hint on ``on``). */
-export interface VoiceToggleResult {
-  enabled: boolean
-  record_key: string
-  tts: boolean
-  stop_hint?: string | null
-  available?: boolean | null
-  audio_available?: boolean | null
-  stt_available?: boolean | null
-  details?: string | null
-}
-export interface VoiceRecordParams {
-  action?: VoiceRecordAction
-  session_id?: string | null
-  profile?: string | null
-}
-export type VoiceRecordAction = 'start' | 'stop'
-export interface VoiceRecordResult {
-  status: VoiceRecordStatus
-  reason?: string | null
-}
-export type VoiceRecordStatus = 'recording' | 'stopped' | 'busy'
-export interface VoiceTtsParams {
-  text: string
-  profile?: string | null
-}
-export interface VoiceTtsResult {
-  status: string
-}
-/** ``surface`` names the caller ("tui" | "gui"); ``persist`` is the explicit gesture that also flips ``wake_word.enabled`` on; ``client_capture`` asks for PCM streamed via wake.feed. */
-export interface WakeStartParams {
-  surface?: string | null
-  persist?: boolean | null
-  client_capture?: boolean | null
-  session_id?: string | null
-  profile?: string | null
-}
-/** ``started: false`` carries ``reason`` (unavailable / disabled / disabled_for_surface / owned); ``sample_rate`` / ``frame_length`` describe the PCM frames the armed detector expects. */
-export interface WakeStartResult {
-  started: boolean
-  reason?: string | null
-  hint?: string | null
-  phrase?: string | null
-  provider?: string | null
-  owner_surface?: string | null
-  enabled_persisted?: boolean | null
-  capture?: string | null
-  sample_rate?: number | null
-  frame_length?: number | null
-}
-export interface WakeStopParams {
-  persist?: boolean | null
-  profile?: string | null
-}
-export interface WakeStopResult {
-  reason?: string | null
-  stopped: boolean
-  disabled_persisted: boolean
-}
-export interface WakeControlParams {
-  profile?: string | null
-}
-export interface WakePauseResult {
-  reason?: string | null
-  paused: boolean
-}
-export interface WakeResumeResult {
-  reason?: string | null
-  resumed: boolean
-}
-export interface WakeStatusParams {
-  surface?: string | null
-  client_capture?: boolean | null
-  profile?: string | null
-}
-/** ``enabled`` is config truth; ``listening`` is this caller's armed detector; ``audio_silent`` means armed but deaf (see ``hint``). */
-export interface WakeStatusResult {
-  listening: boolean
-  owned_by_caller: boolean
-  owner_surface?: string | null
-  phrase: string
-  provider: string
-  configured_surface: string
-  input_device: WakeInputDevice
-  available: boolean
-  hint: string
-  enabled: boolean
-  audio_silent: boolean
-  capture: string
-  local_input_available: boolean
-  sample_rate: number
-  frame_length: number
-}
-/** ``speech/wake_word/listener.py::_describe_input_device`` — PortAudio diagnostics for the configured mic. */
-export interface WakeInputDevice {
-  selector?: number | string | null
-  name?: string | null
-  error?: string | null
-  max_input_channels?: number | null
-  default_samplerate?: number | null
-  hostapi_index?: number | null
-  hostapi?: string | null
-  [key: string]: unknown
-}
-/** ``pcm`` (or the ``pcm_b64`` alias): base64 int16 mono little-endian, 16 kHz only. */
-export interface WakeFeedParams {
-  pcm?: string | null
-  pcm_b64?: string | null
-  sample_rate?: number | null
-  profile?: string | null
-}
-export interface WakeFeedResult {
-  reason?: string | null
-  fed: boolean
-}
 export interface SessionCreateParams {
   profile?: string | null
   cols?: number | null
@@ -3349,6 +3432,9 @@ export interface SessionResumeParams {
   eager_build?: boolean
   close_on_disconnect?: boolean
   inline_images?: boolean
+  since_seq?: number | null
+  epoch?: string | null
+  since_session_id?: string | null
 }
 export interface SessionResumeResult {
   session_id: string
@@ -3371,6 +3457,7 @@ export interface SessionResumeResult {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   auto_continue?: AutoContinue | null
+  replay?: ResumeReplay | null
 }
 /** ``session_auto_continue._inflight_snapshot``: the live (or retained failed) turn a reconnecting client rebuilds its bubbles from. */
 export interface InflightTurn {
@@ -3385,6 +3472,9 @@ export interface InflightTurn {
   status?: string | null
   recoverable?: boolean | null
   error_surface?: Record<string, unknown> | null
+  turn_id?: string | null
+  message_id?: string | null
+  client_message_id?: string | null
 }
 export interface QueuedPrompt {
   user: string
@@ -3419,6 +3509,17 @@ export interface AutoContinue {
   attempt: number
   interrupted_at: number
 }
+/** CN fork (P-100): ``methods_session._event_replay_payload``. ``reset``: the watermark is not of this numbering (``reason``: epoch_changed / session_changed / ahead_of_server / invalid_since_seq). */
+export interface ResumeReplay {
+  session_id: string
+  epoch: string
+  latest_seq: number
+  events: Record<string, unknown>[]
+  count: number
+  truncated: boolean
+  reset: boolean
+  reason?: string | null
+}
 export interface SessionActivateParams {
   session_id: string
   profile?: string | null
@@ -3446,6 +3547,7 @@ export interface SessionActivateResult {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   auto_continue?: AutoContinue | null
+  replay?: ResumeReplay | null
 }
 export interface SessionListParams {
   profile?: string | null
@@ -3600,6 +3702,8 @@ export interface SessionBranchParams {
   profile?: string | null
   name?: string | null
   count?: number | null
+  before_row_id?: number | null
+  through_row_id?: number | null
   idempotency_key?: string | null
 }
 export interface SessionBranchResult {
@@ -3630,10 +3734,13 @@ export interface SessionUndoParams {
   session_id: string
   profile?: string | null
   intent?: UndoIntent | null
+  turns?: number | null
 }
 export type UndoIntent = 'retry' | 'undo'
 export interface SessionUndoResult {
   removed: number
+  turns?: number | null
+  text?: string | null
   undo_hint?: UndoRollbackHint | null
 }
 /** ``/undo``'s line naming the files the undone turns changed and pointing at ``/rollback``: ``files`` are the changed paths, ``text`` is the rendered line in the backend's language. */
@@ -3660,6 +3767,7 @@ export interface SessionStatusResult {
 export interface SessionHistoryParams {
   session_id: string
   profile?: string | null
+  include_failed_turns?: boolean
 }
 export interface SessionHistoryResult {
   count: number
@@ -3698,6 +3806,8 @@ export interface SessionUsageResult {
   credits_lines?: string[] | null
   credits_usage_window?: boolean | null
   nous_route?: boolean | null
+  needs_resume?: boolean | null
+  session_id?: string | null
   [key: string]: unknown
 }
 export interface SessionContextBreakdownParams {
@@ -3858,6 +3968,7 @@ export interface SessionEventsSinceParams {
   session_id: string
   profile?: string | null
   last_seen?: number | null
+  since_seq?: number | null
   replay_epoch?: string | null
 }
 export interface SessionEventsSinceResult {
@@ -5508,6 +5619,7 @@ export interface CanonicalReplayEvent {
   payload: Record<string, unknown>
   replay_epoch: string
   seq: number
+  session_seq?: number | null
   authority_epoch?: number | null
   execution_generation?: number | null
   admission_id?: string | null
@@ -5942,6 +6054,22 @@ export interface DisplayInstallSudoParams {
   session_id: string
   profile_key: string
 }
+/** ``server._emit_turn_phase`` (P-096): the agent's ``phase_callback`` info plus a display text. */
+export interface TurnPhasePayload {
+  phase: string
+  text?: string | null
+  at?: number | null
+  [key: string]: unknown
+}
+/** ``agent_callbacks._tool_calls_committed`` (P-041): an assistant tool-call message was committed. */
+export interface ToolCallsCommittedPayload {
+  role?: string | null
+  finish_reason?: string | null
+  tool_call_ids?: (string | null)[] | null
+  has_content?: boolean | null
+}
+/** ``tui_gateway/cli_delegation.py`` (P-047): background CLI delegation lifecycle / output batches; the key set is owned by the tracker. */
+export type DelegationCliPayload = Record<string, unknown>
 /** ``methods_connectors._connection_update``: one target transition (``target``/``from``/``to``/ ``actor``) or the settlement (none of those), with the full snapshot. */
 export interface ConnectionUpdatePayload {
   op_id: string
@@ -6005,6 +6133,7 @@ export interface GatewayReadyPayload {
   replay_epoch: string
   heartbeat?: boolean | null
   session_authority?: boolean | null
+  cn_event_protocol?: number | null
 }
 /** ``agent/onboarding_record.py::_transition``: the run ``run_id`` stopped being in progress. ``stored_session_id`` is its chat at the compression tip. ``done``: the first-task card was answered; ``skipped``: Skip setup; ``replaced``: a rerun opened a new run; ``deleted``: its chat was deleted. */
 export interface OnboardingEndedPayload {
@@ -6085,6 +6214,7 @@ export interface MessageCompletePayload {
   partial?: boolean | null
   persisted_turn?: PersistedTurn | null
   paused?: boolean | null
+  turn_usage?: TurnUsage | null
 }
 /** ``prompt_turn._result_status``. */
 export type TurnStatus = 'complete' | 'error' | 'interrupted'
@@ -6139,6 +6269,32 @@ export interface PersistedTurn {
   final_assistant_row_id?: number | null
   user_row_ids?: number[] | null
   submission_id?: string | null
+}
+/** [CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now minus at turn start), plus the agent's provider and model. */
+export interface TurnUsage {
+  input?: number
+  output?: number
+  total?: number
+  cache_read?: number
+  cache_write?: number
+  reasoning?: number
+  calls?: number
+  provider?: string | null
+  model?: string | null
+  api_calls?: ApiCallStat[] | null
+  base_url?: string | null
+  api_mode?: string | null
+}
+/** [CN-fork] P-112 ``agent.call_stats``: one model API call of this turn, for relay benchmarking. A failed call keeps only the classified reason and HTTP status, never the error text. */
+export interface ApiCallStat {
+  ok: boolean
+  duration_ms?: number | null
+  ttft_ms?: number | null
+  stream_drops?: number
+  output_tokens?: number | null
+  finish_reason?: string | null
+  reason?: string | null
+  status_code?: number | null
 }
 /** ``server._status_update`` and the direct emitters (goal / loop / heartbeat / process). */
 export interface StatusUpdatePayload {
@@ -6211,6 +6367,7 @@ export interface ToolStartPayload {
   args_text?: string | null
   preview?: string | null
   labels?: ToolLabel[] | null
+  description?: string | null
 }
 /** ``tool_progress._on_tool_complete``; ``todos``/``revision`` merged in for the todo tools. */
 export interface ToolCompletePayload {
@@ -6805,6 +6962,10 @@ export interface RpcMethods {
   'prompt.btw': { params: SideAgentParams; result: TaskIdResult }
   /** Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing. */
   'prompt.submit': { params: PromptSubmitParams; result: PromptSubmitResult }
+  /** CN: full model-id list from a provider's /models endpoint, fetched backend-side (LAN providers). */
+  'provider.models': { params: ProviderListingParams; result: ProviderModelsResult }
+  /** CN: connectivity check against a provider's /models endpoint (settings "test connection"). */
+  'provider.probe': { params: ProviderListingParams; result: ProviderProbeResult }
   /** Re-read ~/.hermes/.env (CLI /reload parity); built agents keep their pool until /new. */
   'reload.env': { params: ReloadEnvParams; result: ReloadEnvResult }
   /** Tear down and rediscover MCP servers for every live session (prompt cache is invalidated). */
@@ -6845,6 +7006,8 @@ export interface RpcMethods {
   'session.cwd.set': { params: SessionCwdSetParams; result: SessionCwdSetResult }
   /** Delete a stored session + transcripts; refused while it is live here. */
   'session.delete': { params: SessionDeleteParams; result: SessionDeleteResult }
+  /** CN: edit user message row_id and resend it (optionally keeping the original in a branch). */
+  'session.edit': { params: SessionEditParams; result: SessionEditResult }
   /** Replay events after a seq watermark on WS reconnect; truncated means refetch state. */
   'session.events.since': { params: SessionEventsSinceParams; result: SessionEventsSinceResult }
   /** Replay-buffer occupancy telemetry (ops/debug). */
@@ -6865,6 +7028,8 @@ export interface RpcMethods {
   'session.most_recent': { params: SessionMostRecentParams; result: SessionMostRecentResult }
   /** Redirect the active turn (queued for the next turn while the agent is still building). */
   'session.redirect': { params: SessionCorrectionParams; result: SessionCorrectionResult }
+  /** CN: drop the last exchange and re-run the same user message (one busy check). */
+  'session.regenerate': { params: SessionRegenerateParams; result: SessionRegenerateResult }
   /** Attach to a stored session: reuse it if live here, else lazy / deferred / cold / eager rebuild. */
   'session.resume': { params: SessionResumeParams; result: SessionResumeResult }
   /** Export the transcript to ~/.hermes/sessions/saved (classic /save). */
@@ -7167,6 +7332,8 @@ export const RPC_METHODS = [
   'prompt.background',
   'prompt.btw',
   'prompt.submit',
+  'provider.models',
+  'provider.probe',
   'reload.env',
   'reload.mcp',
   'request.answer',
@@ -7187,6 +7354,7 @@ export const RPC_METHODS = [
   'session.create',
   'session.cwd.set',
   'session.delete',
+  'session.edit',
   'session.events.since',
   'session.events.stats',
   'session.foreign.import',
@@ -7197,6 +7365,7 @@ export const RPC_METHODS = [
   'session.list',
   'session.most_recent',
   'session.redirect',
+  'session.regenerate',
   'session.resume',
   'session.save',
   'session.set_hidden',
@@ -7489,6 +7658,8 @@ export interface BackendGatewayEventMap {
   'agent.terminal.output': TerminalOutputPayload
   /** Pending gateway approvals were dropped by interrupt/reap/teardown; the wait resolved as deny (not a user refusal). */
   'approval.cancelled': ApprovalCancelledPayload
+  /** CN: the assistant's tool-call message was committed (ids of the calls about to run). */
+  'assistant.tool_calls_committed': ToolCallsCommittedPayload
   /** A /background side agent finished. */
   'background.complete': SideAgentCompletePayload
   /** Device-flow URL + code for the billing scope step-up; the client opens the browser. */
@@ -7505,6 +7676,12 @@ export interface BackendGatewayEventMap {
   'connection.update': ConnectionUpdatePayload
   /** cron/jobs.json moved; refetch the cron list. */
   'cron.changed': ChangeSignalPayload
+  /** CN: a background CLI delegation finished. */
+  'delegation.cli.completed': DelegationCliPayload
+  /** CN: coalesced output of a background CLI delegation. */
+  'delegation.cli.output': DelegationCliPayload
+  /** CN: a background CLI delegation started. */
+  'delegation.cli.started': DelegationCliPayload
   /** The install ended (0 ok, -1 cancelled, -2 no sudo: the command to run by hand was streamed). */
   'display.install.done': DisplayInstallDonePayload
   /** One line of package-manager output. */
@@ -7633,6 +7810,8 @@ export interface BackendGatewayEventMap {
   'tool.progress': ToolProgressPayload
   /** A tool call began (stable id + full args). */
   'tool.start': ToolStartPayload
+  /** CN: the running turn moved to a new phase (thinking, tool, compacting, …). */
+  'turn.phase': TurnPhasePayload
   /** Barge-in: the spoken interjection interrupted the turn; no payload. */
   'voice.interrupted': Record<string, never>
   /** Live STT text so far while the user is still speaking. */
@@ -7649,6 +7828,7 @@ export const GATEWAY_EVENT_TYPES = [
   'agent.print',
   'agent.terminal.output',
   'approval.cancelled',
+  'assistant.tool_calls_committed',
   'background.complete',
   'billing.step_up.verification',
   'bot_relay.outbox.pending',
@@ -7657,6 +7837,9 @@ export const GATEWAY_EVENT_TYPES = [
   'connection.request',
   'connection.update',
   'cron.changed',
+  'delegation.cli.completed',
+  'delegation.cli.output',
+  'delegation.cli.started',
   'display.install.done',
   'display.install.log',
   'display.lease',
@@ -7721,6 +7904,7 @@ export const GATEWAY_EVENT_TYPES = [
   'tool.output_risk',
   'tool.progress',
   'tool.start',
+  'turn.phase',
   'voice.interrupted',
   'voice.partial',
   'voice.status',

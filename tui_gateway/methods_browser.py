@@ -45,8 +45,8 @@ def _connect_local_default(port: int, system: str, announce) -> str | None:
     """Discover (or launch) the default local debug browser → CDP URL, or None after announcing."""
     from agent.deadline import poll_until
     from hermes_cli.browser_connect import (
-        discover_local_cdp_url, find_free_debug_port, launch_chrome_debug, local_port_in_use,
-        manual_chrome_debug_command)
+        discover_local_cdp_url, find_free_debug_port, get_chrome_debug_candidates, launch_chrome_debug,
+        local_port_in_use, manual_chrome_debug_command)
 
     # Dual-stack discovery: when another app squats the IPv4 loopback on the debug port, a
     # browser bound there comes up on [::1] only; an IPv4-only probe misses it AND hangs
@@ -72,7 +72,9 @@ def _connect_local_default(port: int, system: str, announce) -> str | None:
         return discovered
     if launch.hint:
         announce(launch.hint, level="error")
-    command = manual_chrome_debug_command(launch_port, system)
+    # CN fork: no detected Chromium executable → no copy-paste command (the macOS ``open -a "Google
+    # Chrome"`` fallback fails on a machine without Chrome); the install hint below is shown instead.
+    command = manual_chrome_debug_command(launch_port, system) if get_chrome_debug_candidates(system) else None
     hints = (
         ["Start a Chromium-family browser with remote debugging, then retry /browser connect:", command]
         if command else [

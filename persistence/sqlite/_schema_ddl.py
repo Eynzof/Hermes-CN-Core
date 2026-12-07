@@ -461,6 +461,35 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
+
+-- CN fork (P-100): one row per failed agent turn, so a failure outlives a
+-- refresh/reconnect and history reads can show it with a retry. Kept out of
+-- ``messages`` on purpose: model context, compression, FTS and exports never
+-- see it, and older runtimes ignore the table. See hermes_state_turns.py.
+CREATE TABLE IF NOT EXISTS turn_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT error,
+    error_type TEXT,
+    error_layer TEXT,
+    retryable INTEGER,
+    http_status INTEGER,
+    error TEXT,
+    display_text TEXT,
+    partial_text TEXT,
+    user_text TEXT,
+    client_message_id TEXT,
+    after_message_id INTEGER NOT NULL DEFAULT 0,
+    session_seq INTEGER,
+    seq_epoch TEXT,
+    seq_session_id TEXT,
+    error_surface TEXT,
+    timestamp REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_failures_turn
+    ON turn_failures(session_id, turn_id);
 """
 
 SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"

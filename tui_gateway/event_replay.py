@@ -11,6 +11,9 @@ oldest evicted FIFO (their seq/truncation counters are retained so a revisited s
 monotonic within the epoch, #100122). Evicted or never-retained (oversized) frames leave a truncation watermark so a
 reconnecting client refetches instead of trusting a replay with holes. A torn-down session's ring is freed at
 teardown (``forget_session``) and never rebuilt by late frames.
+
+CN fork (P-100): the same number is also written as ``session_seq`` (the name
+the Hermes CN Desktop event contract uses); ``seq`` stays the canonical field.
 """
 
 from __future__ import annotations
@@ -66,6 +69,7 @@ def _thaw_params(payload: bytes, seq: int) -> dict:
     """Rebuild a client event object and restore the server-owned sequence number."""
     event = json.loads(payload.decode("utf-8", errors="surrogatepass"))
     event["seq"] = seq
+    event["session_seq"] = seq  # CN fork (P-100)
     return event
 
 
@@ -91,6 +95,7 @@ def _stamp_event(obj: dict) -> None:
         seq = _replay_next_seq.get(sid, 0) + 1
         _replay_next_seq[sid] = seq
         params["seq"] = seq
+        params["session_seq"] = seq  # CN fork (P-100)
         if sid in _replay_forgotten:
             _replay_evicted_through[sid] = seq
             return

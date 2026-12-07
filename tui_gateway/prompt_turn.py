@@ -156,6 +156,11 @@ def _admit_prompt_turn(
         if not isinstance(inflight, dict) or inflight.get("status") == "error":
             _start_inflight_turn(
                 session, text, display_kind=display_kind, display_metadata=display_metadata)
+        # CN fork (P-100): bind the turn id now so an agent-missing refusal below is attributed too.
+        # [CN-fork] fork helpers are read off tui_gateway.server (its bound copies), so a function rebound
+        # onto a narrower globals dict (upstream tests rebind _run_prompt_submit) needs no extra globals.
+        from tui_gateway import server as _cn_srv
+        _cn_srv._bind_inflight_turn_id(sid, session)
         agent = session["agent"]
         if agent is None:
             session["running"] = False
@@ -770,6 +775,11 @@ def _invoke_agent(
     def _stream(delta):
         if getattr(agent, "_mute_notification_reply", False):
             return
+        # CN fork: the agent loop flushes an open stream with ``None`` before tool execution (tool.start
+        # is the authoritative transition), and empty/whitespace-only deltas made empty assistant blocks
+        # on the desktop ("重复发送3条空消息") — neither becomes a message.delta.
+        if delta is None or (isinstance(delta, str) and not delta.strip()):
+            return
         if hold is not None and isinstance(delta, str):
             delta = hold.feed(delta)
             if not delta:
@@ -823,6 +833,8 @@ def _invoke_agent(
     _title_key = session.get("session_key") or sid
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
         "session.title", sid, {"session_id": _k, "title": t})
+    from tui_gateway import server as _cn_srv
+    _cn_srv._mark_turn_usage_baseline(session, agent)  # [CN-fork] P-109
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
@@ -940,7 +952,7 @@ def _pause_mark(session: dict, status: str) -> dict:
     return {"paused": True} if status == "interrupted" and pause is True else {}
 
 
-def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int):
+def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int, *, sid: str = ""):
     """``(payload, raw, status)`` for message.complete; retains/clears the inflight turn and
     settles the hosted-room terminal receipt."""
     result, agent = st.result, st.agent
@@ -956,6 +968,14 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
         except Exception:
             _error_surface = None
     raw, status, last_reasoning = _turn_outcome(result, _error_surface)
+    # CN fork (P-100): label the rows this turn wrote and, for a failed turn, store the failure — before
+    # the inflight turn is cleared below and before the terminal frame, so a history refetch triggered by
+    # message.complete already sees both.
+    from tui_gateway import server as _cn_srv
+    _cn_srv._record_turn_outcome(
+        session, sid=sid, status=status,
+        error=(result.get("error") or raw) if status == "error" else None,
+        error_surface=_error_surface, display_text=str(raw or "") if status == "error" else "")
     # Safety refusal, standalone tui_gateway owner: the agent flushed the refused turn to its durable
     # transcript at turn start, but result["messages"] is already the clean pre-refusal history. This
     # path owns the session's SessionDB directly and never reaches the gateway's owner cleanup, so drop
@@ -970,6 +990,10 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
     payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
+    # [CN-fork] P-109: this turn's usage (counters now − turn-start snapshot) plus the serving provider.
+    from tui_gateway import server as _cn_srv
+    if (_tu := _cn_srv._turn_usage(session, agent)) is not None:
+        payload["turn_usage"] = _tu
     if receipt:
         payload["persisted_turn"] = receipt
     if last_reasoning:
@@ -1186,6 +1210,14 @@ def _run_prompt_submit(
     # frames are the same here and in a compute-host child; dropped in run_body's finally.
     from tui_gateway.stream_segments import SESSION_KEY, TurnSegments  # bound functions run in server's globals
     session[SESSION_KEY] = segments = TurnSegments()
+    # CN fork (P-100): one id for the turn — the one prompt.submit bound (echoed to the client with its
+    # client_message_id), else a fresh one; the official segment stamps adopt it so message.* frames,
+    # envelope frames, persisted rows and a failure record all name the same turn.
+    with session["history_lock"]:
+        from tui_gateway import server as _cn_srv
+        bound_turn_id = _cn_srv._bind_inflight_turn_id(sid, session)
+    if bound_turn_id:
+        segments.turn_id = bound_turn_id
     if not muted:
         _emit("message.start", sid)
 
@@ -1201,6 +1233,9 @@ def _run_prompt_submit(
             notification_category=(display_metadata or {}).get("notification_category"))
         goal_followup = None
         try:
+            # CN fork (P-100): rows newer than this watermark belong to this turn.
+            from tui_gateway import server as _cn_srv
+            _cn_srv._note_turn_db_watermark(session)
             prepared = _prepare_turn_input(sid, session, st, text, images)
             if prepared is None:
                 if st.terminal_callback is not None and not st.receipt_attempted:
@@ -1215,7 +1250,7 @@ def _run_prompt_submit(
                 display_metadata, turn_author, text)
             status_note = _absorb_turn_result(
                 sid, session, st, text, display_kind, display_metadata)
-            payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
+            payload, raw, status = _complete_turn_payload(session, st, status_note, cols, sid=sid)
             if status == "complete":
                 # Before message.complete: the desktop re-reads the sign-in offer on that event.
                 from tui_gateway.free_tier_task_done import note_task_done
@@ -1245,6 +1280,9 @@ def _run_prompt_submit(
                     _release_hosted_room_turn_slot(session)
                     if session.get(SESSION_KEY) is segments:
                         session.pop(SESSION_KEY)
+                # CN fork (P-100): close the envelope turn on every exit path (no-op if already closed).
+                from tui_gateway import server as _cn_srv
+                _cn_srv._turn_envelope().close_turn(sid, segments.turn_id)
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).

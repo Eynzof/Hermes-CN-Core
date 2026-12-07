@@ -475,6 +475,8 @@ class ModelOptionsParams(ProfileParams):
     explicit_only: bool = False
     include_unconfigured: bool = False
     refresh: bool = False
+    # CN fork: restrict which canonical provider rows are emitted (custom rows always pass).
+    slug_filter: list[str] | None = None
 
 
 # TODO(common): ModelPricing / ModelCapabilities / ModelOptionProvider are also the row shape of

@@ -19,6 +19,7 @@ from typing import Any, Callable
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
+from tui_gateway.event_envelope import CN_EVENT_PROTOCOL
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.transport import serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -424,6 +425,8 @@ def _start_backend_liveness() -> None:
         (server._start_backend_heartbeat_refresher, "backend heartbeat refresher start"),
         (server._schedule_startup_orphan_sweep, "startup orphan sweep scheduling"),
         (server._start_cache_expiry_compactor, "cache-expiry compactor start"),
+        # CN fork P-095: warm the first agent build while the user is still typing.
+        (server._start_first_turn_prewarm, "first-turn prewarm start"),
     ):
         try:
             start()
@@ -665,6 +668,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             "jsonrpc": "2.0", "method": "event",
             "params": {"type": "gateway.ready", "payload": {
                 "skin": skin_payload, "change_events": True, "heartbeat": True, "replay_epoch": replay_epoch(),
+                # CN fork (P-100): version of the CN event contract (session_seq / turn_id / message_id /
+                # client_message_id, resume replay, failed turns in history). Absent on older Core.
+                "cn_event_protocol": CN_EVENT_PROTOCOL,
                 **({"session_authority": True} if authority_connection is not None else {}),
             }},
         })
@@ -684,7 +690,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1
-            _log.error("ws ready frame send failed peer=%s", peer)
+            # [CN-fork] P-107: the desktop closes sockets while switching sessions / reloading, so
+            # the peer is often gone before the ready frame lands; routine, not an ERROR.
+            _log.info("ws ready frame not delivered (peer closed early) peer=%s", peer)
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())

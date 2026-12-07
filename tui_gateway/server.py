@@ -9,6 +9,7 @@ import importlib
 import inspect
 import json
 import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -68,6 +69,46 @@ load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(project_root_str()
 # flush before exit) → append every unhandled exception to the crash log + one-line stderr summary.
 _CRASH_LOG = os.path.join(_hermes_home, "logs", "tui_gateway_crash.log")
 
+# ── CN fork: per-session event trace ─────────────────────────────────────
+# Feature-flagged ordered event log used to diagnose stuck turns. Writes to
+# <HERMES_HOME>/logs/tui_gateway_events.log when ``gateway.event_trace`` is truthy
+# in config.yaml. Each line holds the event type, session id, wall-clock time and
+# payload KEYS only (values omitted: readable, and no large tool results leak).
+_EVENT_TRACE_LOG = os.path.join(_hermes_home, "logs", "tui_gateway_events.log")
+_event_trace_logger: logging.Logger | None = None
+_event_trace_enabled_cache: tuple[float, bool] | None = None
+
+
+def _event_trace_enabled() -> bool:
+    """True when the per-session event trace is on (cached a few seconds: evaluated per event)."""
+    global _event_trace_enabled_cache
+    now = time.time()
+    if _event_trace_enabled_cache is not None and now - _event_trace_enabled_cache[0] < 5.0:
+        return _event_trace_enabled_cache[1]
+    try:
+        cfg = _load_cfg() or {}
+        enabled = bool((cfg.get("gateway") or {}).get("event_trace"))
+    except Exception:
+        enabled = False
+    _event_trace_enabled_cache = (now, enabled)
+    return enabled
+
+
+def _ensure_event_trace_logger() -> logging.Logger:
+    """Lazily create the rotating event-trace logger."""
+    global _event_trace_logger
+    if _event_trace_logger is not None:
+        return _event_trace_logger
+    trace_logger = logging.getLogger("tui_gateway.event_trace")
+    trace_logger.setLevel(logging.INFO)
+    trace_logger.propagate = False
+    os.makedirs(os.path.dirname(_EVENT_TRACE_LOG), exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(_EVENT_TRACE_LOG, maxBytes=10 * 1024 * 1024, backupCount=3)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    trace_logger.addHandler(handler)
+    _event_trace_logger = trace_logger
+    return trace_logger
+
 
 def _record_crash(kind: str, exc_type, exc_value, exc_tb, *, thread_name: str | None = None) -> None:
     import traceback
@@ -113,6 +154,9 @@ _sessions_lock = threading.RLock()  # reentrant: _close_session_by_id may run un
 _cfg_cache: dict | None = None
 _cfg_sig: tuple | None = None
 _cfg_path = None
+# CN fork: last config-health warning already logged. _probe_config_health runs on
+# every session create but its warning is process-global; log each distinct text once.
+_last_logged_config_warning: str | None = None
 
 # Idempotency registry for session.create: maps client-supplied key → sid so a
 # retried create (e.g. response lost in transit) returns the same session
@@ -202,6 +246,8 @@ _LONG_HANDLERS = frozenset({
     "onboarding.start", "onboarding.state", "subagent.roster",
     "command.dispatch",  # /goal draft invokes the auxiliary model; never block the RPC reader
     "shared_metrics.set",  # consent reconcile waits on the metrics store's write lock
+    "session.edit",  # CN fork P-097: may copy the full transcript into a branch first
+    "provider.models", "provider.probe",  # CN fork P-036/P-086: network listing / probe round-trips
 })
 
 _rpc_pool_workers = max(2, env_int("HERMES_TUI_RPC_POOL_WORKERS", 8))
@@ -552,14 +598,75 @@ def _default_session_cwd() -> str:
     return _launch_configured_cwd() or os.getenv("TERMINAL_CWD") or os.getcwd()
 
 
+_first_turn_prewarm_started = threading.Event()
+
+
+def _first_turn_prewarm_steps() -> list[tuple[str, Any]]:
+    """Process-wide, cacheable pieces of the first agent build (CN fork P-095): the lazily imported
+    OpenAI client class, plugin discovery, the runtime-provider resolution and the tool-definition
+    snapshot (which also resolves the active model's context window). None binds a session."""
+
+    def _openai() -> None:
+        from agent.process_bootstrap import _load_openai_cls
+        _load_openai_cls()
+
+    def _plugins() -> None:
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()
+
+    def _tools() -> None:
+        from model_tools import get_tool_definitions
+        get_tool_definitions(enabled_toolsets=_load_enabled_toolsets(), quiet_mode=True)
+
+    def _runtime() -> None:
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        resolve_runtime_provider(requested=None)
+
+    return [("openai", _openai), ("plugins", _plugins), ("runtime_provider", _runtime), ("tools", _tools)]
+
+
+def _start_first_turn_prewarm() -> "threading.Thread | None":
+    """Warm the first agent build off-thread, once per process (CN fork P-095).
+
+    The first build in a fresh backend paid ~0.6 s (Mac) to ~2 s (Windows) of one-time work and
+    Desktop's first send waited on it. Fire-and-forget daemon thread; a failing step is logged and
+    skipped. Disabled under pytest and with ``HERMES_DISABLE_FIRST_TURN_PREWARM=1``."""
+    if _first_turn_prewarm_started.is_set():
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
+            "HERMES_DISABLE_FIRST_TURN_PREWARM", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    _first_turn_prewarm_started.set()
+
+    def _warm() -> None:
+        timings = []
+        for name, step in _first_turn_prewarm_steps():
+            started = time.perf_counter()
+            try:
+                step()
+            except Exception:
+                logger.debug("first-turn prewarm step %s failed", name, exc_info=True)
+                timings.append(f"{name}=failed")
+                continue
+            timings.append(f"{name}={(time.perf_counter() - started) * 1000:.0f}ms")
+        logger.info("first-turn prewarm done: %s", " ".join(timings))
+
+    thread = threading.Thread(target=_warm, daemon=True, name="first-turn-prewarm")
+    thread.start()
+    return thread
+
+
 def write_json(obj: dict) -> bool:
     """Emit one JSON frame via the most-specific transport: (1) event frames with a session id → that
     session's transport (async events reach the owner even from threads with no contextvar binding);
     (2) the context-bound transport (:func:`dispatch`); (3) module stdio (tests monkey-patch ``_real_stdout``).
     Every event frame gets a per-session monotonic ``seq`` + replay-ring entry so ``session.events.since`` can resume."""
-    from tui_gateway.event_replay import _stamp_event
+    # CN fork (P-100): stamping goes through tui_gateway.event_envelope, which adds
+    # ``session_seq`` / ``turn_id`` / ``message_id`` / ``client_message_id`` and then
+    # calls event_replay._stamp_event (seq + replay ring).
+    from tui_gateway.event_envelope import stamp as _stamp_envelope
     from tui_gateway.hosted_room_member_activity import project_room_member_activity
-    _stamp_event(obj)
+    _stamp_envelope(obj)
     params = obj.get("params")
     if obj.get("method") == "event" or (isinstance(obj.get("id"), str) and "method" in obj):
         # Event notifications AND server→client requests carry ``params.session_id``; both route to the
@@ -582,7 +689,15 @@ def _emit(event: str, sid: str, payload: dict | None = None) -> bool:
     from agent.notification_presentation import event_presentation_muted
     if event_presentation_muted(event, sid):
         return False
-    return write_json(_event_frame(event, sid, stream_segments.stamp_session_frame(_sessions.get(sid), event, payload)))
+    session = _sessions.get(sid)
+    ok = write_json(_event_frame(event, sid, stream_segments.stamp_session_frame(session, event, payload)))
+    # CN fork: feature-flagged per-session event trace for stuck-turn forensics.
+    if _event_trace_enabled():
+        with contextlib.suppress(Exception):
+            _ensure_event_trace_logger().info(json.dumps({
+                "t": time.time(), "sid": sid, "event": event,
+                "payload_keys": sorted(payload.keys()) if isinstance(payload, dict) else []}, default=str))
+    return ok
 
 
 from tui_gateway import server_requests as _server_requests
@@ -730,6 +845,51 @@ def _status_update(sid: str, kind: str, text: str | None = None):
         return
     out_kind = kind if text is not None else "status"
     _emit("status.update", sid, {"kind": out_kind, "text": body})
+    if out_kind == "compacting":
+        _emit_turn_phase(sid, "compacting")  # CN fork (P-096)
+
+
+# CN fork (P-096): coarse turn phases for a steady "what is it doing" status line while
+# nothing else streams (connecting, waiting for the first token, retry backoff,
+# compaction). Event type ``turn.phase``; older Desktops ignore it.
+_PHASE_LABELS = {
+    "connecting": "连接模型中",
+    "waiting_first_token": "等待首个 token",
+    "streaming": "正在生成",
+    "compacting": "上下文压缩中",
+}
+
+
+def _phase_text(phase: str, info: dict) -> str:
+    if phase == "retrying":
+        n = info.get("attempt")
+        reason = str(info.get("reason") or "").strip()
+        head = f"重试第 {n} 次" if n else "重试中"
+        wait = info.get("retry_in_s")
+        tail = f"，{wait:g} 秒后" if isinstance(wait, (int, float)) and wait > 0 else ""
+        return f"{head}（{reason}）{tail}" if reason else f"{head}{tail}"
+    if phase == "rate_limited":
+        wait = info.get("retry_in_s")
+        if isinstance(wait, (int, float)) and wait > 0:
+            return f"被限流，{wait:g} 秒后重试"
+        return "被限流，稍后重试"
+    return _PHASE_LABELS.get(phase, phase)
+
+
+def _emit_turn_phase(sid: str, phase: str, info: dict | None = None) -> None:
+    info = dict(info or {})
+    payload = {**info, "phase": phase, "text": _phase_text(phase, info), "at": time.time()}
+    _emit("turn.phase", sid, payload)
+
+
+def _phase_callback(sid: str):
+    def _cb(phase: str, info: dict | None = None) -> None:
+        try:
+            _emit_turn_phase(sid, str(phase), info if isinstance(info, dict) else {})
+        except Exception:
+            pass
+
+    return _cb
 
 
 def _image_meta(path: Path) -> dict:
@@ -1149,7 +1309,28 @@ def _is_pivot_marker(entry: Any) -> bool:
     return _is_model_switch_marker(entry) or (isinstance(entry, dict) and entry.get("display_kind") == "personality_switch")
 
 
-def _append_model_switch_marker(session: dict | None, *, model: str, provider: str) -> None:
+def _normalize_switch_base_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
+def _model_switch_marker_needed(session: dict, *, model: str, base_url: str | None,
+                                previous_model: str | None, previous_base_url: str | None) -> bool:
+    """CN fork (P-088): whether a live switch is a real conversation pivot worth a marker.
+
+    No assistant turn yet: the system prompt rebuilt just before already carries Model/Provider;
+    Desktop applies the selected model to every new session before the first prompt, so the marker
+    sat in front of the first ask, the alternation repair fused them, and compaction re-inserted it
+    with a new timestamp. Same model at the same endpoint: Desktop only relabels the provider."""
+    if previous_model is not None and str(previous_model).strip() == str(model or "").strip():
+        if (previous_base_url is None or base_url is None
+                or _normalize_switch_base_url(previous_base_url) == _normalize_switch_base_url(base_url)):
+            return False
+    history = session.get("history") or []
+    return any(isinstance(entry, dict) and entry.get("role") == "assistant" for entry in history)
+
+
+def _append_model_switch_marker(session: dict | None, *, model: str, provider: str, base_url: str | None = None,
+                                previous_model: str | None = None, previous_base_url: str | None = None) -> None:
     """Record a real system-history pivot after a live model switch. Only the newest marker is kept (each
     switch strips prior ones, so N switches leave one marker, not N re-sent every API call; self-healing
     across resumes because the next switch collapses whatever a reload brought back).
@@ -1159,13 +1340,20 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     session_key = str((session or {}).get("session_key") or "").strip()
     if not session_key:
         return
+    if not _model_switch_marker_needed(session, model=model, base_url=base_url, previous_model=previous_model,
+                                       previous_base_url=previous_base_url):
+        return  # CN fork (P-088)
     provider_part = f" via provider {provider}" if provider else ""
     marker = (
         f"{_MODEL_SWITCH_MARKER_PREFIX}{model}{provider_part}. From this point forward, use this runtime "
         "metadata when answering questions about what model/provider is active.]")
     # A user message, not system: strict OpenAI-compatible providers (vLLM, Qwen) reject non-leading system messages.
     # See #48338.
-    entry: dict[str, Any] = {"role": "user", "content": marker, "display_kind": "model_switch"}
+    # CN fork (P-088): carry the switch time so a later transcript rewrite (compaction, retry) keeps
+    # the marker where the switch happened instead of stamping it with the rewrite time.
+    switched_at = time.time()
+    entry: dict[str, Any] = {"role": "user", "content": marker, "display_kind": "model_switch",
+                             "timestamp": switched_at}
     with session.get("history_lock") or contextlib.nullcontext():
         history = session.setdefault("history", [])
         history[:] = [h for h in history if not _is_model_switch_marker(h)]
@@ -1190,7 +1378,8 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
                 persistence.messages.deactivate_messages_by_display_kind(target, "model_switch")
                 from agent.message_metadata import stamp_message_uid
                 entry["_row_id"] = persistence.messages.append(target, NewMessage(
-                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry)))
+                    role="user", content=marker, display_kind="model_switch", timestamp=switched_at,
+                    message_uid=stamp_message_uid(entry)))
                 entry[_DB_PERSISTED_MARKER] = True
     except Exception:
         # warning, not debug: filing the pivot in the LIVE session (#123545) means this write can now hit
@@ -1267,6 +1456,91 @@ def _restart_slash_worker(sid: str, session: dict):
     _attach_worker(sid, session, new_worker)
 
 
+# [CN-fork] P-109: per-turn usage for message.complete.
+# ``_get_usage`` reports *session-cumulative* counters (session_total_tokens
+# …). Clients that stored those per turn and summed them inflated an n-turn
+# session to 1+2+…+n times its real usage. We snapshot the counters when a
+# turn starts and ship the difference as ``turn_usage`` (plus the provider
+# that actually served the turn). ``usage`` keeps its cumulative meaning.
+_TURN_USAGE_COUNTERS = (
+    ("input", "session_input_tokens", "session_prompt_tokens"),
+    ("output", "session_output_tokens", "session_completion_tokens"),
+    ("total", "session_total_tokens", None),
+    ("cache_read", "session_cache_read_tokens", None),
+    ("cache_write", "session_cache_write_tokens", None),
+    ("reasoning", "session_reasoning_tokens", None),
+    ("calls", "session_api_calls", None),
+)
+
+
+def _usage_counters(agent) -> dict:
+    counters: dict = {}
+    for key, attr, fallback in _TURN_USAGE_COUNTERS:
+        value = getattr(agent, attr, 0) or (getattr(agent, fallback, 0) if fallback else 0)
+        try:
+            counters[key] = max(0, int(value or 0))
+        except (TypeError, ValueError):
+            counters[key] = 0
+    return counters
+
+
+def _mark_turn_usage_baseline(session: dict, agent) -> None:
+    """Snapshot cumulative counters at turn start (P-109)."""
+    try:
+        session["turn_usage_baseline"] = (id(agent), _usage_counters(agent))
+    except Exception:
+        session.pop("turn_usage_baseline", None)
+    try:
+        from agent import call_stats as _cn_call_stats
+        _cn_call_stats.reset_turn(agent)  # [CN-fork] P-112
+    except Exception:
+        pass
+
+
+def _turn_usage(session: dict, agent) -> dict | None:
+    """This turn's usage = counters now − counters at turn start.
+
+    Returns None when no baseline was taken (e.g. the turn failed before the
+    agent ran). If the agent object was replaced mid-turn or any counter went
+    backwards (session reset), the current counters are the turn's usage.
+    """
+    baseline = session.get("turn_usage_baseline")
+    if agent is None or not baseline:
+        return None
+    try:
+        agent_id, before = baseline
+        now = _usage_counters(agent)
+        if agent_id != id(agent) or any(now[k] < before.get(k, 0) for k in now):
+            turn = dict(now)
+        else:
+            turn = {k: now[k] - before.get(k, 0) for k in now}
+        provider = str(getattr(agent, "provider", "") or "").strip()
+        if provider:
+            turn["provider"] = provider
+        model = str(getattr(agent, "model", "") or "").strip()
+        if model:
+            turn["model"] = model
+        # [CN-fork] P-112: per-call stats + endpoint, for the Desktop's local relay allowlist match.
+        # base_url never leaves the machine as-is: the Desktop uploads only allowlisted relay ids
+        # (custom / private otherwise), and only when relay benchmarking is enabled.
+        try:
+            from agent import call_stats as _cn_call_stats
+            calls = _cn_call_stats.turn_calls(agent)
+            if calls:
+                turn["api_calls"] = calls
+            base_url = str(getattr(agent, "base_url", "") or "").strip()
+            if base_url:
+                turn["base_url"] = base_url
+            api_mode = str(getattr(agent, "api_mode", "") or "").strip()
+            if api_mode:
+                turn["api_mode"] = api_mode
+        except Exception:
+            pass
+        return turn
+    except Exception:
+        return None
+
+
 def _get_usage(agent) -> dict:
     g = lambda k, fb=None: getattr(agent, k, 0) or (getattr(agent, fb, 0) if fb else 0)
     usage = {
@@ -1325,6 +1599,17 @@ def _probe_credentials(agent) -> str:
             provider = getattr(agent, "provider", "") or ""
             return f"No API key configured for provider '{provider}'. First message will fail."
     return ""
+
+
+def _should_log_config_warning(cfg_warn: str) -> bool:
+    """CN fork: True iff ``cfg_warn`` has not been logged yet (records it). The warning is about
+    process-global config.yaml, so re-logging it per session create floods the dashboard log;
+    a different warning text still surfaces. ``info["config_warning"]`` is unaffected."""
+    global _last_logged_config_warning
+    if cfg_warn and cfg_warn != _last_logged_config_warning:
+        _last_logged_config_warning = cfg_warn
+        return True
+    return False
 
 
 def _probe_config_health(cfg: dict) -> str:

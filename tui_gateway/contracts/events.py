@@ -60,6 +60,8 @@ class GatewayReadyPayload(Payload):
     # WebSocket transport bound to a session authority: session verbs speak the canonical wire
     # (``runtime.describe`` / ``session.create source=…``), so an explicit attach must negotiate it.
     session_authority: bool | None = None
+    # CN fork (P-100): version of the CN event contract (tui_gateway/event_envelope.py); absent on older Core.
+    cn_event_protocol: int | None = None
 
 
 event("gateway.ready", GatewayReadyPayload,
@@ -280,6 +282,39 @@ class PersistedTurn(Payload):
     submission_id: str | None = None
 
 
+class ApiCallStat(Payload):
+    """[CN-fork] P-112 ``agent.call_stats``: one model API call of this turn, for relay benchmarking. A failed
+    call keeps only the classified reason and HTTP status, never the error text."""
+
+    ok: bool
+    duration_ms: int | None = None
+    ttft_ms: int | None = None
+    stream_drops: int = 0
+    output_tokens: int | None = None
+    finish_reason: str | None = None
+    reason: str | None = None
+    status_code: int | None = None
+
+
+class TurnUsage(Payload):
+    """[CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now
+    minus at turn start), plus the agent's provider and model."""
+
+    input: int = 0
+    output: int = 0
+    total: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    reasoning: int = 0
+    calls: int = 0
+    provider: str | None = None
+    model: str | None = None
+    # [CN-fork] P-112: per-call stats and the endpoint (matched locally against the Desktop's relay allowlist).
+    api_calls: list[ApiCallStat] | None = None
+    base_url: str | None = None
+    api_mode: str | None = None
+
+
 class MessageCompletePayload(Payload):
     """``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` /
     ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text``, plus ``status`` for a completed child) /
@@ -304,6 +339,8 @@ class MessageCompletePayload(Payload):
     persisted_turn: PersistedTurn | None = None
     #: An interrupted turn its interrupter will continue (``session.interrupt`` ``resume``): not stopped for good.
     paused: bool | None = None
+    #: [CN-fork] P-109: this turn's own usage (``usage`` stays the session's cumulative totals).
+    turn_usage: TurnUsage | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")
@@ -430,6 +467,8 @@ class ToolStartPayload(Payload):
     args_text: str | None = None
     preview: str | None = None
     labels: list[ToolLabel] | None = None
+    # CN fork (P-096): one-line human description of the call for the desktop's phase strip.
+    description: str | None = None
 
 
 event("tool.start", ToolStartPayload, doc="A tool call began (stable id + full args).")

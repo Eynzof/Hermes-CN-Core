@@ -3085,6 +3085,42 @@
       }
     },
     {
+      "name": "provider.models",
+      "summary": "CN: full model-id list from a provider's /models endpoint, fetched backend-side (LAN providers).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProviderListingParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProviderModelsResult"
+        }
+      }
+    },
+    {
+      "name": "provider.probe",
+      "summary": "CN: connectivity check against a provider's /models endpoint (settings \"test connection\").",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProviderListingParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProviderProbeResult"
+        }
+      }
+    },
+    {
       "name": "reload.env",
       "summary": "Re-read ~/.hermes/.env (CLI /reload parity); built agents keep their pool until /new.",
       "params": [
@@ -3445,6 +3481,24 @@
       }
     },
     {
+      "name": "session.edit",
+      "summary": "CN: edit user message row_id and resend it (optionally keeping the original in a branch).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionEditParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionEditResult"
+        }
+      }
+    },
+    {
       "name": "session.events.since",
       "summary": "Replay events after a seq watermark on WS reconnect; truncated means refetch state.",
       "params": [
@@ -3621,6 +3675,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SessionCorrectionResult"
+        }
+      }
+    },
+    {
+      "name": "session.regenerate",
+      "summary": "CN: drop the last exchange and re-run the same user message (one busy check).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionRegenerateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionRegenerateResult"
         }
       }
     },
@@ -5373,6 +5445,98 @@
           }
         },
         "title": "AgentsListResult",
+        "type": "object"
+      },
+      "ApiCallStat": {
+        "additionalProperties": false,
+        "description": "[CN-fork] P-112 ``agent.call_stats``: one model API call of this turn, for relay benchmarking. A failed\ncall keeps only the classified reason and HTTP status, never the error text.",
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Duration Ms"
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ttft Ms"
+          },
+          "stream_drops": {
+            "default": 0,
+            "title": "Stream Drops",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Output Tokens"
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finish Reason"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status Code"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ApiCallStat",
         "type": "object"
       },
       "ApprovalAccessLevel": {
@@ -10196,6 +10360,18 @@
           "seq": {
             "title": "Seq",
             "type": "integer"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "authority_epoch": {
             "anyOf": [
@@ -17530,6 +17706,13 @@
         "title": "CurrentSubscription",
         "type": "object"
       },
+      "DelegationCliPayload": {
+        "additionalProperties": true,
+        "description": "``tui_gateway/cli_delegation.py`` (P-047): background CLI delegation lifecycle / output batches;\nthe key set is owned by the tracker.",
+        "properties": {},
+        "title": "DelegationCliPayload",
+        "type": "object"
+      },
       "DelegationPauseParams": {
         "additionalProperties": false,
         "properties": {
@@ -19753,6 +19936,18 @@
             ],
             "default": null,
             "title": "Session Authority"
+          },
+          "cn_event_protocol": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cn Event Protocol"
           }
         },
         "required": [
@@ -22629,6 +22824,42 @@
             ],
             "default": null,
             "title": "Error Surface"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
           }
         },
         "title": "InflightTurn",
@@ -25159,6 +25390,17 @@
             ],
             "default": null,
             "title": "Paused"
+          },
+          "turn_usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "title": "MessageCompletePayload",
@@ -26136,6 +26378,21 @@
             "default": false,
             "title": "Refresh",
             "type": "boolean"
+          },
+          "slug_filter": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Slug Filter"
           }
         },
         "title": "ModelOptionsParams",
@@ -34782,6 +35039,18 @@
             ],
             "default": null,
             "title": "Rebind Survivor Row Ids"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
           }
         },
         "required": [
@@ -34908,6 +35177,42 @@
             ],
             "default": null,
             "title": "Forwarded"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
           }
         },
         "title": "PromptSubmitResult",
@@ -34967,6 +35272,230 @@
           "scope"
         ],
         "title": "ProviderLimit",
+        "type": "object"
+      },
+      "ProviderListingParams": {
+        "additionalProperties": false,
+        "description": "``methods_complete`` provider.probe / provider.models: ``provider`` slug (any non-empty placeholder\nfor a custom provider), optional ``api_key`` / ``base_url`` overrides (else PROVIDER_REGISTRY / saved\nconfig), ``api_mode=\"anthropic_messages\"`` for Anthropic-protocol relays.",
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider"
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "api_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Mode"
+          },
+          "timeout_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timeout Ms"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          }
+        },
+        "title": "ProviderListingParams",
+        "type": "object"
+      },
+      "ProviderModelsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "model_count": {
+            "title": "Model Count",
+            "type": "integer"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status Code"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Kind"
+          }
+        },
+        "required": [
+          "ok",
+          "models",
+          "model_count"
+        ],
+        "title": "ProviderModelsResult",
+        "type": "object"
+      },
+      "ProviderProbeResult": {
+        "additionalProperties": false,
+        "description": "Failures are data (``ok: false`` + ``error_kind``: auth / timeout / http / network), not RPC errors.",
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model_count": {
+            "title": "Model Count",
+            "type": "integer"
+          },
+          "sample_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sample Models",
+            "type": "array"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status Code"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Kind"
+          }
+        },
+        "required": [
+          "ok",
+          "latency_ms",
+          "model_count",
+          "sample_models"
+        ],
+        "title": "ProviderProbeResult",
         "type": "object"
       },
       "ProviderUsage": {
@@ -35758,6 +36287,67 @@
         ],
         "title": "ResumePhaseStatus",
         "type": "string"
+      },
+      "ResumeReplay": {
+        "additionalProperties": false,
+        "description": "CN fork (P-100): ``methods_session._event_replay_payload``. ``reset``: the watermark is not of this\nnumbering (``reason``: epoch_changed / session_changed / ahead_of_server / invalid_since_seq).",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "string"
+          },
+          "latest_seq": {
+            "title": "Latest Seq",
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "reset": {
+            "title": "Reset",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "session_id",
+          "epoch",
+          "latest_seq",
+          "events",
+          "count",
+          "truncated",
+          "reset"
+        ],
+        "title": "ResumeReplay",
+        "type": "object"
       },
       "ReviewSummaryPayload": {
         "additionalProperties": false,
@@ -37751,6 +38341,17 @@
               }
             ],
             "default": null
+          },
+          "replay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResumeReplay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -38093,6 +38694,30 @@
             ],
             "default": null,
             "title": "Count"
+          },
+          "before_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Before Row Id"
+          },
+          "through_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Through Row Id"
           },
           "idempotency_key": {
             "anyOf": [
@@ -39673,6 +40298,312 @@
         "title": "SessionDetachResult",
         "type": "object"
       },
+      "SessionEditOriginal": {
+        "additionalProperties": false,
+        "properties": {
+          "stored_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stored Session Id"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          },
+          "message_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Count"
+          }
+        },
+        "title": "SessionEditOriginal",
+        "type": "object"
+      },
+      "SessionEditParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "row_id": {
+            "title": "Row Id",
+            "type": "integer"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "keep_original": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Keep Original"
+          },
+          "branch_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Branch Name"
+          },
+          "truncate_before_user_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Truncate Before User Ordinal"
+          },
+          "rebind_survivor_row_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rebind Survivor Row Ids"
+          }
+        },
+        "required": [
+          "session_id",
+          "row_id",
+          "text"
+        ],
+        "title": "SessionEditParams",
+        "type": "object"
+      },
+      "SessionEditResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSubmitStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "voice_stopped": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Voice Stopped"
+          },
+          "user_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "User Row Id"
+          },
+          "survivor_user_row_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Survivor User Row Ids"
+          },
+          "survivor_row_id_map": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Survivor Row Id Map"
+          },
+          "turn_isolation": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Isolation"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "forwarded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Forwarded"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
+          },
+          "edited": {
+            "title": "Edited",
+            "type": "boolean"
+          },
+          "original": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionEditOriginal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "edited"
+        ],
+        "title": "SessionEditResult",
+        "type": "object"
+      },
       "SessionEventsSinceParams": {
         "additionalProperties": false,
         "properties": {
@@ -39703,6 +40634,18 @@
             ],
             "default": null,
             "title": "Last Seen"
+          },
+          "since_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Since Seq"
           },
           "replay_epoch": {
             "anyOf": [
@@ -40100,6 +41043,11 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "include_failed_turns": {
+            "default": false,
+            "title": "Include Failed Turns",
+            "type": "boolean"
           }
         },
         "required": [
@@ -40897,6 +41845,207 @@
         "title": "SessionReclaimedPayload",
         "type": "object"
       },
+      "SessionRegenerateParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionRegenerateParams",
+        "type": "object"
+      },
+      "SessionRegenerateResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSubmitStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "voice_stopped": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Voice Stopped"
+          },
+          "user_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "User Row Id"
+          },
+          "survivor_user_row_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Survivor User Row Ids"
+          },
+          "survivor_row_id_map": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Survivor Row Id Map"
+          },
+          "turn_isolation": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Isolation"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "forwarded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Forwarded"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
+          },
+          "regenerated": {
+            "title": "Regenerated",
+            "type": "boolean"
+          },
+          "removed": {
+            "title": "Removed",
+            "type": "integer"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "regenerated",
+          "removed",
+          "text"
+        ],
+        "title": "SessionRegenerateResult",
+        "type": "object"
+      },
       "SessionResumeParams": {
         "additionalProperties": false,
         "description": "``session_id`` is the STORED id (or an exact title); the reply's ``session_id`` is the runtime id.",
@@ -40970,6 +42119,42 @@
             "default": true,
             "title": "Inline Images",
             "type": "boolean"
+          },
+          "since_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Since Seq"
+          },
+          "epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Epoch"
+          },
+          "since_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Since Session Id"
           }
         },
         "required": [
@@ -41224,6 +42409,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/AutoContinue"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "replay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResumeReplay"
               },
               {
                 "type": "null"
@@ -41715,6 +42911,18 @@
               }
             ],
             "default": null
+          },
+          "turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turns"
           }
         },
         "required": [
@@ -41729,6 +42937,30 @@
           "removed": {
             "title": "Removed",
             "type": "integer"
+          },
+          "turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turns"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
           },
           "undo_hint": {
             "anyOf": [
@@ -42377,6 +43609,30 @@
             ],
             "default": null,
             "title": "Nous Route"
+          },
+          "needs_resume": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Needs Resume"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
           }
         },
         "title": "SessionUsageResult",
@@ -47232,6 +48488,72 @@
         "title": "TodoUpdatedPayload",
         "type": "object"
       },
+      "ToolCallsCommittedPayload": {
+        "additionalProperties": false,
+        "description": "``agent_callbacks._tool_calls_committed`` (P-041): an assistant tool-call message was committed.",
+        "properties": {
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Role"
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finish Reason"
+          },
+          "tool_call_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Call Ids"
+          },
+          "has_content": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Has Content"
+          }
+        },
+        "title": "ToolCallsCommittedPayload",
+        "type": "object"
+      },
       "ToolCompletePayload": {
         "additionalProperties": false,
         "description": "``tool_progress._on_tool_complete``; ``todos``/``revision`` merged in for the todo tools.",
@@ -47653,6 +48975,18 @@
             ],
             "default": null,
             "title": "Labels"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Description"
           }
         },
         "required": [
@@ -48261,6 +49595,45 @@
         "title": "TranscriptMessage",
         "type": "object"
       },
+      "TurnPhasePayload": {
+        "additionalProperties": true,
+        "description": "``server._emit_turn_phase`` (P-096): the agent's ``phase_callback`` info plus a display text.",
+        "properties": {
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
+          },
+          "at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "At"
+          }
+        },
+        "required": [
+          "phase"
+        ],
+        "title": "TurnPhasePayload",
+        "type": "object"
+      },
       "TurnStatus": {
         "description": "``prompt_turn._result_status``.",
         "enum": [
@@ -48270,6 +49643,112 @@
         ],
         "title": "TurnStatus",
         "type": "string"
+      },
+      "TurnUsage": {
+        "additionalProperties": false,
+        "description": "[CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now\nminus at turn start), plus the agent's provider and model.",
+        "properties": {
+          "input": {
+            "default": 0,
+            "title": "Input",
+            "type": "integer"
+          },
+          "output": {
+            "default": 0,
+            "title": "Output",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "cache_read": {
+            "default": 0,
+            "title": "Cache Read",
+            "type": "integer"
+          },
+          "cache_write": {
+            "default": 0,
+            "title": "Cache Write",
+            "type": "integer"
+          },
+          "reasoning": {
+            "default": 0,
+            "title": "Reasoning",
+            "type": "integer"
+          },
+          "calls": {
+            "default": 0,
+            "title": "Calls",
+            "type": "integer"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "api_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApiCallStat"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Calls"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "api_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Mode"
+          }
+        },
+        "title": "TurnUsage",
+        "type": "object"
       },
       "UiMetaConflict": {
         "additionalProperties": false,
@@ -52495,6 +53974,18 @@
       ]
     },
     {
+      "name": "assistant.tool_calls_committed",
+      "summary": "CN: the assistant's tool-call message was committed (ids of the calls about to run).",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/ToolCallsCommittedPayload"
+          }
+        }
+      ]
+    },
+    {
       "name": "background.complete",
       "summary": "A /background side agent finished.",
       "params": [
@@ -52586,6 +54077,42 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ChangeSignalPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "delegation.cli.completed",
+      "summary": "CN: a background CLI delegation finished.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/DelegationCliPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "delegation.cli.output",
+      "summary": "CN: coalesced output of a background CLI delegation.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/DelegationCliPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "delegation.cli.started",
+      "summary": "CN: a background CLI delegation started.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/DelegationCliPayload"
           }
         }
       ]
@@ -53354,6 +54881,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ToolStartPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "turn.phase",
+      "summary": "CN: the running turn moved to a new phase (thinking, tool, compacting, \u2026).",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/TurnPhasePayload"
           }
         }
       ]

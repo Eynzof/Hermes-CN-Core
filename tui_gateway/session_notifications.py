@@ -920,9 +920,22 @@ def _wire_desktop_sinks() -> None:
             return ""
         with _sessions_lock:
             return next((sid for sid, s in _sessions.items() if str(s.get("session_key") or "") == session_key), "")
+    # CN fork (P-047): Claude Code / Codex CLI delegation tracker (idempotent; emit is injected to
+    # avoid an import cycle). Foreground output feeds it directly; background output rides the
+    # process-registry sink below as a second consumer.
+    from tui_gateway import cli_delegation
+    with contextlib.suppress(Exception):
+        cli_delegation.tracker.configure(emit=_emit, is_alive=lambda sid: sid in _sessions)
+        from tools.terminal_output_stream import set_foreground_output_sink
+        set_foreground_output_sink(cli_delegation.tracker.on_foreground_chunk)
+
+    def _emit_agent_terminal_output(session, chunk):
+        _emit("agent.terminal.output", _owner_sid(session), {"process_id": session.id, "chunk": chunk})
+        with contextlib.suppress(Exception):
+            cli_delegation.tracker.on_chunk(session, chunk)
+
     if getattr(process_registry, "on_output", None) is None:
-        process_registry.on_output = lambda session, chunk: _emit(
-            "agent.terminal.output", _owner_sid(session), {"process_id": session.id, "chunk": chunk})
+        process_registry.on_output = _emit_agent_terminal_output
     if getattr(process_registry, "on_close", None) is None:
         process_registry.on_close = lambda session, pid: _emit("terminal.close", _owner_sid(session), {"process_id": pid})
     if not _desktop_ui_wired:

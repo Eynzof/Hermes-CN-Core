@@ -535,6 +535,14 @@ def _inflight_snapshot(session: dict) -> dict | None:
     if not (user or assistant or streaming or error):
         return None
     snapshot = {"assistant": assistant, "streaming": streaming, "user": user}
+    if isinstance(turn_id := turn.get("turn_id"), str) and turn_id:
+        # CN fork (P-100): lets a resuming client attach the snapshot to the same turn/message the live
+        # events (and persisted rows) name.
+        from tui_gateway.event_envelope import assistant_message_id
+        snapshot["turn_id"] = turn_id
+        snapshot["message_id"] = assistant_message_id(turn_id)
+        if turn.get("client_message_id"):
+            snapshot["client_message_id"] = turn["client_message_id"]
     if isinstance(display_kind := turn.get("display_kind"), str) and display_kind:
         snapshot["display_kind"] = display_kind
     if isinstance(display_metadata := turn.get("display_metadata"), dict):
@@ -575,12 +583,22 @@ def _emit_terminal_turn_error(
         message, partial = str(turn.get("error") or "turn failed"), str(turn.get("assistant") or "")
         cols = int(session.get("cols", 80))
     text = partial or turn_error_text(message, error_surface)
+    # CN fork (P-100): store the failure (and label the turn's rows) before the terminal frame.
+    # [CN-fork] fork helpers are read off tui_gateway.server (its bound copies), so a function rebound
+    # onto a narrower globals dict (upstream tests rebind _run_prompt_submit) needs no extra globals.
+    from tui_gateway import server as _cn_srv
+    _cn_srv._record_turn_outcome(session, sid=sid, status="error", error=message, error_surface=error_surface,
+                         display_text=text)
     rendered = ""
     with contextlib.suppress(Exception):
         rendered = render_message(text, cols)
     payload = {"text": text, "usage": _get_usage(agent) if agent is not None else {}, "status": "error",
                "error": message, "recoverable": True, **({"error_surface": error_surface} if error_surface else {}),
                **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {})}
+    # [CN-fork] P-109: per-turn usage on the error path too.
+    from tui_gateway import server as _cn_srv
+    if (_tu := _cn_srv._turn_usage(session, agent)) is not None:
+        payload["turn_usage"] = _tu
     if retire_marker:
         _retire_turn_marker(session)
     _emit("message.complete", sid, payload)

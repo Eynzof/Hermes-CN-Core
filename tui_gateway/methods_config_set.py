@@ -191,6 +191,17 @@ def _set_model(rid, params, key, value, session):
         if session.get("running") or session.get("_compute_host_active"):
             return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
         explicit_provider = parsed_flags.explicit_provider
+        # CN fork (P-095): a pick of exactly the model an in-flight build is making need not wait.
+        if (queued := _queue_pick_matching_inflight_build(rid, session, value, parsed_flags,
+                                                          confirmed=confirmed)) is not None:
+            return queued
+        # CN fork: a prewarmed desktop draft may already be constructing its agent from the previous
+        # model. Merely pinning an override now would acknowledge the pick, then let that build
+        # publish the old agent. Settle the in-flight build before switching its live model.
+        build_ready = session.get("agent_ready")
+        if session.get("agent_build_started") and build_ready is not None and not build_ready.is_set():
+            if not build_ready.wait(timeout=30.0):
+                return _err(rid, 5032, AGENT_STILL_STARTING)
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
         if failed_agent_init:

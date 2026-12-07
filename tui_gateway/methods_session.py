@@ -942,8 +942,56 @@ def _resume_eager(ctx: _Resume) -> dict:
         auto_continue=_maybe_schedule_auto_continue(sid, session, ctx.target) if session else None)
 
 
+def _event_replay_payload(sid: str, since_seq, *, epoch=None, since_session_id=None) -> dict:
+    """CN fork (P-100): events of ``sid`` newer than ``since_seq``, or a reset verdict. ``reset: true``: the
+    client's watermark does not belong to this numbering (gateway restarted → epoch changed, resume landed
+    on a new runtime session, or the watermark is ahead of the server) — rebuild from the resume payload.
+    ``truncated: true``: events after the watermark were evicted from the ring — apply ``events``, then
+    refetch history to close the gap."""
+    from tui_gateway import event_replay as er
+    current_epoch, latest = er.replay_epoch(), er.latest_seq(sid)
+    try:
+        since = int(since_seq)
+    except (TypeError, ValueError):
+        since = -1
+    reason = ""
+    if since < 0:
+        reason = "invalid_since_seq"
+    elif epoch not in (None, "") and str(epoch) != current_epoch:
+        reason = "epoch_changed"
+    elif since_session_id not in (None, "") and str(since_session_id) != sid:
+        reason = "session_changed"
+    elif since > latest:
+        reason = "ahead_of_server"
+    if reason:
+        return {"session_id": sid, "epoch": current_epoch, "latest_seq": latest, "events": [], "count": 0,
+                "truncated": False, "reset": True, "reason": reason}
+    events = er.events_since(sid, since)
+    return {"session_id": sid, "epoch": current_epoch, "latest_seq": latest, "events": events,
+            "count": len(events), "truncated": er.is_truncated(sid, since), "reset": False}
+
+
 @method("session.resume")
 def _(rid, params: dict) -> dict:
+    """CN fork (P-100): ``since_seq`` (+ ``epoch`` / ``since_session_id``) → result carries ``replay``. Read
+    AFTER the resume rebound the session to the caller's transport, so each event is either in
+    ``replay.events`` or delivered live (or both — clients drop duplicates by ``session_seq``)."""
+    replay_args = {k: params.get(k) for k in ("since_seq", "epoch", "since_session_id")}
+    response = _resume_session_rpc(rid, {k: v for k, v in params.items() if k not in replay_args})
+    if replay_args["since_seq"] is None:
+        return response
+    try:
+        result = response.get("result") if isinstance(response, dict) else None
+        if isinstance(result, dict) and (sid := str(result.get("session_id") or "")):
+            result["replay"] = _event_replay_payload(
+                sid, replay_args["since_seq"], epoch=replay_args["epoch"],
+                since_session_id=replay_args["since_session_id"])
+    except Exception:
+        logger.debug("session.resume replay attach failed", exc_info=True)
+    return response
+
+
+def _resume_session_rpc(rid, params: dict) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     ctx = _Resume(rid, params, target)
@@ -1348,8 +1396,15 @@ def _(rid, params: dict) -> dict:
 
 
 # ── usage ────────────────────────────────────────────────────────────
-@_session_method("session.usage")
-def _(rid, params: dict, session: dict) -> dict:
+@method("session.usage")
+def _(rid, params: dict) -> dict:
+    sid = params.get("session_id") or ""
+    if (session := _sessions.get(sid)) is None:
+        # CN fork P-094: the desktop polls usage for whatever runtime id it last held. Once that runtime is
+        # detached/reaped the poll is routine, not a lost message: answer "resume first" (the client stops
+        # polling and resumes on its next real action) instead of a 4001 plus a WARNING per poll.
+        logger.debug("session.usage for runtime %r not in memory: needs_resume", sid)
+        return _ok(rid, {"needs_resume": True, "session_id": sid})
     usage: dict = _session_usage_snapshot(session)
     if session.get("agent") is None and not usage:
         usage = {"calls": 0, "input": 0, "output": 0, "total": 0}
@@ -1901,7 +1956,27 @@ def _(rid, params: dict, session: dict) -> dict:
                     # use. See #87059.
                     history = [m.as_openai_message() for m in persistence.messages.read_conversation(
                         row_session, ConversationRequest(include_lineage=True, include_row_ids=True))]
-    return _ok(rid, {"count": len(history), "messages": _history_to_messages(history, profile_home=session.get("profile_home"))})
+    messages = _history_to_messages(history, profile_home=session.get("profile_home"))
+    # CN fork (P-100): a row the gateway labelled carries its turn identity (turn_id, message_id,
+    # client_message_id, session_seq watermark); include_failed_turns=true also returns failed turns
+    # (turn_failures) as status="error" messages.
+    include_failed_turns = _flag(params, "include_failed_turns")
+    if row_session:
+        import hermes_state_turns
+
+        def _read_turn_rows(holder):
+            identities = hermes_state_turns.identity_by_row_id(holder, [m.get("row_id") for m in messages])
+            failures = (hermes_state_turns.get_turn_failures(holder, _turn_lineage(holder, row_session))
+                        if include_failed_turns else [])
+            return identities, failures
+
+        identities, failures = _with_turn_db(session, _read_turn_rows) or ({}, [])
+        for message in messages:
+            for key, value in (identities.get(message.get("row_id")) or {}).items():
+                message.setdefault(key, value)
+        if include_failed_turns and failures:
+            messages = hermes_state_turns.merge_turn_failures(messages, failures, id_key="row_id", text_key="text")
+    return _ok(rid, {"count": len(history), "messages": messages})
 
 
 @_session_method("session.undo", live=True)
@@ -1917,16 +1992,132 @@ def _(rid, params: dict, session: dict) -> dict:
         history = _history_without_ephemeral_scaffolding(session.get("history", []))
         # Truncate from the last *real* user turn (not a timeline marker / compaction handoff).
         from session_rules.turns import user_originated_turn_view
-        if user_turns := sum(1 for message in history if user_originated_turn_view(message) is not None):
+        # CN fork P-097: ``turns`` backs up N user turns (CLI ``/undo N``). Only turns in the live segment
+        # are addressable — older ones were compacted into the summary and cannot be rewound from here.
+        turns = params.get("turns", 1)
+        if isinstance(turns, bool) or not isinstance(turns, int) or turns < 1:
+            return _err(rid, 4004, "turns must be a positive integer")
+        user_turns = sum(1 for message in history if user_originated_turn_view(message) is not None)
+        if user_turns and turns > user_turns:
+            return _err(rid, 4018, f"only {user_turns} turn(s) can be undone in this segment; "
+                        "earlier turns were compressed", data={"undoable_turns": user_turns})
+        if user_turns:
             try:
-                removed = (rewound := _rewind_active_session_history(session, user_turns - 1))[2]
+                removed = (rewound := _rewind_active_session_history(session, user_turns - turns))[2]
             except SessionNotOwned as exc:
                 return _session_not_owned_err(rid, exc)
             except Exception as exc:
                 return _err(rid, 5008, f"undo: {exc}")
     if removed:  # Ink /retry is undo + resend and says so via ``intent`` (helper: methods_tools).
         _tui_model_friction("retry" if params.get("intent") == "retry" else "undo", session)
-    return _ok(rid, {"removed": removed, **_tools_mod("tui_gateway.checkpoints").undo_hint_fields(session, rewound, params)})
+    result = {"removed": removed, **_tools_mod("tui_gateway.checkpoints").undo_hint_fields(session, rewound, params)}
+    if removed:  # CN fork P-097: how many turns went and the newest removed ask (composer refill).
+        removed_text = None
+        with contextlib.suppress(Exception):
+            from session_rules.turns import retryable_user_text
+            removed_text = retryable_user_text((rewound[1] or {}).get("content"))
+        result.update(turns=turns, text=removed_text)
+    return _ok(rid, result)
+
+
+def _last_retryable_user_text(session: dict) -> tuple[str | None, str | None]:
+    """CN fork P-097: ``(text, error)`` for replaying the newest user turn verbatim. Same gate as ``/retry``:
+    attached-but-unsent media and non-text turns fail closed (there is no attachment replay protocol)."""
+    from session_rules.turns import (
+        history_before_user_originated_turn, retryable_user_text, user_originated_turn_view)
+    if session.get("attached_images"):
+        return None, "regenerate cannot safely reconstruct or combine attached media"
+    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    user_indices = [i for i, message in enumerate(history) if user_originated_turn_view(message) is not None]
+    if not user_indices:
+        return None, "no previous user message to regenerate"
+    _prefix, live_view = history_before_user_originated_turn(history, user_indices[-1])
+    try:
+        return retryable_user_text(live_view.get("content")), None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+@_session_method("session.regenerate", live=True)
+def _(rid, params: dict, session: dict) -> dict:
+    """CN fork P-097: drop the last exchange and re-run the same user message — one RPC instead of
+    ``session.undo`` + ``prompt.submit``. The rewind (the ``/retry`` path, tool calls included) and the
+    resubmit happen under one busy check, and a turn that cannot be replayed losslessly (media, non-text
+    parts) is refused BEFORE anything is dropped."""
+    sid = params.get("session_id", "")
+    busy = _err(rid, 4009, "session busy — interrupt the current turn first")
+    if session.get("running"):
+        return busy
+    with session["history_lock"]:
+        if session.get("running"):
+            return busy
+        text, problem = _last_retryable_user_text(session)
+        if problem:
+            return _err(rid, 4018, problem)
+        from session_rules.turns import retryable_user_text, user_originated_turn_view
+        history = _history_without_ephemeral_scaffolding(session.get("history", []))
+        last_ordinal = sum(1 for m in history if user_originated_turn_view(m) is not None) - 1
+        try:
+            _installed, durable_view, removed = _rewind_active_session_history(
+                session, last_ordinal, require_retryable=True)
+        except SessionNotOwned as exc:
+            return _session_not_owned_err(rid, exc)
+        except ValueError as exc:
+            return _err(rid, 4018, str(exc))
+        except Exception as exc:
+            return _err(rid, 5008, f"regenerate: failed to persist history: {exc}")
+        text = retryable_user_text(durable_view.get("content"))
+    submit = _methods["prompt.submit"](rid, {"session_id": sid, "text": text})
+    if "error" in submit:
+        # History is already rewound; hand the text back so the client can refill the composer.
+        error = dict(submit["error"])
+        error["data"] = {**(error.get("data") or {}), "rewound": True, "removed": removed, "text": text}
+        return {**submit, "error": error}
+    result = dict(submit.get("result") or {})
+    result.update({"regenerated": True, "removed": removed, "text": text})
+    return _ok(rid, result)
+
+
+@_session_method("session.edit")
+def _(rid, params: dict, session: dict) -> dict:
+    """CN fork P-097: edit user message ``row_id`` and resend it — a thin wrapper over prompt.submit's
+    confirmed-truncation path (same addressing and fail-closed checks). With ``keep_original`` the full
+    pre-edit transcript is first copied into a branch session (closed right away; resumable from the list)."""
+    sid = params.get("session_id", "")
+    row_id = params.get("row_id")
+    if isinstance(row_id, bool) or not isinstance(row_id, int):
+        return _err(rid, 4004, "row_id must be an integer")
+    text = params.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return _err(rid, 4004, "text must be a non-empty string")
+    if session.get("running"):
+        return _err(rid, 4009, "session busy — interrupt the current turn first")
+    original = None
+    if _flag(params, "keep_original"):
+        branch = _methods["session.branch"](
+            rid, {"session_id": sid, **({"name": params["branch_name"]} if params.get("branch_name") else {})})
+        if "error" in branch:
+            return branch
+        b = branch.get("result") or {}
+        _methods["session.close"](rid, {"session_id": b.get("session_id", "")})
+        original = {"stored_session_id": b.get("stored_session_id"), "title": b.get("title"),
+                    "message_count": b.get("message_count")}
+    submit_params = {"session_id": sid, "text": text, "truncate_before_row_id": row_id, "confirm_truncate": True}
+    for passthrough in ("truncate_before_user_ordinal", "rebind_survivor_row_ids"):
+        if params.get(passthrough) is not None:
+            submit_params[passthrough] = params[passthrough]
+    submit = _methods["prompt.submit"](rid, submit_params)
+    if "error" in submit:
+        if original is not None:
+            error = dict(submit["error"])
+            error["data"] = {**(error.get("data") or {}), "original": original}
+            return {**submit, "error": error}
+        return submit
+    result = dict(submit.get("result") or {})
+    result["edited"] = True
+    if original is not None:
+        result["original"] = original
+    return _ok(rid, result)
 
 
 def _save_via_compute_host(rid, params: dict) -> dict:
@@ -2187,7 +2378,8 @@ def _(rid, params: dict) -> dict:
     """Replay events after ``last_seen`` (WS reconnect); ``truncated`` past the ring window → client refetches."""
     sid = str(params.get("session_id") or "")
     try:
-        last_seen = int(params.get("last_seen", 0))
+        # ``since_seq`` (CN fork P-100) is the same watermark under the name session.resume uses.
+        last_seen = int(params.get("since_seq", params.get("last_seen", 0)))
     except (TypeError, ValueError):
         return _err(rid, -32602, "invalid params: last_seen must be an integer")
     from tui_gateway import event_replay as er

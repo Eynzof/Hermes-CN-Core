@@ -51,6 +51,8 @@ _FREE_TIER_CHALLENGE = re.compile(r"^CHALLENGE_EVENT = \"([a-z_.]+)\"", re.MULTI
 _LOCAL_VIEWER_PUBLISH = re.compile(r"\b(?:publish|_publish_execution)\(\s*\"([a-z_][a-z0-9_.]*)\"")
 # A note row's live event (gateway/session_completion_notes.py: plugin.card).
 _NOTE_PUBLISH = re.compile(r"event_type=\s*['\"]([a-z_][a-z0-9_.]*)['\"]")
+# [CN-fork] CLI delegation cards (tui_gateway/cli_delegation.py) send through their own helper.
+_CLI_DELEGATION_SEND = re.compile(r"self\._send\(\s*\"(delegation\.cli\.[a-z_]+)\"")
 
 
 def _read(path: Path) -> str:
@@ -64,6 +66,7 @@ def emitted_event_names() -> set[str]:
         names.update(_LITERAL_EMIT.findall(text))
         names.update(_LITERAL_FRAME.findall(text))
         names.update(_SIDE_AGENT.findall(text))
+        names.update(_CLI_DELEGATION_SEND.findall(text))
     from tui_gateway.agent_callbacks import _CHILD_DELTA_EVENTS
     from tui_gateway.change_watcher import _CHANGE_WATCHES
 

@@ -51,7 +51,12 @@ def test_compute_host_line_json_hello_and_shutdown():
 
         hello = _read_json_line(out, timeout=_HELLO_TIMEOUT_SECS)
         assert hello["type"] == "hello"
-        assert hello["host_pid"] == proc.pid
+        if sys.platform == "win32":
+            # uv-venv python.exe is a shim that spawns the real interpreter
+            # as a child on Windows, so Popen.pid != the host's getpid().
+            assert isinstance(hello["host_pid"], int) and hello["host_pid"] > 0
+        else:
+            assert hello["host_pid"] == proc.pid
 
         proc.stdin.write(json.dumps({"type": "bogus", "request_id": "b"}) + "\n")
         proc.stdin.flush()

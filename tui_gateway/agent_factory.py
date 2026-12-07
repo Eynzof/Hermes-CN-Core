@@ -342,7 +342,23 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     ``platform`` is the SESSION's source, never a process env var: the desktop may drive a URL/cloud
     backend where ``HERMES_DESKTOP`` is unset (AGENTS.md surface rule)."""
     from tools.toolsets import CLIENT_SURFACE_TOOLSETS
-    return set(CLIENT_SURFACE_TOOLSETS) if platform == "desktop" else {"project"}
+    if platform != "desktop":
+        return {"project"}
+    surfaces = set(CLIENT_SURFACE_TOOLSETS)
+    if not _desktop_ui_tools_enabled():
+        surfaces.discard("desktop_ui")  # CN fork (P-079)
+    return surfaces
+
+
+def _desktop_ui_tools_enabled() -> bool:
+    """CN fork (P-079): the ``desktop_ui`` toolset is opt-in.
+
+    Those tools talk to upstream's Electron renderer (preview pane, in-app terminal, window
+    enumeration, MCP consent card, tours). Hermes CN Desktop answers none of their requests, so
+    offering them made every read wait out its 30-45 s bridge timeout and the "open/focus" ones
+    reported success while nothing appeared (Core #195). A client that implements the bridge can
+    turn them back on with ``HERMES_DESKTOP_UI_TOOLS=1``."""
+    return is_truthy_value(os.environ.get("HERMES_DESKTOP_UI_TOOLS"))
 
 
 def _with_session_toolsets(selection, platform: str) -> list[str]:
@@ -717,6 +733,7 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    agent.phase_callback = _phase_callback(sid)  # CN fork (P-096): turn.phase status line
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice

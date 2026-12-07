@@ -14,7 +14,8 @@ def _pin_and_resolve(cfg: dict, names: list[str]) -> tuple[set[str], set[str] | 
     from tools.toolsets import _get_platform_tools
 
     _save_toolset_pin(cfg, names, save_config=lambda _c: None)
-    resolved = set(_get_platform_tools(cfg, "cli", include_default_mcp_servers=False))
+    # [CN-fork] P-039: the context_engine toolset rides every non-empty selection (tools/toolsets).
+    resolved = set(_get_platform_tools(cfg, "cli", include_default_mcp_servers=False)) - {"context_engine"}
     _toolsets, pinned = _describe_toolsets(cfg)
     return resolved, pinned
 

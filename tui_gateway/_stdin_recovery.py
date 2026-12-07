@@ -6,8 +6,8 @@ file description, not just the child's descriptor. The next ``read()`` returns
 EOF), killing the gateway. Recovery is POSIX-only (``fcntl``); on Windows the guard
 just reports a genuine EOF and lets the caller exit.
 """
-
 from __future__ import annotations
+
 
 import os
 import socket

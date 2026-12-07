@@ -188,8 +188,9 @@ def _announce_built_agent(sid: str, key: str, current: dict, agent) -> None:
     _start_session_services(sid, key, current)
     info = _session_info(agent, current)
     if cfg_warn := _probe_config_health(_load_cfg()):
-        info["config_warning"] = cfg_warn
-        logger.warning(cfg_warn)
+        info["config_warning"] = cfg_warn  # per-session UI surfacing (always)
+        if _should_log_config_warning(cfg_warn):  # CN fork: log each distinct warning once
+            logger.warning(cfg_warn)
     _emit("session.info", sid, info)
     _schedule_mcp_late_refresh(sid, agent)  # servers slower than the bounded discovery wait land here
 

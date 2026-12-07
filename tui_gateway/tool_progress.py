@@ -280,6 +280,49 @@ def _emit_tool_lifecycle(event, sid, name, args, payload):
     transport.write(frame)
 
 
+def _tool_description(name: str, args: dict | None) -> str:
+    """CN fork (P-096): one short human description for tool.start.
+
+    Prefer a ``description`` the model passed itself; otherwise derive one for the common
+    built-ins (``运行 pnpm test``). Empty string when there is nothing better than the name."""
+    args = args if isinstance(args, dict) else {}
+    given = args.get("description")
+    if isinstance(given, str) and given.strip():
+        return " ".join(given.split())[:120]
+
+    def _short(value, limit: int = 60) -> str:
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ""
+        text = " ".join(str(value or "").split())
+        return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    def _base(path) -> str:
+        text = str(path or "").rstrip("/\\")
+        return text.replace("\\", "/").rsplit("/", 1)[-1]
+
+    if name == "terminal" and args.get("command"):
+        return f"运行 {_short(str(args['command']).splitlines()[0])}"
+    if name == "read_file" and args.get("path"):
+        return f"读取 {_base(args['path'])}"
+    if name == "write_file" and args.get("path"):
+        return f"写入 {_base(args['path'])}"
+    if name == "patch" and args.get("path"):
+        return f"修改 {_base(args['path'])}"
+    if name == "search_files" and args.get("pattern"):
+        return f"搜索文件 {_short(args['pattern'], 40)}"
+    if name == "web_search" and args.get("query"):
+        return f"搜索网页：{_short(args['query'], 40)}"
+    if name == "web_extract" and args.get("urls"):
+        return f"读取网页 {_short(args['urls'], 60)}"
+    if name == "browser_navigate" and args.get("url"):
+        return f"打开 {_short(args['url'], 60)}"
+    if name == "execute_code":
+        return "执行代码"
+    if name == "delegate_task" and args.get("goal"):
+        return f"委派子任务：{_short(args['goal'], 40)}"
+    return ""
+
+
 def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
     if _connector_lifecycle_is_stale(sid, name, args):
         return
@@ -300,6 +343,8 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
         payload: dict[str, object] = {"tool_id": tool_call_id, "name": name, "context": _tool_ctx(name, args)}
         if (labels := _tool_labels(name, args)) is not None:
             payload["labels"] = labels
+        if description := _tool_description(name, args):
+            payload["description"] = description  # CN fork (P-096)
         # Full args (not just the 80-char `context` preview) so the desktop's expanded tool row is complete
         # while the tool runs. args.todos may be a partial merge — tool.complete is the truth.
         if args:
@@ -307,6 +352,11 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
         if _session_verbose(sid) and (args_text := _tool_args_text(args)):
             payload["args_text"] = args_text
         _emit_tool_lifecycle("tool.start", sid, name, args, payload)
+        # CN fork (P-047): a terminal command that is a Claude Code / Codex delegation also emits
+        # delegation.cli.started (delegation_id == tool_id; Desktop upgrades the same card).
+        with contextlib.suppress(Exception):
+            from tui_gateway import cli_delegation
+            cli_delegation.tracker.handle_tool_start(sid, tool_call_id, name, args)
 
 
 def _prepare_tool_result_metadata(sid: str, tool_call_id: str, name: str, args: dict, result: str) -> dict:
@@ -372,6 +422,12 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
             or is_todo_tool_name(name) or _connector_tool_lifecycle(name, args)
             or (_tool_result_needs_user(result) and not is_neutral_failure(name, result))):
         _emit_tool_lifecycle("tool.complete", sid, name, args, payload)
+    # CN fork (P-047): a tracked CLI delegation finishes here — foreground goes terminal (parses
+    # session_id/num_turns/cost from the result), background binds the process session for the watcher.
+    if _tool_progress_enabled(sid):
+        with contextlib.suppress(Exception):
+            from tui_gateway import cli_delegation
+            cli_delegation.tracker.handle_tool_complete(sid, tool_call_id, name, payload.get("result"))
     # Task state is application data, not tool-progress chrome: a dedicated full-snapshot event lets
     # every client reconcile without parsing tool args.
     if todo_state is not None:

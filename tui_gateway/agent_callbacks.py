@@ -155,7 +155,18 @@ def _agent_cbs(sid: str) -> dict:
             method, sid, {k: v for k, v in (("start", start), ("count", count)) if v is not None},
             timeout=timeout)
 
+    def _tool_calls_committed(assistant_msg) -> None:
+        # CN fork (P-041): the assistant message that requested the current tool batch was appended
+        # and is about to execute — a clean UI boundary for tool-call-only turns, which otherwise have
+        # no ``message.delta`` between ``message.start`` and ``tool.start``.
+        msg = assistant_msg if isinstance(assistant_msg, dict) else {}
+        _emit("assistant.tool_calls_committed", sid, {
+            "role": msg.get("role"), "finish_reason": msg.get("finish_reason"),
+            "tool_call_ids": [tc.get("id") for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)],
+            "has_content": bool(msg.get("content"))})
+
     callbacks = {
+        "tool_calls_committed_callback": _tool_calls_committed,
         "tool_start_callback": lambda tc_id, name, args: _on_tool_start(sid, tc_id, name, args),
         "tool_complete_callback": lambda tc_id, name, args, result: _on_tool_complete(sid, tc_id, name, args, result),
         "tool_result_metadata_callback": lambda tc_id, name, args, result: _prepare_tool_result_metadata(

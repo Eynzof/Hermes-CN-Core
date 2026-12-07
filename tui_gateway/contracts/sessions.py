@@ -41,6 +41,10 @@ class InflightTurn(Result):
     status: str | None = None
     recoverable: bool | None = None
     error_surface: dict[str, JsonValue] | None = None
+    # CN fork (P-100): the turn/message the live events and persisted rows of this turn name.
+    turn_id: str | None = None
+    message_id: str | None = None
+    client_message_id: str | None = None
 
 
 class QueuedPrompt(Result):
@@ -70,6 +74,20 @@ class LiveSessionStatus(WireEnum):
     resuming = "resuming"  # deferred hydration in flight
 
 
+class ResumeReplay(Result):
+    """CN fork (P-100): ``methods_session._event_replay_payload``. ``reset``: the watermark is not of this
+    numbering (``reason``: epoch_changed / session_changed / ahead_of_server / invalid_since_seq)."""
+
+    session_id: str
+    epoch: str
+    latest_seq: int
+    events: list[dict[str, JsonValue]]
+    count: int
+    truncated: bool
+    reset: bool
+    reason: str | None = None
+
+
 class LiveSessionSnapshot(Result):
     """Union of ``server._live_session_payload``, ``methods_session._resume_response`` and the
     live-unpersisted resume path; keys only some paths produce are optional."""
@@ -96,6 +114,8 @@ class LiveSessionSnapshot(Result):
     pending_connection: ConnectionRequestPayload | None = None
     todo_state: TodoState | None = None
     auto_continue: AutoContinue | None = None
+    # CN fork (P-100): session.resume with ``since_seq`` — events after the watermark or a reset verdict.
+    replay: ResumeReplay | None = None
 
 
 # ── session.create ────────────────────────────────────────────────────────────────────────────
@@ -192,6 +212,10 @@ class SessionResumeParams(SessionParams):
     # False: render image parts as "[image]" instead of their data URIs — a remote client reads a
     # transcript in kilobytes instead of re-transmitting every stored attachment (#116511).
     inline_images: bool = True
+    # CN fork (P-100): reconnect replay watermark (+ the epoch / runtime session it was numbered in).
+    since_seq: int | None = None
+    epoch: str | None = None
+    since_session_id: str | None = None
 
 
 class SessionResumeResult(LiveSessionSnapshot):
@@ -403,6 +427,9 @@ method("session.close", params=SessionCloseParams, result=SessionCloseResult,
 class SessionBranchParams(SessionParams):
     name: str | None = None
     count: int | None = None  # keep only the first N rows of the source history
+    # CN fork P-097: fork at a durable row address (session.history row ids); exclusive with count.
+    before_row_id: int | None = None
+    through_row_id: int | None = None
     # #65410: the desktop's mid-chat branch retry reuses the SAME key so a
     # lost-response retry returns the SAME child instead of a duplicate.
     idempotency_key: str | None = None
@@ -450,10 +477,14 @@ class UndoIntent(WireEnum):
 class SessionUndoParams(SessionParams):
     # ``retry``: the client resends the dropped turn (Ink /retry), so metrics count a retry, not an undo.
     intent: UndoIntent | None = None
+    turns: int | None = None  # CN fork P-097: back up N user turns (default 1)
 
 
 class SessionUndoResult(Result):
     removed: int
+    # CN fork P-097: present when something was removed — turns undone and the newest removed ask's text.
+    turns: int | None = None
+    text: str | None = None
     # Present only when checkpoints are on and the undone turns changed files (``rollback.list``'s field).
     undo_hint: UndoRollbackHint | None = None
 
@@ -490,7 +521,8 @@ method("session.status", params=SessionStatusParams, result=SessionStatusResult,
 
 
 class SessionHistoryParams(SessionParams):
-    pass
+    # CN fork (P-100): also return failed turns (turn_failures) as status="error" messages.
+    include_failed_turns: bool = False
 
 
 class SessionHistoryResult(Result):
@@ -511,6 +543,9 @@ class SessionUsageResult(Usage):
     credits_usage_window: bool | None = None
     # The route is Nous inference: the /billing topup CTA applies (the balance shows whenever Nous is signed in).
     nous_route: bool | None = None
+    # CN fork P-094: the runtime id is no longer in memory — resume first (no 4001 per poll).
+    needs_resume: bool | None = None
+    session_id: str | None = None
 
 
 method("session.usage", params=SessionUsageParams, result=SessionUsageResult,
@@ -753,6 +788,7 @@ method("terminal.resize", params=TerminalResizeParams, result=TerminalResizeResu
 
 class SessionEventsSinceParams(SessionParams):
     last_seen: int | None = None
+    since_seq: int | None = None  # CN fork (P-100): same watermark under session.resume's name
     # Accepted and ignored. Legacy seqs are per process, and the client compares the answer's
     # ``epoch`` with the process epoch from ``gateway.ready``. Clients that still send that
     # process epoch here must replay; any other unknown key stays refused.

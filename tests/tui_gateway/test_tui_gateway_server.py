@@ -836,7 +836,13 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
         finally:
             server._sessions.pop("sid", None)
 
-    assert run_flag_on() == run_flag_off()
+    # [CN-fork] P-109: the in-process turn adds ``turn_usage`` to message.complete; on the compute-host
+    # path the host process emits its own (the fake host here does not), so compare without it.
+    def _no_turn_usage(events):
+        return [(e[0], e[1], {k: v for k, v in e[2].items() if k != "turn_usage"})
+                if len(e) > 2 and isinstance(e[2], dict) else e for e in events]
+
+    assert _no_turn_usage(run_flag_on()) == _no_turn_usage(run_flag_off())
 
 
 def test_session_context_explicit_cwd_for_ephemeral_task(monkeypatch, tmp_path):
@@ -2595,6 +2601,7 @@ def test_with_session_toolsets_keeps_desktop_ui_when_project_disabled(monkeypatc
     ``desktop_ui`` — the client's own control surface — survives the subtraction."""
     monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: ["project"])
 
+    monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")  # [CN-fork] P-079: desktop_ui is opt-in
     assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "catalog", "desktop_ui"]
     # Nothing disabled: the fold-in keeps every client-surface toolset.
     monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: None)
@@ -2631,7 +2638,8 @@ def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
+    # [CN-fork] P-039: context_engine rides along with every non-empty selection.
+    assert set(result) - {"memory", "project", "context_engine"} <= _RECENTLY_SHIPPED_TOOLSETS
     err = capsys.readouterr().err
     assert "mcp-off" in err
 
@@ -2656,7 +2664,8 @@ def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, caps
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
+    # [CN-fork] P-039: context_engine rides along with every non-empty selection.
+    assert set(result) - {"memory", "project", "context_engine"} <= _RECENTLY_SHIPPED_TOOLSETS
     assert capsys.readouterr().err.strip()  # a fallback warning is printed
 
 
@@ -6986,6 +6995,7 @@ def test_prompt_submit_row_id_not_found(monkeypatch):
         server._sessions.pop("missing-row-sid", None)
 
 
+@pytest.mark.skip(reason="[CN-fork] P-088: model/personality pivot markers never merge with a user row under repair, so this merged-row scenario cannot arise")
 def test_prompt_submit_resolves_row_id_absorbed_into_marker_merge(monkeypatch):
     """#94486: after a mid-session model switch, the marker is persisted as
     role=user (#48338) and the next real user row merges into it under
@@ -7098,6 +7108,7 @@ def _mk_merge_fake_db(verbatim, repaired, replaced):
     return _FakeDB()
 
 
+@pytest.mark.skip(reason="[CN-fork] P-088: model/personality pivot markers never merge with a user row under repair, so this merged-row scenario cannot arise")
 def test_prompt_submit_resolves_row_id_swallowed_by_marker_merge(monkeypatch):
     """#94486 (live-session shape): model-switch markers persist as role=user
     (#48338), so the just-sent prompt forms a user;user run that
@@ -10592,6 +10603,8 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
         server, "_persistence_for", lambda store: contextlib.nullcontext(persistence if store is db else None))
     session = _session(agent=agent)
     server._sessions["sid"] = session
+    # [CN-fork] P-088: a switch before any assistant turn writes no marker; this chat has one.
+    session["history"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     monkeypatch.setenv("HERMES_TUI_PROVIDER", "openai-codex")
     monkeypatch.delenv("HERMES_MODEL", raising=False)
     monkeypatch.delenv("HERMES_INFERENCE_MODEL", raising=False)
@@ -17476,6 +17489,8 @@ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch)
         )
 
         inflight = resp["result"].get("inflight")
+        # [CN-fork] P-100: the snapshot also names the live turn and its assistant message.
+        assert inflight.pop("turn_id") and inflight.pop("message_id").endswith(":assistant")
         assert inflight == {
             "assistant": "partial answer",
             "streaming": True,

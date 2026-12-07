@@ -24,6 +24,28 @@ def _visible_branch_history(messages) -> list:
             and _coerce_message_text(message.get("content")).strip()]
 
 
+def _is_real_user_row(message) -> bool:
+    """CN fork P-097: a user ask the transcript shows as a bubble (not a timeline marker)."""
+    return isinstance(message, dict) and message.get("role") == "user" and not message.get("display_kind")
+
+
+def _branch_cut_index(history: list, target_row_id: int, *, through: bool):
+    """CN fork P-097: slice end for ``session.branch`` at a durable message address. ``through=False``
+    (``before_row_id``): the target must be a user ask; keep everything strictly before it.
+    ``through=True`` (``through_row_id``): keep the target and the rest of its exchange (up to the next
+    user ask). None when the row is not in the branch's visible history."""
+    for index, message in enumerate(history):
+        if _message_row_id(message) != target_row_id:
+            continue
+        if not through:
+            return index if _is_real_user_row(message) else None
+        end = index + 1
+        while end < len(history) and not _is_real_user_row(history[end]):
+            end += 1
+        return end
+    return None
+
+
 def _build_branch_agent(session: dict, new_sid: str, new_key: str, history: list, source: str):
     """Build + register the branched agent in the parent's profile; the DEDICATED db handle is ours until
     ``_transfer_db_to_agent`` (released here on failure)."""
@@ -109,6 +131,20 @@ def _branch_live(rid, params: dict, session: dict, *, omit_messages: bool = Fals
         history = _branch_source_history(db, session, old_key)
         if not history:
             return _err(rid, 4008, "nothing to branch — send a message first")
+        # CN fork P-097: fork at a durable address (row ids from session.history).
+        before_row_id, through_row_id = params.get("before_row_id"), params.get("through_row_id")
+        if before_row_id is not None or through_row_id is not None:
+            if (before_row_id is not None and through_row_id is not None) or params.get("count") is not None:
+                return _err(rid, 4004, "use only one of count, before_row_id, through_row_id")
+            target = before_row_id if before_row_id is not None else through_row_id
+            if isinstance(target, bool) or not isinstance(target, int):
+                return _err(rid, 4004, "before_row_id / through_row_id must be an integer")
+            cut = _branch_cut_index(history, target, through=through_row_id is not None)
+            if cut is None:
+                return _err(rid, 4018, "target message is no longer in session history")
+            history = history[:cut]
+            if not history:
+                return _err(rid, 4008, "nothing to branch before the first message")
         if isinstance(count := params.get("count"), int) and count > 0:
             history = history[:count]
         new_key, new_sid, source = _new_session_key(), uuid.uuid4().hex[:8], _session_source(session)

@@ -587,6 +587,32 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
 
+def _interior_missing_timestamps(messages: list[dict[str, Any]]) -> dict[int, float]:
+    """[CN-fork P-088] Timestamps for rows without one that sit before a timestamped row.
+
+    A message without a timestamp (the compaction summary, a rebuilt or synthetic row) used to get
+    the wall-clock time of the rewrite even between older rows, so a compacted transcript had ids
+    and timestamps disagree (head 01:09, summary 01:15, tail back at 01:09) and Desktop, which
+    sorts a turn by ``createdAt``, showed rows out of order. Such a row is placed right after the
+    previous row, or right before the next timestamped row when it leads the list. A trailing run
+    with nothing timestamped after it (new turns appended by retry/undo) is left out of the result
+    and keeps the upstream ``now`` stamping.
+    """
+    explicit = [_coerce_timestamp(m.get("timestamp"), None) if isinstance(m, dict) else None for m in messages]
+    resolved: dict[int, float] = {}
+    step = 1e-6
+    prev: Optional[float] = None
+    for idx, ts in enumerate(explicit):
+        if ts is None:
+            next_idx = next((j for j in range(idx + 1, len(explicit)) if explicit[j] is not None), None)
+            if next_idx is None:
+                break  # trailing run: upstream behaviour (current time, monotonic)
+            ts = prev + step if prev is not None else explicit[next_idx] - step * (next_idx - idx)
+            resolved[idx] = ts
+        prev = ts
+    return resolved
+
+
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                          prune_checkpoints: bool = True) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
@@ -596,10 +622,11 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index: dict[str, str] = {}
-    for msg in messages:
+    interior_timestamps = _interior_missing_timestamps(messages)  # [CN-fork P-088]
+    for index, msg in enumerate(messages):
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
-        message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
+        message_timestamp = _coerce_timestamp(msg.get("timestamp"), interior_timestamps.get(index, now_ts))
         # The durable per-message id: kept when the dict carries one (a copy of an already-stored
         # message), minted and stamped on the dict otherwise. Stamped BEFORE the bind so the row and
         # the live dict never disagree. Tool calls get their per-occurrence ids the same way.

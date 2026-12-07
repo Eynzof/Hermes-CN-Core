@@ -343,6 +343,7 @@ class CanonicalReplayEvent(Result):
     payload: dict[str, JsonValue]
     replay_epoch: str
     seq: int
+    session_seq: int | None = None  # [CN-fork] P-100: alias of ``seq`` (tui_gateway.event_replay)
     authority_epoch: int | None = None
     execution_generation: int | None = None
     admission_id: str | None = None

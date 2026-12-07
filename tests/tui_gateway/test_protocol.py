@@ -316,6 +316,79 @@ def test_send_returns_an_answer_committed_after_the_deadline_expired(capture, mo
     assert not server_requests._open
 
 
+# [CN-fork] 10991b4817 用的 batch clarify 辅助函数（官方 v0.23.6 已删 batch clarify；唯一用例随 P-041 看门狗待定而跳过）
+# ── clarify batch (multi-question) bridge ────────────────────────────
+
+
+def _drain_batch_block(server, qids, timeout=5, payload=None):
+    """Run a batch _block on a worker thread and return (thread, result box,
+    emitted request payload). The caller resolves questions via
+    handle_request and then joins."""
+    box = {}
+
+    def run():
+        box["answer"] = server._block(
+            "clarify.request",
+            "s1",
+            dict(payload or {"questions": [{"qid": q, "question": q} for q in qids]}),
+            timeout=timeout,
+            batch_qids=list(qids),
+        )
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    # Wait for the request to be registered so respond calls can find it.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with server._prompt_lock:
+            if server._batch_clarify:
+                rid = next(iter(server._batch_clarify))
+                return thread, box, rid
+        time.sleep(0.01)
+    raise AssertionError("batch clarify request never registered")
+
+@pytest.mark.skip(reason="[CN-fork] P-041 turn inactivity watchdog not ported to v0.23.6 (clarify is a server request now); pending Enzo")
+def test_turn_watchdog_pauses_for_clarify_then_rearms(capture, monkeypatch):
+    server, _ = capture
+    # A concurrent GUI read must neither mask a human prompt nor pause a genuine stall.
+    monkeypatch.setitem(server._pending, "window-read", ("s1", threading.Event()))
+    monkeypatch.setitem(server._pending_prompt_payloads, "window-read", ("window.read.request", {}))
+    thread, _, rid = _drain_batch_block(server, ["q0"])
+
+    def answer():
+        server.handle_request({"id": "reply", "method": "clarify.respond", "params": {"request_id": rid, "answer": ""}})
+
+    interrupted = threading.Event()
+    session = {"running": True, "agent": types.SimpleNamespace(interrupt=lambda _: interrupted.set())}
+    threshold = 0.1
+    monkeypatch.setattr(server, "_turn_watchdog_seconds", lambda: threshold)
+
+    class FastPoll(threading.Event):
+        def wait(self, timeout=None):
+            return super().wait(0.01)
+
+    # Speed up the watchdog's ten-second poll without changing the real
+    # blocking request, its deadline or the thread handling the user's reply.
+    with monkeypatch.context() as setup:
+        setup.setattr(server, "threading", types.SimpleNamespace(Event=FastPoll, RLock=threading.RLock))
+        cancel = server._start_turn_watchdog("s1", session)
+    try:
+        assert not interrupted.wait(3 * threshold), "a pending clarification was interrupted"
+        answered_at = time.monotonic()
+        answer()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert interrupted.wait(2), "a subsequent genuine stall went undetected"
+        assert time.monotonic() - answered_at >= threshold
+        assert not session["running"]
+    finally:
+        cancel()
+        if thread.is_alive():
+            answer()
+            thread.join(timeout=2)
+
+
+
 def _silent_ws():
     """A WebSocket client build that predates server→client requests: receives the frame, never answers."""
     from tui_gateway.ws import WSTransport

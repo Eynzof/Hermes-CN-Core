@@ -6,8 +6,8 @@ status callback re-tags the lines their producer marked as compaction progress a
 looking hung (#97239). Warnings that only mention compression keep the kind they
 were sent with: a client shown one as ``compacting`` draws a compaction that never ran.
 """
-
 from __future__ import annotations
+
 
 import importlib
 
@@ -37,8 +37,14 @@ def server():
 
 def _capture(server, monkeypatch):
     events: list[dict] = []
+    # P-096: compaction also emits a ``turn.phase`` event; these tests only
+    # pin the ``status.update`` re-tagging.
     monkeypatch.setattr(
-        server, "_emit", lambda event, sid, payload=None: events.append(payload or {})
+        server,
+        "_emit",
+        lambda event, sid, payload=None: events.append(payload or {})
+        if event == "status.update"
+        else None,
     )
     # The agent callbacks run against server's globals (tui_gateway/method_ctx.py).
     monkeypatch.setattr(server, "_agent_presentation_enabled", lambda sid, diagnostic=False: True)

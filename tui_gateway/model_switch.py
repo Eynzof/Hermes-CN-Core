@@ -184,6 +184,134 @@ def _switch_request(raw_input: str, parsed_flags, persist_override) -> tuple[str
     return model_input, explicit_provider, one_turn, persist_override, getattr(f, "reasoning_effort", "") or ""
 
 
+class ModelSwitchUserError(ValueError):
+    """CN fork (P-101): a model-switch failure whose message is complete, user-facing copy."""
+
+
+def _session_preferred_providers(session: Any, cfg: Any) -> list[str]:
+    """CN fork (P-101): provider slugs this session's picker has selected, best first.
+
+    ``switch_model`` only consults them when several configured providers declare a model typed
+    without ``--provider`` and the live agent's own provider is not one of them (a
+    runtime-resolved ``custom`` endpoint)."""
+    preferred: list[str] = []
+    if isinstance(session, dict):
+        override = session.get("model_override")
+        if isinstance(override, dict):
+            preferred.append(str(override.get("provider") or ""))
+        resume = session.get("resume_runtime_overrides")
+        if isinstance(resume, dict):
+            preferred.append(str(resume.get("provider_override") or ""))
+    if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+        preferred.append(str(cfg["model"].get("provider") or ""))
+    return [slug for slug in dict.fromkeys(preferred) if slug.strip()]
+
+
+def _ambiguous_provider_message(model_input: str, slugs: Any, user_provs: Any, custom_provs: Any) -> str:
+    """CN fork (P-101): Desktop copy for an unresolvable same-model pick, without CLI flags."""
+    labels: list[str] = []
+    for slug in slugs:
+        name = ""
+        entry = user_provs.get(slug) if isinstance(user_provs, dict) else None
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+        elif str(slug).startswith("custom:"):
+            name = str(slug).split(":", 1)[1]
+        labels.append(name or str(slug))
+    names = "、".join(dict.fromkeys(labels))
+    return (f"有多个渠道都提供模型 {model_input}（{names}），无法判断要用哪一个。"
+            "请在模型选择器里选定渠道后再发送。")
+
+
+def _normalize_runtime_base_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+def _is_noop_model_switch(agent: Any, result: Any) -> bool:
+    """CN fork (P-095): whether a resolved switch leaves the live agent's runtime unchanged."""
+    if agent is None:
+        return False
+    if str(getattr(result, "new_model", "") or "") != str(getattr(agent, "model", "") or ""):
+        return False
+    new_provider = str(getattr(result, "target_provider", "") or "")
+    cur_provider = str(getattr(agent, "provider", "") or "")
+    # A named custom endpoint ("custom:<name>") is built as the bare "custom" runtime; the same
+    # endpoint and model under either label is the same runtime (base_url keeps endpoints apart).
+    if new_provider != cur_provider and not (cur_provider == "custom" and new_provider.startswith("custom:")):
+        return False
+    if _normalize_runtime_base_url(getattr(result, "base_url", "")) != _normalize_runtime_base_url(
+            getattr(agent, "base_url", "")):
+        return False
+    new_mode = getattr(result, "api_mode", None)
+    if new_mode and new_mode != getattr(agent, "api_mode", None):
+        return False
+    return _same_credential(getattr(result, "api_key", None), getattr(agent, "api_key", None))
+
+
+def _same_credential(new_key: Any, cur_key: Any) -> bool:
+    """CN fork (P-095): ``key_cmd`` providers resolve to a fresh ``CommandTokenSource`` each time;
+    two running the same command are the same credential. Other callables only match themselves."""
+    if new_key is cur_key:
+        return True
+    if new_key is None or new_key == "":
+        return cur_key is None or cur_key == ""
+    if isinstance(new_key, str):
+        return new_key == cur_key
+    try:
+        from agent.command_token_source import CommandTokenSource
+    except Exception:
+        return False
+    if isinstance(new_key, CommandTokenSource) and isinstance(cur_key, CommandTokenSource):
+        return getattr(new_key, "_command", None) == getattr(cur_key, "_command", None)
+    return False
+
+
+def _inflight_build_target(session: dict) -> tuple[str, str] | None:
+    """CN fork (P-095): (model, provider) an in-flight agent build is constructing, else None."""
+    ready = session.get("agent_ready")
+    if session.get("agent") is not None or not session.get("agent_build_started") or ready is None or ready.is_set():
+        return None
+    override = session.get("model_override")
+    if isinstance(override, dict) and override.get("model"):
+        return (str(override.get("model") or "").strip(), str(override.get("provider") or "").strip())
+    try:
+        from hermes_cli.config import load_config
+        model_cfg = (load_config() or {}).get("model")
+    except Exception:
+        return None
+    if not isinstance(model_cfg, dict):
+        return None
+    return (str(_resolve_model() or "").strip(), str(model_cfg.get("provider") or "").strip())
+
+
+def _queue_pick_matching_inflight_build(rid: Any, session: dict, value: str, parsed_flags: Any, *,
+                                        confirmed: bool) -> dict | None:
+    """CN fork (P-095): answer a pick of the model an in-flight build is already making.
+
+    Desktop pre-creates a draft session, RPCs on it start the agent build, and the first send then
+    confirms the session's model with ``config.set model``. That call waited for the whole cold
+    build and re-applied the same model. When the pick names exactly the model and provider the
+    build is constructing, stash it like a mid-turn pick; ``_apply_pending_model_switch`` settles it
+    at turn start, where it is a cheap no-op (``_is_noop_model_switch``)."""
+    if session.get("running") or session.get("pending_model_switch") or session.get("one_turn_model_restore"):
+        return None
+    model = str(getattr(parsed_flags, "model_input", "") or "").strip()
+    provider = str(getattr(parsed_flags, "explicit_provider", "") or "").strip()
+    if not model or not provider:
+        return None
+    if getattr(parsed_flags, "is_global", False) or getattr(parsed_flags, "is_once", False):
+        return None
+    target = _inflight_build_target(session)
+    if target is None or target != (model, provider):
+        return None
+    if not confirmed and _pending_switch_selection_warning(model, provider) is not None:
+        return None  # let the full path build the confirm round-trip
+    session["pending_model_switch"] = {
+        "raw": value, "confirm_expensive_model": confirmed, "display_model": model, "display_provider": provider}
+    return _ok(rid, {"key": "model", "value": model, "warning": "", "confirm_required": False,
+                     "confirm_message": "", "scope": "session", "deferred": False})
+
+
 def _current_model_runtime(agent, explicit_provider: str) -> tuple:
     """(provider, model, base_url, api_key) to switch from: live agent, else configured runtime."""
     if agent:
@@ -241,7 +369,8 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
         warning = combined_selection_warning(
             result.new_model, provider=result.target_provider, base_url=result.base_url or current_base_url,
             api_key=result.api_key or current_api_key, model_info=result.model_info,
-            selection_context=selection_context_for_agent(agent))
+            selection_context=selection_context_for_agent(agent),
+            allow_network=False)  # CN fork (P-028): never block config.set on a models.dev fetch
     except Exception:
         warning = None
     if warning is None:
@@ -251,7 +380,8 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
     return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg}
 
 
-def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot):
+def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot,
+                         current_base_url: str | None = None):
     """Swap the live agent in place, then restart/persist/mark/announce; a failed swap aborts. The transcript
     claim is held for the whole commit (the marker writes the chat's transcript), so the idle reaper cannot
     release the lease between the ownership check and the marker."""
@@ -274,7 +404,11 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
-        _append_model_switch_marker(session, model=result.new_model, provider=result.target_provider)
+        # CN fork (P-088): the marker is written only for a real pivot (see _model_switch_marker_needed).
+        _append_model_switch_marker(
+            session, model=result.new_model, provider=result.target_provider,
+            base_url=result.base_url or current_base_url, previous_model=current_model,
+            previous_base_url=current_base_url)
         _emit_session_info(sid, session)
         if snapshot is not None:
             session["one_turn_model_restore"] = snapshot
@@ -314,13 +448,20 @@ def _apply_model_switch(
         raw_input=model_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
         explicit_provider=explicit_provider, user_providers=user_provs,
-        custom_providers=custom_provs)
+        custom_providers=custom_provs,
+        preferred_providers=_session_preferred_providers(session, cfg))  # CN fork (P-101)
     if not result.success:
+        if ambiguous := (getattr(result, "ambiguous_providers", ()) or ()):
+            raise ModelSwitchUserError(_ambiguous_provider_message(model_input, ambiguous, user_provs, custom_provs))
         raise ValueError(result.error_message or "model switch failed")
     if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
         _refuse_managed_model_pick(reasoning_effort, result)
     restore_snapshot = _snapshot_agent_model_runtime(agent) if (one_turn and agent) else None
-    if agent:
+    # CN fork (P-095): Desktop confirms the session's model before every first send, and that pick
+    # is almost always the model the agent already runs. A no-op pick keeps the guards and the
+    # session pin below but skips the swap (client rebuild, context probes, system-prompt rebuild).
+    noop_switch = not one_turn and _is_noop_model_switch(agent, result)
+    if agent and not noop_switch:
         _merge_preflight_warning(result, agent, session, cfg, custom_provs)
     if not confirm_expensive_model:
         confirm = _expensive_model_confirm(result, current_base_url, current_api_key, agent)
@@ -336,9 +477,18 @@ def _apply_model_switch(
         session["composer_override_profile"] = {
             "model": profile_model, "provider": profile_provider}
     try:
-        if agent:
+        if agent and not noop_switch:
             # Provenance must exist before this transaction persists the switched runtime.
-            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
+            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot,
+                                 current_base_url=current_base_url)
+        elif agent and noop_switch:
+            # CN fork (P-095): nothing to swap; still record the runtime row and let an explicit
+            # session pick cancel a pending /model --once restore. Adopt the picked label for a
+            # named custom endpoint so later picks see "custom:<name>", as a real switch would.
+            if result.target_provider and agent.provider != result.target_provider:
+                agent.provider = result.target_provider
+            _persist_live_session_runtime(session)
+            session.pop("one_turn_model_restore", None)
     except Exception:
         if records_composer_override:
             if had_composer_profile:

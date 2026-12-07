@@ -327,9 +327,23 @@ def _(rid, params: dict) -> dict:
     from hermes_cli.inventory import build_model_options_payload
     # A spawned agent owns the live provider/model/base_url; empty attributes must
     # NOT clobber disk config (with_overrides is truthy-only).
-    return _ok(rid, build_model_options_payload(
+    payload = build_model_options_payload(
         _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
-        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh")))
+    # CN fork: slug_filter (optional list[str]) restricts which canonical provider
+    # rows are emitted, so a region-specific client can avoid surfacing providers
+    # its users will never configure. User-defined/custom rows outside
+    # CANONICAL_PROVIDERS always pass through.
+    slug_filter_raw = params.get("slug_filter")
+    if isinstance(slug_filter_raw, list):
+        from hermes_cli.models import CANONICAL_PROVIDERS
+        slug_filter = {str(s) for s in slug_filter_raw if isinstance(s, str)}
+        canonical_slugs = {entry.slug for entry in CANONICAL_PROVIDERS}
+        payload["providers"] = [
+            provider for provider in payload.get("providers", [])
+            if provider.get("slug") not in canonical_slugs or provider.get("slug") in slug_filter
+        ]
+    return _ok(rid, payload)
 
 
 @method("model.save_key")
@@ -408,6 +422,336 @@ def _(rid, params: dict) -> dict:
     if not cleared_env and not cleared_auth:
         return _err(rid, 4005, f"no credentials found for {slug}")
     return _ok(rid, {"slug": slug, "name": pconfig.name if pconfig else slug, "disconnected": True})
+
+
+# ── CN fork P-036/P-086: provider.probe / provider.models (settings "测试连接" + refresh picker) ──
+
+
+def _build_probe_url_candidates(base_url: str) -> list[str]:
+    """List candidate /models URLs to try for a provider's base_url.
+
+    Provider base URLs are inconsistent: deepseek is bare-host, alibaba
+    embeds /compatible-mode/v1, minimax-cn uses /anthropic for inference but
+    /v1/models on the host root. Try several patterns and return the first
+    that responds, so a single probe handler covers OpenAI-compat,
+    Anthropic-compat, and the awkward middle ground.
+    """
+    from urllib.parse import urlparse
+
+    s = base_url.rstrip("/")
+    candidates: list[str] = []
+
+    # Already /v1-style — append /models directly.
+    if s.endswith("/v1") or s.endswith("/compatible-mode/v1"):
+        candidates.append(f"{s}/models")
+
+    # Anthropic-protocol — strip suffix, probe the OpenAI-style /v1/models
+    # at the same host (most providers expose both — minimaxi.com is a
+    # prime example: /anthropic for inference, /v1/models for discovery).
+    if s.endswith("/anthropic"):
+        candidates.append(f"{s[: -len('/anthropic')]}/v1/models")
+
+    # Generic /v1/models fallback when the base_url has no recognizable suffix.
+    if not s.endswith("/v1") and not s.endswith("/compatible-mode/v1"):
+        candidates.append(f"{s}/v1/models")
+
+    # Host-root /v1/models as last resort (handles odd nested paths).
+    parsed = urlparse(s)
+    host_root = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    if host_root not in candidates:
+        candidates.append(host_root)
+
+    return candidates
+
+
+def _build_anthropic_probe_url_candidates(base_url: str) -> list[str]:
+    """Candidate /models URLs for an Anthropic-protocol (Claude Code relay) base_url.
+
+    Anthropic base URLs mirror what the SDK expects — it appends
+    ``/v1/messages`` itself, so bases are usually bare (``https://relay.example``)
+    or end in a vendor path (``…/api/claudecode``). The models listing lives at
+    ``{base}/v1/models`` (Anthropic's native models endpoint, same
+    ``data[].id`` shape as OpenAI). Some relays only expose it at the host
+    root, so that stays as a fallback.
+    """
+    from urllib.parse import urlparse
+
+    s = base_url.rstrip("/")
+    candidates: list[str] = []
+
+    if s.endswith("/v1"):
+        candidates.append(f"{s}/models")
+    else:
+        candidates.append(f"{s}/v1/models")
+
+    parsed = urlparse(s)
+    host_root = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    if host_root not in candidates:
+        candidates.append(host_root)
+
+    return candidates
+
+
+def _parse_probe_api_mode(value: object) -> str | None:
+    """Whitelist the probe-relevant api_mode; anything else means default OpenAI."""
+    return "anthropic_messages" if value == "anthropic_messages" else None
+
+
+def _fetch_provider_model_ids(
+    base_url: str, api_key: str, timeout_s: float, api_mode: str | None = None,
+    *, exact_models_root: bool = False,
+) -> dict:
+    """GET the first responding /models candidate and parse its model ids.
+
+    Shared by ``provider.probe`` (connectivity test, samples 5) and
+    ``provider.models`` (refresh picker, full list). Returns a normalized dict::
+
+        {ok, model_ids, status_code, latency_ms, error, error_kind}
+
+    ``api_key`` may be empty — local servers (Ollama, LM Studio) need none, so
+    the Authorization header is only attached when a key is present. Failures
+    are returned as data (never raised) so callers wrap them in an ``_ok``
+    envelope and the UI can branch on ``error_kind``.
+
+    ``api_mode="anthropic_messages"`` switches both the URL candidates and the
+    auth headers to the Anthropic protocol (``x-api-key`` +
+    ``anthropic-version``, mirroring ``hermes_cli.models.probe_api_models``) —
+    Claude Code relays reject ``Authorization: Bearer``-only requests, so the
+    OpenAI-style probe misreported valid keys as auth failures.
+    """
+    import time
+    import httpx
+
+    if api_mode == "anthropic_messages":
+        candidates = _build_anthropic_probe_url_candidates(base_url)
+        headers = (
+            {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            if api_key
+            else {}
+        )
+    else:
+        candidates = _build_probe_url_candidates(base_url)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if exact_models_root:
+        candidates = [f"{base_url.rstrip('/')}/models"]
+    timeout_ms = int(timeout_s * 1000)
+    last_status: int | None = None
+    last_error: str | None = None
+
+    for url in candidates:
+        try:
+            start = time.monotonic()
+            resp = httpx.get(url, headers=headers, timeout=timeout_s)
+            latency_ms = int((time.monotonic() - start) * 1000)
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {}
+                raw_models = data.get("data", []) if isinstance(data, dict) else []
+                model_ids = [
+                    str(m.get("id", "")).strip()
+                    for m in raw_models
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                return {
+                    "ok": True,
+                    "model_ids": model_ids,
+                    "status_code": 200,
+                    "latency_ms": latency_ms,
+                    "error": None,
+                    "error_kind": None,
+                }
+
+            last_status = resp.status_code
+            # Auth failures are terminal — no point trying other URL patterns
+            # since they'd return the same 401/403.
+            if resp.status_code in (401, 403):
+                return {
+                    "ok": False,
+                    "model_ids": [],
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "error": f"API key rejected (HTTP {resp.status_code})",
+                    "error_kind": "auth",
+                }
+            # 404 / 405 → try next candidate URL
+            last_error = f"HTTP {resp.status_code}"
+        except httpx.TimeoutException:
+            return {
+                "ok": False,
+                "model_ids": [],
+                "status_code": None,
+                "latency_ms": timeout_ms,
+                "error": f"timed out after {timeout_ms}ms",
+                "error_kind": "timeout",
+            }
+        except httpx.HTTPError as e:
+            last_error = str(e) or "network error"
+
+    return {
+        "ok": False,
+        "model_ids": [],
+        "status_code": last_status,
+        "latency_ms": 0,
+        "error": last_error or "no /models endpoint responded",
+        "error_kind": "http" if last_status else "network",
+    }
+
+
+# These desktop presets have credentials for listing, but must keep their
+# existing custom-provider routing for inference.
+_LISTING_PRESETS = {
+    "zai-coding-cn": ("https://open.bigmodel.cn/api/coding/paas/v4", "GLM_CODING_API_KEY"),
+    "zai-coding-global": ("https://api.z.ai/api/coding/paas/v4", "ZAI_CODING_API_KEY"),
+}
+
+
+def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str]:
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    api_key = str(params.get("api_key") or "").strip()
+    base_url = str(params.get("base_url") or "").strip().rstrip("/")
+    if provider in _LISTING_PRESETS:
+        from hermes_cli.config import get_env_value, load_config_readonly
+
+        default_url, env_var = _LISTING_PRESETS[provider]
+        saved = (load_config_readonly().get("providers") or {}).get(provider) or {}
+        saved_url = str(saved.get("base_url") or saved.get("api") or default_url).strip().rstrip("/")
+        target_url = base_url or saved_url
+        if not target_url.lower().startswith("https://"):
+            return target_url, ""
+        if api_key or target_url != saved_url:
+            return target_url, api_key
+        saved_key = str(saved.get("api_key") or "").strip()
+        key_env = str(saved.get("key_env") or saved.get("api_key_env") or env_var).strip()
+        return target_url, saved_key or (get_env_value(key_env) or "").strip()
+
+    preset = PROVIDER_REGISTRY.get(provider)
+    if preset:
+        base_url = base_url or (preset.inference_base_url or "").rstrip("/")
+        if not api_key:
+            for env_var in preset.api_key_env_vars or ():
+                api_key = os.getenv(env_var, "").strip()
+                if api_key:
+                    break
+    return base_url, api_key
+
+
+@method("provider.probe")
+def _(rid, params: dict) -> dict:
+    """Lightweight connectivity check against a provider's /models endpoint.
+
+    Lets the settings UI offer a "测试连接" button so users can verify their
+    API key + network + endpoint resolves to something live, without firing
+    a real chat request. Cheap and safe — GET, no body, short timeout.
+
+    Params:
+        provider: provider slug (e.g. "deepseek")
+        api_key: optional override; falls back to PROVIDER_REGISTRY env var
+        base_url: optional override; falls back to PROVIDER_REGISTRY default
+        api_mode: optional; "anthropic_messages" probes with the Anthropic
+            protocol (x-api-key auth), anything else uses OpenAI-style
+        timeout_ms: optional, default 5000, clamped 1000-30000
+
+    Returns ProbeResult dict (always _ok envelope — auth/network failures
+    are *data*, not RPC errors, so the UI can branch on error_kind without
+    JSON-RPC plumbing).
+    """
+    try:
+        provider = str(params.get("provider", "")).strip()
+        if not provider:
+            return _err(rid, 5040, "provider parameter is required")
+
+        base_url, api_key = _provider_listing_connection(params, provider)
+        if not base_url:
+            return _err(rid, 5041, f"unknown provider: {provider}")
+
+        try:
+            timeout_ms = int(params.get("timeout_ms", 5000))
+        except (TypeError, ValueError):
+            timeout_ms = 5000
+        timeout_ms = max(1000, min(timeout_ms, 30000))
+
+        result = _fetch_provider_model_ids(
+            base_url,
+            api_key,
+            timeout_ms / 1000.0,
+            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            exact_models_root=provider in _LISTING_PRESETS,
+        )
+        model_ids = result["model_ids"]
+        return _ok(rid, {
+            "ok": result["ok"],
+            "latency_ms": result["latency_ms"],
+            "model_count": len(model_ids),
+            "sample_models": model_ids[:5],
+            "status_code": result["status_code"],
+            "error": result["error"],
+            "error_kind": result["error_kind"],
+        })
+    except Exception as e:
+        return _err(rid, 5042, str(e))
+
+
+@method("provider.models")
+def _(rid, params: dict) -> dict:
+    """Full model-id list for a provider's /models endpoint (refresh picker).
+
+    Like ``provider.probe`` but returns the *complete* list (probe only samples
+    5) and tolerates an empty api_key — local servers (Ollama, LM Studio,
+    vLLM) need none. The desktop's model picker calls this through the gateway
+    instead of fetching the LAN endpoint directly, so a self-hosted provider on
+    a private IP (e.g. http://192.168.x.x:11434/v1) is reachable from the
+    backend rather than being blocked by the desktop's external-request SSRF
+    guard.
+
+    Params:
+        provider: provider slug (e.g. "deepseek"); only used for env-var/base
+            fallback, so custom providers may pass any non-empty placeholder.
+        api_key: optional override; falls back to PROVIDER_REGISTRY env var.
+        base_url: optional override; falls back to PROVIDER_REGISTRY default.
+        api_mode: optional; "anthropic_messages" lists with the Anthropic
+            protocol (x-api-key auth), anything else uses OpenAI-style.
+        timeout_ms: optional, default 8000, clamped 1000-30000.
+
+    Returns (always _ok envelope; failures are data, not RPC errors)::
+
+        {ok, models, model_count, status_code, error, error_kind}
+    """
+    try:
+        provider = str(params.get("provider", "")).strip()
+        if not provider:
+            return _err(rid, 5043, "provider parameter is required")
+
+        base_url, api_key = _provider_listing_connection(params, provider)
+        if not base_url:
+            return _err(rid, 5044, f"unknown provider: {provider}")
+
+        try:
+            timeout_ms = int(params.get("timeout_ms", 8000))
+        except (TypeError, ValueError):
+            timeout_ms = 8000
+        timeout_ms = max(1000, min(timeout_ms, 30000))
+
+        result = _fetch_provider_model_ids(
+            base_url,
+            api_key,
+            timeout_ms / 1000.0,
+            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            exact_models_root=provider in _LISTING_PRESETS,
+        )
+        return _ok(rid, {
+            "ok": result["ok"],
+            "models": result["model_ids"],
+            "model_count": len(result["model_ids"]),
+            "status_code": result["status_code"],
+            "error": result["error"],
+            "error_kind": result["error_kind"],
+        })
+    except Exception as e:
+        return _err(rid, 5045, str(e))
 
 
 def register(server) -> None:

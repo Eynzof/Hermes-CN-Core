@@ -1206,7 +1206,7 @@ class Npm(BinaryPackage):
                     "--no-audit", "--no-fund", native(archive),
                 ],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=900,
                 env=npm_env(Path(cache)),
                 check=False,

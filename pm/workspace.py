@@ -334,7 +334,7 @@ def _target_environment(python: Path) -> dict[str, str]:
     key = (str(resolved), stat.st_ino, stat.st_size, stat.st_mtime_ns)
     if key not in _TARGET_ENVIRONMENTS:
         probe = subprocess.run([native(python), "-I", "-c", _MARKER_ENVIRONMENT_PROBE],
-                               capture_output=True, text=True, encoding="utf-8", check=True, timeout=60)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=60)
         _TARGET_ENVIRONMENTS[key] = json.loads(probe.stdout)
     return dict(_TARGET_ENVIRONMENTS[key])
 

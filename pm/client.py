@@ -129,7 +129,7 @@ class _SharedWorker:
             self.close()
         if self._process is None:
             self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                             text=True, encoding="utf-8", env=environment)
+                                             text=True, encoding="utf-8", errors="replace", env=environment)
             self._command = command
         return self._process
 
@@ -273,7 +273,7 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
                 raise
         else:
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True, encoding="utf-8", env=environment) as process:
+                                  text=True, encoding="utf-8", errors="replace", env=environment) as process:
                 try:
                     response, callback_error = _exchange(process, message, callbacks=callbacks,
                                                          pause_event=pause_event)

@@ -41,3 +41,15 @@ def test_windows_sqlite_pin_has_arm64_archive():
     with pytest.raises(SystemExit, match="SHA3-256"):
         pin["verify_archive"](b"x" * size, "arm64")
     assert '--arch "${{ matrix.arch }}"' in WORKFLOW
+
+
+def test_arm64_leaves_out_mem0_and_its_grpc_chain():
+    install = WORKFLOW.split('== "win32-arm64" ]]; then', 1)[1].split("uv sync --locked", 1)[0]
+    for pkg in ("mem0ai", "qdrant-client", "grpcio"):
+        assert pkg in install
+    assert "GRPC_BUILD_WITH_BORING_SSL_ASM" not in WORKFLOW
+    args = WORKFLOW.split("pyinstaller --noconfirm", 1)[1].split("hermes_cli/main.py", 1)[0]
+    assert "--collect-submodules mem0 " not in args and "--copy-metadata mem0ai" not in args
+    assert '"${mem0_collect[@]}"' in args
+    assert 'if m == "mem0" and os.environ.get("RUNTIME_TARGET") == "win32-arm64"' in WORKFLOW
+    assert "supermemory $mem0_dist ddgs" in WORKFLOW

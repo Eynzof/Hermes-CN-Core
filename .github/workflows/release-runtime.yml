@@ -29,8 +29,8 @@
 #     Ed25519 runtime manifest signatures remain mandatory on all platforms.
 #   - Windows on Arm (win32-arm64) is built natively on the hosted
 #     windows-11-arm runner. A few locked dependencies have no win_arm64
-#     wheel; that payload swaps or omits them (local Whisper STT, Qdrant gRPC,
-#     anydoc document conversion). See docs/windows-arm64-runtime.md.
+#     wheel; that payload swaps or omits them (local Whisper STT, the mem0
+#     memory provider, anydoc document conversion). See docs/windows-arm64-runtime.md.
 
 name: release-runtime
 
@@ -276,19 +276,17 @@ jobs:
             # or leave the optional feature out of the arm64 payload.
             #   ctranslate2 (+ faster-whisper): no arm64 build at all -> no local
             #     Whisper STT (or its Silero VAD) on arm64; cloud STT stays.
-            #   grpcio: no win_arm64 wheel either, but qdrant-client imports it
-            #     unconditionally and mem0 imports qdrant-client, so it is the
-            #     one package compiled from its locked sdist (below).
+            #   grpcio: no arm64 wheel, and its sdist does not build with MSVC
+            #     arm64 (D8016 /std:c++17 vs /std:c11). qdrant-client imports it
+            #     unconditionally and mem0ai imports qdrant-client, so the mem0
+            #     memory provider is left out of the arm64 payload entirely.
             #   firecrawl-anydoc: optional read_file PDF/Office conversion.
             #   ruamel-yaml-clib: optional C speedup; ruamel.yaml falls back.
             for pkg in cryptography brotli ciso8601 httptools \
-                       ctranslate2 faster-whisper firecrawl-anydoc ruamel-yaml-clib; do
+                       ctranslate2 faster-whisper firecrawl-anydoc ruamel-yaml-clib \
+                       mem0ai qdrant-client grpcio; do
               sync_args+=(--no-install-package "$pkg")
             done
-            # grpcio from source with MSVC arm64: BoringSSL's assembly has no
-            # Windows arm64 flavour, so build it without asm.
-            export GRPC_BUILD_WITH_BORING_SSL_ASM=""
-            export GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS="$NUMBER_OF_PROCESSORS"
           fi
           uv sync --locked --python "$build_python" --extra cn-desktop "${sync_args[@]}"
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then
@@ -417,19 +415,24 @@ jobs:
 
       - name: Verify platform backends importable (build env)
         shell: bash
+        env:
+          RUNTIME_TARGET: ${{ matrix.platform }}-${{ matrix.arch }}
         run: |
           # Fail the build BEFORE PyInstaller if the cn-desktop extra is missing
           # a dependency — this is the exact failure mode behind issue #16 (MCP)
           # and the Feishu/DingTalk/WeCom/WeChat desktop reports, where an
           # adapter silently degraded because its SDK was never installed.
           python - <<'PY'
-          import importlib, sys
+          import importlib, os, sys
           missing = []
           for m in ("mcp", "lark_oapi", "dingtalk_stream", "alibabacloud_dingtalk",
                     "alibabacloud_tea_openapi", "alibabacloud_tea_util",
                     "aiohttp", "qrcode", "defusedxml", "certifi", "typer",
                     "edge_tts", "pydantic", "dateutil", "typing_extensions", "urllib3",
                     "supermemory", "mem0", "ddgs", "exa_py", "firecrawl", "parallel", "acp"):
+              # mem0 (-> qdrant-client -> grpcio) has no Windows arm64 build.
+              if m == "mem0" and os.environ.get("RUNTIME_TARGET") == "win32-arm64":
+                  continue
               try:
                   importlib.import_module(m)
               except Exception as e:
@@ -515,8 +518,11 @@ jobs:
           # Local Whisper STT needs CTranslate2, which has no Windows arm64
           # build (see the install step).
           speech_collect=()
+          # mem0 is not installed on Windows arm64 (no grpcio build).
+          mem0_collect=()
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" != "win32-arm64" ]]; then
             speech_collect+=(--collect-all faster_whisper --collect-all ctranslate2)
+            mem0_collect+=(--collect-submodules mem0 --copy-metadata mem0ai)
           fi
           pyinstaller --noconfirm \
             --name "$NAME" \
@@ -588,7 +594,7 @@ jobs:
             --exclude-module aiohttp_retry \
             --hidden-import tools.lazy_deps \
             --collect-submodules supermemory \
-            --collect-submodules mem0 \
+            "${mem0_collect[@]}" \
             --collect-submodules plugins.memory \
             --collect-data hermes_cli \
             --collect-data gateway \
@@ -611,7 +617,6 @@ jobs:
             --copy-metadata parallel-web \
             --copy-metadata typer \
             --copy-metadata supermemory \
-            --copy-metadata mem0ai \
             --copy-metadata lark_oapi \
             --copy-metadata dingtalk_stream \
             --copy-metadata alibabacloud_dingtalk \
@@ -805,6 +810,10 @@ jobs:
           # shipped. dist-info names are the normalized (underscored) project
           # names: anthropic, mcp, lark-oapi -> lark_oapi, etc.
           fail=0
+          mem0_dist=mem0ai
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "win32-arm64" ]]; then
+            mem0_dist=""  # no grpcio build -> no mem0 on Windows arm64
+          fi
           for pkg in anthropic mcp typer lark_oapi dingtalk_stream alibabacloud_dingtalk \
                      alibabacloud_tea_openapi alibabacloud_tea_util \
                      alibabacloud_endpoint_util alibabacloud_gateway_dingtalk \
@@ -813,7 +822,7 @@ jobs:
                      alibabacloud_tea darabonba_core requests_toolbelt \
                      aiohttp websockets apscheduler aiofiles qrcode pypng \
                      defusedxml cryptography pycryptodome certifi \
-                     supermemory mem0ai ddgs exa_py firecrawl_py \
+                     supermemory $mem0_dist ddgs exa_py firecrawl_py \
                      parallel_web agent_client_protocol; do
             if [[ -z "$(find "$internal" -maxdepth 1 -type d -name "${pkg}-*.dist-info" -print -quit)" ]]; then
               echo "::error::Frozen runtime is missing ${pkg} package metadata" >&2

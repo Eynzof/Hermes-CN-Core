@@ -381,6 +381,8 @@ _UPDATE_DEPENDENCIES = (
     "hermes_cli/gui_uninstall.py",
     "hermes_cli/linux_desktop_entry.py",
     "hermes_cli/github_api.py",  # source_check's release lookup
+    "tools/runtime_compat.py",  # [CN-fork] P-063: source_check's frozen-runtime probe
+    "hermes_cli/active_sessions.py",  # [CN-fork] 1d28ab7991: update_activity counts live sessions
     "hermes_cli/build_info.py",
     "hermes_cli/image_provenance.py",
     "hermes_cli/backup.py",  # pre-update backup

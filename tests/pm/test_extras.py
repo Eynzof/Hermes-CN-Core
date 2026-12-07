@@ -99,13 +99,16 @@ def test_faster_whisper_targets_are_gated(monkeypatch):
     ``stt-whisper``, the extra that carries only faster-whisper.
     """
     monkeypatch.setattr(extras, "_PLATFORM_GATES", None)
+    # [CN-fork] D-0039: faster-whisper is gated to python_version < '3.15' (no 3.15 wheels yet), so the
+    # platform matrix is evaluated on 3.14 and 3.15 is asserted off on its own.
+    py314 = {"python_version": "3.14", "python_full_version": "3.14.7"}
     targets = {
         "win32-arm64": {"sys_platform": "win32", "platform_system": "Windows",
-                        "platform_machine": "ARM64", "os_name": "nt"},
+                        "platform_machine": "ARM64", "os_name": "nt", **py314},
         "darwin-x64": {"sys_platform": "darwin", "platform_system": "Darwin",
-                       "platform_machine": "x86_64", "os_name": "posix"},
+                       "platform_machine": "x86_64", "os_name": "posix", **py314},
         "linux-x64": {"sys_platform": "linux", "platform_system": "Linux",
-                      "platform_machine": "x86_64", "os_name": "posix"},
+                      "platform_machine": "x86_64", "os_name": "posix", **py314},
     }
     supported = {
         target: extras.extra_supported("stt-whisper", environment=environment,
@@ -113,6 +116,8 @@ def test_faster_whisper_targets_are_gated(monkeypatch):
         for target, environment in targets.items()
     }
     assert supported == {"win32-arm64": False, "darwin-x64": False, "linux-x64": True}
+    py315 = dict(targets["linux-x64"], python_version="3.15", python_full_version="3.15.2")
+    assert not extras.extra_supported("stt-whisper", environment=py315, importable=lambda _: False)
 
 
 def test_faster_whisper_carriers_pin_av_below_pyav19():

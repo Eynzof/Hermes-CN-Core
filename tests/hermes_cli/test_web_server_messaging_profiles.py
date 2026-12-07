@@ -287,7 +287,7 @@ class TestMessagingDiskCredentials:
         # v0.23.6: importing gateway.run loads the launch home's .env into os.environ (an upstream
         # module side effect, reached here through the relay view). Take it before .env holds the
         # credentials so the assertion below still pins the status path itself.
-        import gateway.run  # noqa: F401
+        import gateway.run
 
         home = isolated_profiles["default"]
         (home / ".env").write_text(

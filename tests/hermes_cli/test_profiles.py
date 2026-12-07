@@ -586,9 +586,9 @@ class TestDeleteProfile:
     ):
         # v0.23.6 delete_profile takes the runtime-ownership lock, which imports gateway.status
         # (msvcrt on win32); import it for real before faking the platform.
-        import gateway.runtime_ownership  # noqa: F401
-        import gateway.status  # noqa: F401
-        import persistence.sqlite._state.common  # noqa: F401  (_IS_WINDOWS is fixed at import)
+        import gateway.runtime_ownership
+        import gateway.status
+        import persistence.sqlite._state.common  # _IS_WINDOWS is fixed at import
         monkeypatch.setattr("sys.platform", "win32")
         profile_dir = create_profile("coder", no_alias=True)
         wrapper_dir = profile_env / ".local" / "bin"

@@ -8,7 +8,7 @@ auto/bash/pwsh/powershell，并按 git-bash → pwsh → powershell 5.1 自动�
 terminal_backends.local._IS_WINDOWS / _find_bash。
 """
 
-import terminal_backends.local  # noqa: F401  imported before tests fake sys.platform=win32 (it would need msvcrt)
+import terminal_backends.local  # imported before tests fake sys.platform=win32 (it would need msvcrt)
 from agent.prompt_builder import (
     _WINDOWS_BASH_SHELL_HINT,
     _WINDOWS_POWERSHELL_SHELL_HINT,

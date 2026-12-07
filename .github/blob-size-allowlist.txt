@@ -13,3 +13,5 @@ apps/desktop/packaging/dmg-volume.icns
 # [CN-fork] upstream v0.23.6 files: new relative to the fork base, unchanged from upstream.
 apps/desktop/packaging/nous-dmg-2b.tiff
 apps/shared/src/gateway-contract.openrpc.json
+# [CN-fork] P-028: bundled models.dev snapshot, served when the live fetch fails or times out.
+agent/models_dev_snapshot.json

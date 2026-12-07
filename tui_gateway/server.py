@@ -7976,6 +7976,70 @@ def _get_usage(agent) -> dict:
     return usage
 
 
+# [CN-fork] P-109: per-turn usage for message.complete.
+# ``_get_usage`` reports *session-cumulative* counters (session_total_tokens
+# …). Clients that stored those per turn and summed them inflated an n-turn
+# session to 1+2+…+n times its real usage. We snapshot the counters when a
+# turn starts and ship the difference as ``turn_usage`` (plus the provider
+# that actually served the turn). ``usage`` keeps its cumulative meaning.
+_TURN_USAGE_COUNTERS = (
+    ("input", "session_input_tokens", "session_prompt_tokens"),
+    ("output", "session_output_tokens", "session_completion_tokens"),
+    ("total", "session_total_tokens", None),
+    ("cache_read", "session_cache_read_tokens", None),
+    ("cache_write", "session_cache_write_tokens", None),
+    ("reasoning", "session_reasoning_tokens", None),
+    ("calls", "session_api_calls", None),
+)
+
+
+def _usage_counters(agent) -> dict:
+    counters: dict = {}
+    for key, attr, fallback in _TURN_USAGE_COUNTERS:
+        value = getattr(agent, attr, 0) or (getattr(agent, fallback, 0) if fallback else 0)
+        try:
+            counters[key] = max(0, int(value or 0))
+        except (TypeError, ValueError):
+            counters[key] = 0
+    return counters
+
+
+def _mark_turn_usage_baseline(session: dict, agent) -> None:
+    """Snapshot cumulative counters at turn start (P-109)."""
+    try:
+        session["turn_usage_baseline"] = (id(agent), _usage_counters(agent))
+    except Exception:
+        session.pop("turn_usage_baseline", None)
+
+
+def _turn_usage(session: dict, agent) -> dict | None:
+    """This turn's usage = counters now − counters at turn start.
+
+    Returns None when no baseline was taken (e.g. the turn failed before the
+    agent ran). If the agent object was replaced mid-turn or any counter went
+    backwards (session reset), the current counters are the turn's usage.
+    """
+    baseline = session.get("turn_usage_baseline")
+    if agent is None or not baseline:
+        return None
+    try:
+        agent_id, before = baseline
+        now = _usage_counters(agent)
+        if agent_id != id(agent) or any(now[k] < before.get(k, 0) for k in now):
+            turn = dict(now)
+        else:
+            turn = {k: now[k] - before.get(k, 0) for k in now}
+        provider = str(getattr(agent, "provider", "") or "").strip()
+        if provider:
+            turn["provider"] = provider
+        model = str(getattr(agent, "model", "") or "").strip()
+        if model:
+            turn["model"] = model
+        return turn
+    except Exception:
+        return None
+
+
 def _probe_credentials(agent) -> str:
     """Light credential check at session creation — returns warning or ''.
 
@@ -11426,6 +11490,9 @@ def _emit_terminal_turn_error(
         "error": message,
         "recoverable": True,
     }
+    _tu = _turn_usage(session, agent)
+    if _tu is not None:
+        payload["turn_usage"] = _tu
     if error_surface:
         payload["error_surface"] = error_surface
     if partial:
@@ -14076,6 +14143,7 @@ def _run_prompt_submit(
             agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
                 "session.title", sid, {"session_id": _k, "title": t}
             )
+            _mark_turn_usage_baseline(session, agent)
             _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
             try:
                 result = agent.run_conversation(run_message, **run_kwargs)
@@ -14275,6 +14343,9 @@ def _run_prompt_submit(
                 status = "complete"
 
             payload = {"text": raw, "usage": _get_usage(agent), "status": status}
+            _tu = _turn_usage(session, agent)
+            if _tu is not None:
+                payload["turn_usage"] = _tu
             if last_reasoning:
                 payload["reasoning"] = last_reasoning
             if status_note:

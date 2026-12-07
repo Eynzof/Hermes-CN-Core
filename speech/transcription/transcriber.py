@@ -32,6 +32,7 @@ from speech.transcription.audio import (
     _validate_audio_file, _validate_audio_source_file)
 from speech.transcription.chunking import exceeds_upload_limit, transcribe_oversized, upload_limit
 from speech.transcription.local import (
+    LOCAL_WHISPER_INSTALLABLE, LOCAL_WHISPER_OFF_REASON,  # [CN-fork] D-0062
     _get_idle_unload_seconds, _has_local_command, _join_confident_segments,
     _load_local_whisper_model, _looks_like_cuda_lib_error, _normalize_local_model,
     _normalize_local_stt_language, _transcribe_local_command, _try_lazy_install_stt,
@@ -180,7 +181,8 @@ def _resolve_explicit_local() -> str:
     backend = _detect_local_backend()
     if not backend:
         logger.warning("STT provider 'local' configured but unavailable "
-                       "(install faster-whisper or set HERMES_LOCAL_STT_COMMAND)")
+                       "(install faster-whisper or set HERMES_LOCAL_STT_COMMAND)" if LOCAL_WHISPER_INSTALLABLE
+                       else "STT provider 'local' configured but unavailable: " + LOCAL_WHISPER_OFF_REASON)
     return backend or "none"
 
 
@@ -370,7 +372,7 @@ def _transcribe_local(
 ) -> dict[str, Any]:
     """Transcribe using faster-whisper (local, free)."""
     if not _HAS_FASTER_WHISPER and not _try_lazy_install_stt():
-        return _error_result("faster-whisper not installed")
+        return _error_result("faster-whisper not installed" if LOCAL_WHISPER_INSTALLABLE else LOCAL_WHISPER_OFF_REASON)
     try:
         stt_config = _load_stt_config()
         local_cfg = stt_config.get("local") or {}

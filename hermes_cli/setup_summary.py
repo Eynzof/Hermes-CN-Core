@@ -2,6 +2,7 @@
 resolved through the module object so test patches on ``hermes_cli.setup.<name>`` take effect."""
 
 import logging
+import sys
 from tools import tool_backend_helpers
 
 logger = logging.getLogger("hermes_cli.setup")
@@ -21,6 +22,9 @@ _STT_SUMMARY_ROWS = {
     "elevenlabs": ("ElevenLabs Scribe", ("ELEVENLABS_API_KEY",)), "xai": ("xAI", ()),
     "deepinfra": ("DeepInfra", ("DEEPINFRA_API_KEY",))}
 _STT_SUMMARY_DEFAULT = ("Local Whisper", "faster_whisper", "run 'hermes tools' → Speech-to-Text")
+if sys.version_info >= (3, 15):  # [CN-fork] D-0062: local Whisper is off on Python 3.15
+    _STT_SUMMARY_DEFAULT = ("Local Whisper", "faster_whisper",
+                            "off on Python 3.15 — run 'hermes tools' → Speech-to-Text and pick a cloud provider")
 
 # Browser "missing" hint keyed by the configured provider; anything else gets the generic hint.
 _BROWSER_MISSING_HINTS = {

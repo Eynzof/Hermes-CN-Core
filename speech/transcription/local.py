@@ -13,6 +13,7 @@ import os
 import platform
 import shlex
 import subprocess
+import sys
 import tempfile
 import importlib.util as _ilu
 from pathlib import Path
@@ -26,6 +27,14 @@ from speech.transcription.settings import (
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("speech.transcription.transcriber")
+
+# [CN-fork] D-0062: faster-whisper (ctranslate2/onnxruntime) has no CPython 3.15 wheels and the extra is
+# gated to python_version < '3.15' (D-0039), so local Whisper is switched off on the CN 3.15 runtime:
+# nothing tries to install it there and every surface says why. HERMES_LOCAL_STT_COMMAND still works.
+LOCAL_WHISPER_INSTALLABLE = sys.version_info < (3, 15)
+LOCAL_WHISPER_OFF_REASON = (
+    "faster-whisper not installed: local Whisper is off on Python 3.15 (no faster-whisper wheels); "
+    "choose a cloud STT provider or set HERMES_LOCAL_STT_COMMAND")
 
 
 _LOCAL_LANGUAGE_ALIASES = {
@@ -96,6 +105,8 @@ def _try_lazy_install_stt() -> bool:
     ACTION paths only (``_transcribe_local``). Nothing that merely *resolves* or *reports* a
     provider may call this: the install takes the per-install lock for as long as a full extra-set
     rebuild, and a status probe must never start one."""
+    if not LOCAL_WHISPER_INSTALLABLE:  # [CN-fork] D-0062
+        return False
     try:
         # pm installs are gated by security.allow_lazy_installs; never a blocking
         # prompt mid-session. See #40490.

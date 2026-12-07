@@ -3,6 +3,7 @@
 import json as _json
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Dict, List, NoReturn, Optional, Set
 
@@ -183,8 +184,13 @@ TOOL_CATEGORIES = {
     "stt": {
         "name": "Speech-to-Text", "icon": "🎙️",
         "providers": [
+            # [CN-fork] D-0062: no faster-whisper on Python 3.15, so the row stays (an existing
+            # selection still reads back) but is not recommended and installs nothing there.
             _row("Local Whisper", "★ recommended · free", "faster-whisper on-device, no API key", stt_provider="local",
-                 post_setup="faster_whisper"),
+                 post_setup="faster_whisper") if sys.version_info < (3, 15) else
+            _row("Local Whisper", "unavailable on Python 3.15",
+                 "faster-whisper has no Python 3.15 wheels; set HERMES_LOCAL_STT_COMMAND or pick a cloud provider",
+                 stt_provider="local"),
             _row("Nous Subscription", "subscription", "Managed OpenAI transcription billed to your subscription",
                  stt_provider="openai", **_NOUS, managed_nous_feature="stt",
                  override_env_vars=["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"]),

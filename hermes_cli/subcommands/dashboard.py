@@ -5,8 +5,8 @@ what the desktop app and remote backends run. ``serve`` also skips the web UI
 build (``headless_backend=True``): pure JSON-RPC/WS clients never load the SPA.
 Both share one handler (``cmd_dashboard`` → ``start_server``).
 """
-
 from __future__ import annotations
+
 
 import argparse
 from typing import Callable

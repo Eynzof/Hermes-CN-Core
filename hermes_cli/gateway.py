@@ -46,6 +46,8 @@ from gateway.restart import (
     resolve_restart_exit_wait_budget,
     resolve_systemd_timeout_stop_sec,
 )
+from terminal_backends.windows_env import refresh_env_from_registry
+
 from hermes_cli.config import (
     get_env_value,
     get_hermes_home,
@@ -722,7 +724,11 @@ def _windows_process_listing() -> str | None:
     if result is None or result.returncode != 0 or not (result.stdout or ""):
         powershell = shutil.which("powershell") or shutil.which("pwsh")
         if powershell is None:
-            return None
+            # CN fork: refresh PATH so a newly installed PowerShell is discoverable.
+            refresh_env_from_registry()
+            powershell = shutil.which("powershell") or shutil.which("pwsh")
+            if powershell is None:
+                return None
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
             "ForEach-Object { "
@@ -731,7 +737,8 @@ def _windows_process_listing() -> str | None:
             "  '' "
             "}"
         )
-        result = bounded_probe_run([powershell, "-NoProfile", "-Command", ps_cmd], timeout=15, errors="ignore")
+        from terminal_backends.windows_env import ps_with_utf8  # CN fork: UTF-8 output for CJK command lines
+        result = bounded_probe_run([powershell, "-NoProfile", "-Command", ps_with_utf8(ps_cmd)], timeout=15, errors="ignore")
         if result is None:
             return None
     return None if result.returncode != 0 or result.stdout is None else result.stdout
@@ -1089,6 +1096,18 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str], *, host: b
     # host respawn gets the default root's secrets, a sibling profile's its own (never the launcher's).
     popen_env = {"env": restart_watcher_env(
         run_argv, host=_restart_argv_is_host_gateway(run_argv) if host is None else host, home=home)}
+    # CN fork: under the PyInstaller-frozen portable runtime sys.executable IS the CLI binary, so
+    # ``[sys.executable, "-c", watcher, ...]`` would run ``hermes -c ...`` and die in argparse. The
+    # hidden ``__gateway-restart-watch`` subcommand (hermes_cli/main.py) plays the watcher role.
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+    if is_frozen_runtime():
+        watcher_argv = hermes_cli_argv("__gateway-restart-watch", str(old_pid), "--", *run_argv)
+        frozen_env = dict(popen_env["env"] or os.environ)
+        if respawn_cwd:
+            frozen_env["HERMES_RESTART_WATCH_CWD"] = respawn_cwd
+        if respawn_env_overlay:
+            frozen_env["HERMES_RESTART_WATCH_ENV"] = json.dumps(respawn_env_overlay)
+        popen_env = {"env": frozen_env}
     # Same detach for the watcher itself, so closing the terminal doesn't kill it.
     try:
         subprocess.Popen(watcher_argv, **devnull, **popen_env, **windows_detach_popen_kwargs())  # detached-spawn: ok — restart watcher, must outlive the process that asked for the restart
@@ -4787,6 +4806,84 @@ def _dispatch_all_via_service_manager_if_s6(action: str) -> bool:
     return True
 
 
+
+def _is_desktop_managed() -> bool:
+    """True when this CLI was spawned by the Hermes Desktop app.
+
+    The desktop sets ``HERMES_DESKTOP_MANAGED=1`` on the dashboard backend it
+    owns; that env propagates to the ``hermes gateway restart`` action the
+    dashboard spawns. We use it to keep the desktop from silently restarting a
+    *foreign* gateway (a pre-existing Windows service, or a second install)
+    that runs under a different ``HERMES_HOME`` and would never pick up the
+    channel params the desktop just saved (issue #168).
+    """
+    return os.environ.get("HERMES_DESKTOP_MANAGED") == "1"
+
+
+def _record_gateway_conflict_service() -> None:
+    """Mark that a foreign Windows gateway service is blocking a desktop start.
+
+    Surfaced to the desktop via the gateway runtime status so the messaging UI
+    can offer a one-click "force takeover" instead of a dead-end error.
+    """
+    try:
+        from gateway.status import set_gateway_conflict
+
+        set_gateway_conflict(
+            {
+                "kind": "service",
+                "can_takeover": True,
+                "message": (
+                    "检测到 Windows 上已安装的 Hermes 网关服务（非桌面端托管）。"
+                    "桌面端不会自动重启它，否则会用旧配置覆盖刚保存的参数。"
+                ),
+            }
+        )
+    except Exception:
+        pass
+
+
+def _free_conflicting_local_gateways() -> int:
+    """Terminate *local* gateways running under a different ``HERMES_HOME``.
+
+    Only invoked on an explicit desktop "force takeover". WSL/cross-VM gateways
+    are invisible to ``psutil`` here, so this only ever touches same-machine
+    processes; our own / same-home gateway is left to the ``--replace`` path.
+    Returns the number of processes signalled.
+    """
+    try:
+        import psutil  # type: ignore
+    except Exception:
+        return 0
+    our_home = str(get_hermes_home().resolve())
+    me = os.getpid()
+    patterns = ("gateway run", "gateway/run.py", "hermes gateway", "hermes-gateway")
+    killed = 0
+    for proc in psutil.process_iter(["pid", "cmdline", "environ"]):
+        try:
+            pid = proc.info.get("pid")
+            if pid in (None, me):
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+            if not any(p in cmdline for p in patterns):
+                continue
+            env = proc.info.get("environ") or {}
+            home = env.get("HERMES_HOME")
+            if home:
+                try:
+                    if str(Path(home).resolve()) == our_home:
+                        continue  # our own / same-home gateway — handled by --replace
+                except Exception:
+                    pass
+            proc.terminate()
+            killed += 1
+        except Exception:
+            continue
+    if killed:
+        _wait_for_gateway_exit(timeout=8.0, force_after=4.0)
+    return killed
+
+
 def gateway_command(args):
     """Handle gateway subcommands."""
     try:
@@ -5378,9 +5475,39 @@ def _cmd_restart(args):
     except Exception as exc:
         logger.debug("orphan reap before gateway restart failed: %s", exc)
 
-    # The Windows restart path handles both registered installs and detached restarts.
-    kind = _installed_service_kind_for(is_windows)
-    service_configured = kind is not None and (kind != "windows" or _gw_windows().is_installed())
+    # CN fork (issue #168): the Desktop runs the gateway as a child of its dashboard and never
+    # installs a Windows service, so an installed service is a *foreign* gateway under its own
+    # HERMES_HOME that would never see the channel params the Desktop just saved. Refuse to
+    # restart it (exit 2 + conflict marker the Desktop turns into a one-click takeover);
+    # HERMES_GATEWAY_FORCE_TAKEOVER=1 stops it and frees other-home local gateways instead,
+    # then falls through to the manual replacement path below.
+    desktop_managed = _is_desktop_managed()
+    if desktop_managed and is_windows():
+        gw_windows = _gw_windows()
+        force_takeover = os.getenv("HERMES_GATEWAY_FORCE_TAKEOVER") == "1"
+        service_installed = gw_windows.is_installed()
+        if service_installed and not force_takeover:
+            _record_gateway_conflict_service()
+            print_error(
+                "检测到已安装的 Windows Hermes 网关服务（非桌面端托管）。\n"
+                "  已拒绝重启该外部网关，否则会用旧配置覆盖刚保存的参数。\n"
+                "  在桌面端点击「强制由桌面端接管并重启」，或先停止该服务："
+                "  hermes gateway service uninstall"
+            )
+            sys.exit(2)
+        if force_takeover:
+            if service_installed:
+                try:
+                    gw_windows.stop()
+                except (subprocess.CalledProcessError, RuntimeError, OSError):
+                    pass
+            _free_conflicting_local_gateways()
+        kind = None
+        service_configured = False
+    else:
+        # The Windows restart path handles both registered installs and detached restarts.
+        kind = _installed_service_kind_for(is_windows)
+        service_configured = kind is not None and (kind != "windows" or _gw_windows().is_installed())
     if kind is not None:
         swallow = (RuntimeError, OSError) if kind == "windows" else ()
         try:
@@ -5431,6 +5558,14 @@ def _cmd_restart(args):
     _wait_for_gateway_exit(timeout=10.0, force_after=5.0)
     _wait_for_api_server_port_free()
     _forget_host_gateway_probe()
+    if desktop_managed:
+        # CN fork: a desktop-managed start clears any lingering conflict marker.
+        try:
+            from gateway.status import set_gateway_conflict
+
+            set_gateway_conflict(None)
+        except Exception:
+            pass
     print("Starting gateway...")
     start_restart_replacement(args, force=force)
 

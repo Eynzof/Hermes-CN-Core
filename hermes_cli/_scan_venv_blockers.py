@@ -4,8 +4,8 @@ PM stages fresh runtime generations instead of modifying a live venv. Current
 Desktop no longer calls this module, but older binaries can load it from an
 updated checkout. Keep their JSON protocol without scanning or stopping anything.
 """
-
 from __future__ import annotations
+
 
 import json
 import sys

@@ -11,8 +11,8 @@ or password login mints a one-time code bound to cc_d (:func:`complete_pending`)
 PKCE binding, single use, short TTLs, 256-bit handles compared in constant time,
 no secret logging; in-memory, process-local, ``time.time`` patchable in tests.
 """
-
 from __future__ import annotations
+
 
 import base64
 import hashlib

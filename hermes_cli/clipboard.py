@@ -13,7 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hermes_cli._subprocess_compat import IS_WINDOWS, windows_hide_flags
 from hermes_constants import is_wsl as _is_wsl
+from terminal_backends.windows_env import refresh_env_from_registry
 
 logger = logging.getLogger(__name__)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -26,11 +28,16 @@ def _nonempty(path: Path) -> bool:
     return path.exists() and path.stat().st_size > 0
 
 
+def _hide_kwargs() -> dict:
+    """CN fork: hide the console window of PowerShell probes on native Windows."""
+    return {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
+
+
 def _probe(argv: list, timeout: int, ok, *, missing: str | None = None) -> bool:
     """Run a text-mode probe; True when it ran and ``ok(result)`` holds.
     A missing executable logs *missing* (when given); every other failure is silent."""
     try:
-        return bool(ok(subprocess.run(argv, timeout=timeout, **_TEXT, check=False)))
+        return bool(ok(subprocess.run(argv, timeout=timeout, **_TEXT, **_hide_kwargs(), check=False)))
     except FileNotFoundError:
         if missing:
             logger.debug(missing)
@@ -265,8 +272,9 @@ def _ps_clipboard(exe: str, timeout: int, label: str, dest: Path | None = None) 
     logs (and drops a partial *dest*) then tries the next strategy."""
     for check, extract in _PS_IMAGE_STRATEGIES:
         try:
-            argv = [exe, *_PS_FLAGS, "-Command", check if dest is None else extract]
-            r = subprocess.run(argv, timeout=timeout, **_TEXT, check=False)
+            from terminal_backends.windows_env import ps_with_utf8  # CN fork: UTF-8 console
+            argv = [exe, *_PS_FLAGS, "-Command", ps_with_utf8(check if dest is None else extract)]
+            r = subprocess.run(argv, timeout=timeout, **_TEXT, **_hide_kwargs(), check=False)
             if dest is None:
                 if r.returncode == 0 and "True" in r.stdout:
                     return True
@@ -293,6 +301,7 @@ def _get_ps_exe() -> str | None:
     optional) — cached per process; None when neither runs."""
     global _ps_exe
     if _ps_exe is False:
+        refresh_env_from_registry()  # CN fork: pick up PATH changes (e.g. freshly installed pwsh)
         _ps_exe = next((name for name in ("powershell", "pwsh") if _probe(
             [name, *_PS_FLAGS, "-Command", "echo ok"], 5,
             lambda r: r.returncode == 0 and "ok" in r.stdout)), None)

@@ -444,7 +444,12 @@ def _apply_profile_override() -> None:
     # we must still read active_profile — the user may have run
     # `hermes profile use` and the gateway should honour it (#22502).
     hermes_home_env = os.environ.get("HERMES_HOME", "")
-    if profile_name is None and hermes_home_env and Path(hermes_home_env).parent.name == "profiles":
+    # [CN-fork] Desktop stops and respawns the dashboard with the target profile's exact
+    # HERMES_HOME; during a named -> default switch the stale sticky active_profile is cleared only
+    # after the replacement is ready, so a Desktop-managed process must not consult it.
+    if profile_name is None and hermes_home_env and (
+            os.environ.get("HERMES_DESKTOP_MANAGED") == "1"
+            or Path(hermes_home_env).parent.name == "profiles"):
         return
 
     if (profile_name is None and not _under_gateway_supervisor(argv)
@@ -2141,6 +2146,16 @@ def cmd_update(args):
     # _old_updater.in_historical_update(); historical on-disk updaters do not
     # declare this local, so only they hand off through retired shims.
     _hermes_current_updater_frame = True
+    # [CN-fork] The PyInstaller-frozen CN desktop runtime is updated by the desktop app itself
+    # (manifest + hot-swap); sys.executable IS the frozen CLI, so pip/git update paths cannot work.
+    from tools.runtime_compat import is_frozen_runtime
+    if is_frozen_runtime():
+        print(
+            "This Hermes build is the CN portable desktop runtime, which is "
+            "updated by the desktop app itself (Settings → Check for updates). "
+            "`hermes update` is not supported here."
+        )
+        sys.exit(0)
     from hermes_cli.update_owning_install import retarget_to_owning_install
 
     retarget_to_owning_install(PROJECT_ROOT)
@@ -2416,6 +2431,49 @@ def _dashboard_prepare_runtime(args, headless_backend) -> bool:
     return False
 
 
+def _compute_well_known_ports(dashboard_port: int) -> list[int]:
+    """[CN-fork] The dashboard port plus its webhook/proxy satellite ports, claimed as one set.
+
+        dashboard=9120 → [9120, 8644, 8645]; dashboard=9121 → [9121, 8646, 8647]; ...
+
+    Must be kept in sync with the Rust ``ports_to_claim`` in
+    ``Hermes-CN-Desktop/src/process/dashboard.rs``.
+    """
+    satellite_base = (8644, 8645)
+    default_dashboard_port = 9120
+    if dashboard_port <= 0:
+        return [dashboard_port] if dashboard_port else []
+    offset = (dashboard_port - default_dashboard_port) * 2
+    return [dashboard_port, satellite_base[0] + offset, satellite_base[1] + offset]
+
+
+def _cn_dashboard_prewarm_and_cron() -> None:
+    """[CN-fork] Off-thread ``run_agent`` import prewarm (opt out: HERMES_DASHBOARD_PREWARM_AGENT=0)
+    and, for Desktop-spawned backends (HERMES_DESKTOP=1), the P-029 cron ticker started from the
+    synchronous main flow so a silently failed FastAPI lifespan cannot leave cron dead. The
+    lifespan ticker stays as a fallback; the cron ``.tick.lock`` flock makes them exclusive."""
+    import threading
+
+    if os.getenv("HERMES_DASHBOARD_PREWARM_AGENT", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        def _prewarm_agent_import() -> None:
+            try:
+                from run_agent import AIAgent  # warms model_tools + adapters
+            except Exception:
+                logger.debug("dashboard agent-import prewarm failed", exc_info=True)
+
+        threading.Thread(target=_prewarm_agent_import, daemon=True, name="dashboard-agent-prewarm").start()
+
+    if os.getenv("HERMES_DESKTOP") == "1":
+        try:
+            from hermes_cli.web_server import _start_desktop_cron_ticker
+
+            threading.Thread(target=_start_desktop_cron_ticker, args=(threading.Event(),), daemon=True,
+                             name="desktop-cron-ticker-main").start()
+            logger.info("Desktop cron scheduler started in cmd_dashboard (HERMES_DESKTOP=1)")
+        except Exception:
+            logger.exception("Failed to start desktop cron scheduler in cmd_dashboard")
+
+
 def cmd_dashboard(args):
     """Start the web UI server, or (with --stop/--status) manage running ones."""
     _token_file = getattr(args, "ssh_session_token_file", None)
@@ -2442,6 +2500,16 @@ def cmd_dashboard(args):
 
     _ssh_session_token = _read_ssh_session_token_file(_token_file) if _token_file else None
     _mcp_discovery_after_bind = _dashboard_prepare_runtime(args, _headless_backend)
+    if not _headless_backend:
+        # [CN-fork] seed a starter config.yaml so the Desktop settings pages have a file to edit.
+        try:
+            from hermes_cli.config import ensure_starter_config_file
+
+            seeded_config = ensure_starter_config_file()
+            if seeded_config:
+                logger.info("Seeded starter config.yaml at %s", seeded_config)
+        except Exception:
+            logger.warning("Failed to seed starter config.yaml", exc_info=True)
 
     from hermes_cli.dashboard_procs import BACKEND_LOCK_NAME
     from hermes_cli.web_server import start_server
@@ -2453,23 +2521,47 @@ def cmd_dashboard(args):
         from hermes_cli.observability.shared_metrics_process import begin_process
         begin_process("serve")
 
+    _cn_dashboard_prewarm_and_cron()  # [CN-fork] agent-import prewarm + P-029 cron ticker
+
+    # [CN-fork] Claim the dashboard port plus its webhook/proxy satellites so a CLI dashboard and a
+    # Desktop dashboard never silently collide. Desktop-managed backends trust the parent's locks.
+    if os.environ.get("HERMES_DESKTOP_MANAGED") == "1":
+        _port_locks = []
+    else:
+        from hermes_cli.port_lock import claim_port_set
+
+        _dashboard_port = int(args.port)
+        _port_locks = claim_port_set(_compute_well_known_ports(_dashboard_port))
+        if _port_locks is None:
+            print(
+                f"Error: port {_dashboard_port} (or associated webhook/proxy ports) "
+                f"is already claimed by another Hermes instance.\n"
+                f"Stop the other instance, or use `--port 0` to let the OS assign a free port.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
     # The in-browser Chat tab (embedded TUI over PTY/WebSocket) is always
     # available — desktop and dashboard both rely on `/api/ws` + `/api/pty`.
-    _start_dashboard_server(
-        start_server,
-        host=args.host,
-        port=args.port,
-        open_browser=not args.no_open,
-        allow_public=getattr(args, "insecure", False),
-        initial_profile=getattr(args, "open_profile", "") or "",
-        headless=_headless_backend,
-        isolated=getattr(args, "isolated", False),
-        ssh_session_token=_ssh_session_token,
-        ssh_owner_nonce=_ssh_owner_nonce,
-        start_mcp_discovery_after_bind=_mcp_discovery_after_bind,
-        # The validated token file lives in desktop-ssh/<ownershipId>/, next to the Desktop's lock.
-        ssh_lock_path=Path(_token_file).parent / BACKEND_LOCK_NAME if _token_file else None,
-    )
+    try:
+        _start_dashboard_server(
+            start_server,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+            allow_public=getattr(args, "insecure", False),
+            initial_profile=getattr(args, "open_profile", "") or "",
+            headless=_headless_backend,
+            isolated=getattr(args, "isolated", False),
+            ssh_session_token=_ssh_session_token,
+            ssh_owner_nonce=_ssh_owner_nonce,
+            start_mcp_discovery_after_bind=_mcp_discovery_after_bind,
+            # The validated token file lives in desktop-ssh/<ownershipId>/, next to the Desktop's lock.
+            ssh_lock_path=Path(_token_file).parent / BACKEND_LOCK_NAME if _token_file else None,
+        )
+    finally:
+        for _pl in _port_locks:
+            _pl.release()
 
 
 def cmd_completion(args, parser=None):
@@ -2530,6 +2622,9 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "webhook", "whatsapp", "whatsapp-cloud", "worktree", "chat", "secrets", "security",
         "browser",
         "verify",
+        # [CN-fork] P-069 hidden internal worker subcommands (frozen runtime) and `version`.
+        "version", "__run-script", "__slash-worker", "__compute-host", "__gateway-restart-watch",
+        "__update-gateway-helper",
         # Plugin commands missing from top-level --help is an accepted trade-off.
         "help",
     }
@@ -3014,6 +3109,184 @@ def _attach_plugin_cli_command(subparsers, cmd_info) -> None:
         plugin_parser.set_defaults(func=cmd_info["handler_fn"])
 
 
+# [CN-fork] P-069
+def _register_internal_worker_subcommands(subparsers) -> None:
+    """Register hidden internal worker subcommands on the top-level parser.
+
+    The PyInstaller-frozen CN portable runtime ships no standalone
+    ``python.exe`` — ``sys.executable`` IS the Hermes CLI binary.  Code that
+    previously spawned workers with ``[sys.executable, "-m", module]`` or
+    ``[sys.executable, "-c", code]`` would run ``hermes <arg>`` and die with
+    argparse's "invalid choice".  These hidden subcommands let the frozen CLI
+    dispatch straight to the worker mains / watcher logic instead, and are a
+    no-op on source checkouts (where the plain spawn paths remain).
+
+    Subcommands:
+      __run-script          — execute a cron Python script in a child process
+      __slash-worker        — run tui_gateway.slash_worker.main()
+      __compute-host        — run tui_gateway.compute_host.main()
+      __gateway-restart-watch  — poll a PID then respawn the gateway
+      __update-gateway-helper  — run `hermes update --gateway` detached
+    """
+
+    def _cmd_run_script(args):
+        import runpy
+        script_path = str(Path(args.script).resolve())
+        sys.argv = [script_path]
+        sys.path.insert(0, str(Path(script_path).parent))
+        runpy.run_path(script_path, run_name="__main__")
+
+    script_parser = subparsers.add_parser("__run-script", help=argparse.SUPPRESS)
+    script_parser.add_argument("script")
+    script_parser.set_defaults(func=_cmd_run_script)
+
+    # tui_gateway.server / host_supervisor spawn slash-worker and compute-host
+    # children with ``python -m tui_gateway.slash_worker`` / ``-m
+    # tui_gateway.compute_host``.  The worker mains parse their own argv, so
+    # the handlers rebuild it and delegate.
+    def _cmd_slash_worker(args):
+        import sys as _sys
+        from tui_gateway.slash_worker import main as _slash_worker_main
+
+        # The worker main parses its own argv (--session-key / --model).
+        rebuilt = ["tui_gateway.slash_worker"]
+        if getattr(args, "session_key", None):
+            rebuilt += ["--session-key", args.session_key]
+        if getattr(args, "model", None):
+            rebuilt += ["--model", args.model]
+        _sys.argv = rebuilt
+        _slash_worker_main()
+
+    def _cmd_compute_host(args):
+        import sys as _sys
+        from tui_gateway.compute_host import main as _compute_host_main
+
+        _sys.argv = ["tui_gateway.compute_host"]
+        _compute_host_main()
+
+    slash_worker_parser = subparsers.add_parser(
+        "__slash-worker",
+        help=argparse.SUPPRESS,
+        description="Internal: run the TUI slash-worker process (hidden).",
+    )
+    slash_worker_parser.add_argument("--session-key", required=True)
+    slash_worker_parser.add_argument("--model", default="")
+    slash_worker_parser.set_defaults(func=_cmd_slash_worker)
+
+    compute_host_parser = subparsers.add_parser(
+        "__compute-host",
+        help=argparse.SUPPRESS,
+        description="Internal: run the dashboard compute-host process (hidden).",
+    )
+    compute_host_parser.set_defaults(func=_cmd_compute_host)
+
+    # ``hermes update`` / ``/restart`` respawn a running gateway through a tiny
+    # detached *watcher* process that polls the old PID and re-launches the
+    # gateway once it exits.  In a source checkout the watcher is spawned as
+    # ``[sys.executable, "-c", ...]``; under the frozen runtime this hidden
+    # subcommand lets the frozen CLI play the watcher role directly.
+    #
+    # Signature:  hermes __gateway-restart-watch <old_pid> [--deadline <secs>] -- <cmd...>
+    #
+    # Optional env the caller may set on the spawned watcher process:
+    #   HERMES_RESTART_WATCH_CWD  — cwd for the respawned gateway
+    #   HERMES_RESTART_WATCH_ENV  — JSON object overlaid on the respawn env
+    def _cmd_gateway_restart_watch(args):
+        import time as _time
+        from hermes_cli._subprocess_compat import (
+            windows_detach_flags,
+            windows_detach_flags_without_breakaway,
+        )
+        from gateway.status import _pid_exists
+
+        pid = int(args.pid)
+        cmd = list(args.cmd)
+        deadline_secs = float(getattr(args, "deadline", 0) or 120)
+        _respawn_cwd = os.environ.get("HERMES_RESTART_WATCH_CWD", "") or ""
+        _respawn_env_overlay = {}
+        _env_raw = os.environ.get("HERMES_RESTART_WATCH_ENV", "") or ""
+        if _env_raw:
+            try:
+                _respawn_env_overlay = json.loads(_env_raw)
+            except Exception:
+                _respawn_env_overlay = {}
+        deadline = _time.monotonic() + max(deadline_secs, 1.0)
+        while _time.monotonic() < deadline:
+            if not _pid_exists(pid):
+                break
+            _time.sleep(0.2)
+
+        _popen_kwargs = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if _respawn_cwd:
+            _popen_kwargs["cwd"] = _respawn_cwd
+        if _respawn_env_overlay:
+            from terminal_backends.local import build_subprocess_env
+            _popen_kwargs["env"] = build_subprocess_env(
+                scrub_secrets=False, inherit_profile_home=False,
+                extra={str(k): str(v) for k, v in _respawn_env_overlay.items()})
+        if sys.platform == "win32":
+            try:
+                _popen_kwargs["creationflags"] = windows_detach_flags()
+                subprocess.Popen(cmd, **_popen_kwargs)
+            except OSError:
+                _popen_kwargs["creationflags"] = windows_detach_flags_without_breakaway()
+                subprocess.Popen(cmd, **_popen_kwargs)
+        else:
+            # detached-spawn: ok — [CN-fork] the restart watcher must outlive the gateway process it restarts
+            _popen_kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **_popen_kwargs)
+
+    gateway_restart_watch_parser = subparsers.add_parser(
+        "__gateway-restart-watch",
+        help=argparse.SUPPRESS,
+        description="Internal: poll a PID then respawn the gateway (hidden).",
+    )
+    # NOTE: --deadline must be declared BEFORE the pid positional — the cmd
+    # REMAINDER grabs every token after the first positional, so any option
+    # placed after ``pid`` would be swallowed into the respawn command.
+    gateway_restart_watch_parser.add_argument("--deadline", default="120")
+    gateway_restart_watch_parser.add_argument("pid")
+    gateway_restart_watch_parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    gateway_restart_watch_parser.set_defaults(func=_cmd_gateway_restart_watch)
+
+    # The gateway's /update slash command spawns a detached helper that runs
+    # ``hermes update --gateway``, captures its output to a file, and writes
+    # the exit code to a second file.  In a source checkout the helper is
+    # spawned as ``[sys.executable, "-c", ...]``; under the frozen runtime
+    # this hidden subcommand lets the frozen CLI play the helper role directly.
+    #
+    # Signature:
+    #   hermes __update-gateway-helper <output_path> <exit_code_path> -- <cmd...>
+    def _cmd_update_gateway_helper(args):
+        output_path = args.output_path
+        exit_code_path = args.exit_code_path
+        cmd = list(args.cmd)
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        with open(output_path, "wb") as f:
+            proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env)
+            try:
+                rc = proc.wait(timeout=3600)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+        with open(exit_code_path, "w", encoding="utf-8") as f:
+            f.write(str(rc))
+
+    update_gateway_helper_parser = subparsers.add_parser(
+        "__update-gateway-helper",
+        help=argparse.SUPPRESS,
+        description="Internal: run hermes update --gateway detached (hidden).",
+    )
+    update_gateway_helper_parser.add_argument("output_path")
+    update_gateway_helper_parser.add_argument("exit_code_path")
+    update_gateway_helper_parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    update_gateway_helper_parser.set_defaults(func=_cmd_update_gateway_helper)
+
+
 def _register_plugin_cli_commands(subparsers) -> None:
     """Register plugin-provided top-level commands (each plugin builds its own argparse tree).
 
@@ -3125,6 +3398,7 @@ def _build_cli_parser():
     build_plugins_parser(subparsers, cmd_plugins=cmd_plugins)
 
     _register_plugin_cli_commands(subparsers)
+    _register_internal_worker_subcommands(subparsers)  # [CN-fork] P-069
 
     build_curator_parser(subparsers)
     build_pets_parser(subparsers)

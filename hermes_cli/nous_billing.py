@@ -5,8 +5,8 @@ Thin, fail-loud client for the ``/api/billing/*`` endpoints the terminal billing
 credits, poll a charge, configure auto-reload, change plan. Money is decimal, never float: the
 server emits decimal STRINGS (``"142.5"``), parsed with :class:`decimal.Decimal` by callers.
 """
-
 from __future__ import annotations
+
 
 import json
 import os

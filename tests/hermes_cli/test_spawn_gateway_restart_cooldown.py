@@ -227,3 +227,38 @@ class TestExistingBehaviourIsPreserved:
                 _spawn_gateway_restart()
 
         mock_spawn.assert_not_called()
+
+
+@pytest.mark.parametrize(("elapsed", "state", "stored_pid", "reused"), [
+    (3, "running", 4242, True),
+    (12, "running", 4242, False),
+    (12, "starting", 4242, True),
+    (12, "running", 9999, True),
+])
+def test_live_child_that_became_the_gateway_does_not_hold_the_restart_slot(
+    monkeypatch, elapsed, state, stored_pid, reused,
+):
+    from gateway import status
+    from hermes_cli import gateway, web_server
+
+    child = _exited_proc(4242)
+    child.poll.return_value = None
+    replacement = _exited_proc(4343)
+    spawn = MagicMock(return_value=replacement)
+    # v0.23.6: the action table and spawn helper live in web_server_gateway.
+    command = tuple(_web_server_gateway._gateway_subcommand(None, "restart"))
+    monkeypatch.setattr(_web_server_gateway, "_ACTION_PROCS", {"gateway-restart": child})
+    monkeypatch.setattr(_web_server_gateway, "_ACTION_COMMANDS", {"gateway-restart": command})
+    monkeypatch.setattr(_web_server_gateway, "_spawn_hermes_action", spawn)
+    monkeypatch.setattr(gateway, "_reap_unsupervised_gateway_orphans", lambda: False)
+    monkeypatch.setattr(web_server, "_LAST_GATEWAY_RESTART", (100, child, command))
+    monkeypatch.setattr(web_server.time, "monotonic", lambda: 100 + elapsed)
+    record = {"gateway_state": state, "pid": stored_pid}
+    monkeypatch.setattr(status, "read_runtime_status", lambda path: record)
+    monkeypatch.setattr(status, "get_runtime_status_running_pid", lambda state, expected_home: stored_pid)
+
+    proc, actual_reuse = web_server._spawn_gateway_restart()
+
+    assert actual_reuse is reused
+    assert proc is (child if reused else replacement)
+    assert spawn.call_count == (0 if reused else 1)

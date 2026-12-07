@@ -47,8 +47,21 @@ class FakeStdscr:
         self.timeouts = []
         self.writes = []
 
+    # A menu that keeps polling an empty queue never resolves. Fail instead
+    # of looping (each frame appends to ``writes``; a stuck loop once grew a
+    # serial pytest run to 271 GB).
+    MAX_IDLE_READS = 1000
+
     def getch(self):
-        return self.keys.pop(0) if self.keys else -1
+        if self.keys:
+            self.idle_reads = 0
+            return self.keys.pop(0)
+        self.idle_reads = getattr(self, "idle_reads", 0) + 1
+        if self.idle_reads > self.MAX_IDLE_READS:
+            raise AssertionError(
+                "menu kept reading keys after the scripted input was exhausted"
+            )
+        return -1
 
     def timeout(self, ms):
         self.timeouts.append(ms)

@@ -896,7 +896,8 @@ def _opencode_family_for_custom(requested_provider: str, base_url: str) -> Optio
 
 def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: Optional[str] = None,
                                   explicit_base_url: Optional[str] = None,
-                                  target_model: Optional[str] = None, config=None) -> Optional[dict[str, Any]]:
+                                  target_model: Optional[str] = None, config=None,
+                                  cn_require_key: bool = True) -> Optional[dict[str, Any]]:
     """Runtime for a llamacpp alias, a bare-custom direct alias, or a configured custom entry.
     Aliases resolving to "custom" (ollama, vllm, llamacpp, …) are treated like bare ``custom``. A
     llamacpp alias with no explicit base_url resolves to the managed server first; an explicit
@@ -945,6 +946,22 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     # implicit host-gated env key: on the entry's built-in's host that is another account's key.
     api_key: Any = explicit_key if rp.has_usable_secret(explicit_key) else _named_entry_key(
         rp, custom_provider, base_url, str(custom_provider.get("name", requested_provider) or "custom"))
+    # CN fork (f28bda3b5c): legacy Desktop configs kept this endpoint's key inline under ``model:``
+    # (model.api_key / key_env / <NAME>_API_KEY) — use it when the entry itself resolves nothing.
+    if not callable(api_key) and not rp.has_usable_secret(api_key):
+        api_key = next((c for c in rp._inline_model_api_key_candidates(
+            requested_provider=requested_provider, base_url=base_url) if rp.has_usable_secret(c)), api_key)
+    # CN fork: an Anthropic-Messages custom endpoint off loopback with no key fails loudly instead of
+    # shipping the ``no-key-required`` placeholder (opaque 401 from the relay).
+    _cn_api_mode = custom_provider.get("api_mode") or rp._detect_api_mode_for_url(base_url) or "chat_completions"
+    # Session-policy routes (``gateway.session_worker_construct.route_runtime``) pass
+    # cn_require_key=False: there upstream builds the agent keyless and its 401 becomes the
+    # structured auth card (error_surface with the update-key action) that Desktop renders.
+    if (cn_require_key and not callable(api_key) and not rp.has_usable_secret(api_key)
+            and _cn_api_mode == "anthropic_messages" and not rp._custom_endpoint_allows_no_key(base_url)):
+        rp._raise_missing_named_custom_key(requested_provider=requested_provider,
+                                           provider_name=str(custom_provider.get("name") or requested_provider),
+                                           base_url=base_url)
     result = _custom_runtime(rp, base_url, api_key, custom_provider.get("api_mode"),
                              source=f"custom_provider:{custom_provider.get('name', requested_provider)}",
                              requested_provider=requested_provider)

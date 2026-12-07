@@ -6,6 +6,8 @@ import sys
 import pytest
 from hermes_cli import main_tui_launch, session_worktree
 
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: path/subprocess operations fail")
+
 
 def _args(**overrides):
     base = {

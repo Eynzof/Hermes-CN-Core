@@ -5,7 +5,7 @@ docs of config.yaml.
 """
 
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
+from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE, VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
 #: user pins one. LEGACY_SANDBOX_IMAGES are the plain defaults that preceded the desktop stack
@@ -21,6 +21,23 @@ LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choi
 
 DEFAULT_CONFIG = {
     "model": "",
+    # CN fork (P-041/P-023 family): compact-reminder — injects a lightweight
+    # nudge when context usage is high (agent/compact_reminder.py). Restored
+    # from the fork's DEFAULT_CONFIG during the upstream sync (upstream moved
+    # DEFAULT_CONFIG here without the CN sections).
+    "compact_reminder": {
+        "enabled": True,
+        "threshold": 0.70,  # Inject reminder when context is above this ratio
+        "cooldown_steps": 5,  # Minimum steps between injections
+    },
+    # CN fork: /steer — out-of-band mid-turn user messages, injected as
+    # ephemeral text appended to the current turn's user message copy
+    # (agent/conversation_loop.py steer drain; P-023/P-041).
+    "steer": {
+        "enabled": True,
+        "max_length": 4000,  # Characters per /steer push
+    },
+
     "providers": {},
     "fallback_providers": [],
     # min_switch_reset_seconds: opt-in (0 = off). When a rate-limited primary declares a reset
@@ -295,6 +312,10 @@ DEFAULT_CONFIG = {
         # after 72h) — NOT tmpfs /tmp, which is RAM-capped and fills under load. Must be an existing
         # absolute POSIX path; user-set paths are never auto-pruned.
         "temp_dir": "",
+        # [CN-fork] P-042 (Windows only, default off): reuse one long-lived PowerShell session for
+        # terminal commands, and route trivial metacharacter-free builtins through cmd.exe.
+        "powershell_session_reuse": False,
+        "cmd_fast_path": False,
         # CSS font-family for the desktop app's xterm.js terminal (e.g. "'CaskaydiaCoveNerdFont',
         # monospace"). Empty = built-in default ("'JetBrains Mono', 'Cascadia Code', 'SF Mono',
         # Menlo, Consolas, monospace"). Lets users use a Nerd Font without patching the app.
@@ -1070,7 +1091,8 @@ DEFAULT_CONFIG = {
         },
         "edge": {
             # Popular: AriaNeural, JennyNeural, AndrewNeural, BrianNeural, SoniaNeural
-            "voice": "en-US-AriaNeural",
+            # CN fork: the frozen Chinese desktop runtime defaults to zh-CN-XiaoxiaoNeural.
+            "voice": DEFAULT_EDGE_VOICE,
         },
         "elevenlabs": {
             "voice_id": "pNInz6obpgDQGcFmaJgB",  # Adam
@@ -1954,6 +1976,10 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
             # Range 200..60000.
             "listing_max_tokens": 4000,
+            # CN fork (P-089): servers with more tools than this are listed as one
+            # summary line (name, tool count, common topics) instead of every tool
+            # name, so a large MCP server stays lazily loaded. 0 = no cap.
+            "listing_max_tools_per_group": 40,
             # Tools replaced by the bridge by default. This list intentionally includes cold,
             # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
             # tool eager. The runtime fallback in tools/deferral.py derives from this value.
@@ -1978,10 +2004,12 @@ DEFAULT_CONFIG = {
     },
     # Remote model-catalog manifest: curated OpenRouter / Nous Portal model lists fetched from this
     # URL (falls back to the in-repo snapshot on network failure), so picker lists update without a
-    # release. Default URL is served by the docs-site GitHub Pages deploy.
+    # release. CN fork: primary URL is the CN Desktop mirror (fast in mainland China);
+    # the docs-site/raw GitHub URLs upstream ships are the fallback chain in
+    # hermes_cli/model_catalog.py.
     "model_catalog": {
         "enabled": True,
-        "url": "https://hermes-agent.nousresearch.com/docs/api/model-catalog.json",
+        "url": "https://desktop.hermesagent.org.cn/api/model-catalog.json",
         # Disk cache TTL in minutes. The gateway refreshes in the background on this cadence; the
         # CLI refetches on the next /model or `hermes model` once the cache is older. Network
         # failures silently use the stale cache. Legacy `ttl_hours` is honoured if set.
@@ -2660,6 +2688,17 @@ DEFAULT_CONFIG = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
+    # CN fork: swarm (multi-subagent fan-out, /swarm command).
+    "swarm": {
+        "enabled": True,
+        "max_subagents": 128,
+        "initial_burst": 5,
+        "throttle_interval_ms": 700,
+        "max_concurrency": 3,
+        "retry_base_ms": 3000,
+        "recovery_ms": 180000,
+        "subagent_type": "coder",
+    },
     "_config_version": 56,  # Config schema version - bump this when adding new required fields
 }
 
@@ -2709,6 +2748,23 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
     "ZAI_API_KEY": _prov("Z.AI API key (alias for GLM_API_KEY)", "Z.AI API key", "https://z.ai/"),
     "Z_AI_API_KEY": _prov("Z.AI API key (alias for GLM_API_KEY)", "Z.AI API key", "https://z.ai/"),
     "GLM_BASE_URL": _base_url("Z.AI / GLM"),
+    # CN fork (P-086): GLM / Z.AI Coding Plan subscription keys.
+    "GLM_CODING_API_KEY": {
+        "description": "GLM Coding Plan subscription key for the China endpoint",
+        "prompt": "GLM Coding Plan API key",
+        "url": "https://open.bigmodel.cn/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "ZAI_CODING_API_KEY": {
+        "description": "Z.AI GLM Coding Plan subscription key for the international endpoint",
+        "prompt": "Z.AI GLM Coding Plan API key",
+        "url": "https://z.ai/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
     "KIMI_API_KEY": _prov("Kimi / Moonshot API key", "Kimi API key",
         "https://platform.moonshot.cn/"),
     "KIMI_BASE_URL": _base_url("Kimi / Moonshot", "Kimi"),
@@ -3043,4 +3099,82 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
     "HERMES_EPHEMERAL_SYSTEM_PROMPT": _setting(
         "Ephemeral system prompt injected at API-call time (never persisted to sessions)",
         "Ephemeral system prompt", None),
+    # NOTE (P-006): Chinese community edition adds env-var metadata for CN
+    # providers that upstream does not list in OPTIONAL_ENV_VARS.  Without
+    # this, the dashboard /api/env panel cannot surface ARK / COMPSHARE /
+    # QIANFAN / HUNYUAN / SILICONFLOW / MODELSCOPE / AI302 with description,
+    # docs URL, or password masking.
+    "ARK_API_KEY": {
+        "description": "火山方舟（豆包系列）API key",
+        "prompt": "火山方舟 API key",
+        "url": "https://www.volcengine.com/docs/82379",
+        "password": True,
+        "category": "provider",
+    },
+    "ARK_BASE_URL": {
+        "description": "火山方舟 base URL override (default: https://ark.cn-beijing.volces.com/api/v3)",
+        "prompt": "火山方舟 base URL (leave empty for default)",
+        "url": None,
+        "password": False,
+        "category": "provider",
+        "advanced": True,
+    },
+    "COMPSHARE_API_KEY": {
+        "description": "优云智算（Compshare）API key",
+        "prompt": "优云智算 API key",
+        "url": "https://www.compshare.cn/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "QIANFAN_API_KEY": {
+        "description": "百度智能云千帆 API key（文心一言 / ERNIE 系列）",
+        "prompt": "千帆 API key",
+        "url": "https://cloud.baidu.com/doc/WENXINWORKSHOP/index.html",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "HUNYUAN_API_KEY": {
+        "description": "腾讯混元 API key",
+        "prompt": "腾讯混元 API key",
+        "url": "https://cloud.tencent.com/document/product/1729",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "SILICONFLOW_API_KEY": {
+        "description": "硅基流动（SiliconFlow）API key",
+        "prompt": "硅基流动 API key",
+        "url": "https://docs.siliconflow.cn/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "MODELSCOPE_API_KEY": {
+        "description": "魔搭 ModelScope 推理服务 API key",
+        "prompt": "ModelScope API key",
+        "url": "https://modelscope.cn/docs/model-service/API-Inference/intro",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    "AI302_API_KEY": {
+        "description": "302.AI 聚合 API key",
+        "prompt": "302.AI API key",
+        "url": "https://302.ai/",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
+    # NOTE (P-010): Meituan LongCat 走 OpenAI-compatible 路径，上游
+    # OPTIONAL_ENV_VARS 没列；不补这条 dashboard /api/env 看不到 LONGCAT_API_KEY 入口。
+    "LONGCAT_API_KEY": {
+        "description": "美团 LongCat API key",
+        "prompt": "LongCat API key",
+        "url": "https://longcat.chat/platform/docs",
+        "password": True,
+        "category": "provider",
+        "advanced": True,
+    },
 })

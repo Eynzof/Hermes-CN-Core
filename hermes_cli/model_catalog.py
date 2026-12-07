@@ -4,13 +4,18 @@
 ``~/.hermes/cache/model_catalog.json`` → master URL fetch; any fetch failure keeps the stale copy
 (or ``{}``, and the URL is not retried for ``FETCH_RETRY_DELAY_SECONDS``). ``get_curated_openrouter_models()`` / ``get_curated_nous_models()`` are thin accessors
 whose callers fall back to the in-repo lists on ``None``.
-"""
 
+CN fork: the master URL is the Hermes CN Desktop mirror, and a bundled
+``model-catalog.json`` (source checkout / frozen runtime) seeds a cold cache.
+"""
 from __future__ import annotations
 
 import contextvars
 import json
 import logging
+import os
+import sys
+import sysconfig
 import threading
 import time
 import urllib.error
@@ -23,10 +28,10 @@ from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CATALOG_URL = (
-    "https://hermes-agent.nousresearch.com/docs/api/model-catalog.json")
-# The Docusaurus site sits behind Vercel, which occasionally 403s non-browser clients (bot
-# challenge); the raw GitHub copy is the same manifest and is not bot-gated.
+# CN fork: the Hermes CN Desktop site hosts the primary manifest mirror.
+DEFAULT_CATALOG_URL = "https://desktop.hermesagent.org.cn/api/model-catalog.json"
+# The raw GitHub copy is the same manifest and is not bot-gated; it is used by
+# the background SWR refresh fallback chain.
 DEFAULT_CATALOG_FALLBACK_URLS: tuple[str, ...] = (
     "https://raw.githubusercontent.com/NousResearch/hermes-agent/main/website/static/api/model-catalog.json",
 )
@@ -124,11 +129,38 @@ def _cache_path() -> Path:
 
 def _fetch_manifest(url: str, timeout: float) -> dict[str, Any] | None:
     """HTTP GET the manifest URL and return a validated dict, or None on failure."""
-    try:
+    proxy_env = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+
+    def _do_fetch(use_proxy: bool = True) -> Any:
+        # CN fork: retry without the proxy when the configured proxy refuses the connection.
+        if use_proxy:
+            opener = urllib.request.build_opener()
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": hermes_user_agent()})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+
+    try:
+        data = _do_fetch(use_proxy=True)
+    except urllib.error.URLError as exc:
+        reason = getattr(exc.reason, "winerror", None) or getattr(exc.reason, "errno", None)
+        if proxy_env and reason in (10061, 111, 61):  # ECONNREFUSED on Windows/Linux/macOS
+            logger.warning(
+                "model catalog fetch failed because the configured proxy %s refused the connection; "
+                "trying a direct fetch. If the direct fetch succeeds, consider unsetting "
+                "HTTP_PROXY/HTTPS_PROXY or checking the proxy.",
+                proxy_env,
+            )
+            try:
+                data = _do_fetch(use_proxy=False)
+            except Exception as direct_exc:  # pragma: no cover — defensive
+                logger.info("model catalog direct fetch also failed (%s): %s", url, direct_exc)
+                return None
+        else:
+            logger.info("model catalog fetch failed (%s): %s", url, exc)
+            return None
+    except (TimeoutError, json.JSONDecodeError, OSError) as exc:
         logger.info("model catalog fetch failed (%s): %s", url, exc)
         return None
     except Exception as exc:  # pragma: no cover — defensive
@@ -201,6 +233,65 @@ def _write_disk_cache(data: dict[str, Any]) -> None:
         logger.info("model catalog cache write failed: %s", exc)
 
 
+def _bundled_catalog_candidates() -> list[Path]:
+    """Return possible paths to a bundled model-catalog.json.
+
+    Resolution mirrors hermes_constants._get_packaged_data_dir while also
+    supporting a source checkout and PyInstaller-like frozen executables.
+    """
+    candidates: list[Path] = []
+    rel = Path("website") / "static" / "api" / "model-catalog.json"
+
+    # Source checkout / editable install
+    from hermes_cli._startup_fast import project_root_str
+
+    candidates.append(Path(project_root_str()) / rel)
+
+    # setuptools data_files locations
+    for scheme in ("data", "purelib", "platlib"):
+        raw = sysconfig.get_path(scheme)
+        if raw:
+            candidates.append(Path(raw) / rel)
+
+    # PyInstaller / frozen executable sibling
+    exe_dir = Path(sys.executable).parent
+    candidates.append(exe_dir / "model-catalog.json")
+    candidates.append(exe_dir / "data" / "model-catalog.json")
+    candidates.append(exe_dir / "_internal" / rel)
+
+    # Desktop-managed runtime: catalog shipped next to HERMES_HOME
+    try:
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        candidates.append(home.parent / "model-catalog.json")
+        candidates.append(home.parent / "data" / "model-catalog.json")
+    except Exception:
+        pass
+
+    return candidates
+
+
+def _seed_cache_from_bundled() -> bool:
+    """Seed the disk cache from a bundled catalog if one exists.
+
+    Returns True when a valid bundled manifest was written to disk.
+    """
+    for src in _bundled_catalog_candidates():
+        try:
+            with open(src, encoding="utf-8-sig", errors="replace") as fh:
+                data = json.loads(fh.read())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not _validate_manifest(data):
+            logger.debug("bundled model catalog at %s failed validation", src)
+            continue
+        _write_disk_cache(data)
+        reset_cache()
+        logger.info("seeded model catalog cache from bundled copy at %s", src)
+        return True
+    return False
+
+
 # Stale-while-revalidate: at most one background manifest refresh in flight per cache file (i.e.
 # per profile home — profile A's refresh must not suppress profile B's). The refreshed manifest
 # lands on disk; the NEXT get_catalog() call picks it up via the mtime check.
@@ -269,9 +360,16 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
             _spawn_catalog_swr_refresh(cfg["url"])
         return _remember(disk_data, disk_mtime)
 
+    # CN fork: seed a cold cache from a bundled copy first so offline/fresh
+    # installs (incl. the frozen Desktop runtime) still have a fallback.
+    if disk_data is None and _seed_cache_from_bundled():
+        disk_data, disk_mtime = _read_disk_cache()
+
     if not force_refresh and disk_data is None and _backing_off("manifest", cfg["url"]):
         return {}
-    fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT)
+    # CN fork: the synchronous fetch walks NO fallback chain — the CN mirror is
+    # the primary source; upstream fallback URLs are only used by the SWR refresh.
+    fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT, fallback_urls=())
     _note_fetch_result("manifest", cfg["url"], fetched is not None)
     if fetched is not None:
         _write_disk_cache(fetched)

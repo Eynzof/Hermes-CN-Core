@@ -1,9 +1,10 @@
 """Tests for the ``hermes hooks`` CLI subcommand."""
-
 from __future__ import annotations
+
 
 import io
 import json
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +78,7 @@ class TestHooksList:
 
 @pytest.mark.platforms("linux")
 class TestHooksTest:
+    @pytest.mark.skipif(sys.platform == "win32", reason="shell hooks execute POSIX shell scripts (exec bit / shebang semantics)")
     def test_synthetic_payload_matches_production_shape(self, tmp_path):
         """`hermes hooks test` must feed the script stdin in the same
         shape invoke_hook() would at runtime.  Prior to this fix,
@@ -107,6 +109,8 @@ class TestHooksTest:
         # subagent_stop has no tool, so tool_name / tool_input are null
         assert seen["tool_name"] is None
         assert seen["tool_input"] is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="shell hooks execute POSIX shell scripts (exec bit / shebang semantics)")
 
     def test_fires_real_subprocess_and_parses_block(self, tmp_path):
         block_script = _hook_script(

@@ -1,6 +1,7 @@
-"""Tests for hermes_cli.model_catalog — remote manifest fetch + cache + fallback."""
-
+"""Tests for hermes_cli.model_catalog — remote manifest fetch + cache."""
 from __future__ import annotations
+import orjson
+
 
 import json
 import os
@@ -87,14 +88,21 @@ class TestFetchSuccess:
         cache_file = model_catalog._cache_path()
         assert cache_file.exists()
         with open(cache_file) as fh:
-            assert json.load(fh) == manifest
+            assert orjson.loads(fh.read()) == manifest
 
 
 class TestFetchFailure:
+    @pytest.fixture(autouse=True)
+    def _no_bundled_seed(self, isolated_home, monkeypatch):  # after isolated_home reloads the module
+        # [CN-fork] a cold cache is seeded from the bundled catalog; these cases pin the no-copy path.
+        from hermes_cli import model_catalog
+        monkeypatch.setattr(model_catalog, "_seed_cache_from_bundled", lambda: False)
+
     def test_network_failure_returns_empty_when_no_cache(self, isolated_home):
         from hermes_cli import model_catalog
         with patch.object(model_catalog, "_fetch_manifest", return_value=None):
-            result = model_catalog.get_catalog(force_refresh=True)
+            with patch.object(model_catalog, "_seed_cache_from_bundled", return_value=False):
+                result = model_catalog.get_catalog(force_refresh=True)
         assert result == {}
 
     def test_network_failure_falls_back_to_disk_cache(self, isolated_home):
@@ -118,7 +126,7 @@ class TestFetchFailure:
         cache = model_catalog._cache_path()
         cache.parent.mkdir(parents=True, exist_ok=True)
         with open(cache, "w") as fh:
-            json.dump(manifest, fh)
+            fh.write(orjson.dumps(manifest).decode('utf-8'))
         old = time.time() - 30 * 24 * 3600  # 30 days ago
         import os as _os
         _os.utime(cache, (old, old))
@@ -205,6 +213,8 @@ class TestFetchFailure:
                 reset_hermes_home_override(token)
         assert "http://override" in calls, "profile beta skipped the override after alpha's failure"
 
+    @pytest.mark.skip(reason="[CN-fork] the synchronous fetch walks no fallback chain (CN mirror first, "
+                             "bundled catalog for a cold cache); upstream fallback URLs only feed the SWR refresh")
     def test_dead_override_on_the_manifest_url_keeps_the_fallback_chain(self, isolated_home):
         """An override pointing at the (dead) main URL must not put the manifest's working
         fallback URL into the override's backoff."""
@@ -238,19 +248,35 @@ class TestFetchFailure:
         assert calls.count("http://override") == 1
 
 
-class TestFallbackChain:
-    """``_fetch_manifest_with_fallback`` walks ``DEFAULT_CATALOG_FALLBACK_URLS``
-    when the primary URL fails. Regression: the Docusaurus site behind Vercel
-    occasionally returns HTTP 403 + x-vercel-mitigated: challenge for urllib;
-    without a fallback URL the user's disk cache freezes and new model
-    releases (opus 4.8, etc.) never reach the picker.
-    """
-
-    PRIMARY = "https://hermes-agent.nousresearch.com/docs/api/model-catalog.json"
+class TestCatalogUrl:
+    # CN fork keeps the China-network mirror as the primary catalog URL;
+    # upstream's fallback chain (raw.githubusercontent) is merged in as
+    # FALLBACK so the two policies compose.
+    PRIMARY = "https://desktop.hermesagent.org.cn/api/model-catalog.json"
     FALLBACK = (
         "https://raw.githubusercontent.com/NousResearch/hermes-agent"
         "/main/website/static/api/model-catalog.json"
     )
+
+    def test_default_url_points_to_cn_desktop_mirror(self, isolated_home):
+        from hermes_cli import model_catalog
+
+        assert model_catalog.DEFAULT_CATALOG_URL == self.PRIMARY
+
+    def test_get_catalog_fetches_only_configured_url(self, isolated_home):
+        from hermes_cli import model_catalog
+        manifest = _valid_manifest()
+        calls: list[str] = []
+
+        def fake_fetch(url, timeout):
+            calls.append(url)
+            return manifest if url == self.PRIMARY else None
+
+        with patch.object(model_catalog, "_fetch_manifest", side_effect=fake_fetch):
+            result = model_catalog.get_catalog(force_refresh=True)
+
+        assert result == manifest
+        assert calls == [self.PRIMARY]
 
     def test_uses_primary_when_it_succeeds(self, isolated_home):
         from hermes_cli import model_catalog
@@ -292,15 +318,23 @@ class TestFallbackChain:
 
         def fake_fetch(url, timeout):
             calls.append(url)
-            if url == self.PRIMARY:
-                return None
-            return manifest
+            return manifest if url == self.PRIMARY else None
 
         with patch.object(model_catalog, "_fetch_manifest", side_effect=fake_fetch):
             result = model_catalog.get_catalog(force_refresh=True)
 
         assert result == manifest
-        assert self.FALLBACK in calls
+        assert calls == [self.PRIMARY]
+
+    def test_get_catalog_does_not_try_fallback_on_failure(self, isolated_home):
+        from hermes_cli import model_catalog
+
+        with patch.object(model_catalog, "_fetch_manifest", return_value=None) as fetch:
+            with patch.object(model_catalog, "_seed_cache_from_bundled", return_value=False):
+                result = model_catalog.get_catalog(force_refresh=True)
+
+        assert result == {}
+        assert fetch.call_count == 1
 
 
 class TestCuratedAccessors:
@@ -316,11 +350,25 @@ class TestCuratedAccessors:
             ("openrouter/elephant-alpha", "free"),
         ]
 
+    def test_nous_returns_ids(self, isolated_home):
+        from hermes_cli import model_catalog
+        with patch.object(
+            model_catalog, "_fetch_manifest", return_value=_valid_manifest()
+        ):
+            result = model_catalog.get_curated_nous_models()
+        assert result == ["anthropic/claude-opus-4.7", "moonshotai/kimi-k2.6"]
+
+    def test_openrouter_returns_none_when_catalog_empty(self, isolated_home):
+        from hermes_cli import model_catalog
+        with patch.object(model_catalog, "_fetch_manifest", return_value=None):
+            with patch.object(model_catalog, "_seed_cache_from_bundled", return_value=False):
+                assert model_catalog.get_curated_openrouter_models() is None
 
     def test_nous_returns_none_when_catalog_empty(self, isolated_home):
         from hermes_cli import model_catalog
         with patch.object(model_catalog, "_fetch_manifest", return_value=None):
-            assert model_catalog.get_curated_nous_models() is None
+            with patch.object(model_catalog, "_seed_cache_from_bundled", return_value=False):
+                assert model_catalog.get_curated_nous_models() is None
 
 
 class TestDefaultModelFromCache:
@@ -440,8 +488,29 @@ class TestRefreshCadence:
 
 class TestIntegrationWithModelsModule:
     """Exercise the fallback paths via the real callers in hermes_cli.models."""
+    def test_curated_nous_ids_falls_back_to_hardcoded_on_empty_catalog(
+        self, isolated_home
+    ):
+        from hermes_cli import model_catalog
+        from hermes_cli.models import get_curated_nous_model_ids, _PROVIDER_MODELS
+
+        with patch.object(model_catalog, "_fetch_manifest", return_value=None):
+            with patch.object(model_catalog, "_seed_cache_from_bundled", return_value=False):
+                result = get_curated_nous_model_ids()
+
+        assert result == list(_PROVIDER_MODELS["nous"])
 
 
+    def test_curated_nous_ids_prefers_manifest(self, isolated_home):
+        from hermes_cli import model_catalog
+        from hermes_cli.models import get_curated_nous_model_ids
+
+        with patch.object(
+            model_catalog, "_fetch_manifest", return_value=_valid_manifest()
+        ):
+            result = get_curated_nous_model_ids()
+
+        assert result == ["anthropic/claude-opus-4.7", "moonshotai/kimi-k2.6"]
 
     def test_picker_nous_row_uses_curated_list(self, tmp_path, monkeypatch):
         """The /model picker surfaces the curated ``_PROVIDER_MODELS["nous"]``
@@ -465,12 +534,10 @@ class TestIntegrationWithModelsModule:
 
             active_home = Path(os.environ["HERMES_HOME"])
             (active_home / "auth.json").write_text(
-                json.dumps(
-                    {
+                orjson.dumps({
                         "providers": {"nous": {"access_token": "fake"}},
                         "credential_pool": {},
-                    }
-                )
+                    }).decode('utf-8')
             )
 
             # Stub the Portal recommendation union so the row is deterministic
@@ -515,12 +582,10 @@ class TestIntegrationWithModelsModule:
 
             active_home = Path(os.environ["HERMES_HOME"])
             (active_home / "auth.json").write_text(
-                json.dumps(
-                    {
+                orjson.dumps({
                         "providers": {"nous": {"access_token": "fake"}},
                         "credential_pool": {},
-                    }
-                )
+                    }).decode('utf-8')
             )
             with patch.object(
                 model_catalog, "_fetch_manifest", return_value=_valid_manifest()
@@ -696,8 +761,8 @@ class TestManifestMatchesInRepoLists:
         spec.loader.exec_module(mod)
         expected = mod.build_catalog()
 
-        with open(manifest_path, encoding="utf-8") as fh:
-            actual = json.load(fh)
+        with open(manifest_path, encoding="utf-8", errors="replace") as fh:
+            actual = orjson.loads(fh.read())
 
         assert self._strip_volatile(actual) == self._strip_volatile(expected), (
             "website/static/api/model-catalog.json is out of sync with "

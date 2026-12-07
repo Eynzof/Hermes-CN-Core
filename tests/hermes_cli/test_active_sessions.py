@@ -775,3 +775,54 @@ def test_snapshot_prunes_after_lock_release_and_keeps_concurrent_lease(tmp_path,
     assert [e["lease_id"] for e in live] == ["live-1"]
     persisted = active_sessions._read_entries(state_path, strict=True)
     assert sorted(e["lease_id"] for e in persisted) == ["live-1", "new-1"]
+
+
+def test_file_lock_same_thread_reentry_fails_fast(tmp_path):
+    """The registry lock is not re-entrant; a nested acquire used to wait on
+    itself forever (flock has no timeout).  It must raise instead."""
+    import time as _time
+
+    from hermes_cli.active_sessions import _FileLock
+
+    lock_path = tmp_path / "active_sessions.lock"
+    with _FileLock(lock_path):
+        started = _time.monotonic()
+        with pytest.raises(RuntimeError, match="re-entered"):
+            with _FileLock(lock_path):
+                pass
+        assert _time.monotonic() - started < 1.0
+    # Released cleanly: a fresh acquire on the same thread works again.
+    with _FileLock(lock_path):
+        pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX flock timeout path")
+def test_file_lock_times_out_instead_of_waiting_forever(tmp_path):
+    import threading as _threading
+    import time as _time
+
+    from hermes_cli.active_sessions import _FileLock
+
+    lock_path = tmp_path / "active_sessions.lock"
+    holding = _threading.Event()
+    release = _threading.Event()
+
+    def _holder():
+        with _FileLock(lock_path):
+            holding.set()
+            release.wait(10)
+
+    t = _threading.Thread(target=_holder, daemon=True)
+    t.start()
+    try:
+        assert holding.wait(5)
+        started = _time.monotonic()
+        with pytest.raises(RuntimeError, match="unavailable"):
+            with _FileLock(lock_path, timeout=0.3):
+                pass
+        assert _time.monotonic() - started < 3.0
+    finally:
+        release.set()
+        t.join(5)
+    with _FileLock(lock_path, timeout=1):
+        pass

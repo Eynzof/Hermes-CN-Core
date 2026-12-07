@@ -89,7 +89,10 @@ def build_models_payload(
     ``non_blocking_catalogs``: provider catalogs come from the disk cache only — a degraded provider
     cannot stall the response (GUI picker opens). ``fast_custom_probe`` overrides the
     custom-endpoint discovery budget ``for_picker`` otherwise implies (1.5s vs 5s) — ``None`` keeps
-    the coupling, ``False`` retains the full 5s budget (#103843)."""
+    the coupling, ``False`` retains the full 5s budget (#103843).
+
+    CN fork: ``capabilities`` rows also carry the models.dev snapshot metadata (tools, vision,
+    reasoning, context-window, output-token, family …) for the Desktop picker tags."""
     from hermes_cli.model_switch import list_authenticated_providers
 
     rows = list_authenticated_providers(
@@ -547,9 +550,14 @@ def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None
         read_reasoning_catalog = _reasoning_catalog_reader(slug.lower())
         for model in row.get("models") or []:
             reasoning = True
+            meta = None
             if get_model_capabilities is not None and slug:
                 try:
                     meta = get_model_capabilities(slug, model, config=metadata_config)
+                    if meta is None and str(slug).lower().startswith("custom:"):
+                        # CN fork: a custom:<name> row falls back to the canonical provider's metadata.
+                        canonical_slug = str(slug).split(":", 1)[1].strip().lower()
+                        meta = get_model_capabilities(canonical_slug, model, config=metadata_config)
                     if meta is not None and meta.supports_reasoning is not None:
                         reasoning = meta.supports_reasoning
                 except Exception:
@@ -563,6 +571,24 @@ def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None
                 entry["ultrafast"] = True
             if not _app_server and daybreak_offered(model, provider=slug, base_url=row.get("api_url")):
                 entry["daybreak"] = True
+            if meta is not None:
+                # CN fork: richer Desktop picker tags. getattr keeps this tolerant of the slimmer
+                # upstream ModelCapabilities (fields it no longer carries read as False / 0).
+                def _cap(name: str) -> bool:
+                    return bool(getattr(meta, name, False))
+                entry.update({
+                    "supports_tools": _cap("supports_tools"),
+                    "supports_vision": _cap("supports_vision"),
+                    "supports_pdf": _cap("supports_pdf"),
+                    "supports_audio": _cap("supports_audio"),
+                    "supports_video": _cap("supports_video"),
+                    "supports_reasoning": _cap("supports_reasoning"),
+                    "supports_reasoning_control": _cap("supports_reasoning_control"),
+                    "open_weights": _cap("open_weights"),
+                    "context_window": int(getattr(meta, "context_window", 0) or 0),
+                    "max_output_tokens": int(getattr(meta, "max_output_tokens", 0) or 0),
+                    "model_family": str(getattr(meta, "model_family", "") or ""),
+                })
 
             if reasoning and read_reasoning_catalog is not None:
                 try:

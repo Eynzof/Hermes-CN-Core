@@ -10,9 +10,9 @@ skipped by `_build_apikey_providers_list()`.
 
 See: NousResearch/hermes-agent#22346
 """
-
 from __future__ import annotations
 from hermes_cli import doctor_connectivity
+
 
 
 def test_build_apikey_providers_list_skips_dedicated_check_providers():

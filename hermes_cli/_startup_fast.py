@@ -21,8 +21,8 @@ would have caught eb4040242 the day it landed.
 sync (this module deliberately only PROBES existence/typos cheaply and errs
 toward the slow path, which then does the authoritative parse).
 """
-
 from __future__ import annotations
+
 
 import os
 import sys
@@ -232,6 +232,7 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
     try:
         from hermes_cli.source_check import UPDATE_AVAILABLE_NO_COUNT, check_for_updates
         from hermes_cli.config import recommended_update_command
+        from tools.runtime_compat import is_frozen_runtime
 
         status = check_for_updates(passive=True)
         behind = status.get("behind")
@@ -245,6 +246,8 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
             print(f"Update available: {behind} {commits_word} behind — run '{recommended_update_command()}'")
         elif behind == 0:
             print("Up to date")
+        elif is_frozen_runtime():
+            print("社区内核更新请在桌面端「软件更新」中检查。独立下载请查看 https://github.com/Eynzof/Hermes-CN-Core/releases")
     except Exception:
         pass
 

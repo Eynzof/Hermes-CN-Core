@@ -7,8 +7,8 @@ the ``hermes_agent.plugins`` entry-point group. A directory plugin needs a ``plu
 and an ``__init__.py`` exposing ``register(ctx)``. Plugins register callbacks for ``VALID_HOOKS``
 (core fires ``invoke_hook(name, **kwargs)``) and tools via ``PluginContext.register_tool()``.
 """
-
 from __future__ import annotations
+
 
 import asyncio
 import importlib.metadata
@@ -1288,6 +1288,21 @@ def _get_pre_tool_call_directive_details(
     if allowed is not None and tool_name not in allowed:
         fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
         return _PreToolCallDirective(action="block", message=fmt.format(tool_name=tool_name))
+
+    # ── CN fork: swarm mode auto-approve ───────────────────────────
+    # When swarm mode is active, agent_swarm calls are auto-approved
+    # so the model can spawn parallel subagents without human gate.
+    if tool_name == "agent_swarm":
+        try:
+            from agent.swarm_mode import SwarmMode
+            # The SwarmMode uses contextvars so we can't check globally;
+            # instead, look for a contextvar-backed instance.
+            _swarm = getattr(SwarmMode, "_active_trigger", None)
+            if _swarm is not None and _swarm.get() is not None:
+                return _PreToolCallDirective()  # auto-approve (no block)
+        except Exception:
+            pass
+
     from hermes_cli.lifecycle import invoke_hook as invoke_lifecycle_hook
     hook_results = invoke_lifecycle_hook(
         "pre_tool_call", tool_name=tool_name, args=args if isinstance(args, dict) else {},

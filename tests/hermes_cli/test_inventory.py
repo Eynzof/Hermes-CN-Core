@@ -16,14 +16,15 @@ depend on:
 - picker_hints adds authenticated/auth_type/key_env/warning per row,
   matching the TUI ModelPickerDialog shape.
 """
-
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
 from hermes_cli.inventory import (
     ConfigContext,
+    _apply_capabilities,
     build_models_payload,
     load_picker_context,
 )
@@ -83,10 +84,6 @@ def _empty_ctx(provider="orig", model="orig-model", base_url="orig-url"):
     )
 
 
-
-
-
-
 # ─── build_models_payload ──────────────────────────────────────────────
 
 
@@ -138,6 +135,90 @@ def test_build_models_payload_returns_expected_shape():
     assert payload["providers"][1:] == rows
 
 
+def test_apply_capabilities_includes_models_dev_picker_metadata():
+    rows = [{"slug": "deepseek", "models": ["deepseek-reasoner"]}]
+    metadata = SimpleNamespace(
+        supports_tools=True,
+        supports_vision=False,
+        supports_pdf=True,
+        supports_audio=True,
+        supports_video=True,
+        supports_reasoning=True,
+        supports_reasoning_control=True,
+        open_weights=True,
+        context_window=131_072,
+        max_output_tokens=65_536,
+        model_family="deepseek",
+    )
+
+    with (
+        patch("agent.models_dev.get_model_capabilities", return_value=metadata),
+        patch("hermes_cli.models.model_supports_fast_mode", return_value=False),
+    ):
+        _apply_capabilities(rows)
+
+    assert rows[0]["capabilities"]["deepseek-reasoner"] == {
+        "fast": False,
+        "reasoning": True,
+        "supports_tools": True,
+        "supports_vision": False,
+        "supports_pdf": True,
+        "supports_audio": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "supports_reasoning_control": True,
+        "open_weights": True,
+        "context_window": 131_072,
+        "max_output_tokens": 65_536,
+        "model_family": "deepseek",
+    }
+
+
+def test_apply_capabilities_keeps_legacy_shape_for_unknown_models():
+    rows = [{"slug": "custom:local", "models": ["private-model"]}]
+
+    with (
+        patch("agent.models_dev.get_model_capabilities", return_value=None),
+        # v0.23.6: ``fast`` comes from resolve_fast_mode_overrides (non-None = fast offered).
+        patch("hermes_cli.models.resolve_fast_mode_overrides", return_value={}),
+    ):
+        _apply_capabilities(rows)
+
+    assert rows[0]["capabilities"]["private-model"] == {
+        "fast": True,
+        "reasoning": True,
+    }
+
+
+def test_apply_capabilities_resolves_custom_canonical_provider_alias():
+    rows = [{"slug": "custom:deepseek", "models": ["deepseek-v4-pro"]}]
+    metadata = SimpleNamespace(
+        supports_tools=True,
+        supports_vision=False,
+        supports_pdf=False,
+        supports_audio=False,
+        supports_video=False,
+        supports_reasoning=True,
+        supports_reasoning_control=True,
+        open_weights=True,
+        context_window=1_000_000,
+        max_output_tokens=384_000,
+        model_family="deepseek-thinking",
+    )
+
+    def lookup(provider, _model, **_kwargs):  # v0.23.6 passes config=
+        return metadata if provider == "deepseek" else None
+
+    with (
+        patch("agent.models_dev.get_model_capabilities", side_effect=lookup),
+        patch("hermes_cli.models.model_supports_fast_mode", return_value=False),
+    ):
+        _apply_capabilities(rows)
+
+    assert rows[0]["capabilities"]["deepseek-v4-pro"]["context_window"] == 1_000_000
+    assert rows[0]["capabilities"]["deepseek-v4-pro"]["open_weights"] is True
+
+
 def test_build_models_payload_hides_moa_without_raw_preset():
     """Strict opt-in (#63353): no ``moa`` row when the raw config has no enabled preset —
     the DEFAULT_CONFIG ``default`` preset everyone gets via ``load_config()`` is not a user choice."""
@@ -158,10 +239,27 @@ def test_build_models_payload_hides_moa_without_raw_preset():
     assert [r["slug"] for r in payload["providers"]] == ["openrouter"]
 
 
+def test_list_authenticated_providers_warns_when_catalog_falls_back(monkeypatch):
+    """Authenticated rows must mark curated/models.dev fallback catalogs."""
+    from hermes_cli.model_switch import list_authenticated_providers
 
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
 
+    with (
+        patch("agent.models_dev.PROVIDER_TO_MODELS_DEV", {"deepseek": "deepseek"}),
+        patch("agent.models_dev.fetch_models_dev", return_value={"deepseek": {"env": ["DEEPSEEK_API_KEY"]}}),
+        patch("agent.models_dev.get_provider_info", return_value=SimpleNamespace(name="DeepSeek")),
+        patch("hermes_cli.auth.is_runtime_provider_routable", return_value=True),
+        patch("hermes_cli.models.cached_provider_model_ids", return_value=[]),
+        patch("hermes_cli.models._merge_with_models_dev", side_effect=lambda _provider, models: list(models)),
+        patch("hermes_cli.providers.HERMES_OVERLAYS", {}),
+        patch("hermes_cli.models.CANONICAL_PROVIDERS", []),
+    ):
+        rows = list_authenticated_providers(max_models=3)
 
-
+    deepseek = next(row for row in rows if row["slug"] == "deepseek")
+    assert deepseek["models"]
+    assert "Live model discovery is unavailable" in deepseek["warning"]
 
 
 def test_include_unconfigured_appends_canonical_skeletons():
@@ -346,7 +444,6 @@ def test_anthropic_oauth_presence_accepts_pool_only_oauth_entry():
         ),
     ):
         assert _anthropic_oauth_credentials_present() is False
-
 
 
 # ─── picker_hints ──────────────────────────────────────────────────────
@@ -587,8 +684,6 @@ def test_aggregator_dedup_removes_overlapping_models():
     assert or_row["total_models"] == 2
 
 
-
-
 def test_flat_namespace_reseller_keeps_first_party_models_overlapping_user_proxy():
     """opencode-go / opencode-zen are flagged ``is_aggregator=True`` (their
     flat ``/v1/models`` returns bare IDs the model-switch resolver searches),
@@ -629,8 +724,6 @@ def test_flat_namespace_reseller_keeps_first_party_models_overlapping_user_proxy
     assert "anthropic/claude-sonnet-4.6" in or_row["models"]
 
 
-
-
 def test_build_models_payload_no_max_models_returns_full_list():
     """When max_models is not passed (None), build_models_payload must
     return the full model list — not truncate to the old default of 50.
@@ -660,8 +753,6 @@ def test_build_models_payload_no_max_models_returns_full_list():
 
 
 # ─── refresh flag (cache-bust) ─────────────────────────────────────────
-
-
 
 
 def test_list_authenticated_providers_refresh_busts_cache():
@@ -790,7 +881,8 @@ def test_picker_metadata_uses_one_config_read_for_real_models_dev_lookups(tmp_pa
 
     small_row = small_payload["providers"][0]
     large_row = large_payload["providers"][0]
-    assert small_row["capabilities"] == {
+    # [CN-fork] inventory capabilities also carry models.dev picker tags; compare the upstream keys.
+    assert {m: {k: c[k] for k in ("fast", "reasoning")} for m, c in small_row["capabilities"].items()} == {
         model: {"fast": False, "reasoning": model.startswith("openai/")}
         for model in models[:3]
     }

@@ -4,8 +4,8 @@
 (say) the tool marker never disturbs the rest of the look — background included. Editing the file
 bumps its mtime; the gateway's skin watcher repaints every live surface within ~a second.
 """
-
 from __future__ import annotations
+
 
 import argparse
 import re

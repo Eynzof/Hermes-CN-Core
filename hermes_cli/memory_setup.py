@@ -1,6 +1,9 @@
 """hermes memory setup|status — configure memory provider plugins."""
 
 from __future__ import annotations
+import json
+
+
 
 import os
 import sys
@@ -85,6 +88,17 @@ def prepare_memory_provider_dependencies(provider_name: str) -> tuple[dict, str 
     meta, inputs = memory_provider_dependency_inputs(provider_name)
     if not inputs:
         return meta, None
+    if getattr(sys, "frozen", False):
+        # CN fork (P-015): the PyInstaller-frozen Desktop runtime has no venv for PM to
+        # sync — provider deps are pre-baked into the bundle, except Hindsight, which is an
+        # on-demand verified component installed under HERMES_HOME.
+        if provider_name == "hindsight":
+            from tools.frozen_hindsight import activate, install
+            install()
+            if not activate():
+                raise ValueError("Hindsight 扩展未通过校验")
+            return meta, "restart_required"
+        return meta, None
     pm.sync_venv(explicit=True, **inputs)
     from pm.environments import running_from_selected_environment
     from pm.paths import repo_root
@@ -95,6 +109,14 @@ def prepare_memory_provider_dependencies(provider_name: str) -> tuple[dict, str 
 def _install_dependencies(provider_name: str) -> None:
     """Render CLI preparation and external-sidecar guidance."""
     import subprocess
+
+    # CN fork: the frozen Desktop runtime has no venv for PM to sync; Hindsight ships as an
+    # on-demand component (``hermes memory install hindsight``) activated from HERMES_HOME.
+    if provider_name == "hindsight" and getattr(sys, "frozen", False):
+        from tools.frozen_hindsight import INSTALL_HINT, activate
+        if not activate():
+            print(INSTALL_HINT)
+        return
 
     meta, status = prepare_memory_provider_dependencies(provider_name)
     if status:
@@ -108,7 +130,7 @@ def _install_dependencies(provider_name: str) -> None:
         install_cmd = dep.get("install", "")
         if check_cmd:
             try:
-                subprocess.run(shlex.split(check_cmd), check=True, capture_output=True, timeout=5)
+                subprocess.run(shlex.split(check_cmd, posix=os.name == "posix"), check=True, capture_output=True, timeout=5)
             except Exception:
                 if install_cmd:
                     print(f"\n  ⚠ '{dep.get('name', '')}' not found. Install with:")
@@ -398,6 +420,10 @@ def cmd_status(args) -> None:
     print(f"    User profile:       {_mark(mem_config.get('user_profile_enabled', True))}")
     print(f"    Memory tool:        {_mark(memory_tool_enabled)}")
     print(f"  Provider:  {provider_name or '(none — built-in only)'}")
+    if provider_name == "hindsight" and getattr(sys, "frozen", False):
+        from tools.frozen_hindsight import INSTALL_HINT, activate
+        if not activate():
+            print(f"  {INSTALL_HINT}")
 
     providers = _get_available_providers()
     match = _find_provider(providers, provider_name)
@@ -476,5 +502,18 @@ def memory_command(args) -> None:
             print(f"Memory setup failed: {exc}", file=sys.stderr)
             print("Correct the dependency error and retry setup.", file=sys.stderr)
             raise SystemExit(1) from exc
+    elif getattr(args, "memory_command", None) == "install":
+        # CN fork: `hermes memory install hindsight` — the Desktop installs the optional external
+        # memory component on demand into the frozen runtime.
+        from tools.runtime_compat import is_frozen_runtime
+        if is_frozen_runtime():
+            from tools.frozen_hindsight import install
+            try:
+                install()
+            except (OSError, ValueError, TimeoutError) as exc:
+                raise SystemExit(f"Hindsight 安装失败：{exc}") from exc
+            print("外部记忆组件已安装，请重启 Hermes。")
+        else:
+            _install_dependencies(args.provider)
     else:
         cmd_status(args)

@@ -1,6 +1,6 @@
 """Tests for the kanban CLI surface (hermes_cli.kanban)."""
-
 from __future__ import annotations
+
 
 import argparse
 import json
@@ -291,5 +291,4 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
-
 

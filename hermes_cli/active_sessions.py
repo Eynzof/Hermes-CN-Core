@@ -4,8 +4,8 @@ The session database records persisted conversations; this module records
 currently open chat surfaces, including idle CLI/TUI sessions that have not
 written a transcript row yet.
 """
-
 from __future__ import annotations
+
 
 import json
 import logging
@@ -215,14 +215,41 @@ def _flock(fh, *, lock: bool, timeout: Optional[float] = None) -> None:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX if lock else fcntl.LOCK_UN)
 
 
+# Bound on how long one acquisition waits for another holder.  Windows'
+# ``msvcrt.locking(LK_LOCK)`` already gives up after ~10 s; POSIX ``flock`` has
+# no timeout of its own, so a stuck holder used to freeze every caller (new
+# session, idle reaper, status snapshot) for good.
+_FILE_LOCK_TIMEOUT_S = 30.0
+_FILE_LOCK_POLL_S = 0.05
+
+# Registry lock paths held by the current thread.  The lock is not re-entrant:
+# a second acquisition on the same thread opens a new handle and waits on
+# itself.  Detect that and fail fast instead of hanging.
+_held_locks = threading.local()
+
+
+def _held_lock_paths() -> set[str]:
+    held = getattr(_held_locks, "paths", None)
+    if held is None:
+        held = set()
+        _held_locks.paths = held
+    return held
+
+
 class _FileLock:
     def __init__(self, path: Path, *, timeout: Optional[float] = None):
         self.path = path
-        self.timeout = timeout
+        self.timeout = _FILE_LOCK_TIMEOUT_S if timeout is None else timeout
         self._fh = None
+        self._key: str | None = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = os.path.abspath(str(self.path))
+        if key in _held_lock_paths():
+            raise RuntimeError(
+                f"active session file lock re-entered on the same thread: {self.path}"
+            )
         self._fh = open(self.path, "a+b")
         try:
             _flock(self._fh, lock=True, timeout=self.timeout)
@@ -230,9 +257,14 @@ class _FileLock:
             self._fh.close()
             self._fh = None
             raise RuntimeError(f"file lock unavailable: {self.path}") from exc
+        self._key = key
+        _held_lock_paths().add(key)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self._key is not None:
+            _held_lock_paths().discard(self._key)
+            self._key = None
         fh, self._fh = self._fh, None
         if fh is not None:
             with suppress(Exception):
@@ -441,10 +473,16 @@ def _pid_liveness(pid: Any, process_start_time: Any = None, *, lenient: bool = F
             return unknown_dead
     expected_start = _optional_float(process_start_time)
     if expected_start is None:
-        return True
+        # CN fork: no recorded start time — cannot verify this PID belongs to the
+        # original process.  Only trust our own PID to avoid permanent
+        # false-positive blocking of new sessions after a crash.
+        return is_self
     current_start = _own_start_time() if is_self else _process_start_time(pid_int)
     if current_start is None:
-        return True if lenient else None
+        # CN fork: cannot read the current start time — only trust our own PID
+        # (lenient path); otherwise a stale lease from a crashed process whose PID
+        # was reused is never pruned. Strict callers keep upstream's "unknowable".
+        return is_self if lenient else None
     return abs(current_start - expected_start) < 0.001
 
 

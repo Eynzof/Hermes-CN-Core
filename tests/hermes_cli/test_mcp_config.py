@@ -970,3 +970,18 @@ def test_tool_filters_keeps_explicit_empty_include():
     assert _tool_filters({"tools": {"include": []}}) == ([], None)
     assert _tool_filters({"tools": {"include": "bad", "exclude": ["x"]}}) == (None, ["x"])
     assert _tool_filters({}) == (None, None)
+
+
+def test_cancelled_probe_future_does_not_cancel_dashboard_handler():
+    import asyncio
+    from concurrent.futures import CancelledError
+    from hermes_cli.mcp_config import _unwrap_exception_group
+
+    def probe():
+        raise _unwrap_exception_group(CancelledError())
+
+    async def request():
+        with pytest.raises(RuntimeError, match="connection reload"):
+            await asyncio.to_thread(probe)
+
+    asyncio.run(request())

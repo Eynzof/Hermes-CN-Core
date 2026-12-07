@@ -1,8 +1,8 @@
 """Credential-pool auth subcommands."""
-
 from __future__ import annotations
 from pm import install_hint
 from hermes_cli.cli_output import line_input
+
 
 import math
 import sys

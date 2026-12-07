@@ -1342,19 +1342,26 @@ def _merge_partial_save(raw: dict, override: dict) -> dict:
     return result
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
+def _deep_merge(base: dict, override: dict, replace_keys: Optional[set] = None) -> dict:
     """Recursively merge *override* into *base*: dict-over-dict recurses (so overriding one leaf
     keeps sibling defaults), and ``None`` over a dict section is ignored.
 
     An empty section key in config.yaml (``terminal:`` with no value) parses as YAML ``None``; treating that
     as an override would replace the entire default dict with ``None`` and crash every downstream consumer
     that expects a mapping (#58277).
+
+    [CN-fork] *replace_keys*: keys whose dict value is replaced outright (not deep-merged) when the
+    key is explicitly present in *override* (Desktop ``PUT /api/config`` sends ``providers`` whole,
+    so a provider removed in the form must disappear). Omitted keys stay untouched.
     """
     result = base.copy()
     for key, value in override.items():
         over_dict = isinstance(result.get(key), dict)
         if over_dict and isinstance(value, dict):
-            result[key] = _deep_merge(result[key], value)
+            if replace_keys and key in replace_keys:
+                result[key] = value
+            else:
+                result[key] = _deep_merge(result[key], value, replace_keys)
         elif not (over_dict and value is None):
             result[key] = value
     return result
@@ -1911,7 +1918,10 @@ TERMINAL_CONFIG_ENV_MAP = {
             "docker_volumes", "docker_env", "docker_mount_cwd_to_workspace", "docker_network",
             "docker_extra_args", "docker_shm_size", "docker_run_as_host_user", "docker_snap_compat",
             "docker_persist_across_processes", "docker_shared_container_key",
-            "docker_orphan_reaper", "sandbox_dir", "persistent_shell", "home_mode")}}
+            "docker_orphan_reaper", "sandbox_dir", "persistent_shell", "home_mode")},
+    # [CN-fork] Windows shell choice (auto|powershell|bash) read by terminal_backends.local.
+    "shell": "HERMES_SHELL_TYPE",
+}
 
 
 def _terminal_env_value(value: Any) -> str:
@@ -2295,8 +2305,40 @@ def save_config(
         _secure_file(config_path)
         _RAW_CONFIG_CACHE.pop(str(config_path), None)
         _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
+        # [CN-fork] New sessions must see newly configured providers immediately. Existing agents
+        # keep their bound tools/prompt; only the discovery caches expire.
+        registry_module = sys.modules.get("tools.registry")
+        if registry_module is not None and hasattr(registry_module, "invalidate_check_fn_cache"):
+            registry_module.invalidate_check_fn_cache()
+        model_tools_module = sys.modules.get("model_tools")
+        if model_tools_module is not None and hasattr(model_tools_module, "_clear_tool_defs_cache"):
+            model_tools_module._clear_tool_defs_cache()
     from hermes_cli.observability.shared_metrics_disabled import record_config_saved
     record_config_saved(_raw_for_paths, current_normalized)
+
+
+def ensure_starter_config_file() -> Optional[Path]:
+    """[CN-fork] Create a minimal first-run config.yaml if the user has none.
+
+    load_config() returns in-memory defaults when config.yaml is absent; the Desktop/dashboard
+    entrypoints still need a real file on first launch so new desktop users have an obvious
+    configuration surface. Keep it small; do not materialize DEFAULT_CONFIG here."""
+    if is_managed():
+        return None
+    config_path = get_config_path()
+    if config_path.exists() or os.path.lexists(config_path):  # config-reader: ok — [CN-fork] existence probe before seeding the desktop starter file
+        return None
+    ensure_hermes_home()
+    if config_path.exists() or os.path.lexists(config_path):  # config-reader: ok — [CN-fork] re-probe after creating HERMES_HOME
+        return None
+    starter = {
+        "_config_version": DEFAULT_CONFIG.get("_config_version", 1),
+        "model": {"provider": "", "default": ""},
+        "providers": {},
+    }
+    atomic_config_write(config_path, starter, extra_content_on_create=_SECURITY_COMMENT + _FALLBACK_COMMENT)
+    _secure_file(config_path)
+    return config_path if config_path.exists() else None  # config-reader: ok — [CN-fork] confirm the starter file landed
 
 
 def load_env() -> dict[str, str]:

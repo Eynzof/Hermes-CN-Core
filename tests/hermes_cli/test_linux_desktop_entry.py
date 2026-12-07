@@ -152,6 +152,10 @@ def test_install_icon_copy_failure_falls_back_to_absolute(
     assert values["Terminal"] == "false"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows baseline: st_mode has no S_IXUSR bits (POSIX file mode)",
+)
 def test_installed_entry_is_executable(tmp_path, xdg_home, monkeypatch):
     root = _make_project(tmp_path)
     monkeypatch.setattr(
@@ -164,6 +168,10 @@ def test_installed_entry_is_executable(tmp_path, xdg_home, monkeypatch):
     assert entry.stat().st_mode & stat.S_IXUSR
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows baseline: interpreter path is quoted/escaped in Exec",
+)
 def test_exec_falls_back_to_interpreter_module(tmp_path, xdg_home, monkeypatch):
     root = _make_project(tmp_path)
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", lambda: None)

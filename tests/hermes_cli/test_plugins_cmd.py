@@ -23,6 +23,7 @@ from hermes_cli.plugins_cmd import (
     _sanitize_plugin_name,
 )
 from hermes_cli.plugins_cmd_install import _refuse_unavailable_portable_plugin
+import sys
 
 
 def _write_portable_app_plugin(root: Path, app: Path, os_key: str | None = None) -> None:
@@ -581,6 +582,7 @@ class TestPromptPluginEnvVars:
 # ── curses_radiolist ─────────────────────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="curses is not available on Windows")
 class TestCursesRadiolist:
     """Test the curses_radiolist function."""
 

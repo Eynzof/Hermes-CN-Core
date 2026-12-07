@@ -13,8 +13,8 @@ Two-part fix under test:
   when the requested path is occupied by another task's branch (heals
   pre-existing rows that still carry a shared path).
 """
-
 from __future__ import annotations
+
 
 import subprocess
 from pathlib import Path
@@ -127,7 +127,6 @@ def test_resolve_worktree_falls_back_when_path_occupied(kanban_home, tmp_path):
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert head == "wt/sibling"
-
 
 
 

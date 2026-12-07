@@ -9,8 +9,8 @@ back to the ``CANONICAL_PROVIDERS`` entry's ``label`` / ``tui_desc`` and the ``O
 signup URL (many profiles leave these blank, and openai-api, tencent-tokenplan, xai-oauth have no
 profile at all — the fallbacks are load-bearing).
 """
-
 from __future__ import annotations
+
 
 from dataclasses import dataclass
 

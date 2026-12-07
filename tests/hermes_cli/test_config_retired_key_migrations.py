@@ -92,7 +92,9 @@ _TRIGGER_EVERYTHING = {
                 "background_process_notifications": "all"},
     "compression": {"summary_model": "m", "threshold_tokens": 256000},
     "plugins": {"enabled": ["observability/nemo_relay"]},
-    "memory": {"write_mode": "approve"}, "skills": {"write_mode": "off"}, "model_catalog": {"ttl_hours": 24},
+    "memory": {"write_mode": "approve"}, "skills": {"write_mode": "off"}, "model_catalog": {"ttl_hours": 24,
+    # [CN-fork] v28 rewrites the historical upstream catalog URL to the CN Desktop mirror.
+    "url": "https://hermes-agent.nousresearch.com/docs/api/model-catalog.json"},
     "agent": {"verify_on_stop": True, "clarify_timeout": 3600},
     "delegation": {"max_async_children": 7, "max_iterations": 50, "max_concurrent_children": 3},
     "platform_toolsets": {"cli": ["terminal", "bfl", "web"]}, "known_builtin_toolsets": {"cli": ["bfl"]},

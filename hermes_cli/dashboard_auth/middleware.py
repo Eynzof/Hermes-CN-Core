@@ -177,6 +177,16 @@ _SESSION_TOKEN_HEADER = "x-hermes-session-token"
 _SESSION_TOKEN_PROVIDER = "session-token"
 
 
+def has_verified_status_session(request: Request) -> bool:
+    """CN fork: check an existing credential on the public status route without rotating a session.
+
+    Kept as a compat name for fork callers; delegates to upstream :func:`peek_session` (same
+    side-effect-free verification: no refresh, no cookie writes, no audit records)."""
+    if getattr(request.state, "session", None) is not None:
+        return True
+    return peek_session(request) is not None
+
+
 def _session_token_header_session(request: Request):
     """The Session for the deployment session token in ``X-Hermes-Session-Token``, or ``None``.
 

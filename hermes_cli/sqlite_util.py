@@ -5,8 +5,8 @@ shape. Every hand-rolled ``_connect``/``_transaction`` pair used to re-carry the
 ``with conn:`` only commits — it never closes, so each call leaked a connection and its WAL/SHM fds
 until GC, exhausting ``RLIMIT_NOFILE`` on long-running gateways) and at least one copy missed it.
 """
-
 from __future__ import annotations
+
 
 import contextlib
 import sqlite3

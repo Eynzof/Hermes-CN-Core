@@ -93,7 +93,8 @@ def test_explicit_empty_platform_toolsets_merge_no_mcp_servers():
     assert _get_platform_tools(config, "cli") == set()
 
     config["platform_toolsets"]["cli"] = ["no_mcp"]
-    assert _get_platform_tools(config, "cli") == set()
+    # [CN-fork] P-039: context_engine is a default toolset for every engine; only an explicit empty list drops it.
+    assert _get_platform_tools(config, "cli") - {"context_engine"} == set()
 
 
 def test_explicit_empty_gateway_platform_toolsets_keep_mcp_controls():
@@ -103,12 +104,13 @@ def test_explicit_empty_gateway_platform_toolsets_keep_mcp_controls():
 
     assert _get_platform_tools({"mcp_servers": servers, "platform_toolsets": {"email": []}}, "email") == set()
     assert {"alpha", "beta"} <= _get_platform_tools({"mcp_servers": servers}, "email")
+    # [CN-fork] P-039: context_engine rides along with any non-empty selection.
     assert _get_platform_tools(
         {"mcp_servers": servers, "platform_toolsets": {"email": ["terminal", "alpha"]}}, "email",
-    ) == {"terminal", "alpha"}
+    ) - {"context_engine"} == {"terminal", "alpha"}
     assert _get_platform_tools(
         {"mcp_servers": servers, "platform_toolsets": {"email": ["terminal"]}}, "email",
-    ) == {"terminal", "alpha", "beta"}
+    ) - {"context_engine"} == {"terminal", "alpha", "beta"}
 
 
 def test_scalar_platform_toolsets_fall_back_to_platform_default():

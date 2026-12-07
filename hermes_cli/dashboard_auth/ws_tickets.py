@@ -12,6 +12,7 @@ so browser XSS cannot read it; grants no more than a ticket). In-memory; ``time.
 """
 from __future__ import annotations
 
+
 import secrets
 import threading
 import time

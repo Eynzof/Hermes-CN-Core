@@ -3,8 +3,8 @@
 Both surfaces call ``handle_suggestions_command(args, origin=...)`` and present the returned text,
 so the two surfaces can never drift. Subcommands are listed in ``_USAGE``.
 """
-
 from __future__ import annotations
+
 
 import logging
 from typing import Any, Dict, Optional

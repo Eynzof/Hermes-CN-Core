@@ -65,11 +65,13 @@ def _wrap(kind: str, title: str, warning, model_name: str, provider: Optional[st
 
 def _cost_guard(
     model_name: str, provider: Optional[str], base_url: Optional[str], api_key: Optional[str],
-    model_info: Optional[ModelInfo], ctx: Optional[SelectionContext] = None) -> Optional[SelectionWarning]:
+    model_info: Optional[ModelInfo], ctx: Optional[SelectionContext] = None, *,
+    allow_network: bool = True) -> Optional[SelectionWarning]:
     from hermes_cli.model_cost_guard import expensive_model_warning
 
     warning = expensive_model_warning(
-        model_name, provider=provider, base_url=base_url, api_key=api_key, model_info=model_info)
+        model_name, provider=provider, base_url=base_url, api_key=api_key, model_info=model_info,
+        allow_network=allow_network)
     return _wrap("cost", "Expensive Model Warning", warning, model_name, provider)
 
 
@@ -140,15 +142,25 @@ def selection_warnings(
     model_name: str, *, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None, model_info: Optional[ModelInfo] = None,
     include_kinds: Optional[Iterable[str]] = None,
-    selection_context: Optional[SelectionContext] = None) -> list[SelectionWarning]:
+    selection_context: Optional[SelectionContext] = None,
+    allow_network: bool = True) -> list[SelectionWarning]:
     """Warnings from every registered guard (empty in the common case). ``include_kinds`` restricts
     which kinds are returned; ``selection_context`` carries live-session facts for switch-aware guards.
-    Guard exceptions are swallowed — never break model selection."""
+    Guard exceptions are swallowed — never break model selection.
+
+    CN P-028: ``allow_network=False`` keeps the cost guard on the models.dev
+    cache / bundled snapshot so a model switch never blocks on the network.
+    Switch surfaces (cli.py, tui_gateway/server.py) pass it; without the
+    parameter here those calls raised TypeError and no guard ever fired."""
     wanted = set(include_kinds) if include_kinds is not None else None
     results: list[SelectionWarning] = []
     for guard in _GUARDS:
         try:
-            warning = guard(model_name, provider, base_url, api_key, model_info, selection_context)
+            if guard is _cost_guard:
+                warning = guard(model_name, provider, base_url, api_key, model_info, selection_context,
+                                allow_network=allow_network)
+            else:
+                warning = guard(model_name, provider, base_url, api_key, model_info, selection_context)
         except Exception:
             continue
         if warning is not None and (wanted is None or warning.kind in wanted):
@@ -165,12 +177,13 @@ def combined_selection_warning(
     model_name: str, *, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None, model_info: Optional[ModelInfo] = None,
     selection_context: Optional[SelectionContext] = None,
+    allow_network: bool = True,
 ) -> Optional[SelectionWarning]:
     """Drop-in for ``expensive_model_warning`` call sites: ``None``, the single warning, or a merged
     ``kind="multiple"`` warning stacking every message."""
     warnings = selection_warnings(
         model_name, provider=provider, base_url=base_url, api_key=api_key, model_info=model_info,
-        selection_context=selection_context)
+        selection_context=selection_context, allow_network=allow_network)
     if not warnings:
         return None
     if len(warnings) == 1:

@@ -1,4 +1,11 @@
-"""Voice defaults shared by configuration loaders and the gateway."""
+"""Voice defaults shared by configuration loaders and the gateway.
+
+CN fork: ``DEFAULT_EDGE_VOICE`` — the Chinese desktop runtime (frozen) defaults
+Edge TTS to a Chinese voice; the source CLI keeps the upstream English voice.
+"""
+from tools.runtime_compat import is_frozen_runtime
+
+DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural" if is_frozen_runtime() else "en-US-AriaNeural"
 
 VOICE_DEFAULTS = {
     # How the Desktop voice conversation is wired:

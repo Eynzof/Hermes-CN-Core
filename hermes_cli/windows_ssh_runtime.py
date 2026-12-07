@@ -1,5 +1,4 @@
 """Native Windows trust boundary for Desktop SSH backend lifecycle."""
-
 from __future__ import annotations
 
 import contextlib
@@ -13,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_constants import get_default_hermes_root
 
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
@@ -366,7 +366,8 @@ def _resolve_direct_command(hermes_path: str) -> list[str]:
     No assumption about python.exe beside an external bin launcher is valid.
     """
     out = subprocess.run([hermes_path, "--print-runtime-command"], capture_output=True,
-                         text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+                         text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                         creationflags=windows_hide_flags())  # CN fork: no console flash
     if out.returncode != 0:
         raise ValueError("could not resolve Hermes runtime; refresh this installation's launcher")
     try:
@@ -439,8 +440,9 @@ def inspect_hermes(hermes_path: str) -> dict[str, Any]:
     path = os.path.abspath(hermes_path)
     if not os.path.isabs(hermes_path) or not os.path.isfile(path):
         raise ValueError("Hermes path is not an executable file")
-    version = subprocess.run([path, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False)
-    help_result = subprocess.run([path, "serve", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False)
+    # CN fork: creationflags hides the console window flash on Windows.
+    version = subprocess.run([path, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False, creationflags=windows_hide_flags())
+    help_result = subprocess.run([path, "serve", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False, creationflags=windows_hide_flags())
     help_text = help_result.stdout + help_result.stderr
     return {
         "path": path,

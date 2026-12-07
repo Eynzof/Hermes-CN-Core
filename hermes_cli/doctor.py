@@ -107,10 +107,39 @@ def _check_api_connectivity(should_fix: bool, f: Finding) -> None:
             f.issues.extend(r.issues)
 
 
+@doctor_check(on_error="")
+def _check_frozen_speech(should_fix: bool, f: Finding) -> None:
+    """CN fork: where the frozen Desktop runtime's replaceable Edge TTS component is loaded from."""
+    if not getattr(sys, "frozen", False):
+        return
+    from hermes_cli.doctor_report import check_ok
+    from tools.frozen_speech import provider_location
+    _section("Desktop Runtime Components")
+    check_ok(f"Edge 朗读：{provider_location()}")
+
+
+@doctor_check(on_error="")
+def _check_windows_defender_hint(should_fix: bool, f: Finding) -> None:
+    """CN fork: on Windows, suggest a Defender exclusion for HERMES_HOME (informational only).
+
+    Real-time Defender scanning of Hermes's many small cache / ``.pyc`` / lock files adds file-I/O
+    latency to imports and tool writes. No settings are changed; renders nothing off Windows."""
+    try:
+        from terminal_backends.windows_env import suggest_defender_exclusion
+    except Exception:
+        return
+    hint = suggest_defender_exclusion()
+    if hint:
+        _section("Windows Performance")
+        check_info(hint)
+
+
 # Ordered (section title, check). None title = check prints its own header (or none); order is user-visible.
 DOCTOR_CHECKS = (
     ('Security Advisories', _check_security_advisories), ('MCP Server Security', _check_mcp_security),
+    (None, _check_frozen_speech),  # CN fork
     ('Python Environment', _check_python_environment), ('SSL / CA Certificates', _check_certificates),
+    (None, _check_windows_defender_hint),  # CN fork
     ('Required Packages', _check_required_packages), (None, _check_web_dashboard_import),
     ('Configuration Files', _check_env_file),
     (None, _check_config_file), (None, _check_config_drift),

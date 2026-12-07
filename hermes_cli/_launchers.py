@@ -45,6 +45,13 @@ def runtime_command(repo_root: Path, args=(), *, module: str = "hermes_cli.main"
     child start. Nix and developer interpreters retain their external owner.
     No selected generation or ambient PYTHONPATH is captured in the command.
     """
+    # CN fork: the PyInstaller-frozen Desktop runtime has no ``-I -c`` bootstrap —
+    # sys.executable IS the Hermes CLI binary, so a ``hermes_cli.main`` command is
+    # simply ``[sys.executable, *args]`` (tools.runtime_compat.hermes_cli_argv).
+    # The frozen test stays inline: published source launchers run this module with
+    # only the stdlib importable, so ``tools`` must not be imported on that path.
+    if code is None and module == "hermes_cli.main" and getattr(sys, "frozen", False):
+        return [sys.executable, *(str(a) for a in args)]
     root = Path(repo_root).resolve()
     python = python or resolve_store_python(root) or Path(sys.executable)
     entry = f"exec({_inline_string_literal(code)})" if code is not None else (

@@ -77,4 +77,3 @@ class TestOsc52MultiplexerWrapping:
         assert "]52;c;" in seq
         assert seq.endswith("\x1b\\")
 
-

@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 
 from hermes_cli.models import (
+    _MODELS_DEV_PREFERRED,
     _PROVIDER_MODELS,
     _merge_with_models_dev,
     provider_model_ids,
@@ -58,6 +59,31 @@ class TestMergeHelper:
 
 
 class TestProviderModelIdsPreferred:
+
+
+
+
+    def test_kimi_coding_offline_catalog_includes_k3(self):
+        """Native Kimi users must see the newest models without live catalog help."""
+        assert "kimi-coding" not in _MODELS_DEV_PREFERRED
+        with patch("agent.models_dev.list_agentic_models", return_value=[]):
+            out = provider_model_ids("kimi-coding")
+        assert "kimi-k3" in out
+        assert "kimi-k2.7-code" in out
+
+    def test_kimi_coding_live_catalog_does_not_hide_curated_k3(self):
+        """Kimi /models can lag inference; live results must not replace curated."""
+        with (
+            patch(
+                "hermes_cli.auth.resolve_api_key_provider_credentials",
+                return_value={"api_key": "sk-test", "base_url": "https://api.moonshot.ai/v1"},
+            ),
+            patch("providers.base.ProviderProfile.fetch_models", return_value=["kimi-k2.6"]),
+        ):
+            out = provider_model_ids("kimi-coding")
+        # Curated-first order; the newest curated models stay ahead of live.
+        assert out[:3] == ["kimi-k3", "kimi-k2.7-code", "kimi-k2.6"]
+
 
     def test_k3_live_discovery_is_scoped_to_kimi_coding_endpoint(self):
         """Coding keys discover K3; legacy Moonshot keys must not advertise it."""

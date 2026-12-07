@@ -131,7 +131,8 @@ def test_quick_snapshot_is_published_with_manifest(tmp_path, monkeypatch) -> Non
         (home / "state-snapshots" / snapshot_id / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["id"] == snapshot_id
-    assert manifest["files"] == {"config.yaml": 10}
+    snapshot_file = home / "state-snapshots" / snapshot_id / "config.yaml"
+    assert manifest["files"] == {"config.yaml": snapshot_file.stat().st_size}
 
 
 @pytest.mark.platforms("posix")  # POSIX permission bits

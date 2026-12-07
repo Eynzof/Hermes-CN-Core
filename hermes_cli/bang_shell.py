@@ -5,8 +5,8 @@ never invoked — no user/assistant message or tool result enters history — so
 zero tokens and cannot perturb role alternation or the prompt cache. CLI-only by design:
 gateway/API/cron sessions have their own shells and no composer (:func:`bang_shell_enabled`).
 """
-
 from __future__ import annotations
+
 
 import os
 import subprocess

@@ -605,6 +605,15 @@ def _detect_light_mode() -> bool:
     global _LIGHT_MODE_CACHE
     if _LIGHT_MODE_CACHE is not None:
         return _LIGHT_MODE_CACHE
+    # [CN-fork] An explicit config ``display.theme: light|dark`` wins over terminal detection.
+    try:
+        from hermes_cli.config import load_config_readonly
+        theme = ((load_config_readonly() or {}).get("display") or {}).get("theme", "auto")
+        if theme in ("light", "dark"):
+            _LIGHT_MODE_CACHE = theme == "light"
+            return _LIGHT_MODE_CACHE
+    except Exception:
+        pass  # fall through to auto-detection
     try:
         result = _detect_light_mode_uncached()
     except Exception:

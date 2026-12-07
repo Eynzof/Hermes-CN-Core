@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import gateway
+import sys
 
 pytestmark = pytest.mark.platforms("linux")
 
@@ -159,6 +160,7 @@ class TestEnsureSystemServiceLinger:
         gateway._ensure_system_service_linger("alice")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="systemd/linger is Linux-only")
 def test_systemd_install_calls_linger_helper(monkeypatch, tmp_path, capsys):
     unit_path = tmp_path / "systemd" / "user" / "hermes-gateway.service"
 

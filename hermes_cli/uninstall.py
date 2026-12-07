@@ -99,6 +99,20 @@ def _refuse_if_steward_owned() -> None:
     raise SystemExit(1)
 
 
+def _path_contains(parent: Path, child: Path) -> bool:
+    """Return True when ``child`` is inside ``parent`` after resolution."""
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _data_dir_inside_install(project_root: Path, hermes_home: Path) -> bool:
+    """Return True for self-contained layouts like <install>/data."""
+    return _path_contains(project_root, hermes_home)
+
+
 def find_shell_configs() -> list:
     """Find shell configuration files that might have PATH entries."""
     home = Path.home()
@@ -399,9 +413,12 @@ def remove_path_from_windows_registry(hermes_home: Path, *, include_managed_bin:
 
 
 def remove_hermes_env_vars_windows() -> list[str]:
-    """Delete HERMES_HOME and HERMES_GIT_BASH_PATH from User-scope env vars."""
+    """Delete HERMES_HOME from User-scope env vars.
+
+    CN fork: the Windows build uses native PowerShell (no Git Bash), so
+    HERMES_GIT_BASH_PATH is not ours to delete."""
     def edit(winreg, key, removed):
-        for name in ("HERMES_HOME", "HERMES_GIT_BASH_PATH"):
+        for name in ("HERMES_HOME",):
             try:
                 winreg.QueryValueEx(key, name)
             except FileNotFoundError:
@@ -619,7 +636,13 @@ def _uninstall_profile(profile) -> None:
     log_info(f"Uninstalling profile '{name}'...")
 
     # 1. Gateway service, via `python -m hermes_cli.main` (the `hermes` wrapper may be half-gone).
-    hermes_invocation = [sys.executable, "-P", "-m", "hermes_cli.main", "--profile", name]
+    #    CN fork: under the PyInstaller-frozen portable runtime sys.executable IS
+    #    the CLI binary, so the ``-P -m hermes_cli.main`` prefix is dropped.
+    from tools.runtime_compat import is_frozen_runtime
+
+    hermes_invocation = (
+        [sys.executable, "--profile", name] if is_frozen_runtime()
+        else [sys.executable, "-P", "-m", "hermes_cli.main", "--profile", name])
     for subcmd in ("stop", "uninstall"):
         try:
             subprocess.run(
@@ -1129,7 +1152,7 @@ def _perform_uninstall(
          lambda: remove_path_from_windows_registry(
              Path(os.path.expandvars(str(hermes_home))), include_managed_bin=sweep_managed_bin),
          "Removed from User PATH: {}", "No Hermes-owned PATH entries in User environment"),
-        (windows, "Removing HERMES_HOME / HERMES_GIT_BASH_PATH User env vars...",
+        (windows, "Removing HERMES_HOME User env var...",
          remove_hermes_env_vars_windows, "Removed User env var: {}", "No Hermes-set User env vars to remove"),
         (True, "Removing hermes command...", remove_wrapper_script, "Removed {}", "No wrapper script found"),
         (windows, "Removing Windows hermes launchers...",
@@ -1165,7 +1188,20 @@ def _perform_uninstall(
 
     # 4. Remove installation directory (code) — we may be running from inside it.
     log_info("Removing installation directory...")
-    _rmtree_step(project_root)
+    if not full_uninstall and project_root.exists() and _data_dir_inside_install(project_root, hermes_home):
+        # CN fork: self-contained layout (<install>/data) — removing the
+        # checkout would take the user's data with it in keep-data mode.
+        log_warn(
+            "Self-contained install detected: Hermes data lives inside "
+            f"{project_root}."
+        )
+        log_info(
+            "Keeping the installation directory to preserve data. "
+            "Choose full uninstall to remove code and data together, "
+            "or delete code files manually after moving the data directory."
+        )
+    else:
+        _rmtree_step(project_root)
     # 4b. Windows installer tooling (PortableGit, Node, gateway-service) is not user data:
     #     safe to remove in keep-data mode too.
     if windows:

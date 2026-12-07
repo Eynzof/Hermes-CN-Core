@@ -1,7 +1,7 @@
 """Migrate Hermes MCP server config and Codex's installed curated plugins into ~/.codex/config.toml.
 """
-
 from __future__ import annotations
+
 
 import logging
 import os
@@ -405,6 +405,17 @@ def _build_hermes_tools_mcp_entry() -> dict:
     # Quiet mode + redaction defaults so the MCP wire stays clean.
     env["HERMES_QUIET"] = "1"
     env["HERMES_REDACT_SECRETS"] = env.get("HERMES_REDACT_SECRETS", "true")
+    # CN fork: in the PyInstaller-frozen portable runtime sys.executable IS the Hermes CLI
+    # binary, so ``-m agent.transports.hermes_tools_mcp_server`` would run `hermes -m ...` and
+    # fail with argparse's "invalid choice". There is no standalone python for codex to launch;
+    # refuse the migration with a clear message instead of writing a broken config.toml entry.
+    from tools.runtime_compat import is_frozen_runtime
+
+    if is_frozen_runtime():
+        raise RuntimeError(
+            "Codex plugin migration is not supported in the portable desktop "
+            "runtime (no standalone python to run the Hermes MCP server)."
+        )
     return {
         "command": sys.executable,
         # -P: codex starts this in the user's workspace, which must not shadow Hermes' own packages.

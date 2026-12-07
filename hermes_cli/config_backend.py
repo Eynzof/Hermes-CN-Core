@@ -19,6 +19,7 @@ whatever user layer the backend returns.
 """
 from __future__ import annotations
 
+import io
 import contextlib
 import contextvars
 import importlib
@@ -208,8 +209,13 @@ class FileBackend:
     @staticmethod
     def read_path(path: Path) -> Any:
         from utils import fast_safe_load
-        with open(path, encoding="utf-8-sig") as f:
-            return fast_safe_load(f)
+        from utils.files import decode_legacy_bytes
+        # [CN-fork] P-051: BOM / legacy GBK. Opened here as before (binary, then decoded) and parsed
+        # from a stream named like the file object it replaces.
+        with open(path, "rb") as f:
+            stream = io.StringIO(decode_legacy_bytes(f.read()))
+        stream.name = str(path)
+        return fast_safe_load(stream)
 
     @staticmethod
     def read_path_readonly(path: Path) -> Any:

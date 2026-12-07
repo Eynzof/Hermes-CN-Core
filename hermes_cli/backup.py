@@ -120,10 +120,17 @@ _KEPT_CACHE_SUBDIRS = {
     "images", "audio", "videos", "documents", "screenshots", "citations", GENERATED_SUBDIR}
 
 
+_CN_EXCLUDED_ROOT_DIRS = frozenset({"overrides", "extensions"})
+
+
 def _in_excluded_root_dir(rel_path: Path) -> bool:
     """True when *rel_path* is inside a regenerable tree at a profile-home root, a host-managed tree at
     the Hermes root, or is the bridge log."""
     parts = rel_path.parts
+    # CN fork: Desktop-installed optional components (``overrides/``, ``extensions/`` at the Hermes
+    # root — replaceable TTS, on-demand external memory wheels) are re-installable, never backed up.
+    if parts and parts[0] in _CN_EXCLUDED_ROOT_DIRS:
+        return True
     root_entry = profile_root_entry(parts)
     if (root_entry in _EXCLUDED_ROOT_DIRS or root_entry in _EXCLUDED_BACKUP_ROOT_DIRS
             or parts[0] in HOST_MANAGED_ROOT_DIRS):

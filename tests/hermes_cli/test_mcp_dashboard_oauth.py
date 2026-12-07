@@ -154,8 +154,67 @@ def test_cancel_marks_the_flow_terminal_for_a_retrying_worker():
     )
     asyncio.run(flow.publish_authorization_url("https://idp.example/authorize?state=first"))
     _web_server_mcp._mcp_oauth_flows[flow.flow_id] = flow
+    flow.mark_worker_done()  # [CN-fork] 12833c5f8a: cancel waits for the worker; none runs in this test
 
     assert _client().delete("/api/mcp/oauth/flows/flow-cancel-retry").json()["ok"] is True
     with pytest.raises(RuntimeError, match="cancelled"):
         asyncio.run(flow.publish_authorization_url("https://idp.example/authorize?state=second"))
     assert flow.snapshot()["status"] == "error"
+
+
+def test_logout_removes_only_selected_profile_tokens(tmp_path, monkeypatch):
+    # [CN-fork] 253efacc0d：DELETE /api/mcp/servers/{name}/auth?profile=… 只清所选 profile 的令牌
+    # 并禁用该 server（Desktop REST）；v0.23.6 上移植在 hermes_cli/web_routers/mcp.py。
+    from hermes_cli.config import load_config, save_config
+    from hermes_constants import get_hermes_home
+    from mcp.shared.auth import OAuthToken
+    from tools.mcp.oauth import HermesTokenStorage
+
+    current_home = get_hermes_home()
+    work_home = tmp_path / "work"
+    work_home.mkdir()
+    monkeypatch.setattr(_web_server_profiles, "_resolve_profile_dir", lambda _name: work_home)
+    current = HermesTokenStorage("reports", hermes_home=current_home)
+    work = HermesTokenStorage("reports", hermes_home=work_home)
+    for storage in (current, work):
+        asyncio.run(storage.set_tokens(OAuthToken(access_token="test-access", token_type="Bearer")))
+    with _web_server_profiles._profile_scope("work"):
+        save_config({"mcp_servers": {"reports": {"url": "https://mcp.example/mcp", "auth": "oauth", "enabled": True}}})
+
+    response = _client().delete("/api/mcp/servers/reports/auth?profile=work")
+
+    assert response.status_code == 200
+    assert asyncio.run(work.get_tokens()) is None
+    assert asyncio.run(current.get_tokens()) is not None
+    with _web_server_profiles._profile_scope("work"):
+        assert load_config()["mcp_servers"]["reports"]["enabled"] is False
+
+
+def test_cancel_acknowledges_only_after_worker_releases_server():
+    # [CN-fork] 12833c5f8a：取消授权要等 worker 释放 server 后才返回（Desktop 不再 409）；
+    # 官方 cancel_mcp_oauth_flow 立即返回，v0.23.6 上移植在 web_routers/mcp.py 的 _wait_for_flow_worker。
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from tools.mcp.dashboard_oauth import DashboardOAuthFlow
+
+    flow = DashboardOAuthFlow(
+        flow_id="cancel-cleanup", server_name="reports",
+        hermes_home="/tmp/hermes-test", redirect_uri="https://agent.example/callback",
+    )
+    _web_server_mcp._mcp_oauth_flows[flow.flow_id] = flow
+    cancelled = threading.Event()
+    mark_error = flow.mark_error
+
+    def begin_cancel(error, *args, **kwargs):
+        mark_error(error, *args, **kwargs)
+        cancelled.set()
+
+    with patch.object(flow, "mark_error", side_effect=begin_cancel), ThreadPoolExecutor() as pool:
+        response = pool.submit(_client().delete, f"/api/mcp/oauth/flows/{flow.flow_id}")
+        try:
+            assert cancelled.wait(5)
+            assert not response.done(), "Cancellation must retain the busy state during worker cleanup"
+        finally:
+            flow.mark_worker_done()
+        assert response.result(timeout=5).status_code == 200
+        assert flow.worker_done

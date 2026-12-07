@@ -3,8 +3,8 @@
 Observer hooks report what happened. Middleware can change what happens by rewriting a request or
 wrapping the actual execution callback. Agent-loop call sites and plugins share this vocabulary.
 """
-
 from __future__ import annotations
+
 
 import logging
 from copy import deepcopy

@@ -1,8 +1,8 @@
 """CLI subcommand: ``hermes send`` — pipe text from shell scripts to any configured messaging platform
 (Telegram, Discord, Slack, Signal, SMS, etc.).
 """
-
 from __future__ import annotations
+
 
 import argparse
 import json
@@ -33,6 +33,9 @@ def _read_message_body(positional: Optional[str], file_path: Optional[str]) -> O
         if file_path == "-":
             return sys.stdin.read()
         try:
+            # Strict decode on purpose (CN fork): a binary file must fall into the
+            # UnicodeDecodeError branch below, which tells the user to use
+            # MEDIA: instead. errors="replace" would silently send mojibake.
             return Path(file_path).read_text(encoding="utf-8-sig")
         except UnicodeDecodeError:
             _fail(
@@ -115,7 +118,7 @@ def _list_targets(platform_filter: Optional[str], *, json_mode: bool) -> int:
                 f"Configured: {', '.join(sorted(platforms)) or '(none)'}")
         platforms = filtered
     if json_mode:
-        print(json.dumps({"platforms": platforms}, indent=2, default=str))
+        print(json.dumps({"platforms": platforms}, default=str, indent=2))
         return _SUCCESS_EXIT
     if not platforms:
         print("No messaging platforms configured or no channels discovered yet.")

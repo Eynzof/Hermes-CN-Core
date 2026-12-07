@@ -3,8 +3,8 @@
 The schema is small and additive: column additions go through ``add_column_if_missing`` so
 opening an old DB is always safe.
 """
-
 from __future__ import annotations
+
 
 import contextlib
 import os

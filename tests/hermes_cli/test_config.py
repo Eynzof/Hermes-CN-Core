@@ -15,6 +15,7 @@ from hermes_cli.config import (
     check_config_version,
     get_hermes_home,
     ensure_hermes_home,
+    ensure_starter_config_file,
     get_compatible_custom_providers,
     _normalize_max_turns_config,
     is_provider_enabled,
@@ -110,9 +111,6 @@ class TestEnsureHermesHome:
             assert content != DEFAULT_SOUL_MD
 
 
-
-
-
 class TestLoadConfigDefaults:
     def test_returns_defaults_when_no_file(self, tmp_path):
         with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
@@ -148,8 +146,6 @@ class TestLoadConfigParseFailure:
     """
 
 
-
-
     def test_corrupt_config_is_backed_up(self, tmp_path, capsys):
         """A broken config.yaml is snapshotted to a timestamped .bak so the
         user's recoverable overrides survive a later wizard/config-set rewrite.
@@ -175,7 +171,6 @@ class TestLoadConfigParseFailure:
             assert (tmp_path / "config.yaml").read_text() == broken
             # User is told where the backup landed
             assert str(baks[0]) in err
-
 
 
     def test_last_known_good_retained_within_process(self, tmp_path, capsys):
@@ -216,9 +211,6 @@ class TestLoadConfigParseFailure:
             # Warning says we kept the previous config, not defaults
             err = capsys.readouterr().err
             assert "settings it loaded before the edit" in err
-
-
-
 
 
 class TestEmptyConfigSections:
@@ -288,11 +280,70 @@ class TestSaveAndLoadRoundtrip:
 
         assert config_path.read_text(encoding="utf-8") == original
 
+    def test_atomic_config_write_refuses_unreadable_existing_config(self, tmp_path):
+        """The shared chokepoint every sibling write site routes through must
+        fail closed on an unreadable existing config.yaml — this locks in the
+        whole bug class (gateway slash commands, doctor --fix, yuanbao/telegram
+        auto-sethome, tui_gateway _save_cfg), not just the three named paths."""
+        from hermes_cli.config import atomic_config_write
 
+        config_path = tmp_path / "config.yaml"
+        original = "model:\n  provider: openrouter\n"
+        config_path.write_text(original, encoding="utf-8")
 
+        with patch("builtins.open", side_effect=self._deny_config_reads(config_path)):
+            with pytest.raises(RuntimeError, match="cannot be read, so this change was not saved"):
+                atomic_config_write(config_path, {"model": {"provider": "openai"}})
 
+        assert config_path.read_text(encoding="utf-8", errors="replace") == original
 
+    def test_atomic_config_write_creates_new_file(self, tmp_path):
+        """A genuinely absent config.yaml must still be created — the guard
+        only refuses to clobber an existing-but-unreadable file."""
+        from hermes_cli.config import atomic_config_write
 
+        config_path = tmp_path / "config.yaml"
+        assert not config_path.exists()
+        atomic_config_write(config_path, {"model": {"provider": "openrouter"}})
+        assert config_path.exists()
+        assert "openrouter" in config_path.read_text(encoding="utf-8", errors="replace")
+
+    def test_ensure_starter_config_file_creates_minimal_config(self, tmp_path):
+        config_path = tmp_path / "config.yaml"
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            created = ensure_starter_config_file()
+
+        assert created == config_path
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8", errors="replace"))
+        assert raw["_config_version"] == DEFAULT_CONFIG["_config_version"]
+        assert raw["model"] == {"provider": "", "default": ""}
+        assert raw["providers"] == {}
+        assert "agent" not in raw
+        assert "terminal" not in raw
+
+    def test_ensure_starter_config_file_refreshes_no_file_cache(self, tmp_path):
+        config_path = tmp_path / "config.yaml"
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            assert load_config()["_config_version"] == DEFAULT_CONFIG["_config_version"]
+            assert not config_path.exists()
+
+            ensure_starter_config_file()
+            reloaded = load_config()
+
+        assert config_path.exists()
+        assert reloaded["model"]["provider"] == ""
+        assert reloaded["model"]["default"] == ""
+
+    def test_ensure_starter_config_file_does_not_overwrite_existing_config(self, tmp_path):
+        config_path = tmp_path / "config.yaml"
+        original = "model: existing/model\n"
+        config_path.write_text(original, encoding="utf-8")
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            created = ensure_starter_config_file()
+
+        assert created is None
+        assert config_path.read_text(encoding="utf-8", errors="replace") == original
 
 
     def test_config_set_refuses_to_overwrite_unparseable_existing_config(self, tmp_path):
@@ -470,7 +521,6 @@ class TestSaveEnvValueSecure:
             assert "secret" not in str(result).lower()
 
 
-
     def test_save_env_value_preserves_existing_file_mode_on_posix(self, tmp_path):
         """Regression for #31518: pre-existing .env mode (e.g. 0640 for a
         Docker bind-mount that the operator chose) survives subsequent
@@ -640,9 +690,6 @@ class TestSanitizeEnvLines:
     """Tests for semantics-preserving .env line normalization."""
 
 
-
-
-
     def test_migrate_reports_normalized_line_formatting(self, capsys):
         latest_version = DEFAULT_CONFIG["_config_version"]
         with (
@@ -663,9 +710,6 @@ class TestSanitizeEnvLines:
         )
 
 
-
-
-
     def test_glm_suffix_collision_not_split(self):
         """GLM_API_KEY / GLM_BASE_URL must not be mangled by LM_API_KEY / LM_BASE_URL suffixes (#17138)."""
         lines = [
@@ -674,10 +718,6 @@ class TestSanitizeEnvLines:
         ]
         result = _sanitize_env_lines(lines)
         assert result == lines, f"GLM_* lines were corrupted by suffix collision: {result}"
-
-
-
-
 
 
     def test_sanitize_env_file_does_not_rewrite_value_semantics(self, tmp_path):
@@ -709,11 +749,6 @@ class TestOptionalEnvVarsRegistry:
     """Verify that key env vars are registered in OPTIONAL_ENV_VARS."""
 
 
-
-
-
-
-
     def test_max_iterations_not_offered_as_env_var(self):
         """HERMES_MAX_ITERATIONS must NOT be in OPTIONAL_ENV_VARS (issue #17534).
 
@@ -725,8 +760,6 @@ class TestOptionalEnvVarsRegistry:
         """
         from hermes_cli.config import OPTIONAL_ENV_VARS
         assert "HERMES_MAX_ITERATIONS" not in OPTIONAL_ENV_VARS
-
-
 
 
 class TestConfigMigrationSecretPrompts:
@@ -1217,8 +1250,6 @@ class TestInterimAssistantMessageConfig:
         assert "Added display.interim_assistant_messages" not in capsys.readouterr().out
 
 
-
-
 class TestDiscordChannelPromptsConfig:
 
 
@@ -1449,13 +1480,11 @@ class TestEnvWriteDenylist:
             save_env_value(protected_key, "1")
 
 
-
     def test_save_env_value_secure_inherits_denylist(self):
         """The ``_secure`` variant goes through ``save_env_value`` so
         it inherits the gate — verify, don't assume."""
         with pytest.raises(ValueError, match="denylist"):
             save_env_value_secure("LD_PRELOAD", "/tmp/evil.so")
-
 
 
 class TestWriteApprovalMigration:
@@ -1679,6 +1708,178 @@ class TestDelegationCapUnificationMigration:
         assert "delegation" not in raw
 
 
+class TestInlineModelProviderRecoveryMigration:
+    """v33 → v34: recover Desktop inline named-custom provider configs."""
+
+    def _write(self, tmp_path, data):
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump(data),
+            encoding="utf-8",
+        )
+
+    def test_recovers_packycode_provider_from_model_endpoint(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "packycode",
+                    "default": "claude-opus-5",
+                    "base_url": "https://www.packyapi.ai",
+                    "api_mode": "anthropic_messages",
+                    "api_key": "sk-packy",
+                    "context_length": 1000000,
+                },
+            },
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=False):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        assert raw["_config_version"] == DEFAULT_CONFIG["_config_version"]
+        provider = raw["providers"]["packycode"]
+        assert provider["api"] == "https://www.packyapi.ai"
+        assert provider["transport"] == "anthropic_messages"
+        assert provider["default_model"] == "claude-opus-5"
+        assert provider["api_key"] == "sk-packy"
+        assert provider["context_length"] == 1000000
+        assert raw["model"]["api_key"] == "sk-packy"
+
+    def test_repairs_existing_provider_missing_secret_from_inline_key(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "packycode",
+                    "default": "claude-opus-5",
+                    "base_url": "https://www.packyapi.com",
+                    "api_mode": "anthropic_messages",
+                    "api_key": "sk-inline",
+                },
+                "providers": {
+                    "packycode": {
+                        "name": "PackyCode",
+                        "api": "https://www.packyapi.ai",
+                        "transport": "anthropic_messages",
+                        "default_model": "claude-opus-5",
+                    }
+                },
+            },
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=False):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        provider = raw["providers"]["packycode"]
+        assert provider["api"] == "https://www.packyapi.ai"
+        assert provider["transport"] == "anthropic_messages"
+        assert provider["api_key"] == "sk-inline"
+
+    def test_does_not_overwrite_existing_provider_api_key(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "packycode",
+                    "default": "claude-opus-5",
+                    "base_url": "https://www.packyapi.ai",
+                    "api_key": "sk-inline",
+                },
+                "providers": {
+                    "packycode": {
+                        "api": "https://existing.example.com/v1",
+                        "api_key": "sk-existing",
+                    }
+                },
+            },
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=False):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        provider = raw["providers"]["packycode"]
+        assert provider["api"] == "https://existing.example.com/v1"
+        assert provider["api_key"] == "sk-existing"
+
+    def test_does_not_overwrite_existing_provider_key_env(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "packycode",
+                    "base_url": "https://www.packyapi.ai",
+                    "api_key": "sk-inline",
+                },
+                "providers": {
+                    "packycode": {
+                        "api": "https://www.packyapi.ai",
+                        "key_env": "PACKY_EXISTING_KEY",
+                    }
+                },
+            },
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=False):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        provider = raw["providers"]["packycode"]
+        assert provider["key_env"] == "PACKY_EXISTING_KEY"
+        assert "api_key" not in provider
+
+    def test_repairs_existing_provider_from_dotenv_key_env(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "packycode",
+                    "default": "claude-opus-5",
+                    "base_url": "https://www.packyapi.ai",
+                },
+                "providers": {
+                    "packycode": {
+                        "api": "https://www.packyapi.ai",
+                        "transport": "anthropic_messages",
+                    }
+                },
+            },
+        )
+        (tmp_path / ".env").write_text("PACKYCODE_API_KEY=sk-dotenv\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=True):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        provider = raw["providers"]["packycode"]
+        assert provider["key_env"] == "PACKYCODE_API_KEY"
+        assert "api_key" not in provider
+
+    def test_builtin_provider_is_not_recovered(self, tmp_path):
+        self._write(
+            tmp_path,
+            {
+                "_config_version": 33,
+                "model": {
+                    "provider": "openrouter",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key": "sk-openrouter",
+                },
+            },
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=False):
+            migrate_config(interactive=False, quiet=True)
+            raw = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+
+        assert raw["_config_version"] == DEFAULT_CONFIG["_config_version"]
+        assert "providers" not in raw
 class TestBackgroundNotificationsConciseMigration:
     """v34 → v35: move users on the old implicit default 'all' to 'concise'."""
 
@@ -1724,7 +1925,6 @@ class TestBackgroundNotificationsConciseMigration:
         assert "display" not in raw or "background_process_notifications" not in raw.get("display", {})
 
 
-
 class TestConfigNormalizationDoesNotOverwriteUserValues:
     """Regression tests for #27354."""
 
@@ -1748,14 +1948,11 @@ class TestConfigNormalizationDoesNotOverwriteUserValues:
         assert raw["memory"]["user_char_limit"] == 2200
 
 
-
     def test_normalize_max_turns_does_not_inject_default(self):
         result = _normalize_max_turns_config(
             {"_config_version": DEFAULT_CONFIG["_config_version"]}
         )
         assert "max_turns" not in result.get("agent", {})
-
-
 
 
 class TestCodexAppServerAutoConfig:

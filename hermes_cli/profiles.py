@@ -75,6 +75,7 @@ _CLONE_ALL_STRIP: list[str] = [
 # a clone must run. The runtime trio is ``LOCAL_RUNTIME_ROOT_DIRS``, shared with
 # ``hermes_cli.backup._EXCLUDED_ROOT_DIRS`` so the two lists cannot drift.
 _CLONE_ALL_DEFAULT_EXCLUDE_ROOT: frozenset[str] =  frozenset({
+    "overrides", "extensions",  # CN fork: Desktop-managed per-install dirs, not profile data
     "hermes-agent",
     ".worktrees",
     "profiles",
@@ -230,6 +231,7 @@ def profile_path_contains_private_store(parts: tuple[str, ...]) -> bool:
 # layers its distribution-specific additions on top of it. Keep new root
 # artifacts here — not in a downstream copy.
 _DEFAULT_EXPORT_EXCLUDE_ROOT = DEFAULT_EXPORT_EXCLUDE_ROOT = frozenset({
+    "overrides", "extensions",  # CN fork: Desktop-managed per-install dirs, not profile data
     # Infrastructure
     "hermes-agent",         # repo checkout (multi-GB)
     ".worktrees",           # git worktrees
@@ -591,13 +593,19 @@ def remove_wrapper_script(name: str) -> bool:
     except ValueError:
         return False
 
-    wrapper_path = _find_our_wrapper(canon)
-    if wrapper_path is None:
-        return False
-    with contextlib.suppress(Exception):
-        wrapper_path.unlink()
-        return True
-    return False
+    # [CN-fork] 09f199097c: on Windows remove BOTH our ``<alias>.bat`` and a stale pre-``.bat``
+    # extensionless wrapper, so a deleted profile leaves no runnable alias behind.
+    candidates = [_wrapper_path(canon)]
+    if sys.platform == "win32":
+        candidates.append(_get_wrapper_dir() / canon)
+    removed = False
+    for wrapper_path in dict.fromkeys(candidates):
+        if not _is_our_wrapper(wrapper_path):
+            continue
+        with contextlib.suppress(Exception):
+            wrapper_path.unlink()
+            removed = True
+    return removed
 
 
 def find_alias_for_profile(profile_name: str) -> Optional[str]:
@@ -1465,6 +1473,26 @@ def seed_profile_skills(profile_dir: Path, quiet: bool = False, problems: Option
             print(*lines, sep="\n")
 
     try:
+        # PyInstaller-frozen CN portable runtime: sys.executable IS the CLI
+        # binary, so ``sys.executable -c ...`` would run `hermes -c ...` and
+        # fail with argparse's "invalid choice".  Run the skill seeding
+        # in-process instead (sync_skills is importable from the bundle).
+        from tools.runtime_compat import is_frozen_runtime
+
+        if is_frozen_runtime():
+            from tools.skills_sync import sync_skills
+
+            saved_home = os.environ.get("HERMES_HOME")
+            try:
+                os.environ["HERMES_HOME"] = str(profile_dir)
+                r = sync_skills(quiet=True)
+                return json.loads(json.dumps(r, default=str))
+            finally:
+                if saved_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = saved_home
+
         result = subprocess.run(
             [sys.executable, "-c",
              "import json; from tools.skills_sync import sync_skills; "

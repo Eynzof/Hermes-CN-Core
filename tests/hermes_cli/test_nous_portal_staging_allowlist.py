@@ -25,8 +25,8 @@ The allowlist exists only to reject an untrusted NETWORK-provided value
 (a poisoned portal_base_url written to auth.json by a compromised Portal
 response), never a value the operator explicitly configured.
 """
-
 from __future__ import annotations
+import orjson
 
 import json
 import logging
@@ -44,8 +44,7 @@ class TestResolveAccessTokenEnvOverrideWins:
     def _write_auth_file(self, tmp_path, *, stored_portal_url):
         auth_file = tmp_path / "auth.json"
         auth_file.write_text(
-            json.dumps(
-                {
+            orjson.dumps({
                     "version": 1,
                     "active_provider": "nous",
                     "providers": {
@@ -57,8 +56,7 @@ class TestResolveAccessTokenEnvOverrideWins:
                             "expires_at": "2000-01-01T00:00:00+00:00",
                         }
                     },
-                }
-            )
+                }).decode('utf-8')
         )
         return auth_file
 

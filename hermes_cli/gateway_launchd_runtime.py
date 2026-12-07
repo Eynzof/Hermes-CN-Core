@@ -81,7 +81,7 @@ class GatewayJob:
         if self.pid not in (None, wrapper_pid) or not (timeout := _budget(self._deadline, 5)):
             return
         try:
-            out = subprocess.run(["pgrep", "-P", str(wrapper_pid)], capture_output=True, text=True, encoding="utf-8",
+            out = subprocess.run(["pgrep", "-P", str(wrapper_pid)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                  timeout=timeout, check=False, stdin=subprocess.DEVNULL).stdout.split()
         except (OSError, subprocess.TimeoutExpired):
             out = []

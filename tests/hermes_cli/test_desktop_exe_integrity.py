@@ -11,8 +11,8 @@ then refuses to launch it with "This app can't run on your computer"
 These tests exercise PE validation and rejection before publication. Windows
 host/architecture probes stay native; the Linux callback witness checks staging.
 """
-
 from __future__ import annotations
+
 
 import argparse
 import struct
@@ -322,6 +322,7 @@ def test_build_only_fails_when_pack_produces_corrupt_exe(tmp_path, monkeypatch, 
     desktop_dir.mkdir(parents=True)
     (desktop_dir / "package.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(cli_main, "PROJECT_ROOT", root)
+    monkeypatch.setattr(cli_main.sys, "platform", "win32")
 
     live_exe = desktop_dir / "release" / "win-unpacked" / "Hermes.exe"
     make_pe(live_exe, PE_AMD64)  # the previous, working app

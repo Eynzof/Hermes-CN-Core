@@ -203,4 +203,3 @@ class TestEdgeCases:
         result = _detect_file_drop(str(f))
         assert result is not None
         assert result["is_image"] is False
-

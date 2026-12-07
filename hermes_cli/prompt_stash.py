@@ -4,8 +4,8 @@ No prompt_toolkit imports so it can be unit tested directly; ``cli.py`` owns onl
 and the rendering. Newest-first: index 0 is always the most recently stashed draft, so "undo my
 last Ctrl+S" is a single keystroke.
 """
-
 from __future__ import annotations
+
 
 import time
 from dataclasses import dataclass, field

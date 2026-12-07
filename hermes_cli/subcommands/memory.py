@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 from typing import Callable
 
 from hermes_cli.subcommands._shared import add_yes_flag
@@ -20,8 +21,13 @@ def build_memory_parser(subparsers, *, cmd_memory: Callable) -> None:
     _setup_parser = memory_sub.add_parser(
         "setup", help="Interactive provider selection and configuration")
     _setup_parser.add_argument(
-        "provider", nargs="?", default=None,
-        help="Provider to configure directly (e.g. honcho), skipping the picker")
+        "provider",
+        nargs="?",
+        default=None,
+        help="Provider to configure directly (e.g. honcho), skipping the picker",
+    )
+    install_parser = memory_sub.add_parser("install", help="Install an optional desktop memory component")
+    install_parser.add_argument("provider", choices=["hindsight"])
     memory_sub.add_parser("status", help="Show current memory provider config")
     memory_sub.add_parser("off", help="Disable external provider (built-in only)")
     _reset_parser = memory_sub.add_parser(

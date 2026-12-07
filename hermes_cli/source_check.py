@@ -637,6 +637,13 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
     root = Path(install_root if install_root is not None else get_project_root()).resolve()
     home = Path(home if home is not None else get_hermes_home()).resolve()
     result = {"supported": False, "hermesRoot": str(root), "behind": None, "commits": []}
+    if install_root is None:
+        # [CN-fork] fdc32ee5f8: the frozen CN runtime is updated by the Desktop from signed runtime
+        # manifests. It can share a profile with a source checkout, whose cached commit count says
+        # nothing about this executable, so it never reports a git status.
+        from tools.runtime_compat import is_frozen_runtime
+        if is_frozen_runtime():
+            return {**result, "reason": "frozen-runtime"}
     unsupported = _unsupported_reason(read_install_stamp(root), root,
                                       explicit_root=install_root is not None, embedded=embedded)
     if unsupported:

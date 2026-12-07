@@ -6,8 +6,8 @@ the rejoined history keeps the user↔assistant alternation that providers valid
 * **No silent context mutation.** Manual, user-invoked; rotates the session exactly like
 ``/compress`` (via the caller), so the prompt-cache reset is explicit and expected.
 """
-
 from __future__ import annotations
+
 
 from typing import Any, Dict, List, Optional, Tuple
 

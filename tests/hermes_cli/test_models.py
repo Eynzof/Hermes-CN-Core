@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from unittest.mock import patch, MagicMock
 
+
 from hermes_cli.nous_account import NousPortalAccountInfo
 from hermes_cli.models import (
     OPENROUTER_MODELS, fetch_openrouter_models, detect_provider_for_model,
@@ -20,6 +21,13 @@ from hermes_cli import models_validate
 
 
 class TestFetchOpenRouterModels:
+    @pytest.fixture(autouse=True)
+    def _use_static_curated_snapshot(self, monkeypatch):
+        """Keep OpenRouter API tests independent from the hosted catalog."""
+        monkeypatch.setattr(
+            "hermes_cli.model_catalog.get_curated_openrouter_models",
+            lambda: None,
+        )
 
 
     def test_falls_back_to_static_snapshot_on_fetch_failure(self, monkeypatch):

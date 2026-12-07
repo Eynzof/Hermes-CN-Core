@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import math
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -32,6 +33,7 @@ class EnvVarReveal(EnvVarDelete):
 
 class MemoryProviderConfigUpdate(BaseModel):
     values: dict[str, Any] = {}
+    activate: bool = True  # CN fork: Desktop memory page saves without switching the active provider
 
 class MemoryProviderSetupRequest(BaseModel):
     values: dict[str, Any] = {}
@@ -349,6 +351,7 @@ class CronJobCreate(BaseModel):
     enabled_toolsets: Optional[list[str]] = None
     workdir: Optional[str] = None
     no_agent: bool = False
+    monitor_url: Optional[str] = None  # CN fork: Desktop cron form (http(s) monitor source)
     # Validated in cron.jobs.create_job (unknown IANA zone / out-of-range grace -> 400).
     timezone: Optional[str] = None
     grace_minutes: Optional[int | str] = None

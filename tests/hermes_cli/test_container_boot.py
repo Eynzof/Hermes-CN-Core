@@ -10,6 +10,7 @@ tests/docker/test_container_restart.py.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,13 @@ from hermes_cli.container_boot import (
 )
 
 pytestmark = pytest.mark.platforms("linux")
+
+
+_posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="s6 service registration is POSIX-only (os.mkfifo/chown in service_manager)",
+)
+
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +174,7 @@ def test_the_retired_opt_out_cannot_boot_a_second_gateway_in_the_container(
     assert (scandir / "gateway-coder" / "down").exists()
 
 
+@_posix_only
 def test_registered_profile_has_finish_script(tmp_path: Path) -> None:
     """The finish script must be written so s6 stops restarting on
     fatal config errors (exit 78 → exit 125).  See #51228."""

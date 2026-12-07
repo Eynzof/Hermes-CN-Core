@@ -140,7 +140,10 @@ class TestDesktopEndpointEdit:
         response = self._edit("https://llm.new.example/v1", api_key="", make_default=True)
 
         assert response.status_code == 200, response.text
-        assert probed and all(base == "https://llm.new.example/v1" for _key, base in probed)
+        # [CN-fork] a model the config declares for this provider is trusted without a live /models
+        # probe (model_switch._declared_model_for_provider), so no probe at all is fine here; any
+        # probe that does run must target the new host and never carry the old host's key.
+        assert all(base == "https://llm.new.example/v1" for _key, base in probed)
         assert all("sk-old-origin-fixture" not in str(key) for key, _base in probed)
 
     @pytest.mark.parametrize("new_key", ["", "sk-new-dotenv-fixture"])

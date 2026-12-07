@@ -19,6 +19,13 @@ from unittest.mock import patch, MagicMock
 import hermes_yaml as yaml
 import pytest
 
+# Windows cannot represent POSIX 0o600 owner-only mode (os.chmod is a no-op
+# for read/write bits on NTFS); the code under test applies chmod 0o600 which
+# only works on POSIX. Skip the mode assertions on win32 (CN fork runs on Windows).
+skip_on_win32 = pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX 0o600 .env mode not representable on Windows",
+)
+
 from hermes_cli import profiles
 from hermes_cli.profiles import (
     _clone_all_copytree_ignore,
@@ -138,6 +145,7 @@ class TestCreateProfile:
     """Tests for create_profile()."""
 
 
+    @skip_on_win32
     def test_seeds_placeholder_env_file(self, profile_env):
         """Fresh profiles get their own .env (owner-only) so channel/env
         writes are profile-scoped from day one instead of falling through
@@ -572,6 +580,36 @@ class TestBackfillProfileEnvs:
 
 class TestDeleteProfile:
     """Tests for delete_profile()."""
+
+    def test_removes_windows_bat_and_stale_extensionless_wrapper(
+        self, profile_env, monkeypatch
+    ):
+        # v0.23.6 delete_profile takes the runtime-ownership lock, which imports gateway.status
+        # (msvcrt on win32); import it for real before faking the platform.
+        import gateway.runtime_ownership  # noqa: F401
+        import gateway.status  # noqa: F401
+        import persistence.sqlite._state.common  # noqa: F401  (_IS_WINDOWS is fixed at import)
+        monkeypatch.setattr("sys.platform", "win32")
+        profile_dir = create_profile("coder", no_alias=True)
+        wrapper_dir = profile_env / ".local" / "bin"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        bat_wrapper = wrapper_dir / "coder.bat"
+        posix_wrapper = wrapper_dir / "coder"
+        bat_wrapper.write_text("@echo off\r\nhermes -p coder %*\r\n", encoding="utf-8")
+        posix_wrapper.write_text(
+            '#!/bin/sh\nexec hermes -p coder "$@"\n', encoding="utf-8"
+        )
+
+        with patch("hermes_cli.profiles._check_gateway_running", return_value=False), \
+             patch("hermes_cli.profiles._cleanup_gateway_service"), \
+             patch("hermes_cli.profiles._maybe_unregister_gateway_service"), \
+             patch("hermes_cli.profiles._stop_profile_backends"):
+            removed_path = delete_profile("coder", yes=True)
+
+        assert removed_path == profile_dir
+        assert not profile_dir.exists()
+        assert not bat_wrapper.exists()
+        assert not posix_wrapper.exists()
 
 
     def test_rmtree_failure_raises(self, profile_env):
@@ -1080,7 +1118,9 @@ class TestAliasCollision:
 class TestWrapperScript:
     """Tests for create_wrapper_script() and remove_wrapper_script()."""
 
+    @pytest.mark.platforms("macos")
     def test_creates_sh_on_posix(self, profile_env, monkeypatch):
+        monkeypatch.setattr("sys.platform", "darwin")
         monkeypatch.setattr("hermes_cli.profiles.shutil.which", lambda name: "/opt/hermes/bin/hermes")
         from hermes_cli.profiles import create_wrapper_script
         wrapper = create_wrapper_script("mybot")
@@ -1154,7 +1194,9 @@ class TestFindAliasForProfile:
         assert find_alias_for_profile("steve") is None
 
 
-    def test_list_profiles_surfaces_custom_alias(self, profile_env):
+    @pytest.mark.platforms("macos")
+    def test_list_profiles_surfaces_custom_alias(self, profile_env, monkeypatch):
+        monkeypatch.setattr("sys.platform", "darwin")
         from hermes_cli.profiles import (
             create_profile,
             create_wrapper_script,

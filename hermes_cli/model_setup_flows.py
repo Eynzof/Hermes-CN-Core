@@ -5,7 +5,6 @@ cycle and lets tests patch ``hermes_cli.config.load_config`` etc. at call time. 
 lives in :mod:`hermes_cli.model_setup_flows_common`; the custom / Azure / Bedrock flows live in their
 own ``model_setup_flows_*`` modules.
 """
-
 from __future__ import annotations
 
 import contextlib

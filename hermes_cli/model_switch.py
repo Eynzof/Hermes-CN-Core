@@ -464,6 +464,9 @@ class ModelSwitchResult:
     runtime_capabilities: Optional[dict[str, bool]] = None
     model_info: Optional[ModelInfo] = None
     is_global: bool = False
+    # Set (with error_message) when several configured providers declare the
+    # typed model and nothing identified one; surfaces render their own copy.
+    ambiguous_providers: tuple[str, ...] = ()
     # The resolved direct alias's own ``base_url`` (and the credential decided for it) replaced the
     # provider's route. ``resolved_via_alias`` alone is also set by a built-in shortcut, an endpointless
     # entry or a process provider's declared id, which name a model like a plain pick.
@@ -1234,6 +1237,8 @@ class _Switch:
     validation_headers: dict = field(default_factory=dict)
     suppress_ollama_headers: bool = False
     validation: dict = field(default_factory=dict)
+    # [CN-fork] P-101: provider slugs the caller's UI selected, best first.
+    preferred_providers: tuple = ()
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1355,6 +1360,285 @@ def _names_known_provider(name: str, st: _Switch) -> bool:
         return False
 
 
+# --- [CN-fork] P-101: config-declared model checks + ambiguous configured-provider pick
+
+def _append_declared_model(names: list[str], seen: set[str], value: Any) -> None:
+    """Append a model id from config if it is a non-empty string."""
+    if not isinstance(value, str):
+        return
+    model = value.strip()
+    if not model or model in seen:
+        return
+    seen.add(model)
+    names.append(model)
+
+
+def _declared_model_names_from_config(cfg: dict[str, Any]) -> tuple[str, ...]:
+    """Return model ids declared by a provider/custom-provider config entry.
+
+    Hermes has supported several config shapes over time:
+    ``model`` / ``default_model`` for the primary model, ``models`` as a dict
+    keyed by model id, and older hand-written lists containing either strings
+    or dicts with ``name`` / ``id`` / ``model``.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+
+    _append_declared_model(names, seen, cfg.get("model"))
+    _append_declared_model(names, seen, cfg.get("default_model"))
+
+    models = cfg.get("models")
+    if isinstance(models, dict):
+        for model_id, metadata in models.items():
+            _append_declared_model(names, seen, model_id)
+            if isinstance(metadata, dict):
+                _append_declared_model(names, seen, metadata.get("name"))
+                _append_declared_model(names, seen, metadata.get("id"))
+                _append_declared_model(names, seen, metadata.get("model"))
+    elif isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, str):
+                _append_declared_model(names, seen, entry)
+            elif isinstance(entry, dict):
+                _append_declared_model(names, seen, entry.get("name"))
+                _append_declared_model(names, seen, entry.get("id"))
+                _append_declared_model(names, seen, entry.get("model"))
+
+    return tuple(names)
+
+
+def _provider_candidate_ids(*values: str) -> set[str]:
+    """Build lowercase provider identifiers including Hermes aliases."""
+    candidates: set[str] = set()
+    for value in values:
+        raw = (value or "").strip().lower()
+        if not raw:
+            continue
+        candidates.add(raw)
+        try:
+            candidates.add(normalize_provider(raw).lower())
+        except Exception:
+            pass
+    return candidates
+
+
+def _config_provider_matches(
+    slug: str,
+    cfg: dict[str, Any],
+    *,
+    target_provider: str,
+    explicit_provider: str,
+    base_url: str,
+) -> bool:
+    """Return True when a ``providers:`` config entry describes target_provider."""
+    candidates = _provider_candidate_ids(target_provider, explicit_provider)
+    slug_raw = (slug or "").strip().lower()
+    if slug_raw in candidates:
+        return True
+    try:
+        if normalize_provider(slug_raw).lower() in candidates:
+            return True
+    except Exception:
+        pass
+
+    display_name = str(cfg.get("name", "") or "").strip().lower()
+    if display_name and display_name in candidates:
+        return True
+
+    cfg_url = str(
+        cfg.get("base_url", "")
+        or cfg.get("api", "")
+        or cfg.get("url", "")
+        or ""
+    ).strip().rstrip("/")
+    runtime_url = (base_url or "").strip().rstrip("/")
+    return bool(cfg_url and runtime_url and cfg_url.lower() == runtime_url.lower())
+
+
+def _custom_provider_matches(
+    entry: dict[str, Any],
+    *,
+    target_provider: str,
+    explicit_provider: str,
+    base_url: str,
+) -> bool:
+    """Return True when a ``custom_providers`` entry describes target_provider."""
+    candidates = _provider_candidate_ids(target_provider, explicit_provider)
+
+    display_name = str(entry.get("name", "") or "").strip()
+    if display_name:
+        if display_name.lower() in candidates:
+            return True
+        try:
+            from hermes_cli.providers import custom_provider_slug
+
+            if custom_provider_slug(display_name).lower() in candidates:
+                return True
+        except Exception:
+            pass
+
+    entry_url = str(
+        entry.get("base_url", "")
+        or entry.get("api", "")
+        or entry.get("url", "")
+        or ""
+    ).strip().rstrip("/")
+    runtime_url = (base_url or "").strip().rstrip("/")
+    return bool(entry_url and runtime_url and entry_url.lower() == runtime_url.lower())
+
+
+def _declared_model_for_provider(
+    model: str,
+    *,
+    target_provider: str,
+    explicit_provider: str = "",
+    base_url: str = "",
+    user_providers: dict | None = None,
+    custom_providers: list | None = None,
+) -> bool:
+    """Return True if model is explicitly declared for the resolved provider.
+
+    This is the same trust boundary as the legacy post-validation override,
+    but it runs before any live ``/models`` request.  The dashboard and TUI
+    model picker already source their options from this config, and many
+    provider endpoints either hide account-specific models or make
+    ``GET /models`` slow enough to dominate a model switch.
+    """
+    requested = (model or "").strip()
+    if not requested:
+        return False
+
+    if user_providers and isinstance(user_providers, dict):
+        for slug, cfg in user_providers.items():
+            if not isinstance(cfg, dict):
+                continue
+            try:
+                from hermes_cli.config import is_provider_enabled
+
+                if not is_provider_enabled(cfg):
+                    continue
+            except Exception:
+                pass
+            if not _config_provider_matches(
+                str(slug),
+                cfg,
+                target_provider=target_provider,
+                explicit_provider=explicit_provider,
+                base_url=base_url,
+            ):
+                continue
+            if requested in _declared_model_names_from_config(cfg):
+                return True
+
+    if custom_providers and isinstance(custom_providers, list):
+        for entry in custom_providers:
+            if not isinstance(entry, dict):
+                continue
+            if not _custom_provider_matches(
+                entry,
+                target_provider=target_provider,
+                explicit_provider=explicit_provider,
+                base_url=base_url,
+            ):
+                continue
+            if requested in _declared_model_names_from_config(entry):
+                return True
+
+    return False
+
+
+def _cn_configured_provider_aliases_url(
+    slug: str,
+    user_providers: Optional[dict],
+    custom_providers: Optional[list],
+) -> tuple[frozenset[str], str]:
+    """[CN-fork] P-101: ``(aliases, normalized base_url)`` of one ``_configured_provider_matches`` slug."""
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    entry: Optional[dict] = None
+    provider_key = ""
+    if isinstance(user_providers, dict) and isinstance(user_providers.get(slug), dict):
+        entry = user_providers[slug]
+        provider_key = slug
+    elif slug.startswith("custom:") and isinstance(custom_providers, list):
+        name = slug.split(":", 1)[1]
+        entry = next(
+            (
+                item for item in custom_providers
+                if isinstance(item, dict) and item.get("name") == name
+            ),
+            None,
+        )
+        if entry is not None:
+            provider_key = str(entry.get("provider_key") or "")
+    if entry is None:
+        return frozenset({slug.strip().lower()}), ""
+    aliases = set(custom_provider_aliases(str(entry.get("name") or ""), provider_key))
+    aliases.add(slug.strip().lower())
+    url = entry.get("base_url") or entry.get("url") or entry.get("api") or ""
+    return frozenset(aliases), normalize_route_base_url(str(url).strip().rstrip("/"))
+
+
+def _pick_configured_provider(
+    cfg_matches: dict[str, str],
+    *,
+    current_provider: str,
+    current_base_url: str,
+    preferred_providers,
+    user_providers: Optional[dict],
+    custom_providers: Optional[list],
+) -> tuple[str, str]:
+    """Choose between several configured providers that declare the same model.
+
+    Returns ``(slug, reason)``; ``slug`` is ``""`` when nothing identifies one.
+
+    Order (P-101): the session's current provider by slug or alias
+    (``custom:micu`` / ``micu``); otherwise the candidates on the session's
+    current endpoint (a runtime-resolved ``custom`` agent carries no slug, only
+    its base_url); within those, ``preferred_providers`` in order.  The caller
+    routes to the returned slug so its credentials resolve explicitly: staying
+    on a bare ``custom`` provider re-resolves it from config, which can land on
+    an unrelated default endpoint.
+    """
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    slugs = sorted(cfg_matches)
+    identity = {
+        slug: _cn_configured_provider_aliases_url(slug, user_providers, custom_providers)
+        for slug in slugs
+    }
+
+    def _find(provider: str, pool: list[str]) -> str:
+        # Exact slug first; any other spelling must be an alias of exactly one
+        # candidate ("custom:micu" names both ``micu`` and ``custom:Micu``).
+        wanted = str(provider or "").strip()
+        if not wanted:
+            return ""
+        if wanted in pool:
+            return wanted
+        aliased = [slug for slug in pool if wanted.lower() in identity[slug][0]]
+        return aliased[0] if len(aliased) == 1 else ""
+
+    current = _find(current_provider, slugs)
+    if current:
+        return current, f"current provider {current_provider}"
+
+    pool = slugs
+    current_url = normalize_route_base_url(str(current_base_url or "").strip().rstrip("/"))
+    same_endpoint = [slug for slug in slugs if current_url and identity[slug][1] == current_url]
+    if len(same_endpoint) == 1:
+        return same_endpoint[0], f"current endpoint {current_url}"
+    if same_endpoint:
+        pool = same_endpoint
+
+    for provider in preferred_providers or ():
+        chosen = _find(provider, pool)
+        if chosen:
+            return chosen, f"selected provider {provider}"
+    if same_endpoint:
+        return same_endpoint[0], f"current endpoint {current_url}"
+    return "", ""
+
 def _route_configured_provider(st: _Switch) -> Optional[ModelSwitchResult] | bool:
     """Step d.5: a model declared in user/custom provider config routes there BEFORE
     detect_provider_for_model() guesses from static catalogs and before a soft-accepting current
@@ -1369,10 +1653,21 @@ def _route_configured_provider(st: _Switch) -> Optional[ModelSwitchResult] | boo
         return True
     match_slugs = sorted(cfg_matches)
     if len(match_slugs) > 1:
-        return st.fail(
-            f"'{st.new_model}' is declared by multiple configured "
-            f"providers ({', '.join(match_slugs)}). Re-run with "
-            f"--provider <slug> to choose which one to use.")
+        # [CN-fork] P-101: Desktop re-sends a queued message's model pick without --provider;
+        # prefer the session's current endpoint, then the UI's selection, over failing.
+        chosen, reason = _pick_configured_provider(
+            cfg_matches, current_provider=st.current_provider, current_base_url=st.current_base_url,
+            preferred_providers=st.preferred_providers, user_providers=st.user_providers,
+            custom_providers=st.custom_providers)
+        if not chosen:
+            return st.fail(
+                f"'{st.new_model}' is declared by multiple configured "
+                f"providers ({', '.join(match_slugs)}). Re-run with "
+                f"--provider <slug> to choose which one to use.",
+                ambiguous_providers=tuple(match_slugs))
+        logger.warning("'%s' is declared by multiple configured providers (%s); using %s (%s)",
+                       st.new_model, ", ".join(match_slugs), chosen, reason)
+        match_slugs = [chosen]
     st.target_provider = match_slugs[0]
     st.new_model = cfg_matches[st.target_provider]
     logger.debug("Configured-provider detection routed '%s' to %s", st.new_model, st.target_provider)
@@ -1687,13 +1982,24 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         # validation branch (#120020; mirrors ``_lap_lmstudio_row``'s endpoint test).
         if pdef is not None and pdef.source == "user-config" and (pdef.base_url or ""):
             validate_as = f"custom:{validate_as}"
-    try:
-        validation = validate_requested_model(
-            st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url,
-            api_mode=st.api_mode or None, headers=headers)
-    except Exception as e:
-        validation = {"accepted": False, "persist": False, "recognized": False,
-                      "message": f"Could not validate `{st.new_model}`: {e}"}
+    # [CN-fork] a model the user's config declares for this provider is trusted before any live
+    # ``/models`` request (slow or account-filtered listings dominated the switch).
+    declared_model_match = _declared_model_for_provider(
+        st.new_model, target_provider=st.target_provider, explicit_provider=st.explicit_provider,
+        base_url=st.base_url, user_providers=st.user_providers, custom_providers=st.custom_providers)
+    if declared_model_match:
+        validation = {"accepted": True, "persist": True, "recognized": True, "message": None}
+    else:
+        try:
+            validation = validate_requested_model(
+                st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url,
+                api_mode=st.api_mode or None, headers=headers)
+        except Exception as e:
+            validation = {"accepted": False, "persist": False, "recognized": False,
+                          "message": f"Could not validate `{st.new_model}`: {e}"}
+        if not isinstance(validation, dict):
+            validation = {"accepted": False, "persist": False, "recognized": False,
+                          "message": f"Could not validate `{st.new_model}`."}
 
     if not validation.get("accepted"):
         if not _config_declares_model(
@@ -1800,18 +2106,22 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
-    user_providers: dict | None = None, custom_providers: list | None = None) -> ModelSwitchResult:
+    user_providers: dict | None = None, custom_providers: list | None = None,
+    preferred_providers: tuple[str, ...] | list[str] | None = None) -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
     Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
     step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
     ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
-    ``custom_providers:`` list."""
+    ``custom_providers:`` list. ``preferred_providers`` ([CN-fork] P-101): provider slugs the
+    caller's UI has selected, best first; only consulted when several configured providers declare
+    a typed model and the current provider is not one of them."""
     st = _Switch(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,
         explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
-        new_model=raw_input.strip(), target_provider=current_provider)
+        new_model=raw_input.strip(), target_provider=current_provider,
+        preferred_providers=tuple(preferred_providers or ()))
     route = _route_explicit_provider if explicit_provider else _route_from_model_input
     for step in (route, _resolve_switch_credentials, _validate_switch):
         fail = step(st)

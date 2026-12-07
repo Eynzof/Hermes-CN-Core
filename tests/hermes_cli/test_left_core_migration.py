@@ -92,7 +92,9 @@ def test_a_malformed_platform_extra_falls_back_to_gateway_json_like_the_loader(t
     home = _home(tmp_path, config="platforms:\n  homeassistant:\n    enabled: false\n"
                                     "  discord:\n    extra: null\n")
     (home / "gateway.json").write_text(_JSON_ON, encoding="utf-8")
-    assert lcm.homeassistant_in_use(home) is True
+    # [CN-fork] 9085490d66: only the malformed discord block is isolated; config.yaml stays the
+    # source, so its explicit ``homeassistant.enabled: false`` wins over gateway.json (no raise).
+    assert lcm.homeassistant_in_use(home) is False
 
 
 @pytest.mark.parametrize(("gateway_json", "config", "in_use"), [

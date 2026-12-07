@@ -1,6 +1,6 @@
 """Expensive-model confirmation helpers for model selection surfaces."""
-
 from __future__ import annotations
+
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -73,9 +73,15 @@ def _can_trust_pricing_lookup(
 def expensive_model_warning(
     model_name: str, *, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None, model_info: Optional[ModelInfo] = None,
+    allow_network: bool = True,
 ) -> Optional[ExpensiveModelWarning]:
     """Warning payload when KNOWN pricing exceeds the safety thresholds (never fires on unknown
-    pricing). Call after model resolution so aliases / provider-specific ids have settled."""
+    pricing). Call after model resolution so aliases / provider-specific ids have settled.
+
+    CN fork P-028: ``allow_network=False`` keeps the guard entirely off the network — pricing comes
+    from ``model_info`` and the models.dev cache/bundled snapshot only, and the live
+    ``get_pricing_entry`` probe is skipped (fail-open: no data → no warning). The model-switch hot
+    path uses it so a /model action never blocks on the network."""
     model = (model_name or "").strip()
     if not model:
         return None
@@ -97,7 +103,7 @@ def expensive_model_warning(
         except Exception:
             pass
 
-    if _unpriced() and _can_trust_pricing_lookup(model, provider=provider, base_url=base_url):
+    if allow_network and _unpriced() and _can_trust_pricing_lookup(model, provider=provider, base_url=base_url):
         try:
             from agent.usage_pricing import get_pricing_entry
 

@@ -543,6 +543,65 @@ def _packaged_dir(env_var: str, default: Path | None, subdir: str) -> Path:
     return Path(override) if override else default if default is not None else get_hermes_home() / subdir
 
 
+# [CN-fork P-026] Third-party framework / tooling caches that otherwise default into the
+# user's home dir (e.g. ~/.cache/huggingface, %USERPROFILE%\.cache\torch) and so escape the
+# converged runtime tree. Each maps to a subdir under <HERMES_HOME>/cache so that, in the
+# desktop-managed runtime, they follow HERMES_HOME onto whatever drive the app was installed
+# to instead of bloating C:. The matching anchor on the desktop side is Hermes-CN-Desktop's
+# runtime_root(). Temp dirs are left to the official scratch-dir boot hook
+# (export_scratch_tmp_env), which already respects an explicitly set TMPDIR/TEMP/TMP.
+_MANAGED_CACHE_ENV_DIRS: dict[str, str] = {
+    "HF_HOME": "huggingface",
+    "HUGGINGFACE_HUB_CACHE": "huggingface/hub",
+    "TORCH_HOME": "torch",
+    "TIKTOKEN_CACHE_DIR": "tiktoken",
+    "MPLCONFIGDIR": "matplotlib",
+    "NLTK_DATA": "nltk",
+    "PLAYWRIGHT_BROWSERS_PATH": "ms-playwright",
+}
+
+
+def configure_managed_runtime_caches() -> None:
+    """Point third-party caches at ``<HERMES_HOME>/cache`` when desktop-managed.
+
+    The Hermes-CN desktop sets ``HERMES_DESKTOP_MANAGED=1`` and a ``HERMES_HOME`` under its
+    converged runtime root. Uses ``setdefault`` so an explicitly-configured value always wins,
+    and is gated on ``HERMES_DESKTOP_MANAGED`` so standalone CLI installs keep their existing
+    shared caches (no surprise re-downloads). Best-effort and idempotent: never raises.
+    """
+    if os.environ.get("HERMES_DESKTOP_MANAGED") != "1":
+        return
+    try:
+        cache_root = get_hermes_home() / "cache"
+        for var, subdir in _MANAGED_CACHE_ENV_DIRS.items():
+            os.environ.setdefault(var, str(cache_root.joinpath(*subdir.split("/"))))
+    except Exception:
+        pass
+
+
+def get_managed_tools_dir() -> Path:
+    """[CN-fork] Return the Hermes-managed external tools directory.
+
+    External binaries that Hermes downloads itself (ripgrep, rtk, coreutils,
+    tirith, ...) live here so a broken global PATH copy cannot brick search,
+    terminal post-processing, or security checks.  The canonical location is
+    ``<HERMES_HOME>/tools``; the legacy ``<HERMES_HOME>/bin`` directory is
+    still accepted as a fallback so existing installs keep working without
+    migration.
+
+    Callers should treat the returned directory as the first place to look for
+    a managed binary.  Install scripts download new binaries into this path.
+    """
+    home = get_hermes_home()
+    tools_dir = home / "tools"
+    legacy_bin = home / "bin"
+    # If the legacy bin dir already has content and the new tools dir does not,
+    # keep using it for backward compatibility.  Otherwise prefer tools/.
+    if legacy_bin.exists() and not tools_dir.exists():
+        return legacy_bin
+    return tools_dir
+
+
 def get_optional_skills_dir(default: Path | None = None) -> Path:
     """Return the optional-skills directory, honoring package-manager wrappers."""
     return _packaged_dir("HERMES_OPTIONAL_SKILLS", default, "optional-skills")
@@ -627,6 +686,20 @@ def node_tool_runnable(path: str | None) -> bool:
         return False
     present = Path(path).is_file() if sys.platform == "win32" else _is_executable_file(path)
     return present and _version_probe_ok(path)
+
+
+def agent_browser_runnable(path: str | None) -> bool:
+    """[CN-fork compat] True only when *path* is an agent-browser CLI that actually runs.
+
+    Upstream dropped this helper in v0.23.6 (agent-browser now comes from PM); kept so fork
+    callers (doctor / dependency checks) keep working. The ``npx agent-browser`` fallback form
+    (``npx``/``npx.cmd``/``npx.exe`` + package) is accepted without a probe, as before.
+    """
+    if not path:
+        return False
+    if " " in path and path.split()[0].lower().endswith(("npx", "npx.cmd", "npx.exe")):
+        return True
+    return node_tool_runnable(path)
 
 
 def hermes_managed_node_tree_present(home: Path | None = None) -> bool:
@@ -1268,6 +1341,7 @@ def _canonical_model_variants(model: str) -> list[str]:
     for v in [v for v in variants if v.count('/') == 1]:
         _add(*(f"{agg}/{v}" for agg in known_aggregators))
     return variants
+
 
 
 def resolve_per_model_reasoning_effort(model: str, overrides: dict | None) -> dict | None:

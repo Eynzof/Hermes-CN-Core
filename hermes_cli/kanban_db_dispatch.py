@@ -2261,8 +2261,13 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
 
 def _module_hermes_argv() -> list[str]:
     """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package)."""
-    return [sys.executable, "-m", "hermes_cli.main"]
+    console-script target — there is no top-level ``hermes`` package).
+
+    CN fork: under the PyInstaller-frozen portable runtime ``sys.executable`` IS the CLI
+    binary, so the ``-m`` prefix is dropped (see tools.runtime_compat.hermes_cli_argv)."""
+    from tools.runtime_compat import hermes_cli_argv
+
+    return hermes_cli_argv()
 
 
 def _absolute_hermes_path(path: str) -> str:

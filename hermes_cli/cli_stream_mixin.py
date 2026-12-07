@@ -654,24 +654,35 @@ class CLIStreamMixin:
                 result = json.loads(result_json)
                 if result.get("success"):
                     description = result.get("analysis", "")
+                    # [CN-fork] Structured "Hermes UI Image" block (same shape as
+                    # agent/vision_message_prep.py) so Desktop/history renderers can fold it.
                     enriched_parts.append(
-                        f"[The user attached an image. Here's what it contains:\n{description}]\n"
+                        f"[Hermes UI Image]\n"
+                        f"name={img_path.name}\n"
+                        f"description:\n{description}\n"
+                        f"[/Hermes UI Image]\n"
                         f"[If you need a closer look, use vision_analyze with "
                         f"image_url: {img_path}]")
                     if announce:
                         _cprint(f"  {_DIM}{t('cli.stream.vision_analyzed')}{_RST}")
                 else:
                     enriched_parts.append(
-                        f"[The user attached an image but it couldn't be analyzed. "
-                        f"You can try examining it with vision_analyze using "
+                        f"[Hermes UI Image]\n"
+                        f"name={img_path.name}\n"
+                        f"description:\n[Analysis failed or unavailable]\n"
+                        f"[/Hermes UI Image]\n"
+                        f"[If you need a closer look, use vision_analyze with "
                         f"image_url: {img_path}]")
                     if announce:
                         render_notification(lambda: _cprint(f"  {_DIM}{t('cli.stream.vision_failed')}{_RST}"),
                                             platform="cli", user_config=getattr(getattr(self, "agent", None), "_notification_config", None))
             except Exception as e:
                 enriched_parts.append(
-                    f"[The user attached an image but analysis failed ({e}). "
-                    f"You can try examining it with vision_analyze using "
+                    f"[Hermes UI Image]\n"
+                    f"name={img_path.name}\n"
+                    f"description:\n[Analysis error: {e}]\n"
+                    f"[/Hermes UI Image]\n"
+                    f"[If you need a closer look, use vision_analyze with "
                     f"image_url: {img_path}]")
                 if announce:
                     render_notification(lambda: _cprint(f"  {_DIM}{t('cli.stream.vision_error')}{_RST}"),

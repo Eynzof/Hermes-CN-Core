@@ -4,8 +4,8 @@ Unlike Bitwarden, the ``op`` binary is NOT auto-installed: 1Password publishes t
 package managers and signed installers, so Hermes expects an already-installed, already-
 authenticated ``op`` and never downloads one.
 """
-
 from __future__ import annotations
+
 
 import argparse
 import os
@@ -421,10 +421,11 @@ def _probe_whoami(binary: Path, account: str, *, token_value: str = "") -> _Whoa
         for key in ("OP_CONNECT_HOST", "OP_CONNECT_TOKEN"):
             env.pop(key, None)
     try:
+        from hermes_cli._subprocess_compat import windows_hide_flags  # CN fork: no console flash
         res = subprocess.run(
             cmd, env=env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=10,
-            check=False,
+            check=False, creationflags=windows_hide_flags(),
         )
     except subprocess.TimeoutExpired:
         return _WhoamiProbe(ran=False, detail="timed out after 10s")

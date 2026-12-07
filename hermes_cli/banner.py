@@ -283,6 +283,14 @@ def prefetch_update_check():
 
     def _run():
         global _update_result
+        from tools.runtime_compat import is_frozen_runtime
+
+        # CN fork P-084: Desktop checks signed CN runtime manifests. The frozen executable can share
+        # a profile with a source checkout whose cached commit count is unrelated — never report it.
+        if is_frozen_runtime():
+            _update_result = None
+            _update_check_done.set()
+            return
         _update_result = source_check.check_for_updates(passive=True).get("behind")
         _update_check_done.set()
     _daemon(None, _run)
@@ -755,10 +763,21 @@ def build_welcome_banner(
     layout_table.add_row("\n".join(left_lines), "\n".join(right_lines))
     version_label = format_banner_version_label()
     release_info = get_latest_release_tag()
+    title_color = _skin_color('banner_title', '#FFD700')
+    title_markup = f"[bold {title_color}]{version_label}[/]"
     if release_info:
-        version_label = f"[link={release_info[1]}]{version_label}[/link]"
+        # CN fork: manual OSC-8 hyperlink wrapping. Rich's [link=...] markup is suppressed on
+        # Windows (legacy_windows=True keeps Style.render() from emitting \x1b]8;...), so build the
+        # title as a Text object with the raw escape codes in unstyled segments.
+        from rich.text import Text as _RichText
+        _url = release_info[1]
+        title_markup = _RichText.assemble(
+            (f"\x1b]8;id=0;{_url}\x1b\\", ""),
+            _RichText.from_markup(title_markup),
+            ("\x1b]8;;\x1b\\", ""),
+        )
     outer_panel = Panel(
-        layout_table, title=f"[bold {_skin_color('banner_title', '#FFD700')}]{version_label}[/]",
+        layout_table, title=title_markup,
         border_style=_skin_color("banner_border", "#CD7F32"), padding=(0, 2))
     console.print()
     if shutil.get_terminal_size().columns >= 95:

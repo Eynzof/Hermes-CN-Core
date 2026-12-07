@@ -4,8 +4,8 @@ Forces UTF-8 on the Python side and also flips the console's code page to UTF-8 
 matter: Python-level only helps when Python's stdout is a real TTY; code-page flipping lets
 subprocesses and child Python ``print()`` calls agree on encoding.
 """
-
 from __future__ import annotations
+
 
 import os
 import sys

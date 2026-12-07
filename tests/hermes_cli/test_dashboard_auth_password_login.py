@@ -9,8 +9,9 @@ form rendering, and the route's rate limiter.
 The E2E harness mirrors ``test_dashboard_auth_401_reauth.py``: register a
 provider, flip ``app.state.auth_required = True``, drive a ``TestClient``.
 """
-
 from __future__ import annotations
+import orjson
+
 
 import time
 from pathlib import Path
@@ -53,10 +54,7 @@ def _sign(secret: bytes, sub: str, kind: str, ttl: int) -> str:
     import hmac
     import json
 
-    raw = json.dumps(
-        {"sub": sub, "kind": kind, "exp": int(time.time()) + ttl},
-        separators=(",", ":"),
-    ).encode()
+    raw = orjson.dumps({"sub": sub, "kind": kind, "exp": int(time.time()) + ttl}).decode('utf-8').encode()
     sig = hmac.new(secret, raw, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(raw + sig).decode()
 

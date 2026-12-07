@@ -13,8 +13,8 @@ genuinely unknown providers/endpoints and for a declared ``anthropic_messages``
 off the provider's own endpoint (#76836). Covers the explicit-runtime path and
 the API-key-provider path; the pool-entry path shares the same helper.
 """
-
 from __future__ import annotations
+
 
 from unittest.mock import patch as mock_patch
 

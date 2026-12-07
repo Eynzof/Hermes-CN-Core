@@ -5,7 +5,6 @@ Origin module; cohesive clusters live in siblings and are re-imported here so
 ``models_catalog_static`` (curated tables, provider registry, aliases), ``models_reasoning_caps``,
 ``models_local`` (Ollama / LM Studio), ``models_pricing``, ``models_validate``.
 """
-
 from __future__ import annotations
 
 import contextvars

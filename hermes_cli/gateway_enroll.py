@@ -4,7 +4,6 @@ Managed/hosted installs do NOT self-enroll: the orchestrator mints the secret an
 container env, so this refuses to run under ``is_managed()`` (mirrors ``dashboard register``).
 EXPERIMENTAL: the relay auth scheme may change without a deprecation cycle.
 """
-
 from __future__ import annotations
 
 import json

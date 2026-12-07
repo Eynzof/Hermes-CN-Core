@@ -379,6 +379,44 @@ class CLITuiRuntimeMixin:
             self._startup_skills_line_shown = True
         self._console_print()
 
+    # [CN-fork P-043] Once-per-process guard for the background agent-runtime warmup so a
+    # /clear or re-entered run() doesn't spawn duplicate warmup threads.
+    _agent_warmup_started = False
+    _agent_warmup_lock = threading.Lock()
+
+    def _spawn_agent_runtime_warmup(self) -> None:
+        """Pre-warm the tool-dispatch path and the model's context length during the post-banner
+        idle window, so the first message does not pay that cold-start latency. Fire-and-forget;
+        a missed/failed warmup only costs the original lazy path."""
+        cls = type(self)
+        with cls._agent_warmup_lock:
+            if cls._agent_warmup_started:
+                return
+            cls._agent_warmup_started = True
+        base_url = getattr(self, "base_url", "") or ""
+        api_key = getattr(self, "api_key", "") or ""
+        model = getattr(self, "model", "") or ""
+        provider = getattr(self, "provider", "") or ""
+        enabled_toolsets = getattr(self, "enabled_toolsets", None)
+        disabled_toolsets = getattr(self, "disabled_toolsets", None)
+
+        def _warm() -> None:
+            try:
+                from tools.schemas import warm_dispatch_path
+                warm_dispatch_path(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                                   background=False)
+            except Exception:
+                logger.debug("dispatch warmup failed", exc_info=True)
+            try:
+                if model:
+                    from agent.model_metadata import get_model_context_length
+                    get_model_context_length(model, base_url=base_url, api_key=api_key, provider=provider)
+            except Exception:
+                logger.debug("context-length warmup failed", exc_info=True)
+
+        with suppress(Exception):
+            threading.Thread(target=_warm, name="hermes-agent-warmup", daemon=True).start()
+
     def _tui_startup_prewarm_and_warnings(self, _welcome_skin):
         """Idle-window prewarms (picker cache, agent runtime imports) plus the redaction-off and OpenClaw-residue banners."""
         # Warm the /model picker cache off-thread (else its first open blocks ~1-2s).
@@ -398,6 +436,10 @@ class CLITuiRuntimeMixin:
                     logger.debug("agent runtime pre-import failed", exc_info=True)
 
             threading.Thread(target=_prewarm_agent_runtime, name="agent-runtime-prewarm", daemon=True).start()
+
+        # [CN-fork P-043] Pre-warm the tool-schema catalog + model context length off-thread too.
+        with suppress(Exception):
+            self._spawn_agent_runtime_warmup()
 
         # Redaction is ON by default; be loud when the operator turned it off.
         with suppress(Exception):

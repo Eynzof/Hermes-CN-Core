@@ -87,4 +87,3 @@ class TestImageBadgeFormatting:
 
         assert badges.startswith("[📎 ")
         assert "Image #1" not in badges
-

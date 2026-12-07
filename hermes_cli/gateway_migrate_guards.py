@@ -30,7 +30,7 @@ def _pid_uid(pid: int) -> Optional[int]:
     if not is_macos():
         return None
     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-        result = subprocess.run(["ps", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8",
+        result = subprocess.run(["ps", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 check=False, timeout=2)
         if result.returncode == 0 and result.stdout.strip():
             return int(result.stdout.strip())

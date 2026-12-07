@@ -12,8 +12,8 @@ Both spellings match the entry (``_get_named_custom_provider`` accepts
 either), so the test asserts they converge on one identity rather than
 asserting any particular spelling is rejected.
 """
-
 from __future__ import annotations
+
 
 import pytest
 
@@ -97,6 +97,7 @@ def test_legacy_unkeyed_entry_keeps_its_name_identity(monkeypatch):
     monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
     monkeypatch.setattr(rp, "_get_model_config", dict)
 
+    assert rp.canonical_custom_identity(config_provider="Legacy Endpoint") == "custom:legacy-endpoint"
     assert rp.canonical_custom_identity(config_provider="Legacy Endpoint") == "custom:legacy-endpoint"
 
 

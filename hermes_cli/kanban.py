@@ -3,8 +3,8 @@ DB work lives in ``kanban_db``; siblings: ``kanban_parser`` (argparse, re-export
 ``kanban_output`` (text/--json), ``kanban_boards`` (``boards …``), ``kanban_ops`` (dispatch/daemon/
 tail/watch/gc/repair).
 """
-
 from __future__ import annotations
+
 
 import argparse
 import contextlib

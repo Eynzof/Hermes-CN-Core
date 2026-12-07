@@ -61,22 +61,6 @@ def _ps_line(pid: int, cmd: str) -> str:
     return f"{pid:>7} {cmd}"
 
 
-def _ps_runner(stdout: str):
-    """Build a subprocess.run side_effect that only stubs ps -A calls.
-
-    Any other subprocess.run invocation (e.g. taskkill on Windows) is
-    handed back as a successful no-op.  This lets tests exercise the real
-    scan path without having to re-stub every unrelated subprocess call
-    made later in ``_kill_stale_dashboard_processes``.
-    """
-    def _side_effect(args, *a, **kw):
-        if isinstance(args, (list, tuple)) and args and args[0] == "ps":
-            return MagicMock(returncode=0, stdout=stdout, stderr="")
-        # Any other subprocess.run (e.g. taskkill) — benign success stub.
-        return MagicMock(returncode=0, stdout="", stderr="")
-    return _side_effect
-
-
 def _write_valid_ssh_backend_lock(tmp_path, monkeypatch) -> int:
     pid = 4242
     ownership_id = "a" * 32
@@ -150,8 +134,11 @@ def test_explicit_stop_does_not_spare_backend_owned_by_valid_ssh_lock(
 
 
 class TestFindStaleDashboardPids:
-    """Unit tests for the ps/wmic-based detection step."""
+    """Unit tests for the ps-based detection step.
 
+    On Windows the detection uses ``wmic`` with a different output format;
+    those tests live in ``TestWindowsWmicEncoding`` below.
+    """
 
 
     @pytest.mark.skipif(sys.platform == "win32", reason="ps-based scan path")
@@ -182,8 +169,6 @@ class TestFindStaleDashboardPids:
     @pytest.mark.platforms("macos")
     def test_ps_timeout_returns_empty_macos(self):
         self._assert_ps_timeout_returns_empty()
-
-
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX kill semantics")
@@ -221,9 +206,6 @@ class TestKillStaleDashboardPosix:
         assert result["failed"] == []
 
 
-
-
-
     def test_user_scope_restart_never_falls_back_to_system_or_sudo(self, capsys):
         """A user unit is discovered and restarted through ``systemctl --user``.
 
@@ -258,8 +240,6 @@ class TestKillStaleDashboardPosix:
         kill.assert_not_called()
 
 
-
-
 class TestKillStaleDashboardWindows:
     """Kill path on Windows: taskkill /F."""
 
@@ -291,8 +271,6 @@ class TestKillStaleDashboardWindows:
         assert ["taskkill", "/PID", "12346", "/F"] in [c.args[0] for c in taskkill_calls]
 
 
-
-
 class TestDashboardUpdateCleanup:
     """The git and Windows ZIP update paths share this final cleanup."""
 
@@ -311,8 +289,6 @@ class TestDashboardUpdateCleanup:
         assert "stopped during update" not in capsys.readouterr().out
 
 
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX kill + systemd restart")
 class TestSupervisedBackendRestart:
     """After the kill, systemd-supervised PIDs get their owning unit
@@ -322,6 +298,7 @@ class TestSupervisedBackendRestart:
     def _live(self):
         return main_dashboard
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX kill/systemd semantics")
     def test_supervised_pid_restarts_owning_unit(self, capsys):
         """A killed PID whose cgroup names a custom unit → systemctl restart."""
         live = self._live()
@@ -779,8 +756,6 @@ class TestFilterDashboardRespawnCandidates:
             (1, argv, "/home/u/.hermes"),
         ])
         assert own == [argv]
-
-
 
 
 class TestCmdlineCapture:

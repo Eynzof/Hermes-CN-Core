@@ -1136,6 +1136,10 @@ def _route_named_profile_dashboard(
         or getattr(args, "isolated", False)
         or getattr(args, "open_profile", "")
         or _is_desktop_owned_backend()
+        # [CN-fork] the CN Desktop marks its backends HERMES_DESKTOP_MANAGED=1, and a HERMES_HOME
+        # already inside profiles/<name> means the Desktop routed this process itself.
+        or os.environ.get("HERMES_DESKTOP_MANAGED") == "1"
+        or Path(os.environ.get("HERMES_HOME") or "/").parent.name == "profiles"
     ):
         return
 
@@ -1143,8 +1147,10 @@ def _route_named_profile_dashboard(
         f"Routing to the machine dashboard (profile '{_launch_profile}' "
         f"preselected). Use --isolated for a dedicated per-profile server."
     )
+    from tools.runtime_compat import hermes_cli_argv  # [CN-fork] frozen: sys.executable IS the CLI
+
     reexec_argv = [
-        sys.executable, "-m", "hermes_cli.main",
+        *hermes_cli_argv(),
         "-p", "default",
         # Preserve the lean serve path so a named-profile `serve` doesn't
         # silently rebuild the UI as `dashboard`.

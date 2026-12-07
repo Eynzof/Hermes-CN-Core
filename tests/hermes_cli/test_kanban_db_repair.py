@@ -1,7 +1,7 @@
 """Tests for kanban DB corruption repair, backup retention, WAL checkpointing,
 and the ``hermes kanban repair`` CLI verb."""
-
 from __future__ import annotations
+
 
 import json
 import sqlite3
@@ -283,5 +283,4 @@ def test_cli_repair_json_shape(cli_home, capsys):
     assert payload["reindexed"] == ["idx_tasks_status"]
     assert payload["backup_path"]
     assert Path(payload["backup_path"]).exists()
-
 

@@ -5,7 +5,6 @@ LeastPrivilege principal) runs at the CURRENT USER's next logon without elevatio
 ``install --start-now`` use the direct hidden-console launcher instead of ``schtasks /Run`` so
 start/restart behavior is consistent.
 """
-
 from __future__ import annotations
 
 import codecs
@@ -252,7 +251,7 @@ def _current_profile_cli_args() -> list[str]:
     from hermes_cli.gateway import _profile_arg
 
     profile_arg = _profile_arg()
-    return shlex.split(profile_arg) if profile_arg else []
+    return shlex.split(profile_arg, posix=False) if profile_arg else []
 
 
 def _launch_elevated_gateway_command(command: str, extra_args: list[str] | None = None) -> bool:
@@ -264,7 +263,11 @@ def _launch_elevated_gateway_command(command: str, extra_args: list[str] | None 
     All operator decisions are already collected in the parent shell before this point. See #54220, #56747.
     """
     _assert_windows()
-    args = ["-m", "hermes_cli.main", *_current_profile_cli_args(), "gateway", command, *(extra_args or [])]
+    from tools.runtime_compat import is_frozen_runtime
+
+    # CN fork: the frozen runtime binary takes the subcommand directly (no ``-m hermes_cli.main``).
+    module_prefix = [] if is_frozen_runtime() else ["-m", "hermes_cli.main"]
+    args = [*module_prefix, *_current_profile_cli_args(), "gateway", command, *(extra_args or [])]
     params = subprocess.list2cmdline(args)
     cwd = project_root_str()
     try:
@@ -370,8 +373,14 @@ def _stable_gateway_working_dir(project_root: Path, home: Path | None = None) ->
 # ── Script rendering
 
 def _gateway_run_argv(python_exe: str, profile_arg: str) -> list[str]:
-    """``python -m hermes_cli.main [--profile X] gateway run`` — shared by every launcher renderer."""
-    argv = [python_exe, "-m", "hermes_cli.main"]
+    """``python -m hermes_cli.main [--profile X] gateway run`` — shared by every launcher renderer.
+
+    CN fork: in the PyInstaller-frozen portable runtime ``sys.executable`` IS the Hermes CLI binary
+    (GUI-subsystem, no python.exe sibling); ``[exe, "-m", "hermes_cli.main"]`` would fail with
+    argparse's "invalid choice", so the frozen binary takes the gateway subcommand directly."""
+    from tools.runtime_compat import is_frozen_runtime
+
+    argv = [sys.executable] if is_frozen_runtime() else [python_exe, "-m", "hermes_cli.main"]
     if profile_arg:
         argv.extend(profile_arg.split())
     argv.extend(["gateway", "run"])

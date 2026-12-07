@@ -23,7 +23,8 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 
 drop_stale_root_modules()
 
-from utils import fast_safe_load, file_cache_version, file_signature  # file_signature: bound for the bridge above
+from utils import fast_safe_load, file_cache_version, file_signature
+from utils.files import read_legacy_text as _read_legacy_text  # file_signature: bound for the bridge above
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,11 @@ def get_managed_dir() -> Optional[Path]:
     honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists.
     A missing directory resolves to None — the common case, so it must be cheap + side-effect-free.
     """
+    directory = _managed_location()
+    return directory if directory is not None and directory.is_dir() else None
+
+
+def _managed_location() -> Optional[Path]:
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
         p = Path(override)
@@ -108,6 +114,10 @@ def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: boo
     if managed_dir is None:
         return {}
     parsed = _cached_read(managed_dir / name, cache, parse, strict=strict)
+    if strict and parsed is not None and not isinstance(parsed, dict):
+        # CN fork: gateway/channel_config.py reads with strict=True and must
+        # fail closed on a non-mapping managed file.
+        raise ValueError(f"Managed {name} must contain a mapping")
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -119,7 +129,7 @@ def load_managed_config(*, strict: bool = False) -> dict:
 
     if not get_config_backend().honors_managed_config():
         return {}
-    return _load_managed_file("config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(p.read_text(encoding="utf-8-sig")) or {},
+    return _load_managed_file("config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(_read_legacy_text(p)) or {},  # [CN-fork] P-051: BOM / legacy GBK
                               strict=strict)
 
 
@@ -135,7 +145,7 @@ def _parse_managed_env(path: Path) -> dict[str, str]:
     return load_env_file(path)
 
 
-def apply_managed_overlay(config: dict) -> dict:
+def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
     """Overlay administrator-pinned config values on top of an already-built dict.
 
     ``${VAR}`` refs in the managed config expand against the PROCESS env only, so a user cannot
@@ -145,7 +155,7 @@ def apply_managed_overlay(config: dict) -> dict:
     ``config`` unchanged when no scope is present or on any error. Mutates and returns ``config``.
     """
     try:
-        managed = load_managed_config()
+        managed = load_managed_config(strict=True) if strict else load_managed_config()
         if not managed:
             return config
         # Imported lazily to avoid an import cycle (config imports managed_scope).
@@ -159,6 +169,10 @@ def apply_managed_overlay(config: dict) -> dict:
             managed_expanded["model"] = {"default": managed_expanded["model"]}
         return _deep_merge(config, managed_expanded)
     except Exception:
+        if strict:
+            # CN fork: strict callers (gateway/channel_config.py) pause new
+            # connections instead of silently running without admin policy.
+            raise
         logger.warning("managed scope: failed to apply config overlay", exc_info=True)
         return config
 

@@ -270,6 +270,7 @@ def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     """When requested_provider is 'auto' and Qwen creds fail, fall through."""
     from hermes_cli.auth import AuthError
 
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,
@@ -2253,3 +2254,114 @@ def test_configured_key_env_resolving_empty_is_logged(monkeypatch, caplog):
         assert rp.resolve_runtime_provider(requested="custom:local")["api_key"] == "no-key-required"
     hits = [r for r in caplog.records if "UNSET_LLM_KEY" in r.getMessage()]
     assert len(hits) == 1 and "scw" in hits[0].getMessage()
+
+
+def test_named_custom_provider_uses_inline_model_key_when_entry_missing_secret(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYCODE_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYAPI_API_KEY", raising=False)
+    model_cfg = {
+        "provider": "packycode",
+        "default": "claude-opus-5",
+        "base_url": "https://www.packyapi.ai",
+        "api_key": "sk-inline",
+    }
+    cfg = {
+        "model": model_cfg,
+        "providers": {
+            "packycode": {
+                "name": "PackyCode",
+                "api": "https://www.packyapi.ai",
+                "transport": "anthropic_messages",
+                "default_model": "claude-opus-5",
+            }
+        },
+    }
+    monkeypatch.setattr(rp, "_get_model_config", lambda: model_cfg)
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        rp,
+        "load_pool",
+        lambda provider: SimpleNamespace(provider=provider, has_credentials=lambda: False),
+    )
+
+    resolved = rp.resolve_runtime_provider(requested="packycode")
+
+    assert resolved["provider"] == "custom"
+    assert resolved["requested_provider"] == "packycode"
+    assert resolved["api_mode"] == "anthropic_messages"
+    assert resolved["base_url"] == "https://www.packyapi.ai"
+    assert resolved["api_key"] == "sk-inline"
+    assert resolved["source"] == "custom_provider:PackyCode"
+
+def test_named_custom_anthropic_messages_without_key_fails_locally(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYCODE_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYAPI_API_KEY", raising=False)
+    model_cfg = {
+        "provider": "packycode",
+        "default": "claude-opus-5",
+        "base_url": "https://www.packyapi.ai",
+    }
+    cfg = {
+        "model": model_cfg,
+        "providers": {
+            "packycode": {
+                "name": "PackyCode",
+                "api": "https://www.packyapi.ai",
+                "transport": "anthropic_messages",
+                "default_model": "claude-opus-5",
+            }
+        },
+    }
+    monkeypatch.setattr(rp, "_get_model_config", lambda: model_cfg)
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        rp,
+        "load_pool",
+        lambda provider: SimpleNamespace(provider=provider, has_credentials=lambda: False),
+    )
+
+    with pytest.raises(rp.AuthError, match="missing api_key/key_env"):
+        rp.resolve_runtime_provider(requested="packycode")
+
+def test_inline_unknown_model_provider_resolves_as_custom(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYCODE_API_KEY", raising=False)
+    monkeypatch.delenv("PACKYAPI_API_KEY", raising=False)
+    model_cfg = {
+        "provider": "packycode",
+        "default": "claude-opus-5",
+        "base_url": "https://www.packyapi.ai",
+        "api_mode": "anthropic_messages",
+        "api_key": "sk-packy",
+    }
+    monkeypatch.setattr(rp, "_get_model_config", lambda: model_cfg)
+    monkeypatch.setattr(rp, "load_config", lambda: {"model": model_cfg})
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model": model_cfg})
+    monkeypatch.setattr(
+        rp,
+        "load_pool",
+        lambda provider: SimpleNamespace(provider=provider, has_credentials=lambda: False),
+    )
+    monkeypatch.setattr(
+        rp,
+        "resolve_provider",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("inline model provider recovery should run before resolve_provider")
+        ),
+    )
+
+    resolved = rp.resolve_runtime_provider()
+
+    assert resolved["provider"] == "custom"
+    assert resolved["requested_provider"] == "packycode"
+    assert resolved["api_mode"] == "anthropic_messages"
+    assert resolved["base_url"] == "https://www.packyapi.ai"
+    assert resolved["api_key"] == "sk-packy"
+    assert resolved["source"] == "inline-model-provider"

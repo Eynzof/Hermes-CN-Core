@@ -4,8 +4,8 @@ Invariant: an executor's output depends only on ``ctx.args`` / ``ctx.options`` â
 ``ctx.surface`` â€” so the core text is identical across surfaces for a fixed context (enforced by
 tests/hermes_cli/test_commands_execute.py).
 """
-
 from __future__ import annotations
+
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field

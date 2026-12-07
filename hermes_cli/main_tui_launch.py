@@ -69,6 +69,9 @@ def _find_bundled_tui(hermes_cli_dir: Path | None = None) -> Path | None:
     return bundled if bundled.is_file() else None
 
 
+from hermes_cli._subprocess_compat import windows_hide_flags
+
+
 def _restore_tui_workspace(tui_dir: Path) -> bool:
     """Best-effort ``git restore`` of a missing ``ui-tui/`` (Windows AV/NTFS filters can delete
     tracked files after ``hermes update``); True when the directory exists afterwards.
@@ -85,7 +88,8 @@ def _restore_tui_workspace(tui_dir: Path) -> bool:
     try:
         subprocess.run(
             [git, "restore", "--", tui_dir.name], cwd=str(tui_dir.parent), capture_output=True,
-            text=True, encoding="utf-8", errors="replace", check=False)
+            text=True, encoding="utf-8", errors="replace", check=False,
+            creationflags=windows_hide_flags())  # [CN-fork] no console flash on Windows
     except OSError:
         return False
     return tui_dir.is_dir()
@@ -130,12 +134,13 @@ def _tui_node_bin(bin: str) -> str:
     from pm import ensure
     path = shutil.which(bin, path=ensure(bin).env["PATH"])
     if not path:
-        print(
+        # [CN-fork] P-032: sys.exit(str) exits non-zero AND carries the reason, so the dashboard PTY
+        # handler surfaces it ("Chat unavailable: <reason>") instead of a bare exit code.
+        sys.exit(
             f"Node.js is required for the TUI but `{bin}` was not found. Install it from "
             "https://nodejs.org (run `hermes doctor` for the install hint for your OS), then "
             "retry `hermes --tui`. To keep working now, run `hermes --cli`."
         )
-        sys.exit(1)
     return path
 
 
@@ -434,6 +439,14 @@ def _launch_tui(
         apply_terminal_config_to_env(env=env)
     except Exception:
         logger.debug("Failed to apply terminal config bridge for TUI launch", exc_info=True)
+    # [CN-fork] bridge display.theme → HERMES_TUI_THEME so the Ink TUI picks it up.
+    try:
+        from hermes_cli.config import load_config_readonly
+        _theme = (load_config_readonly().get("display") or {}).get("theme", "auto")
+        if _theme and _theme != "auto":
+            env["HERMES_TUI_THEME"] = _theme
+    except Exception:
+        pass
     active_session_fd, active_session_file = tempfile.mkstemp(
         prefix="hermes-tui-active-session-", suffix=".json")
     os.close(active_session_fd)

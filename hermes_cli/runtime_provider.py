@@ -473,6 +473,242 @@ def _host_derived_api_key(base_url: str) -> str:
     return (get_secret_str(f"{sanitized}_API_KEY", "") or "").strip()
 
 
+# ── CN fork: legacy Desktop inline custom endpoints (f28bda3b5c 覆盖升级后自定义模型配置失效) ──
+
+def _inline_model_provider_aliases(value: str) -> set[str]:
+    from hermes_cli.providers import custom_provider_aliases
+
+    normalized = _normalize_custom_provider_name(value or "")
+    if not normalized:
+        return set()
+    aliases = set(custom_provider_aliases(normalized, normalized))
+    if normalized.startswith("custom:"):
+        suffix = normalized.split(":", 1)[1].strip()
+        if suffix:
+            aliases.add(suffix)
+            aliases.add(f"custom:{suffix}")
+    else:
+        aliases.add(f"custom:{normalized}")
+    return {alias.strip().lower() for alias in aliases if alias}
+
+
+def _inline_model_provider_matches(requested_provider: str, configured_provider: str) -> bool:
+    requested_aliases = _inline_model_provider_aliases(requested_provider)
+    configured_aliases = _inline_model_provider_aliases(configured_provider)
+    return bool(
+        requested_aliases
+        and configured_aliases
+        and requested_aliases & configured_aliases
+    )
+
+
+def _inline_custom_pool_key(requested_provider: str) -> str:
+    requested_norm = _normalize_custom_provider_name(requested_provider or "")
+    if not requested_norm or requested_norm in {"auto", "custom", "moa"}:
+        return ""
+    if requested_norm.startswith("custom:"):
+        suffix = requested_norm.split(":", 1)[1].strip()
+        if not suffix:
+            return ""
+        return f"custom:{_normalize_custom_provider_name(suffix)}"
+    return f"custom:{requested_norm}"
+
+
+def _inline_provider_env_name(value: str) -> str:
+    raw = _normalize_custom_provider_name(value or "")
+    if raw.startswith("custom:"):
+        raw = raw.split(":", 1)[1].strip()
+    chars = [ch.upper() if ch.isalnum() else "_" for ch in raw]
+    name = "".join(chars).strip("_")
+    while "__" in name:
+        name = name.replace("__", "_")
+    if not name or not name[0].isalpha():
+        return ""
+    return f"{name}_API_KEY"
+
+
+def _builtin_provider_key_env_names() -> set[str]:
+    try:
+        return {str(env).strip().upper() for cfg in auth_mod.PROVIDER_REGISTRY.values()
+                for env in (getattr(cfg, "api_key_env_vars", ()) or ()) if env}
+    except Exception:
+        return set()
+
+
+def _inline_provider_env_candidates(requested_provider: str, configured_provider: str) -> list[str]:
+    # A name-derived ``<NAME>_API_KEY`` that a built-in provider owns (``custom:deepseek`` →
+    # DEEPSEEK_API_KEY) is that provider's account key: never send it to this custom endpoint's host
+    # (#130410). The built-in's own host still gets it through the host-gated ``_host_derived_api_key``.
+    builtin_envs = _builtin_provider_key_env_names()
+    names: list[str] = []
+    for value in (requested_provider, configured_provider):
+        env_name = _inline_provider_env_name(value)
+        if env_name and env_name not in names and env_name.upper() not in builtin_envs:
+            names.append(env_name)
+    return names
+
+
+def _inline_model_base_url(model_cfg: dict[str, Any]) -> str:
+    for key in ("base_url", "url", "api"):
+        raw = model_cfg.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().rstrip("/")
+    return ""
+
+
+def _inline_model_api_key_candidates(
+    *,
+    requested_provider: str,
+    base_url: str,
+) -> list[str]:
+    model_cfg = _get_model_config()
+    cfg_provider = str(model_cfg.get("provider") or "").strip()
+    if not _inline_model_provider_matches(requested_provider, cfg_provider):
+        return []
+
+    cfg_base_url = _inline_model_base_url(model_cfg)
+    if cfg_base_url and base_url and _normalize_base_url_for_match(cfg_base_url) != _normalize_base_url_for_match(base_url):
+        return []
+
+    key_env = ""
+    for key in ("key_env", "api_key_env"):
+        raw = model_cfg.get(key)
+        if isinstance(raw, str) and raw.strip():
+            key_env = raw.strip()
+            break
+
+    candidates = [
+        str(model_cfg.get("api_key") or "").strip(),
+        ((get_secret_str(key_env, "") or "").strip() if key_env else ""),
+    ]
+    for env_name in _inline_provider_env_candidates(requested_provider, cfg_provider):
+        candidates.append((get_secret_str(env_name, "") or "").strip())
+    return candidates
+
+
+def _custom_endpoint_allows_no_key(base_url: str) -> bool:
+    host = base_url_hostname(base_url)
+    return bool(host and _loopback_hostname(host))
+
+
+def _raise_missing_named_custom_key(
+    *,
+    requested_provider: str,
+    provider_name: str,
+    base_url: str,
+) -> None:
+    raise AuthError(
+        f"Custom provider {provider_name!r} is missing api_key/key_env. "
+        f"Set providers.{requested_provider}.api_key or providers.{requested_provider}.key_env.",
+        provider=requested_provider,
+        code="missing_api_key",
+    )
+
+
+def _inline_provider_still_in_live_profile(requested_provider: str) -> bool:
+    """Inside a session's frozen scope the ``model`` block can pair an adopted legacy route
+    (provider / base_url) with the profile's own inline key, so the inline fallback only serves a
+    frozen route the LIVE profile still declares inline; otherwise upstream's named-custom refusal
+    stands (tests/gateway/test_legacy_session_route_turn.py)."""
+    if _FROZEN_RUNTIME_CONFIG.get() is None:
+        return True
+    token = _FROZEN_RUNTIME_CONFIG.set(None)
+    try:
+        live_provider = str(_get_model_config().get("provider") or "").strip()
+    finally:
+        _FROZEN_RUNTIME_CONFIG.reset(token)
+    return _inline_model_provider_matches(requested_provider, live_provider)
+
+
+def _try_resolve_inline_model_custom_runtime(
+    *,
+    requested_provider: str,
+    explicit_api_key: Optional[str] = None,
+    explicit_base_url: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """CN fork: resolve legacy Desktop configs that stored a named custom endpoint inline
+    (``model.provider: custom:<name>`` + ``model.base_url`` with no ``providers:`` entry)."""
+    requested_norm = (requested_provider or "").strip().lower()
+    if not requested_norm or requested_norm in {"auto", "custom", "moa"}:
+        return None
+    if not requested_norm.startswith("custom:") and auth_mod.is_runtime_provider_routable(requested_norm):
+        return None
+
+    model_cfg = _get_model_config()
+    cfg_provider = str(model_cfg.get("provider") or "").strip()
+    if not _inline_model_provider_matches(requested_provider, cfg_provider):
+        return None
+    if not _inline_provider_still_in_live_profile(requested_provider):
+        return None
+
+    base_url = (explicit_base_url or "").strip().rstrip("/")
+    if not base_url:
+        base_url = _inline_model_base_url(model_cfg)
+    if not base_url:
+        return None
+
+    api_mode = (
+        _parse_api_mode(model_cfg.get("api_mode"))
+        or _detect_api_mode_for_url(base_url)
+        or "chat_completions"
+    )
+
+    pool_key = _inline_custom_pool_key(requested_provider)
+    if pool_key:
+        try:
+            pool = load_pool(pool_key)
+            if pool and pool.has_credentials():
+                entry = pool.select()
+                pool_api_key = ""
+                if entry is not None:
+                    pool_api_key = (
+                        getattr(entry, "runtime_api_key", None)
+                        or getattr(entry, "access_token", "")
+                    )
+                if pool_api_key:
+                    return {
+                        "provider": "custom",
+                        "api_mode": api_mode,
+                        "base_url": base_url,
+                        "api_key": pool_api_key,
+                        "source": f"pool:{pool_key}",
+                        "credential_pool": pool,
+                        "requested_provider": requested_provider,
+                    }
+        except Exception:
+            pass
+
+    api_key_candidates = [
+        (explicit_api_key or "").strip(),
+        *_inline_model_api_key_candidates(
+            requested_provider=requested_provider,
+            base_url=base_url,
+        ),
+        _host_derived_api_key(base_url),
+    ]
+    api_key = next(
+        (candidate for candidate in api_key_candidates if has_usable_secret(candidate)),
+        "",
+    )
+    if not api_key and api_mode == "anthropic_messages" and not _custom_endpoint_allows_no_key(base_url):
+        _raise_missing_named_custom_key(
+            requested_provider=requested_provider,
+            provider_name=requested_provider,
+            base_url=base_url,
+        )
+    if not api_key:
+        api_key = "no-key-required"
+
+    return {
+        "provider": "custom",
+        "api_mode": api_mode,
+        "base_url": base_url,
+        "api_key": api_key,
+        "source": "inline-model-provider",
+        "requested_provider": requested_provider,
+    }
+
+
 def openai_env_key_authoritative_for(base_url: str, env_openai_base: str) -> bool:
     """Whether ``OPENAI_API_KEY`` may be sent to *base_url*: an OpenAI-owned host, or exactly the
     ``OPENAI_BASE_URL`` the key is paired with (the user's own proxy/gateway, not an unrelated host)."""
@@ -1337,6 +1573,10 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
     nothing; the last rung (OpenRouter / bare-custom fallback) always yields a runtime."""
     yield _resolve_requested_shortcuts(requested_provider, explicit_api_key, explicit_base_url, target_model)
     yield _named_custom_rung(requested_provider, explicit_api_key, explicit_base_url, target_model)
+    # CN fork: legacy Desktop configs that stored a named custom endpoint inline in ``model:``.
+    yield _tag(_try_resolve_inline_model_custom_runtime(requested_provider=requested_provider,
+                                                       explicit_api_key=explicit_api_key,
+                                                       explicit_base_url=explicit_base_url), requested_provider)
     # If provider is "auto" (or unset) but config.yaml has an explicit base_url pointing at a custom/local
     # endpoint (e.g. Ollama at localhost:11434), route through the OpenAI-compatible resolver instead of
     # letting resolve_provider() pick up an ANTHROPIC_API_KEY or OPENAI_API_KEY from the environment and

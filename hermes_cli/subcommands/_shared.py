@@ -2,8 +2,8 @@
 
 Import-cycle-free (no ``main`` import); ``main.py`` re-exports for compatibility.
 """
-
 from __future__ import annotations
+
 
 import argparse
 

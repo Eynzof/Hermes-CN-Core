@@ -39,7 +39,8 @@ def _resolves_to(ip):
 
 
 def test_managed_fake_ip_ranges_unblock_the_proxy_sentinel(managed):
-    with patch("hermes_cli.config.read_raw_config", return_value={}):
+    # [CN-fork] P-105: start from an explicit opt-out; the CN build otherwise defaults to 198.18.0.0/15.
+    with patch("hermes_cli.config.read_raw_config", return_value={"security": {"fake_ip_ranges": []}}):
         with _resolves_to("198.18.5.86"):
             assert is_safe_url("https://seranking.com/") is False
         _write_managed(managed, "security:\n  fake_ip_ranges:\n    - 198.18.0.0/15\n")

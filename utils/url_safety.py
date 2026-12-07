@@ -208,6 +208,9 @@ def _reset_allow_private_cache() -> None:
     _cached_fake_ip_ranges = ()
 
 
+_CN_DEFAULT_FAKE_IP_RANGES = ("198.18.0.0/15",)  # [CN-fork] P-105
+
+
 def _resolve_fake_ip_ranges() -> tuple:
     """CIDR blocks this host's local proxy answers DNS with (``security.fake_ip_ranges``).
 
@@ -219,7 +222,13 @@ def _resolve_fake_ip_ranges() -> tuple:
     """
     try:
         block = _policy_config().get("security", {})
-        raw = block.get("fake_ip_ranges") if isinstance(block, dict) else None
+        # [CN-fork] P-105: the CN distribution defaults to the Clash/Mihomo fake-ip / Surge
+        # enhanced-mode block when the key is ABSENT (TUN fake-ip is the common setup for our
+        # users; github.com -> 198.18.x.x blocked every web_extract). ``fake_ip_ranges: []`` opts out.
+        if isinstance(block, dict) and "fake_ip_ranges" in block:
+            raw = block.get("fake_ip_ranges")
+        else:
+            raw = _CN_DEFAULT_FAKE_IP_RANGES
     except Exception:
         return ()  # config unavailable (tests, early import) — keep the secure default
     entries = [raw] if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else ()
@@ -417,12 +426,15 @@ def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
 
 
-def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool) -> Optional[str]:
+def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool, *, literal_host: bool = False) -> Optional[str]:
     """Why a resolved answer must be rejected, or None if it may be dialed. The metadata floor
-    ignores ``allow_private``; ordinary private/internal classes are blocked only when it is False."""
+    ignores ``allow_private``; ordinary private/internal classes are blocked only when it is False.
+
+    [CN-fork] P-105: the fake-ip exemption covers DNS answers only. A URL whose host is a literal
+    IP in the fake-ip block was never resolved by the proxy, so it keeps the private verdict."""
     if _is_always_blocked_ip(ip):
         return "cloud metadata address"
-    if not allow_private and _is_blocked_ip(ip) and not _is_declared_fake_ip(ip):
+    if not allow_private and _is_blocked_ip(ip) and (literal_host or not _is_declared_fake_ip(ip)):
         return "private/internal address"
     return None
 
@@ -471,7 +483,7 @@ def is_safe_url(url: str) -> bool:
             if ip is None:
                 logger.warning("Blocked request — unparseable IP address %r for hostname %s", raw, hostname)
                 return False
-            reason = _resolved_ip_block_reason(ip, allow_private)
+            reason = _resolved_ip_block_reason(ip, allow_private, literal_host=_parse_ip(hostname) is not None)
             if reason is not None:
                 logger.warning("Blocked request to %s: %s -> %s", reason, hostname, ip_str)
                 return False
@@ -515,7 +527,7 @@ def _resolved_http_connect_ips(host: str, port: int, scheme: str) -> list[str]:
             raise SSRFConnectionBlocked(
                 f"Blocked request - unparseable IP address {raw!r} for hostname {hostname}"
             ) from ValueError(f"{ip_str!r} does not appear to be an IPv4 or IPv6 address")
-        reason = _resolved_ip_block_reason(ip, allow_private)
+        reason = _resolved_ip_block_reason(ip, allow_private, literal_host=_parse_ip(hostname) is not None)
         if reason is not None:
             raise SSRFConnectionBlocked(f"Blocked request to {reason} during connect: {hostname} -> {ip_str}")
         if ip_str not in safe_ips and len(safe_ips) < _MAX_SSRF_CONNECT_IPS:

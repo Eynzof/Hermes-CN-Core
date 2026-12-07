@@ -39,6 +39,10 @@ _NON_MIRROR_DIRS = {
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
     "security", "skills", "verify", "website", "computer_use",
+    # [CN-fork] P-110: tests for the vendored plugin mirror (cn_plugin_mirror/ is data, not a package).
+    "cn_plugin_mirror",
+    # [CN-fork] cross-cutting benchmark suite (tests/performance), not a mirror of one package.
+    "performance",
 }
 
 # Root-level modules whose tests sit directly in tests/ (no package to mirror).

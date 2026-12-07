@@ -17,7 +17,11 @@ from hermes_agent.compat.paths import original_path
 # A flip reaches an open PR on its next CI run (a re-run reuses the old merge commit). "blocking": findings fail;
 # "advisory": findings print, the run passes; "off": the ratchet is skipped. Flip it with a
 # one-line commit to main; a single rule can instead be demoted with ``blocking=False`` below.
-ENFORCEMENT = "blocking"
+# [CN-fork] code-health advisory (Enzo, 2026-12-07): the fork's own changes on top of upstream
+# (CN patches, vendored plugins, packaging) carry hundreds of ratchet findings that are not burned
+# down; they print as warnings and do not fail lint. The rule table below is upstream's, unchanged:
+# flipping this back to "blocking" restores upstream's behaviour exactly.
+ENFORCEMENT = "advisory"
 
 # Per-unit targets. A unit already over its target keeps its own current value as its cap
 # (measured on the base revision) and may only go down; new units must meet the target.

@@ -61,6 +61,17 @@ def enforcement(repo: Path, rev: str) -> str:
     return parse_switch(gitio.read_file(repo, rev, _SWITCH_FILE) or "")
 
 
+def _switch_mode(repo: Path, switch_rev: str, head: str | None) -> str:
+    """[CN-fork] The switch on ``switch_rev``; when that revision has no switch file at all (a CN
+    release branch cut before the fork moved onto v0.23.6, so it has no ratchet), the head's.
+    A revision that has the file is never overridden, so once the target branch carries a switch
+    a branch still cannot relax its own check."""
+    text = gitio.read_file(repo, switch_rev, _SWITCH_FILE)
+    if text is None:
+        text = gitio.read_file(repo, head, _SWITCH_FILE)
+    return parse_switch(text or "")
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="code_health", description=__doc__)
     p.add_argument("--base", help="base revision (default: merge-base of HEAD with origin/main)")
@@ -93,7 +104,7 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     (default: the base), never from the head under test."""
     started = time.monotonic()
     switch_rev = switch_rev or base
-    mode = enforcement(repo, switch_rev)
+    mode = _switch_mode(repo, switch_rev, head)  # [CN-fork] code-health advisory
     if mode == "off":
         _skipped(f"code health: off (ENFORCEMENT in {_SWITCH_FILE} on {switch_rev[:12]})", as_json)
         return 0

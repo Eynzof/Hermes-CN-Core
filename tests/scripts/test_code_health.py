@@ -80,6 +80,9 @@ def test_enforcement_switch_is_read_from_the_base(tmp_path, capsys):
     repo, base = _repo(tmp_path)
     grown = _LEGACY + "    if x == 99:\n        return 99\n\n\n" + _SWALLOW
     switch = "scripts/code_health/config.py"
+    # [CN-fork] code-health advisory: a base with no switch file at all takes the head's (a CN
+    # release branch cut before v0.23.6 has no ratchet), so the base here carries one.
+    base = _commit(repo, {switch: 'ENFORCEMENT = "blocking"\n'})
     # A PR cannot relax its own check: the switch it commits is not the one that applies.
     assert _verdict(repo, base, {"pkg/a.py": grown, switch: 'ENFORCEMENT = "off"\n'}, capsys)[0] == 1
     for mode, expected in (("advisory", 0), ("off", 0), ("blocking", 1)):

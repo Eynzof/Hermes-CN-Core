@@ -7,8 +7,8 @@ the ``hermes_agent.plugins`` entry-point group. A directory plugin needs a ``plu
 and an ``__init__.py`` exposing ``register(ctx)``. Plugins register callbacks for ``VALID_HOOKS``
 (core fires ``invoke_hook(name, **kwargs)``) and tools via ``PluginContext.register_tool()``.
 """
-from __future__ import annotations
 
+from __future__ import annotations
 
 import asyncio
 import importlib.metadata

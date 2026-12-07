@@ -41,7 +41,7 @@ def partial_notice(names: set[str]) -> str:
 
 
 def _valid_block(block, name=None) -> bool:
-    from gateway.config import Platform, PlatformConfig
+    from gateway.config import _BUILTIN_PLATFORM_VALUES, PlatformConfig
     if not isinstance(block, dict) or not isinstance(block.get("extra", {}), dict):
         return False
     if "enabled" in block and str(block["enabled"]).strip().lower() not in {
@@ -50,12 +50,11 @@ def _valid_block(block, name=None) -> bool:
         return False
     if any(block.get(key) is not None and not isinstance(block[key], str) for key in ("token", "api_key")):
         return False
-    try:
-        Platform(name)
-    except (ValueError, TypeError):
-        # v0.23.6: channels that left core (dingtalk, yuanbao, ...) are plugin platforms that only
-        # exist once their plugin loads; their nested fields (home_channel) name that platform, so a
-        # full parse would flag a healthy block. Keep the structural checks above for them.
+    if name not in _BUILTIN_PLATFORM_VALUES:
+        # v0.23.6: channels that left core (dingtalk, yuanbao, ...) are plugin platforms. Their nested
+        # fields (a bare ``home_channel: {chat_id}``, what the plugin's home lookup reads) do not parse
+        # as a core PlatformConfig, so a full parse would flag a healthy block. Decide by the built-in
+        # set, not ``Platform(name)``: a plugin that registered once leaves a dynamic member behind.
         return True
     try:
         PlatformConfig.from_dict(block)

@@ -597,6 +597,10 @@ def wal_reset_repair_hint() -> str:
 
     See #75153.
     """
+    if getattr(sys, "frozen", False):
+        # [CN-fork] The PyInstaller runtime bundled in Hermes CN Desktop cannot be repaired by
+        # `hermes update`; only a newer desktop build ships a newer SQLite.
+        return "update Hermes CN Desktop to a version whose runtime bundles SQLite 3.51.3+"
     try:
         from hermes_cli.config import detect_install_method, get_project_root, recommended_update_command_for_method
         method = detect_install_method(get_project_root())

@@ -14,8 +14,8 @@ through ``npm:`` aliases (a project's ``my-ms``, and ``@isaacs/cliui``'s
 extra-key keeps a foreign top-level ``bit:`` block, which pnpm writes between
 ``packages`` and ``snapshots``.
 """
-
 from __future__ import annotations
+
 
 import importlib.util
 import json

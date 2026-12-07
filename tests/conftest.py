@@ -20,9 +20,11 @@ test runner at ``scripts/run_tests.sh``.
 
 import asyncio
 import atexit
+import gc
 import importlib
 import ipaddress
 import os
+import weakref
 import shutil
 import socket
 import sqlite3
@@ -32,6 +34,9 @@ import threading
 from pathlib import Path
 
 import pytest
+
+# Make pytest-asyncio plugin available to all test files
+pytest_plugins = ("pytest_asyncio",)
 
 # Ensure project root is importable
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -273,6 +278,275 @@ from tests._fixtures.model_peer import model_peer  # fixture registers here
 from tests._fixtures.platform_gating import _platforms_gate_reason, _reject_contradictory_platform_marks
 
 
+# Package roots that ``hermes_cli.update_cmd._purge_stale_hermes_modules``
+# evicts from ``sys.modules`` after ``hermes update`` changes the checkout.
+_PURGEABLE_MODULE_ROOTS = frozenset(
+    {"hermes_cli", "gateway", "tools", "tui_gateway", "agent", "hermes_constants"}
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_evicted_hermes_modules():
+    """Undo ``sys.modules`` evictions of Hermes packages made by a test.
+
+    ``cmd_update`` tests reach the real ``_purge_stale_hermes_modules``, and
+    a few fixtures pop Hermes modules to force fresh imports. Without this
+    guard, every later test in the same process sees two module generations:
+    objects imported at collection time come from the old modules, while
+    function-level imports return new ones. Module-level state such as the
+    ``ContextVar`` that carries curses menu navigation is then split, so a
+    test drives one copy while the code reads the other.
+
+    That split made ``test_standalone_model_flow_renders_previous_and_reopens_provider``
+    loop forever (Left arrow ignored, fake screen returns -1, every frame
+    appended to its write log) until one serial run reached 271 GB RSS.
+
+    Restores only entries that existed before the test and were removed or
+    replaced; when that happens, Hermes modules first imported during the
+    test are dropped too, because they were built against the evicted copies.
+    Submodule attributes on parent packages are put back as well: the purge
+    keeps ``hermes_cli`` itself, and a fresh import rebinds ``hermes_cli.auth``
+    on it, so string targets like ``monkeypatch.setattr("hermes_cli.auth.x")``
+    would otherwise patch a module the code no longer imports.
+    """
+    snapshot = dict(sys.modules)
+    yield
+    evicted = False
+    for name, mod in snapshot.items():
+        if name.split(".", 1)[0] not in _PURGEABLE_MODULE_ROOTS:
+            continue
+        if sys.modules.get(name) is not mod:
+            sys.modules[name] = mod
+            evicted = True
+    if not evicted:
+        return
+    for name in list(sys.modules):
+        if (
+            name not in snapshot
+            and name.split(".", 1)[0] in _PURGEABLE_MODULE_ROOTS
+        ):
+            stale = sys.modules.pop(name)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name) if parent_name else None
+            # A test that blocks an import parks ``None`` in sys.modules; there is no attribute to drop.
+            if stale is not None and parent is not None and getattr(parent, child, None) is stale:
+                delattr(parent, child)
+    for name, mod in snapshot.items():
+        if name.split(".", 1)[0] not in _PURGEABLE_MODULE_ROOTS:
+            continue
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name) if parent_name else None
+        if parent is not None and getattr(parent, child, None) is not mod:
+            setattr(parent, child, mod)
+
+
+_FD_DIR = next(
+    (d for d in ("/dev/fd", "/proc/self/fd") if os.path.isdir(d)), None
+)
+_FD_GC_HEADROOM = 24
+_fd_gc_state = {"next": 0}
+
+
+# The real listdir, taken at import: teardown can run while a test still has ``os.listdir``
+# monkeypatched (test_path_completion's URL guard makes it raise).
+_REAL_LISTDIR = os.listdir
+
+
+def _open_fd_count():
+    if _FD_DIR is None:
+        return None
+    try:
+        return len(_REAL_LISTDIR(_FD_DIR))
+    except OSError:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _collect_unreachable_fd_holders():
+    """Free descriptors held by unreachable objects once they pile up.
+
+    Many tests drop SQLite connections without closing them: ``with
+    sqlite3.connect(db) as conn`` / ``with kb.connect() as c`` (sqlite3's
+    context manager commits, it does not close), or a ``SessionStore``,
+    ``SessionDB``, adapter or hosted-room store built and thrown away.
+    Production closes these through their owners (``SessionDB.close()``,
+    adapter ``disconnect()``, ``kanban_db.connect_closing``). In the tests the
+    dropped objects sit in reference cycles (fixture generator frames,
+    tracebacks, mocks), so each keeps its db + wal + shm descriptors until a
+    full GC pass, which a large test process rarely runs. A serial run of
+    ``tests/gateway`` and ``tests/hermes_cli`` peaked at ~210 open files,
+    close to the macOS default ``ulimit -n 256``.
+
+    Closing those connections from teardown is not safe: a daemon thread the
+    test started (e.g. the dashboard lifespan's ``statedb-eager-reconcile``)
+    may still be inside SQLite on the same connection, and closing it under
+    that thread segfaults the interpreter. ``gc.collect()`` only frees objects
+    nothing can reach any more, so it releases exactly the leaked handles.
+    It runs only when the descriptor count has grown by
+    ``_FD_GC_HEADROOM`` since the last collection, so most tests pay a single
+    directory listing.
+    """
+    yield
+    count = _open_fd_count()
+    if count is None or count < _fd_gc_state["next"]:
+        return
+    gc.collect()
+    after = _open_fd_count()
+    _fd_gc_state["next"] = (after if after is not None else count) + _FD_GC_HEADROOM
+
+
+@pytest.fixture(autouse=True)
+def _close_session_dbs_opened_in_test(tmp_path, monkeypatch):
+    """Close ``SessionDB`` instances a test opened under its own tmp_path.
+
+    Some of them stay reachable, so ``gc.collect()`` cannot free them:
+    ``hermes_cli.goals._DB_CACHE`` keeps one per HERMES_HOME (production has
+    a single home, every test has a new one), and ``SessionStore`` /
+    ``APIServerAdapter`` objects built by tests stay referenced after the
+    test. Each holds state.db + wal + shm.
+
+    ``SessionDB.close()`` is safe to call from teardown: it drains readers
+    and closes the writer under the instance's own locks, and a late caller
+    reopens instead of crashing (#94736). Instances are recorded only after
+    ``__init__`` returns, so teardown never races a connection that is still
+    being set up.
+    """
+    hermes_state = sys.modules.get("hermes_state")
+    session_db_cls = getattr(hermes_state, "SessionDB", None)
+    if session_db_cls is None:
+        yield
+        return
+
+    # Weak references (P-098): a strong list kept every instance alive for
+    # the whole test, so tests asserting that an abandoned SessionDB is
+    # garbage-collected (and its connection released) could never pass.
+    # Unreachable instances are freed by GC; reachable ones are closed below.
+    opened = []
+    original_init = session_db_cls.__init__
+
+    def _recording_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        opened.append(weakref.ref(self))
+
+    monkeypatch.setattr(session_db_cls, "__init__", _recording_init)
+    yield
+
+    root = os.path.realpath(tmp_path)
+    for db_ref in opened:
+        db = db_ref()
+        if db is None:
+            continue
+        # v0.23.6: SessionDB is a facade whose __getattr__ refuses unknown names (no ``db_path``);
+        # its target is the profile scope (writable) or the store path (read-only).
+        target = vars(db).get("_target")
+        db_path = getattr(target, "profile_dir", target)
+        if db_path is None:
+            continue
+        path = os.path.realpath(db_path)
+        if path != root and not path.startswith(root + os.sep):
+            continue
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_skill_write_origin():
+    """Restore the skill write-origin ContextVar after each test (P-098).
+
+    ``agent.turn_context`` binds it at the start of every agent turn and never
+    resets it (the next turn re-binds). A test that runs a background-review
+    turn therefore left ``background_review`` on the worker thread, and a later
+    test's direct skill edit was refused as autonomous curation.
+    """
+    yield
+    provenance = sys.modules.get("tools.skill_provenance")
+    var = getattr(provenance, "_write_origin", None)
+    if var is not None:
+        var.set("foreground")
+
+
+@pytest.fixture(autouse=True)
+def _drop_log_handlers_added_in_test(tmp_path):
+    """Close Hermes rotating log handlers a test attached for its tmp home.
+
+    ``hermes_logging.setup_logging()`` adds an ``agent.log`` / ``errors.log``
+    (and ``gui.log`` / ``gateway.log``) handler for each new HERMES_HOME and
+    never removes one: production configures logging once per process. Tests
+    that call it (directly, via ``force=True``, or through ``hermes gui`` /
+    gateway startup paths) each point it at a fresh tmp home, so every such
+    test left 2–3 open log files on the shared queue listener.
+    """
+    hermes_logging = sys.modules.get("hermes_logging")
+    if hermes_logging is None or not hasattr(hermes_logging, "_queued_file_handlers"):
+        yield
+        return
+    before = {id(h) for h in hermes_logging._queued_file_handlers}
+    yield
+
+    root = os.path.realpath(tmp_path)
+
+    def _in_tmp(handler):
+        path = getattr(handler, "baseFilename", None)
+        if not path:
+            return False
+        path = os.path.realpath(path)
+        return path == root or path.startswith(root + os.sep)
+
+    with hermes_logging._queue_state_lock:
+        handlers = hermes_logging._queued_file_handlers
+        stale = [h for h in handlers if id(h) not in before and _in_tmp(h)]
+        if not stale:
+            return
+        # Upstream v0.23.6 dropped _stop_queue_listener_locked; stop it inline (lock already held).
+        if hermes_logging._queue_listener is not None:
+            hermes_logging._queue_listener.stop()
+            hermes_logging._queue_listener = None
+        handlers[:] = [h for h in handlers if not any(h is s for s in stale)]
+        if handlers and hermes_logging._log_queue is not None:
+            listener = hermes_logging.QueueListener(
+                hermes_logging._log_queue, *handlers, respect_handler_level=True
+            )
+            listener.start()
+            hermes_logging._queue_listener = listener
+    for handler in stale:
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_prompt_toolkit_output_cache():
+    """Drop prompt_toolkit's cached default-AppSession output around each test.
+
+    ``cli._cprint`` renders through ``prompt_toolkit.print_formatted_text``,
+    which lazily creates an ``Output`` from ``sys.stdout`` on first use and
+    caches it on the process-global default ``AppSession`` forever. The first
+    test in a worker that emits through ``_cprint`` pins that cache to *its*
+    stdout (pytest's capture buffer, or its own ``capsys`` buffer); every
+    later ``capsys`` test asserting on ``_cprint`` output then reads an empty
+    buffer. Seen as order-only failures in test_billing_cli /
+    test_subscription_cli after test_goal_resume_restart's ``/goal resume``
+    printed first. Only touches prompt_toolkit when something already
+    imported it.
+    """
+
+    def _clear() -> None:
+        current = sys.modules.get("prompt_toolkit.application.current")
+        if current is None:
+            return
+        try:
+            current.get_app_session()._output = None
+        except Exception:
+            pass
+
+    _clear()
+    yield
+    _clear()
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     """Blank out all credential/behavioral env vars so local and CI match.
@@ -409,6 +683,14 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "1")
     monkeypatch.setenv("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1")
+    # Tirith auto-installs from GitHub when enabled and missing. Unit tests
+    # should never perform that implicit network/bootstrap path; Tirith-specific
+    # tests opt back in by patching the security config directly.
+    monkeypatch.setenv("TIRITH_ENABLED", "false")
+    # P-028: never spawn the models.dev background prewarm thread in tests —
+    # it would fire a real network fetch off-thread (non-deterministic, and
+    # the prewarm is exercised by its own focused tests instead).
+    monkeypatch.setenv("HERMES_DISABLE_MODELS_DEV_PREWARM", "1")
     # On-demand extras (pm.sync_venv) install mid-test-run by design —
     # _allow_lazy_installs() fails open for users. Unit tests must never reach
     # pip/the network: with the SDK absent, any agent init whose tool checks
@@ -1079,6 +1361,7 @@ def _wal_is_usable() -> bool:
 # is the env var alone.
 
 _AUDIO_GUARD_BYPASS_MARK = "real_audio_playback"
+_DEP_INSTALL_BYPASS_MARK = "real_dep_install"
 _ALLOW_MACOS_KEYCHAIN_MARK = "allow_macos_keychain"
 
 
@@ -1297,6 +1580,12 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
+        f"{_DEP_INSTALL_BYPASS_MARK}: bypass the guard that stops "
+        "``hermes_cli.dep_ensure.ensure_dependency`` from running the real "
+        "install script during tests.",
+    )
+    config.addinivalue_line(
+        "markers",
         "real_memory_guard: bypass the autouse fixture that pins the kanban "
         "dispatcher's memory guard to 'no data' — only for tests that "
         "exercise the guard itself with their own patched samples.",
@@ -1370,6 +1659,14 @@ def pytest_runtest_setup(item):
             )
 
 
+# marker name -> (importable module, pyproject extra that provides it)
+_OPTIONAL_SDK_MARKS = {
+    "requires_anthropic": ("anthropic", "anthropic"),
+    "requires_mcp": ("mcp", "mcp"),
+    "requires_fal": ("fal_client", "fal"),
+}
+
+
 def pytest_collection_modifyitems(config, items):
     """Apply host-OS gating, then skip ``requires_wal`` where WAL is unusable.
 
@@ -1382,6 +1679,23 @@ def pytest_collection_modifyitems(config, items):
     skip is diagnosable rather than mysterious.
     """
     _reject_contradictory_platform_marks(items)
+
+    # Optional-SDK gating (P-098): CI installs these extras, but a local
+    # regression venv built from `--extra dev` alone does not. Skip with the
+    # install hint instead of failing on the SDK's own ImportError.
+    for mark_name, (module, extra) in _OPTIONAL_SDK_MARKS.items():
+        try:
+            if importlib.util.find_spec(module) is not None:
+                continue
+        except ValueError:
+            # A test module stubbed it into sys.modules without __spec__ during collection.
+            continue
+        skip_sdk = pytest.mark.skip(
+            reason=f"needs the optional '{module}' SDK (install the '{extra}' extra)"
+        )
+        for item in items:
+            if item.get_closest_marker(mark_name) is not None:
+                item.add_marker(skip_sdk)
 
     # platforms() gating: skip items whose specs exclude this host. The skip
     # markers (not -m expressions) are the authoritative host filter on
@@ -1527,6 +1841,52 @@ def public_dns(monkeypatch):
         return [(family, socket.SOCK_STREAM, 6, "", (address, port or 0))]
 
     monkeypatch.setattr(url_safety, "_getaddrinfo", resolve)
+
+
+@pytest.fixture(autouse=True)
+def _shutdown_session_kernels():
+    """Tear down execute_code session kernels a test left running (P-098).
+
+    Kernels are per-owner and long-lived by design (atexit cleans them up in
+    production), so a test that runs real code leaves a live
+    ``hermes_kernel_runner`` child plus reader threads for the rest of the
+    pytest process. Teardown-only and a no-op unless the module was imported.
+    """
+    yield
+    kernel_mod = sys.modules.get("tools.code_kernel")
+    if kernel_mod is not None and getattr(kernel_mod, "_KERNELS", None):
+        try:
+            kernel_mod.shutdown_all_kernels()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _dep_install_guard(request, monkeypatch):
+    """Never run the real lazy-install script from a test (P-098).
+
+    ``tools.browser_tool._find_agent_browser()`` falls back to
+    ``ensure_dependency("browser")`` when no agent-browser is on PATH, which
+    runs ``scripts/install.sh --ensure browser``: it downloads Node from
+    nodejs.org and npm-installs agent-browser. On a host without agent-browser
+    any browser test that reaches that fallback unpatched stalled the whole
+    ``tests/tools`` run on a network download (and installed into the
+    per-test HERMES_HOME). Report "not installed" instead; tests that patch
+    ``ensure_dependency`` themselves still win, and
+    ``@pytest.mark.real_dep_install`` opts out.
+    """
+    if request.node.get_closest_marker(_DEP_INSTALL_BYPASS_MARK):
+        yield
+        return
+    try:
+        import hermes_cli.dep_ensure as _dep_ensure
+    except Exception:
+        yield
+        return
+    monkeypatch.setattr(
+        _dep_ensure, "ensure_dependency", lambda dep, interactive=True: False
+    )
+    yield
 
 
 @pytest.fixture(autouse=True)

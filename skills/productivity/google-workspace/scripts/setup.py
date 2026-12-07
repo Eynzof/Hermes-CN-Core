@@ -98,6 +98,20 @@ def _format_missing_scopes(missing_scopes: list[str]) -> str:
 
 def install_deps():
     """Sync Hermes' declared Google extra, ready for the next process."""
+    # CN fork: PyInstaller-frozen portable runtime has no standalone python/pip,
+    # so dependency install cannot run; deps must be pre-baked into the bundle.
+    try:
+        from tools.runtime_compat import is_frozen_runtime
+    except ImportError:
+        def is_frozen_runtime():
+            return getattr(sys, "frozen", False)
+    if is_frozen_runtime():
+        print(
+            "ERROR: dependency install is not available in the portable desktop "
+            "runtime (no standalone python/pip).  Google Workspace deps must be "
+            "pre-baked into the bundle."
+        )
+        return False
     if pm is None:
         print("ERROR: Run this script in the Hermes environment; use hermes setup first.")
         return False

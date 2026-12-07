@@ -417,7 +417,10 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     original_owner = preserve_file_owner(path) if preserve_owner else None
     fd, tmp_path = mkstemp_beside(path, prefix=prefix, suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else encoding) as f:
+        # [CN-fork] newline="": keep the caller's line endings byte-for-byte. With newline=None,
+        # TextIOWrapper rewrites every \n to os.linesep on Windows, so CRLF content became CRCRLF.
+        with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else encoding,
+                       newline=None if binary else "") as f:
             if mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(f.fileno(), mode)
             write(f)
@@ -700,6 +703,26 @@ def safe_json_loads(text: str, default: Any = None) -> Any:
         return default
 
 
+def read_legacy_text(path: str | Path) -> str:
+    """[CN-fork] P-051: a config file's text as UTF-8 (BOM stripped), else GB18030, else UTF-8 with
+    replacement. Older Windows builds of the CN desktop saved config.yaml in the ANSI code page
+    (GBK comments such as ``# 工作配置``); a strict UTF-8 read made the loader drop the whole user
+    layer and run on defaults."""
+    return decode_legacy_bytes(Path(path).read_bytes())
+
+
+def decode_legacy_bytes(raw: bytes) -> str:
+    """[CN-fork] P-051: :func:`read_legacy_text`'s decode, for callers that read the bytes themselves."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
 def fast_safe_load(stream: Any) -> Any:
     """Use the shared safe reader (which selects ruamel's C parser when available)."""
     return yaml.safe_load(stream)
@@ -721,8 +744,7 @@ def load_yaml_file_readonly(path: str | Path) -> Any:
         cached = _YAML_FILE_CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1]
-    with open(path, encoding="utf-8") as f:
-        data = fast_safe_load(f)
+    data = fast_safe_load(read_legacy_text(path))  # [CN-fork] P-051
     with _YAML_FILE_CACHE_LOCK:
         _YAML_FILE_CACHE[key] = (sig, data)
     return data

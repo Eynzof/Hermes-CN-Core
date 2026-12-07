@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import pytest
 import sys
 import tempfile
 from pathlib import Path

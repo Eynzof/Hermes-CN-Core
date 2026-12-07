@@ -80,7 +80,26 @@ let
           hatchling = [ ];
         };
       });
-    };
+    }
+    # CN fork: legacy packages kept by the CN extras (dingtalk's alibabacloud SDK, ripgrepy) ship
+    # only sdists with setup.py/setup.cfg and no pyproject.toml, so setuptools is supplied explicitly.
+    // builtins.mapAttrs
+      (
+        name: _:
+        prev.${name}.overrideAttrs (old: {
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ final.setuptools ];
+        })
+      )
+      (
+        lib.genAttrs [
+          "alibabacloud-credentials-api"
+          "alibabacloud-endpoint-util"
+          "alibabacloud-gateway-dingtalk"
+          "alibabacloud-gateway-spi"
+          "alibabacloud-tea"
+          "ripgrepy"
+        ] (_: null)
+      );
 
   pythonPackageOverrides =
     final: _prev:

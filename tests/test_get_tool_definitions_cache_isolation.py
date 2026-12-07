@@ -13,15 +13,15 @@ These tests pin:
 - the cache-hit path returns a fresh list (existing #17098 behavior)
 - the first uncached call also returns a fresh list (the fix)
 - every call returns a list that is not the cached one, even after mutation
+- the cache is shared across quiet/non-quiet callers, replaying status prints
 """
 from __future__ import annotations
-
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
 
 import pytest
 
 from tools import schemas as tool_schemas
+from threading import Barrier
+from concurrent.futures import ThreadPoolExecutor
 
 
 @pytest.fixture(autouse=True)

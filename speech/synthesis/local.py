@@ -69,6 +69,16 @@ def _generate_neutts(text: str, output_path: str, tts_config: dict[str, Any]) ->
         "--ref-text", neutts_config.get("ref_text", "") or str(_NEUTTS_SAMPLES / "jo.txt"),
         "--model", neutts_config.get("model", "neuphonic/neutts-air-q4-gguf"),
         "--device", neutts_config.get("device", "cpu")]
+    # [CN-fork] PyInstaller-frozen runtime (CN portable desktop): sys.executable is the Hermes CLI
+    # binary, not a standalone python — spawning it with the synth script would run
+    # `hermes neutts_synth.py` and fail with argparse's "invalid choice". Run it in-process instead.
+    from tools.runtime_compat import is_frozen_runtime, run_python_script_in_process
+    if is_frozen_runtime():
+        exit_code, _stdout, stderr = run_python_script_in_process(cmd[1], 120, argv=cmd[2:])
+        if exit_code != 0:
+            error_lines = [l for l in stderr.splitlines() if not l.startswith("OK:")]
+            raise RuntimeError(f"NeuTTS synthesis failed: {chr(10).join(error_lines) or 'unknown error'}")
+        return _finalize_wav_output(wav_path, output_path)
     result = _run_helper(cmd, 120)
     if result.returncode != 0:  # the synth script reports success lines as "OK:" on stderr too
         error_lines = [l for l in result.stderr.strip().splitlines() if not l.startswith("OK:")]
@@ -96,6 +106,26 @@ def _resolve_piper_voice_path(voice: str, download_dir: Path) -> str:
     if cached.exists() and (download_dir / f"{voice}.onnx.json").exists():
         return str(cached)
     logger.info("[Piper] Downloading voice '%s' to %s (first use)", voice, download_dir)
+    # [CN-fork] Frozen runtime: ``sys.executable -m piper.download_voices`` would run
+    # ``hermes -m ...`` (argparse "invalid choice"); run the download module in-process instead.
+    from tools.runtime_compat import is_frozen_runtime
+    if is_frozen_runtime():
+        import runpy
+        prior_argv = sys.argv
+        sys.argv = ["piper.download_voices", voice, "--download-dir", str(download_dir)]
+        try:
+            runpy.run_module("piper.download_voices", run_name="__main__")
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+            if code != 0:
+                raise RuntimeError(f"Piper voice download failed for '{voice}': exit {code}")
+        except BaseException as exc:
+            raise RuntimeError(f"Piper voice download failed for '{voice}': {exc}") from exc
+        finally:
+            sys.argv = prior_argv
+        if not cached.exists():
+            raise RuntimeError(f"Piper voice download completed but {cached} is missing — check voice name")
+        return str(cached)
     try:
         result = _run_helper(
             [sys.executable, "-m", "piper.download_voices", voice, "--download-dir", str(download_dir)], 300,

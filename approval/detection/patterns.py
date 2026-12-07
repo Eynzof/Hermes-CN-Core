@@ -1723,10 +1723,19 @@ def _is_verification_artifact_cleanup(command: str) -> bool:
     if len(argv) != 3 or argv[0] != "rm" or argv[1] != "-f":
         return False
     operand = argv[2]
-    temp_dir = os.path.realpath(tempfile.gettempdir())
+    raw_temp_dir = os.path.abspath(tempfile.gettempdir())
+    temp_dir = os.path.realpath(raw_temp_dir)
     basename = os.path.basename(operand)
+    # [CN-fork] macOS exposes /tmp as a stable system alias for /private/tmp. Keep that
+    # exact spelling valid without accepting arbitrary symlinked temp dirs or
+    # normalized path tricks such as /tmp/nested/../file.
+    system_tmp_alias = (
+        os.path.join(raw_temp_dir, basename)
+        if raw_temp_dir == "/tmp" and temp_dir != raw_temp_dir  # no-tmp: ok — compares against the macOS /tmp alias, not scratch space
+        else None
+    )
     return (
-        operand == os.path.join(temp_dir, basename)
+        operand in (os.path.join(temp_dir, basename), system_tmp_alias)
         and os.path.dirname(os.path.realpath(operand)) == temp_dir
         and re.fullmatch(r"hermes-(?:verify|ad-hoc)-[A-Za-z0-9_.-]+", basename) is not None
     )

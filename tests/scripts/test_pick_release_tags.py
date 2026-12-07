@@ -1,51 +1,51 @@
-"""The release-tag picker reads origin, not the local checkout, and keeps CalVer order."""
-import subprocess
+"""Exercise CN release selection against a real, isolated tag inventory."""
+import json
 from pathlib import Path
+import subprocess
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "sandbox" / "pick-release-tags.sh"
-
-
-def _git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+import pytest
 
 
-def _pick(repo, *args):
-    return subprocess.run(["bash", str(SCRIPT), *args, "--repo", str(repo)], check=True, capture_output=True, text=True).stdout.strip()
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/sandbox/pick-release-tags.sh"
 
 
-def _origin_with_tags(root, tags):
-    origin = root / "origin.git"
-    _git(root, "init", "--bare", "-b", "main", str(origin))
-    seed = root / "seed"
-    _git(root, "init", "-b", "main", str(seed))
-    _git(seed, "config", "user.name", "fixture")
-    _git(seed, "config", "user.email", "fixture@example.invalid")
+@pytest.fixture
+def release_repo(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c",
+         "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture"],
+        check=True,
+    )
+    return tmp_path
+
+
+def pick(repo, *tags, count=5):
     for tag in tags:
-        _git(seed, "commit", "--allow-empty", "-m", tag)
-        _git(seed, "tag", tag)
-    _git(seed, "push", str(origin), "main", "refs/tags/*:refs/tags/*")
-    return origin
+        subprocess.run(["git", "-C", str(repo), "tag", tag], check=True)
+    return subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo), "--count", str(count)],
+        capture_output=True, text=True, check=False,
+    )
 
 
-def test_picking_reads_origin_not_local_tags(tmp_path):
-    # CalVer names where version order is the chronology but lexicographic
-    # order is not: v2026.4.13 sorts before v2026.4.3 as plain text.
-    origin = _origin_with_tags(tmp_path, ["v2026.4.3", "v2026.4.13", "v2026.9.15"])
-    # --no-local forces the transport, so the tagless clone truly lacks the
-    # tag objects, not just their refs.
-    _git(tmp_path, "clone", "--no-local", str(origin), str(tmp_path / "with-tags"))
-    _git(tmp_path, "clone", "--no-local", "--no-tags", str(origin), str(tmp_path / "tagless"))
-    assert _pick(tmp_path / "tagless", "--count", "2") == '["v2026.4.3","v2026.9.15"]'
-    # Only the picked tags are materialized; unselected releases are not fetched.
-    assert _git(tmp_path / "tagless", "tag", "--list").stdout.split() == ["v2026.4.3", "v2026.9.15"]
-    expected = '["v2026.4.3","v2026.4.13","v2026.9.15"]'
-    assert _pick(tmp_path / "tagless", "--count", "5") == expected
-    assert _pick(tmp_path / "with-tags", "--count", "5") == expected
+def test_cn_tags_are_numeric_and_exclude_other_channels(release_repo):
+    result = pick(
+        release_repo, "runtime-v0.19.0-cn.7", "runtime-v0.20.0-cn.9",
+        "runtime-v0.20.0-cn.10", "v2026.8.1", "runtime-v0.20.0-cn.11-rc1",
+        "backup/main", count=2,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["runtime-v0.19.0-cn.7", "runtime-v0.20.0-cn.10"]
 
 
-def test_picking_rejects_schemes_other_than_calver(tmp_path):
-    origin = _origin_with_tags(tmp_path, ["v0.27.0"])
-    _git(tmp_path, "clone", "--no-local", "--no-tags", str(origin), str(tmp_path / "tagless"))
-    result = subprocess.run(["bash", str(SCRIPT), "--repo", str(tmp_path / "tagless")], check=False, capture_output=True, text=True)
+def test_one_slot_selects_latest_cn_release(release_repo):
+    result = pick(release_repo, "runtime-v0.9.0-cn.99", "runtime-v0.20.0-cn.10", count=1)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["runtime-v0.20.0-cn.10"]
+
+
+def test_missing_cn_tags_explains_expected_scheme(release_repo):
+    result = pick(release_repo, "v2026.8.1")
     assert result.returncode != 0
-    assert "release tags found on origin" in result.stderr
+    assert "runtime-vX.Y.Z-cn.N" in result.stderr

@@ -66,6 +66,9 @@ def test_no_workflow_runs_from_a_tag_push():
         # This nightly canary also gates releases with dedicated spend-capped keys.
         if filename == "live-providers.yml" and push == {"tags": ["v*"]}:
             continue
+        # [CN-fork] P-067: the CN desktop runtime is released by pushing a ``runtime-v*-cn.*`` tag.
+        if filename == "release-runtime.yml" and push == {"tags": ["runtime-v*-cn.*"]}:
+            continue
         if not isinstance(push, dict) or not ({"branches", "branches-ignore"} & set(push)) or {"tags", "tags-ignore"} & set(push):
             violations.append(filename)
     assert not violations, "tag-triggered workflows: " + ", ".join(violations)

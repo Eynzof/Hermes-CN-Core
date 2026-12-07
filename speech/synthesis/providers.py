@@ -25,7 +25,11 @@ from hermes_cli.version_info import hermes_user_agent
 
 logger = logging.getLogger("tools.tts_tool")
 
-DEFAULT_EDGE_VOICE = "en-US-AriaNeural"
+try:  # [CN-fork] the portable desktop runtime defaults Edge TTS to a Chinese voice
+    from tools.runtime_compat import is_frozen_runtime as _is_frozen_runtime
+    DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural" if _is_frozen_runtime() else "en-US-AriaNeural"
+except Exception:  # pragma: no cover - runtime_compat is a fork module; stay importable without it
+    DEFAULT_EDGE_VOICE = "en-US-AriaNeural"
 DEFAULT_ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"  # Adam
 DEFAULT_ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
 DEFAULT_ELEVENLABS_STREAMING_MODEL_ID = "eleven_flash_v2_5"
@@ -200,7 +204,22 @@ async def _generate_edge_tts(text: str, output_path: str, tts_config: dict[str, 
     kwargs = {"voice": edge_config.get("voice", DEFAULT_EDGE_VOICE)}
     if speed != 1.0:
         kwargs["rate"] = f"{round((speed - 1.0) * 100):+d}%"
-    await edge_tts.Communicate(text, **kwargs).save(output_path)
+    # [CN-fork] Edge creates the file before receiving audio. Publish only a complete result.
+    import tempfile
+    target = Path(output_path)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as tmp:
+        pending = Path(tmp.name)
+    hint = "Edge 未返回音频，请检查音色是否支持当前文本语言。"
+    try:
+        try:
+            await edge_tts.Communicate(text, **kwargs).save(str(pending))
+        except edge_tts.exceptions.NoAudioReceived as exc:
+            raise ValueError(hint) from exc
+        if not pending.stat().st_size:
+            raise ValueError(hint)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
     return output_path
 
 

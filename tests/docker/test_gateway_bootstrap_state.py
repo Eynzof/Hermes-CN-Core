@@ -202,5 +202,3 @@ def test_does_not_seed_gateway_state_through_symlink(
                 tmp_path.rmdir()
             except OSError:
                 pass
-
-

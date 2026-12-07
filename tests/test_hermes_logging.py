@@ -536,7 +536,8 @@ class TestAddRotatingHandler:
             os.umask(old_umask)
 
         assert log_path.exists()
-        assert stat.S_IMODE(log_path.stat().st_mode) == 0o660
+        if sys.platform != "win32":
+            assert stat.S_IMODE(log_path.stat().st_mode) == 0o660
 
 
 

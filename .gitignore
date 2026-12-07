@@ -325,6 +325,14 @@ infographic/
 infographics/
 infograficos/
 infografico/
+build/
+
+# Windows system cache (never track)
+%SystemDrive%/
+.kimix_cache/
+reports/
+/agent.py
+native/fts5_cjk/*.so
 # Runtime marker written by hermes update when a lazy dependency refresh is
 # interrupted; consumed by launch-time recovery. Never commit it (was tracked
 # by accident via 3a69e34702, removed in the #72002 salvage).

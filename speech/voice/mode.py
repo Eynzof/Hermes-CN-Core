@@ -163,9 +163,11 @@ def _termux_microphone_command() -> Optional[str]:
 
 def _run_quiet(cmd: list[str], *, timeout: float, check: bool) -> subprocess.CompletedProcess:
     """subprocess.run with captured, utf-8-decoded output and no stdin."""
+    # [CN-fork] hide the console window on Windows (Termux/audio probes otherwise flash a cmd window).
+    from hermes_cli._subprocess_compat import windows_hide_flags
     return subprocess.run(
         cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-        timeout=timeout, check=check, stdin=subprocess.DEVNULL)
+        timeout=timeout, check=check, stdin=subprocess.DEVNULL, creationflags=windows_hide_flags())
 
 
 # `pm list packages` is canonical, but on some ROMs `pm` isn't on Termux's PATH

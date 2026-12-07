@@ -6,6 +6,9 @@ indent-width = 4
 # version-gated fix must stay valid where annotations are evaluated eagerly (< 3.14).
 target-version = "py311"
 
+# [CN-fork] P-110: vendored third-party plugin trees, kept byte-identical to their catalog pins.
+extend-exclude = ["cn_plugin_mirror"]
+
 [format]
 # Like Black, use double quotes for strings.
 quote-style = "double"

@@ -151,6 +151,8 @@ def main(argv: list[str]) -> int:
     offenders: list[str] = []
     errors: list[str] = []
     for relpath in _tracked_python_files(root):
+        if relpath.startswith("cn_plugin_mirror/"):
+            continue  # [CN-fork] P-110: vendored catalog plugin trees, byte-identical to their pins
         path = root / relpath
         try:
             source = path.read_bytes()

@@ -1,0 +1,84 @@
+diff --git a/feishu/adapter.py b/feishu/adapter.py
+index 5afede2..a483f96 100644
+--- a/feishu/adapter.py
++++ b/feishu/adapter.py
+@@ -23,6 +23,7 @@ import asyncio
+ import collections
+ import concurrent.futures
+ import contextvars
++import errno
+ import hashlib
+ import itertools
+ import json
+@@ -79,6 +80,32 @@ globals().update({name: None for _, names in _LARK_SDK_IMPORTS for name in names
+ FEISHU_AVAILABLE = False
+ _lark_import_lock = threading.Lock()
+ 
++# [CN-fork] Desktop #168: Windows surfaces "address already in use" as WSAEADDRINUSE (10048) rather than
++# the POSIX EADDRINUSE; accept both.
++_ADDRESS_IN_USE_ERRNOS = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)}
++
++
++def _classify_address_in_use(exc: BaseException, port: int) -> Optional[dict]:
++    """[CN-fork] Desktop #168: structured conflict detail when ``exc`` is an address-in-use error.
++
++    Walks the exception chain (aiohttp/asyncio wrap the underlying ``OSError``) for an
++    ``EADDRINUSE``/``WSAEADDRINUSE`` errno; ``None`` for any other failure so callers keep the generic
++    error. The detail comes from the CN core's ``gateway.status.classify_port_conflict`` (who holds the
++    port, and whether the Desktop may offer a takeover); on a core without it a minimal detail is used.
++    """
++    seen: set[int] = set()
++    cur: Optional[BaseException] = exc
++    while cur is not None and id(cur) not in seen:
++        seen.add(id(cur))
++        if getattr(cur, "errno", None) in _ADDRESS_IN_USE_ERRNOS or getattr(cur, "winerror", None) == 10048:
++            try:
++                from gateway.status import classify_port_conflict
++            except ImportError:
++                return {"kind": "port", "port": int(port), "can_takeover": False, "owner_pid": None, "owner_home": None}
++            return classify_port_conflict(port)
++        cur = cur.__cause__ or cur.__context__
++    return None
++
+ FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
+ FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
+ 
+@@ -1531,7 +1558,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+                     + " Stop the other gateway before starting a second Feishu websocket client."
+                 )
+                 logger.error("[Feishu] %s", message)
+-                self._set_fatal_error("feishu_app_lock", message, retryable=False)
++                self._cn_set_fatal_error("feishu_app_lock", message, retryable=False,  # [CN-fork] Desktop #168
++                                         error_detail={"kind": "app_lock", "can_takeover": False, "owner_pid": owner_pid})
+                 return False
+ 
+             self._loop = asyncio.get_running_loop()
+@@ -1546,11 +1574,28 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+             return True
+         except Exception as exc:
+             await self._release_app_lock()
++            # [CN-fork] Desktop #168: a webhook bind that hits "address already in use" almost always means a
++            # second Hermes Agent (another Windows install, or one in WSL on the shared loopback) holds the
++            # port. Classify it so the Desktop can show a targeted conflict prompt (with a takeover action
++            # when the owner is a local process).
++            conflict = _classify_address_in_use(exc, self._webhook_port)
++            if conflict is not None:
++                message = f"飞书消息服务无法启动：端口 {self._webhook_port} 已被另一个 Hermes Agent 占用。（{exc}）"
++                self._cn_set_fatal_error("gateway_conflict_port", message, retryable=True, error_detail=conflict)
++                logger.error("[Feishu] Webhook port %s already in use: %s", self._webhook_port, exc, exc_info=True)
++                return False
+             message = f"Feishu startup failed: {exc}"
+             self._set_fatal_error("feishu_connect_error", message, retryable=True)
+             logger.error("[Feishu] Failed to connect: %s", exc, exc_info=True)
+             return False
+ 
++    def _cn_set_fatal_error(self, code: str, message: str, *, retryable: bool, error_detail: Optional[dict]) -> None:
++        """[CN-fork] Desktop #168: ``_set_fatal_error`` with the CN core's ``error_detail`` (kept off on cores without it)."""
++        try:
++            self._set_fatal_error(code, message, retryable=retryable, error_detail=error_detail)
++        except TypeError:
++            self._set_fatal_error(code, message, retryable=retryable)
++
+     async def disconnect(self) -> None:
+         """Disconnect from Feishu/Lark."""
+         self._running = False

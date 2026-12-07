@@ -1,0 +1,62 @@
+diff --git a/integrations/hermes-plugin-mem0/__init__.py b/integrations/hermes-plugin-mem0/__init__.py
+index 1ab5047..f04e989 100644
+--- a/integrations/hermes-plugin-mem0/__init__.py
++++ b/integrations/hermes-plugin-mem0/__init__.py
+@@ -10,8 +10,10 @@ id), agent_id. MEM0_* env vars remain a fallback.
+ from __future__ import annotations
+ 
+ import atexit
++import importlib.util
+ import json
+ import logging
++import sys
+ import threading
+ import time
+ from contextlib import suppress
+@@ -144,8 +146,14 @@ class Mem0MemoryProvider(MemoryProvider):
+     def is_available(self) -> bool:
+         cfg = _load_config()
+         if cfg.get("mode", "platform") == "oss":
+-            return bool(cfg.get("oss", {}).get("vector_store"))
+-        return bool(cfg.get("api_key") or cfg.get("host"))  # platform needs a key; self-hosted a host (key optional with AUTH_DISABLED)
++            has_config = bool(cfg.get("oss", {}).get("vector_store"))
++        else:
++            has_config = bool(cfg.get("api_key") or cfg.get("host"))  # platform needs a key; self-hosted a host (key optional with AUTH_DISABLED)
++        # [CN-fork] P-040: the PyInstaller-frozen CN Desktop runtime cannot install packages, so the SDK
++        # must be pre-baked; report its real importability there instead of a config-only green light.
++        if has_config and getattr(sys, "frozen", False):
++            return importlib.util.find_spec("mem0") is not None
++        return has_config
+ 
+     def save_config(self, values, hermes_home):
+         """Merge-write config to $HERMES_HOME/mem0.json."""
+@@ -376,7 +384,12 @@ class Mem0MemoryProvider(MemoryProvider):
+     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+         if self._backend is None:
+             err = getattr(self, "_init_error", "unknown error")
+-            return json.dumps({"error": f"Mem0 backend not initialized: {err}.{self._oss_hint(' Check that {vs} is running and reachable.')}"})
++            hint = self._oss_hint(' Check that {vs} is running and reachable.')
++            if "No module" in err or "ModuleNotFoundError" in err:
++                # [CN-fork] P-040: in the frozen CN Desktop runtime a missing SDK is a packaging problem.
++                hint = (" The mem0 SDK is not available in this runtime. It must be bundled in the desktop "
++                        "installer; installed Python packages are not visible to the frozen runtime.")
++            return json.dumps({"error": f"Mem0 backend not initialized: {err}.{hint}"})
+         if self._is_breaker_open():
+             return json.dumps({"error": f"Mem0 temporarily unavailable (multiple consecutive failures). Will retry automatically.{self._oss_hint(' Check that your {vs} is running.')}"})
+         if tool_name not in self._TOOL_HANDLERS:
+diff --git a/integrations/hermes-plugin-mem0/_setup.py b/integrations/hermes-plugin-mem0/_setup.py
+index 302129c..413cbc6 100644
+--- a/integrations/hermes-plugin-mem0/_setup.py
++++ b/integrations/hermes-plugin-mem0/_setup.py
+@@ -470,6 +470,11 @@ def _setup_oss_interactive(hermes_home: str, config: dict) -> None:
+ def _install_provider_deps(llm_id: str, embedder_id: str, vector_id: str) -> None:
+     deps = {registry[pid]["pip_dep"] for (_, registry), pid in zip(SECTION_REGISTRIES, (llm_id, embedder_id, vector_id)) if registry.get(pid, {}).get("pip_dep")}
+     for dep in sorted(deps):
++        if getattr(sys, "frozen", False):
++            # [CN-fork] P-015: in the PyInstaller-frozen CN portable runtime sys.executable IS the Hermes
++            # binary (no python for uv to target) and provider deps are pre-baked into the bundle.
++            print(f"  ℹ {dep} is pre-baked in the portable runtime; nothing to install.")
++            continue
+         print(f"  Installing {dep}...")
+         try:
+             # Environment-aware install: sealed hosted venvs redirect to the durable data-volume target instead of /opt/hermes.

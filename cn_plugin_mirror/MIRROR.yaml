@@ -1,0 +1,19 @@
+# [CN-fork] P-110: catalog plugins the CN runtime ships offline (D-0036).
+# Each entry is a plugin-catalog/<name>.yaml name; scripts/cn_vendor_plugins.py exports its pinned sha
+# into cn_plugin_mirror/<owner>/<repo>/<sha>/ and hermes_cli/cn_plugin_mirror.py serves installs from it.
+plugins:
+  # Chinese IM platforms that left core
+  - weixin
+  - feishu
+  - qqbot
+  - dingtalk
+  - wecom
+  - yuanbao
+  # Memory providers that left core (Desktop memory settings)
+  - openviking
+  - hindsight
+  - mem0
+  - supermemory
+  - honcho
+  - retaindb
+  - byterover

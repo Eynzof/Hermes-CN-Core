@@ -224,6 +224,13 @@ def _clone_plugin_repo(tmp_clone: Path, git_url: str, revision: Optional[str],
     A *subdir* install is a blobless clone with a sparse checkout of that subdirectory: a plugin
     living in a monorepo (Hindsight: 170 MB at depth 1, 2 MB for its plugin folder) otherwise
     downloads every file in the repository, which times out on slow connections."""
+    # [CN-fork] P-110: the CN runtime ships the catalog-pinned trees of the plugins that left core
+    # (Chinese IM platforms, memory providers); an exact pin it holds installs offline, without git.
+    from hermes_cli.cn_plugin_mirror import materialize
+
+    mirrored = materialize(tmp_clone, git_url, revision, subdir)
+    if mirrored:
+        return mirrored
     git_exe = _pc()._resolve_git_executable()
     if not git_exe:
         raise _pc().PluginOperationError("git is not installed or not in PATH.", failure_class="git_missing")

@@ -1,0 +1,228 @@
+diff --git a/hindsight-integrations/hermes/__init__.py b/hindsight-integrations/hermes/__init__.py
+index 64c01fb..aa51c6f 100644
+--- a/hindsight-integrations/hermes/__init__.py
++++ b/hindsight-integrations/hermes/__init__.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import atexit
++import concurrent.futures
+ import contextlib
+ import json
+ import logging
+@@ -93,6 +94,49 @@ from .settings import (
+ logger = logging.getLogger(__name__)
+ 
+ _LOCAL_MODES = {"local", "local_embedded"}
++
++# [CN-fork] 022867712e: the PyInstaller-frozen CN Desktop runtime has no uv/uvx and no way to build the
++# embedded daemon, so it only connects to an external Hindsight server; hindsight-client comes from the
++# user-installed, hash-pinned wheels that core's tools.frozen_hindsight puts on sys.path.
++_CN_FROZEN_LOCAL_MODE_MSG = "桌面版支持连接外部运行的 Hindsight 服务，请选择自托管模式。"
++
++
++def _cn_frozen_runtime() -> bool:
++    return bool(getattr(sys, "frozen", False))
++
++
++def _cn_frozen_activate() -> tuple[bool, str]:
++    """(activated, install hint) for the frozen CN runtime; (True, "") when core has no loader."""
++    try:
++        from tools.frozen_hindsight import INSTALL_HINT, activate
++    except ImportError:
++        return True, ""
++    return bool(activate()), INSTALL_HINT
++
++
++# -- [CN-fork] P-055: runtime status aggregation for the CN Desktop memory page ----------------
++_RUNTIME_SECRET_MARKERS = ("api_key", "apikey", "secret", "password", "authorization", "token")
++
++
++def _hindsight_get_json(api_url: str, path: str, api_key: str, timeout: float = 3.0) -> Any:
++    import urllib.request
++
++    request = urllib.request.Request(api_url.rstrip("/") + path, headers={"Accept": "application/json", "User-Agent": _USER_AGENT})
++    if api_key:
++        request.add_header("Authorization", f"Bearer {api_key}")
++    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
++        payload = response.read().decode("utf-8", errors="replace")
++    return json.loads(payload) if payload else {}
++
++
++def _without_runtime_secrets(value: Any) -> Any:
++    """Drop every key that looks like a credential, recursively (status payloads go to the Desktop UI)."""
++    if isinstance(value, dict):
++        return {str(key): _without_runtime_secrets(item) for key, item in value.items()
++                if not any(marker in str(key).lower().replace("-", "_") for marker in _RUNTIME_SECRET_MARKERS)}
++    if isinstance(value, list):
++        return [_without_runtime_secrets(item) for item in value]
++    return value
+ # Share of the operation timeout an extra recall bank may use, so a slow extra bank
+ # always gives up before the operation that also carries the primary's result does.
+ _EXTRA_BANK_TIMEOUT_SHARE = 0.8
+@@ -846,6 +890,9 @@ class HindsightMemoryProvider(MemoryProvider):
+         try:
+             cfg = _load_config()
+             mode = cfg.get("mode", "cloud")
++            if _cn_frozen_runtime():  # [CN-fork] 022867712e: external server only, client from extension wheels
++                if mode in _LOCAL_MODES or not _cn_frozen_activate()[0]:
++                    return False
+             if mode in _LOCAL_MODES:
+                 # The availability gate is the only place worth self-healing from: agent_init drops
+                 # the provider outright when this returns False, and every other runtime probe below
+@@ -875,6 +922,12 @@ class HindsightMemoryProvider(MemoryProvider):
+         except Exception:
+             return ""
+         mode = cfg.get("mode", "cloud")
++        if _cn_frozen_runtime():  # [CN-fork] 022867712e
++            if mode in _LOCAL_MODES:
++                return _CN_FROZEN_LOCAL_MODE_MSG
++            activated, hint = _cn_frozen_activate()
++            if not activated:
++                return hint
+         status = _check_local_runtime() if mode in _LOCAL_MODES else _check_local_runtime(_CLIENT_MODULES)
+         if not status.available:
+             return _local_runtime_hint(status.reason).strip()
+@@ -886,6 +939,100 @@ class HindsightMemoryProvider(MemoryProvider):
+             )
+         return ""
+ 
++    def get_runtime_status(self) -> Dict[str, Any]:
++        """[CN-fork] P-055: read-only health/version/bank snapshot with credentials stripped.
++
++        Called by the CN core's ``GET /api/memory/providers/hindsight/status`` for the Desktop memory page.
++        """
++        import urllib.error
++        import urllib.parse
++
++        config = _load_config()
++        mode = str(config.get("mode") or "cloud")
++        api_key = str(_cloud_api_key(config) or "")
++        default_url = _DEFAULT_LOCAL_URL if mode in {"local_embedded", "local_external"} else _DEFAULT_API_URL
++        api_url = str(config.get("api_url") or get_secret("HINDSIGHT_API_URL", "") or default_url).rstrip("/")
++        banks_cfg = cfg_get(config, "banks", "hermes", default={})
++        bank_id = str(get_secret("HINDSIGHT_BANK_ID", "") or config.get("bank_id")
++                      or (banks_cfg.get("bankId") if isinstance(banks_cfg, dict) else "") or "hermes")
++        dashboard_url = str(config.get("dashboard_url") or "").strip() or (
++            "https://ui.hindsight.vectorize.io" if mode == "cloud" else "http://localhost:9999/dashboard")
++        configured = self.is_available()
++        base: Dict[str, Any] = {
++            "configured": configured, "reachable": False, "healthy": False, "endpoint": api_url,
++            "console_url": dashboard_url, "version": "",
++            "error": "" if configured else (self.unavailable_reason() or "Hindsight is not configured."),
++            "details": {"kind": "hindsight", "mode": mode, "bank_id": bank_id},
++        }
++        if not configured:
++            return base
++
++        def _fetch(paths: Dict[str, str]) -> Dict[str, Any]:
++            with concurrent.futures.ThreadPoolExecutor(max_workers=len(paths)) as executor:
++                futures = {executor.submit(_hindsight_get_json, api_url, path, api_key): label for label, path in paths.items()}
++                return {label: future for future, label in futures.items()}
++
++        payloads: Dict[str, Any] = {}
++        errors: List[str] = []
++        for label, future in _fetch({"health": "/health", "version": "/version", "banks": "/v1/default/banks"}).items():
++            try:
++                payloads[label] = future.result()
++            except Exception as exc:
++                errors.append(f"{label}: {exc}")
++
++        health = payloads.get("health", {})
++        version_payload = payloads.get("version", {})
++        banks_payload = payloads.get("banks", {})
++        banks = banks_payload.get("banks", []) if isinstance(banks_payload, dict) else []
++        if not isinstance(banks, list):
++            banks = []
++        selected_bank = next((bank for bank in banks if isinstance(bank, dict)
++                              and str(bank.get("bank_id") or bank.get("bankId") or "") == bank_id), None)
++
++        stats: Dict[str, Any] = {}
++        runtime_config: Optional[Dict[str, Any]] = None
++        escaped = urllib.parse.quote(bank_id, safe="")
++        detail = _fetch({"stats": f"/v1/default/banks/{escaped}/stats",
++                         "runtime_config": f"/v1/default/banks/{escaped}/runtime-config"})
++        for label, future in detail.items():
++            try:
++                value = future.result()
++                if label == "stats" and isinstance(value, dict):
++                    stats = value
++                elif label == "runtime_config" and isinstance(value, dict):
++                    runtime_config = _without_runtime_secrets(value)
++            except urllib.error.HTTPError as exc:
++                if not (label == "runtime_config" and exc.code == 404):
++                    errors.append(f"{label}: HTTP {exc.code}")
++            except Exception as exc:
++                errors.append(f"{label}: {exc}")
++
++        health_status = str(health.get("status") or "").lower() if isinstance(health, dict) else ""
++        database_status = str(health.get("database") or "").lower() if isinstance(health, dict) else ""
++        health_ok = (isinstance(health, dict) and (health.get("healthy") is True or health_status in {"ok", "healthy", "ready"})
++                     and database_status not in {"error", "failed", "unhealthy"})
++        try:
++            failed_operations = int(stats.get("failed_operations") or 0)
++        except (TypeError, ValueError):
++            failed_operations = 0
++        version = str(version_payload.get("api_version") or version_payload.get("version") or "") if isinstance(version_payload, dict) else ""
++        base.update({
++            "reachable": "health" in payloads,
++            "healthy": bool(health_ok and failed_operations == 0),
++            "version": version,
++            "error": "; ".join(errors),
++            "details": {
++                "kind": "hindsight", "mode": mode,
++                "health": _without_runtime_secrets(health) if isinstance(health, dict) else {},
++                "bank_id": bank_id,
++                "bank": _without_runtime_secrets(selected_bank) if isinstance(selected_bank, dict) else None,
++                "banks_count": len(banks),
++                "stats": _without_runtime_secrets(stats),
++                "runtime_config": runtime_config,
++            },
++        })
++        return base
++
+     def save_config(self, values, hermes_home):
+         """Merge *values* into $HERMES_HOME/hindsight/config.json."""
+         from utils import atomic_json_write
+@@ -936,6 +1083,13 @@ class HindsightMemoryProvider(MemoryProvider):
+                 "env_var": "HINDSIGHT_API_KEY",
+                 "when": {"mode": "local_external"},
+             },
++            # [CN-fork] P-055: console link shown by the Desktop memory status card.
++            {
++                "key": "dashboard_url",
++                "description": "Hindsight dashboard URL",
++                "default": "http://localhost:9999/dashboard",
++                "when": {"mode": "local_external"},
++            },
+             # Local embedded mode
+             {
+                 "key": "llm_provider",
+@@ -1294,6 +1448,8 @@ class HindsightMemoryProvider(MemoryProvider):
+         """
+         with self._client_lock:
+             if self._client is None:
++                if _cn_frozen_runtime() and self._mode in _LOCAL_MODES:  # [CN-fork] 022867712e
++                    raise RuntimeError(_CN_FROZEN_LOCAL_MODE_MSG)
+                 self._client = (
+                     self._new_embedded_client() if self._mode == "local_embedded" else self._new_cloud_client()
+                 )
+diff --git a/hindsight-integrations/hermes/setup.py b/hindsight-integrations/hermes/setup.py
+index 37ede4f..e99b39a 100644
+--- a/hindsight-integrations/hermes/setup.py
++++ b/hindsight-integrations/hermes/setup.py
+@@ -95,7 +95,14 @@ def _check_mode_dependencies(mode: str) -> None:
+     all — ``hindsight-all`` cannot resolve against Hermes' pinned extras.
+     """
+     from .embedded import _check_local_runtime, _local_runtime_hint
++    from . import _cn_frozen_activate, _cn_frozen_runtime
+ 
++    if _cn_frozen_runtime():
++        # [CN-fork] 022867712e: the frozen CN runtime installs hindsight-client as extension wheels
++        # (`hermes memory install hindsight`), never through a package manager.
++        activated, hint = _cn_frozen_activate()
++        print("  ✓ Dependencies up to date" if activated else f"  ⚠ {hint}")
++        return
+     if mode != "local_embedded":
+         print("  ✓ Dependencies up to date")
+         return

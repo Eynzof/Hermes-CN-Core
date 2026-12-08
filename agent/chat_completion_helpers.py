@@ -2823,8 +2823,6 @@ class _StreamingCall(StreamingWaitMonitor):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
-                from agent import call_stats as _cn_call_stats
-                _cn_call_stats.note_first_chunk(self.agent, self.last_chunk_time["t"])  # [CN-fork] P-112
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
@@ -3289,8 +3287,6 @@ class _StreamingCall(StreamingWaitMonitor):
                 "call's arguments were still incomplete (tools=%s). The server or a proxy closed the stream "
                 "cleanly; not an output-length truncation.",
                 _dropped_names)
-            from agent import call_stats as _cn_call_stats
-            _cn_call_stats.note_stream_drop(self.agent)  # [CN-fork] P-112
             return _build_partial_stream_stub(
                 role, full_content, full_reasoning, model_name, usage_obj, dropped_tool_names=_dropped_names or None,
                 clean_eof=True)
@@ -3302,8 +3298,6 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.warning(
                 "Clean EOF, no finish_reason: server ended the stream (no transport exception) after delivering "
                 "text with no tool calls. The server or a proxy closed the stream cleanly.")
-            from agent import call_stats as _cn_call_stats
-            _cn_call_stats.note_stream_drop(self.agent)  # [CN-fork] P-112
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, clean_eof=True)
         effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
         provider_stream_error = _provider_stream_error_from_text(

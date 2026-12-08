@@ -6,8 +6,8 @@ status, underlying httpx error class) to ``agent.log`` in full and to the
 user-facing status line compactly. ``run_agent`` keeps thin forwarders so
 existing call sites and tests patching ``run_agent.<helper>`` keep working.
 """
-from __future__ import annotations
 
+from __future__ import annotations
 
 import logging
 import time
@@ -150,11 +150,6 @@ def emit_stream_drop(
     """One compact user-visible status line for a stream drop+retry, plus the full WARNING via log_stream_retry.
     ``after Xs`` distinguishes "couldn't connect" (0s) from "died mid-stream" (idle-kill / proxy timeout)."""
     kind = "drop mid tool-call" if mid_tool_call else "drop"
-    try:
-        from agent import call_stats as _cn_call_stats
-        _cn_call_stats.note_stream_drop(agent)  # [CN-fork] P-112
-    except Exception:
-        pass
     log_stream_retry(
         agent, kind=kind, error=error, attempt=attempt, max_attempts=max_attempts, mid_tool_call=mid_tool_call, diag=diag
     )

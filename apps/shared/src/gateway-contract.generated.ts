@@ -6281,20 +6281,6 @@ export interface TurnUsage {
   calls?: number
   provider?: string | null
   model?: string | null
-  api_calls?: ApiCallStat[] | null
-  base_url?: string | null
-  api_mode?: string | null
-}
-/** [CN-fork] P-112 ``agent.call_stats``: one model API call of this turn, for relay benchmarking. A failed call keeps only the classified reason and HTTP status, never the error text. */
-export interface ApiCallStat {
-  ok: boolean
-  duration_ms?: number | null
-  ttft_ms?: number | null
-  stream_drops?: number
-  output_tokens?: number | null
-  finish_reason?: string | null
-  reason?: string | null
-  status_code?: number | null
 }
 /** ``server._status_update`` and the direct emitters (goal / loop / heartbeat / process). */
 export interface StatusUpdatePayload {

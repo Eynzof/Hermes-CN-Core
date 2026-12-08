@@ -282,20 +282,6 @@ class PersistedTurn(Payload):
     submission_id: str | None = None
 
 
-class ApiCallStat(Payload):
-    """[CN-fork] P-112 ``agent.call_stats``: one model API call of this turn, for relay benchmarking. A failed
-    call keeps only the classified reason and HTTP status, never the error text."""
-
-    ok: bool
-    duration_ms: int | None = None
-    ttft_ms: int | None = None
-    stream_drops: int = 0
-    output_tokens: int | None = None
-    finish_reason: str | None = None
-    reason: str | None = None
-    status_code: int | None = None
-
-
 class TurnUsage(Payload):
     """[CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now
     minus at turn start), plus the agent's provider and model."""
@@ -309,10 +295,6 @@ class TurnUsage(Payload):
     calls: int = 0
     provider: str | None = None
     model: str | None = None
-    # [CN-fork] P-112: per-call stats and the endpoint (matched locally against the Desktop's relay allowlist).
-    api_calls: list[ApiCallStat] | None = None
-    base_url: str | None = None
-    api_mode: str | None = None
 
 
 class MessageCompletePayload(Payload):

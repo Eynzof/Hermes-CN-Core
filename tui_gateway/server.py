@@ -1490,11 +1490,6 @@ def _mark_turn_usage_baseline(session: dict, agent) -> None:
         session["turn_usage_baseline"] = (id(agent), _usage_counters(agent))
     except Exception:
         session.pop("turn_usage_baseline", None)
-    try:
-        from agent import call_stats as _cn_call_stats
-        _cn_call_stats.reset_turn(agent)  # [CN-fork] P-112
-    except Exception:
-        pass
 
 
 def _turn_usage(session: dict, agent) -> dict | None:
@@ -1520,22 +1515,6 @@ def _turn_usage(session: dict, agent) -> dict | None:
         model = str(getattr(agent, "model", "") or "").strip()
         if model:
             turn["model"] = model
-        # [CN-fork] P-112: per-call stats + endpoint, for the Desktop's local relay allowlist match.
-        # base_url never leaves the machine as-is: the Desktop uploads only allowlisted relay ids
-        # (custom / private otherwise), and only when relay benchmarking is enabled.
-        try:
-            from agent import call_stats as _cn_call_stats
-            calls = _cn_call_stats.turn_calls(agent)
-            if calls:
-                turn["api_calls"] = calls
-            base_url = str(getattr(agent, "base_url", "") or "").strip()
-            if base_url:
-                turn["base_url"] = base_url
-            api_mode = str(getattr(agent, "api_mode", "") or "").strip()
-            if api_mode:
-                turn["api_mode"] = api_mode
-        except Exception:
-            pass
         return turn
     except Exception:
         return None

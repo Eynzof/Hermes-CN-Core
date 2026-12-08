@@ -5,8 +5,8 @@ import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
-import speech.transcription.local as local
-import speech.transcription.transcriber as transcriber
+from speech.transcription import local
+from speech.transcription import transcriber
 
 ROOT = Path(__file__).resolve().parents[2]
 

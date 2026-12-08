@@ -65,15 +65,15 @@ jobs:
       matrix:
         target:
           - label: linux-x64
-            runner: blacksmith-32vcpu-ubuntu-2404
+            runner: ubuntu-24.04
           - label: linux-arm64
-            runner: blacksmith-32vcpu-ubuntu-2404-arm
+            runner: ubuntu-24.04-arm
           - label: darwin-arm64
-            runner: blacksmith-12vcpu-macos-15
+            runner: macos-15
           - label: win32-x64
-            runner: blacksmith-32vcpu-windows-2025
+            runner: windows-2025
           - label: win32-arm64
-            runner: windows-latest-32-arm-core
+            runner: windows-11-arm
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:

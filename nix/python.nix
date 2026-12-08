@@ -80,12 +80,24 @@ let
           hatchling = [ ];
         };
       });
-      # [CN-fork] P-048: lz4 and zstandard (fork-only deps) publish no cp315 wheels yet, so the
-      # Python 3.15 env builds their sdists; uv.lock records no build backend for them.
+      # [CN-fork] P-048: the fork runs Python 3.15 (upstream v0.23.6 stops at <3.15). These locked
+      # packages publish no cp315 wheel for Linux yet, so nix builds their sdists, and uv.lock records
+      # no build backend for an sdist. Supply what each sdist's pyproject [build-system] requires.
+      httptools = prev.httptools.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+        };
+      });
       lz4 = prev.lz4.overrideAttrs (old: {
         nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
           setuptools = [ ];
           setuptools-scm = [ ];
+          wheel = [ ];
+        };
+      });
+      ruamel-yaml-clib = prev.ruamel-yaml-clib.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
           wheel = [ ];
         };
       });

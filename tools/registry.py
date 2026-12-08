@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from pathlib import Path
-from collections import OrderedDict
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from hermes_constants import hermes_home_key, normalize_scope
@@ -271,69 +270,6 @@ def _fn_label(fn: Callable) -> object:
     return getattr(fn, "__qualname__", fn)
 
 
-# ---------------------------------------------------------------------------
-# [CN-fork] Unavailable-check reporting (P-094, builds on P-090)
-#
-# A check_fn that returns False is normal configuration, not an error: no Home Assistant
-# token, kanban mode off, no browser backend installed. Per-check lines are DEBUG only, and
-# get_definitions() writes ONE INFO line per session listing the checks that keep tools
-# hidden, repeated only when a check newly fails for that session (including after it
-# recovered). invalidate_check_fn_cache() resets it.
-# ---------------------------------------------------------------------------
-# Checks already reported unavailable (re-probes log "(unchanged)"). Cleared when the check
-# passes again or the cache is invalidated.
-_check_fn_reported_unavailable: dict[tuple[Callable, Optional[str]], None] = {}
-_UNAVAILABLE_REPORT_MAX_SESSIONS = 256
-_unavailable_reported: "OrderedDict[str, frozenset]" = OrderedDict()
-_unavailable_reported_lock = threading.Lock()
-
-
-def _check_fn_label(fn: Callable) -> str:
-    return str(getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or fn)
-
-
-def _unavailable_report_key() -> str:
-    """Session the current definitions pass belongs to ("" = process-wide)."""
-    try:
-        from gateway.session_context import get_session_env
-
-        return str(get_session_env("HERMES_SESSION_ID", "") or "").strip()
-    except Exception:
-        return ""
-
-
-def _report_unavailable_checks(labels: Iterable[str]) -> None:
-    """Log the unavailable checks once per session (only newly failing ones)."""
-    names = frozenset(label for label in labels if label)
-    if not names:
-        return
-    key = _unavailable_report_key()
-    with _unavailable_reported_lock:
-        seen = _unavailable_reported.get(key, frozenset())
-        new = names - seen
-        if not new:
-            return
-        _unavailable_reported[key] = seen | new
-        _unavailable_reported.move_to_end(key)
-        while len(_unavailable_reported) > _UNAVAILABLE_REPORT_MAX_SESSIONS:
-            _unavailable_reported.popitem(last=False)
-    logger.info("%d tool availability check(s) unavailable%s, their tools are hidden: %s",
-                len(new), f" for session {key}" if key else "", ", ".join(sorted(new)))
-
-
-def _forget_unavailable_report(label: str) -> None:
-    """A check passed again: report it anew if it fails later."""
-    with _unavailable_reported_lock:
-        for key, seen in list(_unavailable_reported.items()):
-            if label in seen:
-                _unavailable_reported[key] = seen - {label}
-
-
-def _reset_unavailable_reports() -> None:
-    with _unavailable_reported_lock:
-        _unavailable_reported.clear()
-
-
 def _prune_check_fn_caches(now: float) -> None:
     """Expire stale entries and cap profile-dimensional cache growth. Caller holds the lock."""
     for cache, ttl, stamp in (
@@ -481,8 +417,7 @@ def _run_check_fn_uncached(fn: Callable) -> bool:
                 "scope was resolved; dependent tools will be unavailable this turn",
                 _fn_label(fn), exc_info=True)
     except Exception:
-        # [CN-fork] P-094: an unavailable probe is DEBUG; get_definitions() summarizes at INFO.
-        logger.debug(
+        logger.warning(
             "check_fn %s raised; dependent tools will be unavailable this turn",
             _fn_label(fn), exc_info=True)
     return False
@@ -522,8 +457,6 @@ def _check_fn_cached(fn: Callable) -> bool:
     with _check_fn_cache_lock:
         _prune_check_fn_caches(now)
         if value:
-            if _check_fn_reported_unavailable.pop(cache_key, _UNSET) is not _UNSET:  # [CN-fork] P-090
-                _forget_unavailable_report(_check_fn_label(fn))
             _check_fn_last_good[cache_key] = now
             _check_fn_ever_good.add(cache_key)
             _check_fn_cache[cache_key] = (now, True)
@@ -553,21 +486,12 @@ def _check_fn_cached(fn: Callable) -> bool:
                 "check_fn %s %s; previously available core tool(s) %s dropped (non-deferrable, "
                 "so not searchable either); dependent tools will be unavailable this turn",
                 _fn_label(fn), outcome, ", ".join(core_dropped), exc_info=exc_info)
-        elif timed_out:
-            # A probe that never answers is a bug in the probe, not a missing backend: WARNING.
-            logger.warning("check_fn %s %s; dependent tools will be unavailable this turn", _fn_label(fn), outcome)
         else:
-            # [CN-fork] P-090/P-094: returned False / raised is usually plain configuration
-            # (feature off, credential not set), so the per-check line is DEBUG and re-probes say
-            # "(unchanged)"; get_definitions() summarizes misses once per session at INFO.
-            repeat = cache_key in _check_fn_reported_unavailable
-            if not repeat:
-                while len(_check_fn_reported_unavailable) >= _CHECK_FN_CACHE_MAX:
-                    _check_fn_reported_unavailable.pop(next(iter(_check_fn_reported_unavailable)))
-                _check_fn_reported_unavailable[cache_key] = None
-            logger.debug(
-                "check_fn %s %s; dependent tools will be unavailable%s", _fn_label(fn), outcome,
-                " (unchanged)" if repeat else " until it passes (logged once)", exc_info=exc_info)
+            # A probe that never answers is a bug in the probe, not a missing backend: WARNING.
+            log = logger.warning if exc_info or timed_out else logger.info
+            log(
+                "check_fn %s %s; dependent tools will be unavailable this turn", _fn_label(fn), outcome,
+                exc_info=exc_info)
         _check_fn_cache[cache_key] = (now, False)
         _note_verdict_expiry(now + _CHECK_FN_TTL_SECONDS)
         return False
@@ -595,9 +519,6 @@ def invalidate_check_fn_cache() -> None:
         _check_fn_last_good.clear()
         _check_fn_ever_good.clear()
         _check_fn_core_drop_warned.clear()
-        _check_fn_reported_unavailable.clear()  # [CN-fork] P-090
-    # [CN-fork] P-094: availability may have changed on purpose: report it again.
-    _reset_unavailable_reports()
 
 
 def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
@@ -1051,8 +972,6 @@ class ToolRegistry:
                     logger.debug("Tool %s unavailable (check failed)", name)
                 continue
             result.append(self._definition(entry))
-        # [CN-fork] P-094: one INFO line per session for the checks keeping tools hidden.
-        _report_unavailable_checks(_check_fn_label(fn) for fn, ok in check_results.items() if not ok)
         return result
 
     def definition_for(self, name: str) -> Optional[dict]:

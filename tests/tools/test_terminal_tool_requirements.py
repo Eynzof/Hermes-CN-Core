@@ -143,7 +143,7 @@ class TestCheckFnTransientFailureSuppression:
                                   handler=lambda **kw: None, check_fn=gate)
         reg.invalidate_check_fn_cache()
         try:
-            with caplog.at_level(logging.DEBUG, logger="tools.registry"):
+            with caplog.at_level(logging.INFO, logger="tools.registry"):
                 assert reg._check_fn_cached(core_gate) is True
                 assert reg._check_fn_cached(never_gate) is False
                 state["core"] = False
@@ -159,11 +159,9 @@ class TestCheckFnTransientFailureSuppression:
 
         core = [r for r in caplog.records if "core_gate" in r.getMessage()]
         never = [r for r in caplog.records if "never_gate" in r.getMessage()]
-        # [CN-fork] P-094: the core-drop regression stays a WARNING once; every other per-check
-        # unavailable line is DEBUG (get_definitions() summarizes misses at INFO per session).
-        assert [r.levelno for r in core] == [logging.WARNING, logging.DEBUG]
+        assert [r.levelno for r in core] == [logging.WARNING, logging.INFO]
         assert "core_probe_tool" in core[0].getMessage()
-        assert never and all(r.levelno == logging.DEBUG for r in never)
+        assert never and all(r.levelno == logging.INFO for r in never)
 
     def test_grace_expiry_lets_real_outage_through(self, monkeypatch):
         import tools.registry as reg
@@ -461,8 +459,7 @@ class TestUnscopedSecretReadLogging:
             set_multiplex_active(False)
 
         assert boot and all(r.levelno == logging.DEBUG and r.exc_info is None for r in boot)
-        # [CN-fork] P-094: a raised check_fn is DEBUG, but keeps its traceback for diagnosis.
-        assert any(r.levelno == logging.DEBUG and r.exc_info for r in lost)
+        assert any(r.levelno >= logging.WARNING and r.exc_info for r in lost)
 
     def test_uncached_probe_at_boot_is_not_reported_as_a_lost_scope(self, caplog):
         """#110635: a ``no_cache_check_fn`` probe (the browser vault gate) skips the cache-scope

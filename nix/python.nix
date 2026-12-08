@@ -80,6 +80,22 @@ let
           hatchling = [ ];
         };
       });
+      # [CN-fork] P-048: lz4 and zstandard (fork-only deps) publish no cp315 wheels yet, so the
+      # Python 3.15 env builds their sdists; uv.lock records no build backend for them.
+      lz4 = prev.lz4.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          setuptools-scm = [ ];
+          wheel = [ ];
+        };
+      });
+      zstandard = prev.zstandard.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          cffi = [ ];
+          packaging = [ ];
+        };
+      });
     }
     # CN fork: legacy packages kept by the CN extras (dingtalk's alibabacloud SDK, ripgrepy) ship
     # only sdists with setup.py/setup.cfg and no pyproject.toml, so setuptools is supplied explicitly.

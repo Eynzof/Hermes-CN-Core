@@ -19,7 +19,7 @@ def _make_cli(dir_path, label):
 
 @_posix_only
 def test_wrap_command_repins_cli_dir_after_snapshot(tmp_path, monkeypatch):
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     desktop_bin = _make_cli(tmp_path / "Application Support" / "desktop-bin", "desktop")
     other_bin = _make_cli(tmp_path / "local-bin", "other")
@@ -45,7 +45,7 @@ def test_wrap_command_repins_cli_dir_after_snapshot(tmp_path, monkeypatch):
 
 @_posix_only
 def test_no_var_no_change(tmp_path, monkeypatch):
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     other_bin = _make_cli(tmp_path / "local-bin", "other")
     monkeypatch.delenv("HERMES_DESKTOP_CLI_DIR", raising=False)
@@ -63,7 +63,7 @@ def test_no_var_no_change(tmp_path, monkeypatch):
 
 def test_registry_refresh_keeps_desktop_cli_dir_first(monkeypatch):
     """Windows: refresh_env_from_registry replaces PATH; desktop-bin must survive."""
-    from tools.environments import windows_env as we
+    from terminal_backends import windows_env as we
 
     fake_winreg = type("W", (), {"HKEY_LOCAL_MACHINE": 1, "HKEY_CURRENT_USER": 2, "REG_EXPAND_SZ": 2, "REG_SZ": 1})
     monkeypatch.setattr(we, "winreg", fake_winreg)
@@ -88,7 +88,7 @@ def test_registry_refresh_keeps_desktop_cli_dir_first(monkeypatch):
 
 
 def test_git_bash_gets_msys_form_of_the_dir(monkeypatch):
-    from tools.environments import local as local_mod
+    from terminal_backends import local as local_mod
 
     monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
     monkeypatch.setenv("HERMES_DESKTOP_CLI_DIR", r"C:\Users\u\AppData\Roaming\cn.org.hermesagent.desktop\runtime\desktop-bin")
@@ -99,7 +99,7 @@ def test_git_bash_gets_msys_form_of_the_dir(monkeypatch):
 
 
 def test_remote_backends_never_pin(monkeypatch):
-    from tools.environments.base import BaseEnvironment
+    from terminal_backends.environment import BaseEnvironment
 
     monkeypatch.setenv("HERMES_DESKTOP_CLI_DIR", "/somewhere/desktop-bin")
     assert BaseEnvironment._desktop_cli_dir_for_shell(object()) is None

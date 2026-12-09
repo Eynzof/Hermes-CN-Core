@@ -75,26 +75,18 @@ def _run_repository_stage(tmp_path: Path, *, fail_ssh_clone: bool = False):
         ],
         env=env,
         capture_output=True,
-        text=True,
+        text=True, check=False,
     )
     calls = git_log.read_text(encoding="utf-8").splitlines()
     return result, calls
 
 
-def test_repository_stage_clones_hermes_cn_core_over_ssh(tmp_path: Path) -> None:
+# [CN-fork] P-070: the v0.23.6 bootstrap clones REPO_URL once (with retries); the old fork's
+# ssh-first attempt (git@github.com:Eynzof/...) is not ported, the HTTPS fork URL is the default.
+def test_repository_stage_clones_hermes_cn_core(tmp_path: Path) -> None:
     result, calls = _run_repository_stage(tmp_path)
 
     assert result.returncode == 0, result.stderr
     clone_calls = [call for call in calls if call.startswith("clone ")]
     assert len(clone_calls) == 1
-    assert "git@github.com:Eynzof/Hermes-CN-Core.git" in clone_calls[0]
-
-
-def test_repository_stage_falls_back_to_hermes_cn_core_https(tmp_path: Path) -> None:
-    result, calls = _run_repository_stage(tmp_path, fail_ssh_clone=True)
-
-    assert result.returncode == 0, result.stderr
-    clone_calls = [call for call in calls if call.startswith("clone ")]
-    assert len(clone_calls) == 2
-    assert "git@github.com:Eynzof/Hermes-CN-Core.git" in clone_calls[0]
-    assert "https://github.com/Eynzof/Hermes-CN-Core.git" in clone_calls[1]
+    assert "https://github.com/Eynzof/Hermes-CN-Core.git" in clone_calls[0]

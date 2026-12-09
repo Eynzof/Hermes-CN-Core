@@ -1,7 +1,6 @@
 """Tests for ProviderProfile.fetch_models base_url override (issue #47009)."""
 
 import json
-import orjson
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread
 from unittest.mock import patch, MagicMock
@@ -16,7 +15,7 @@ class _FakeModelHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") == "/models":
-            body = orjson.dumps({"data": self.models})
+            body = json.dumps({"data": self.models}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -206,8 +205,21 @@ class TestModelPickerBaseUrlIntegration:
                   return_value={"api_key": "sk-test", "base_url": "https://custom.proxy.com"}),
         ):
             from hermes_cli.models import provider_model_ids
-            result = provider_model_ids("test-provider")
+            provider_model_ids("test-provider")
             # Verify fetch_models was called with base_url
             mock_profile.fetch_models.assert_called_once()
             call_kwargs = mock_profile.fetch_models.call_args
             assert call_kwargs.kwargs.get("base_url") == "https://custom.proxy.com"
+
+
+def test_profiles_without_model_listing_never_hit_the_network():
+    """SDK-backed profiles (bedrock, vertex) still carry a base_url the generic fetch_models
+    would happily GET ``/models`` against; the flag must short-circuit first."""
+    from providers import list_providers
+
+    flagged = [p for p in list_providers() if not p.supports_model_listing]
+    assert {p.name for p in flagged} >= {"bedrock", "vertex"}
+    with patch("hermes_cli.urllib_security.open_credentialed_url") as opener:
+        for profile in flagged:
+            assert profile.fetch_models(api_key="k", base_url=profile.base_url) is None, profile.name
+    opener.assert_not_called()

@@ -20,7 +20,7 @@ Environment:
 """
 
 import argparse
-import orjson
+import json
 import os
 import sys
 import time
@@ -37,7 +37,7 @@ LAMPORTS_PER_SOL = 1_000_000_000
 
 # Well-known Solana token names — avoids API calls for common tokens.
 # Maps mint address → (symbol, name).
-KNOWN_TOKENS: Dict[str, tuple] = {
+KNOWN_TOKENS: dict[str, tuple] = {
     "So11111111111111111111111111111111111111112":  ("SOL",   "Solana"),
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": ("USDC",  "USD Coin"),
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB":  ("USDT",  "Tether"),
@@ -79,7 +79,7 @@ def _http_get_json(url: str, timeout: int = 10, retries: int = 2) -> Any:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return orjson.loads(resp.read())
+                return json.load(resp)
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and attempt < retries:
                 time.sleep(2.0 * (attempt + 1))
@@ -90,12 +90,12 @@ def _http_get_json(url: str, timeout: int = 10, retries: int = 2) -> Any:
     return None
 
 
-def _rpc_call(method: str, params: list = None, retries: int = 2) -> Any:
+def _rpc_call(method: str, params: list | None = None, retries: int = 2) -> Any:
     """Send a JSON-RPC request with retry on 429 rate-limit."""
-    payload = orjson.dumps({
+    payload = json.dumps({
         "jsonrpc": "2.0", "id": 1,
         "method": method, "params": params or [],
-    })
+    }).encode()
 
     for attempt in range(retries + 1):
         req = urllib.request.Request(
@@ -104,7 +104,7 @@ def _rpc_call(method: str, params: list = None, retries: int = 2) -> Any:
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                body = orjson.loads(resp.read())
+                body = json.load(resp)
             if "error" in body:
                 err = body["error"]
                 # Rate-limit: retry after delay
@@ -130,10 +130,10 @@ rpc = _rpc_call
 
 def rpc_batch(calls: list) -> list:
     """Send a batch of JSON-RPC requests (with retry on 429)."""
-    payload = orjson.dumps([
+    payload = json.dumps([
         {"jsonrpc": "2.0", "id": i, "method": c["method"], "params": c.get("params", [])}
         for i, c in enumerate(calls)
-    ]).decode('utf-8').encode()
+    ]).encode()
 
     for attempt in range(3):
         req = urllib.request.Request(
@@ -142,7 +142,7 @@ def rpc_batch(calls: list) -> list:
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                return orjson.loads(resp.read())
+                return json.load(resp)
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
@@ -158,7 +158,7 @@ def lamports_to_sol(lamports: int) -> float:
 
 
 def print_json(obj: Any) -> None:
-    print(orjson.dumps(obj, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(obj, indent=2))
 
 
 def _short_mint(mint: str) -> str:
@@ -172,14 +172,14 @@ def _short_mint(mint: str) -> str:
 # Price & token name helpers (CoinGecko — free, no API key)
 # ---------------------------------------------------------------------------
 
-def fetch_prices(mints: List[str], max_lookups: int = 20) -> Dict[str, float]:
+def fetch_prices(mints: list[str], max_lookups: int = 20) -> dict[str, float]:
     """Fetch USD prices for mint addresses via CoinGecko (one per request).
 
     CoinGecko free tier doesn't support batch Solana token lookups,
     so we do individual calls — capped at *max_lookups* to stay within
     rate limits. Returns {mint: usd_price}.
     """
-    prices: Dict[str, float] = {}
+    prices: dict[str, float] = {}
     for i, mint in enumerate(mints[:max_lookups]):
         url = (
             f"https://api.coingecko.com/api/v3/simple/token_price/solana"
@@ -207,7 +207,7 @@ def fetch_sol_price() -> Optional[float]:
     return None
 
 
-def resolve_token_name(mint: str) -> Optional[Dict[str, str]]:
+def resolve_token_name(mint: str) -> Optional[dict[str, str]]:
     """Look up token name and symbol from CoinGecko by mint address.
 
     Returns {"name": ..., "symbol": ...} or None.
@@ -317,7 +317,7 @@ def cmd_wallet(args):
 
     # Fetch prices for fungible tokens (cap lookups to avoid API abuse)
     sol_price = None
-    prices: Dict[str, float] = {}
+    prices: dict[str, float] = {}
     if not skip_prices and fungible:
         sol_price = fetch_sol_price()
         # Prioritize known tokens, then a small sample of unknowns.

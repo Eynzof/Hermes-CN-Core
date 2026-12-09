@@ -170,24 +170,17 @@ jobs:
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "artifact_tag=$ARTIFACT_TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-python@v5
-        if: matrix.platform != 'darwin' || matrix.arch != 'arm64'
+      # [CN-fork] D-0039: build with the interpreter pm/lock.json pins (CPython 3.15.2 python-build-standalone,
+      # which carries SQLite 3.53.1 with FTS5/RTREE), the same one upstream CI and the fork main line use.
+      - name: Set up locked PM Python
+        uses: ./.github/actions/setup-pm
         with:
-          python-version: "3.14"
+          toolchain: python
 
       - name: Set macOS 14 deployment target
         if: matrix.platform == 'darwin'
         shell: bash
         run: echo 'MACOSX_DEPLOYMENT_TARGET=14.0' >> "$GITHUB_ENV"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
-        with:
-          version: "0.12.10"
-          enable-cache: true
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
 
       - name: Build Intel macOS static OpenSSL
         if: matrix.platform == 'darwin' && matrix.arch == 'x64'
@@ -210,7 +203,9 @@ jobs:
           cp "$RUNNER_TEMP/hermes-sqlite/build-record.json" diagnostics/sqlite-linux-build-record.json
 
       - name: Pin SQLite DLL for Windows
-        if: matrix.platform == 'win32'
+        # [CN-fork] D-0039: the PM interpreter ships SQLite 3.53.1, so the setup-python DLL swap (P-080)
+        # no longer applies. Kept disabled until a 3.15 runtime build confirms the smoke contract.
+        if: false && matrix.platform == 'win32'
         shell: bash
         run: |
           # setup-python's CPython 3.14 for Windows ships SQLite 3.50.4 in
@@ -230,27 +225,20 @@ jobs:
           # and omitted darabonba-core, then PyInstaller failed while copying
           # that package's metadata.
           sync_args=()
-          build_python=3.14
+          build_python="$HERMES_PYTHON"
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "darwin-arm64" ]]; then
             # The standalone interpreter and deployment-target-aware wheel resolver
             # keep macOS 15 host libraries out of the macOS 14 payload.
-            uv python install 3.14.7
-            build_python=$(uv python find --managed-python 3.14.7)
             sync_args+=(--python-platform aarch64-apple-darwin)
           fi
           if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "darwin-x64" ]]; then
             # setup-python's macOS CPython links SQLite 3.50.4 statically, which
             # has the WAL-reset corruption bug (Core #181). The standalone
             # interpreter used for arm64 bundles a fixed SQLite.
-            uv python install 3.14.7
-            build_python=$(uv python find --managed-python 3.14.7)
-            # PyPI has no ORT cp314 Intel macOS wheel. Keep the same locked
-            # dependency graph; install our pinned-source wheel immediately
-            # below instead of dropping local speech recognition.
             # A cached cryptography source wheel may have linked the runner's
             # newer Homebrew OpenSSL. Rebuild it against our static prefix.
             uv cache clean cryptography
-            sync_args+=(--no-install-package onnxruntime --no-binary-package cryptography)
+            sync_args+=(--no-binary-package cryptography)
           fi
           uv sync --locked --python "$build_python" --extra cn-desktop "${sync_args[@]}"
 
@@ -279,8 +267,10 @@ jobs:
           python scripts/verify_macos_intel_crypto.py --output diagnostics/intel-crypto-linkage.json
           cp "$RUNNER_TEMP/hermes-openssl14/build-record.json" diagnostics/openssl-intel-build-record.json
 
+      # [CN-fork] D-0039: faster-whisper/onnxruntime/ctranslate2 have no CPython 3.15 wheels, so local speech
+      # recognition is gated off on 3.15 (pyproject python_version < '3.15'); re-enable with those wheels.
       - name: Cache Intel macOS ONNX Runtime wheel
-        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        if: false && (matrix.platform == 'darwin' && matrix.arch == 'x64')
         id: intel-ort-cache
         uses: actions/cache/restore@v4
         with:
@@ -288,7 +278,7 @@ jobs:
           key: ort-1.27.0-8f0278c77bf44b0cc83c098c6c722b92a36ac4b5-cp314-macos14-x64-${{ hashFiles('scripts/build_macos_intel_onnxruntime.sh') }}
 
       - name: Restore the verified Intel ONNX Runtime wheel from the cn.18 build
-        if: matrix.platform == 'darwin' && matrix.arch == 'x64' && steps.intel-ort-cache.outputs.cache-hit != 'true'
+        if: false && (matrix.platform == 'darwin' && matrix.arch == 'x64' && steps.intel-ort-cache.outputs.cache-hit != 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -299,7 +289,7 @@ jobs:
           unzip -q "$archive" -d "$RUNNER_TEMP/onnxruntime-intel-wheel"
 
       - name: Install and verify Intel local speech dependencies
-        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        if: false && (matrix.platform == 'darwin' && matrix.arch == 'x64')
         shell: bash
         run: |
           python - "$RUNNER_TEMP/onnxruntime-intel-wheel" <<'PY'
@@ -321,14 +311,14 @@ jobs:
           cp "$RUNNER_TEMP/onnxruntime-intel-wheel/build-record.json" diagnostics/onnxruntime-intel-build-record.json
 
       - name: Save verified Intel ONNX Runtime wheel cache
-        if: matrix.platform == 'darwin' && matrix.arch == 'x64' && steps.intel-ort-cache.outputs.cache-hit != 'true'
+        if: false && (matrix.platform == 'darwin' && matrix.arch == 'x64' && steps.intel-ort-cache.outputs.cache-hit != 'true')
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/onnxruntime-intel-wheel
           key: ${{ steps.intel-ort-cache.outputs.cache-primary-key }}
 
       - name: Retain verified Intel ONNX Runtime wheel
-        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        if: false && (matrix.platform == 'darwin' && matrix.arch == 'x64')
         uses: actions/upload-artifact@v4
         with:
           name: dependency-onnxruntime-darwin-x64
@@ -389,18 +379,11 @@ jobs:
               from cryptography.hazmat.primitives.ciphers import Cipher  # weixin/wecom AES
           except Exception as e:
               missing.append(f"cryptography: {e}")
-          # The 飞书/钉钉/企微 adapters moved from gateway/platforms/*.py to
-          # bundled plugins (plugins/platforms/<name>/) in the upstream sync —
-          # see FORK_NOTES P-035. weixin (微信个人号, CN-only) was NOT migrated
-          # and still lives in gateway/platforms/weixin.py. Import each adapter
-          # from its current location and assert its SDK-availability flag, so a
-          # missing IM SDK still fails the build BEFORE PyInstaller.
-          import plugins.platforms.feishu.adapter as fs
-          import plugins.platforms.dingtalk.adapter as dt
-          import plugins.platforms.wecom.adapter as wcm
-          import plugins.platforms.wecom.callback_adapter as wc
-          import gateway.platforms.weixin as wx
-          feishu_available = fs._load_lark_oapi()
+          # [CN-fork] P-110 / D-0036: the CN IM adapters and memory providers left core upstream and ship as
+          # catalog plugins mirrored in cn_plugin_mirror/; check the mirror matches the catalog pins.
+          import subprocess
+          if subprocess.run([sys.executable, "scripts/cn_vendor_plugins.py", "--check"]).returncode:
+              missing.append("cn_plugin_mirror does not match plugin-catalog pins")
           for m in (
               "tools.computer_use_tool",
               "tools.computer_use.tool",
@@ -418,20 +401,6 @@ jobs:
                   importlib.import_module(m)
               except Exception as e:
                   missing.append(f"{m}: {type(e).__name__}: {e}")
-          flags = {
-              "feishu.FEISHU_AVAILABLE": feishu_available and fs.FEISHU_AVAILABLE,
-              "dingtalk.DINGTALK_STREAM_AVAILABLE": dt.DINGTALK_STREAM_AVAILABLE,
-              "dingtalk.CARD_SDK_AVAILABLE": dt.CARD_SDK_AVAILABLE,
-              "wecom.AIOHTTP_AVAILABLE": wcm.AIOHTTP_AVAILABLE,
-              "wecom_callback.DEFUSEDXML_AVAILABLE": wc.DEFUSEDXML_AVAILABLE,
-              "wecom_callback.AIOHTTP_AVAILABLE": wc.AIOHTTP_AVAILABLE,
-              "weixin.AIOHTTP_AVAILABLE": wx.AIOHTTP_AVAILABLE,
-              "weixin.CRYPTO_AVAILABLE": wx.CRYPTO_AVAILABLE,
-          }
-          for k, v in flags.items():
-              print(("OK   " if v else "FAIL ") + k)
-              if not v:
-                  missing.append(f"adapter flag {k} is False")
           if missing:
               print("\n=== build env is missing CN desktop backends ===", *missing, sep="\n")
               sys.exit(1)
@@ -486,6 +455,25 @@ jobs:
             --hidden-import smtplib \
             --hidden-import filecmp \
             --add-data "optional-mcps:optional-mcps" \
+            --add-data "cn_plugin_mirror:cn_plugin_mirror" \
+            --collect-submodules hermes_agent \
+            --collect-submodules hermes_platform \
+            --collect-submodules pm \
+            --collect-data pm \
+            --collect-submodules utils \
+            --collect-submodules persistence \
+            --collect-submodules session_rules \
+            --collect-submodules speech \
+            --collect-submodules approval \
+            --collect-submodules terminal_backends \
+            --collect-submodules gateway \
+            --collect-submodules agent \
+            --collect-submodules cron \
+            --collect-submodules bots \
+            --collect-data bots \
+            --collect-submodules browser \
+            --collect-submodules providers \
+            --add-data "plugin-catalog:plugin-catalog" \
             --collect-submodules acp_adapter \
             --collect-submodules acp \
             --copy-metadata agent-client-protocol \
@@ -826,7 +814,10 @@ jobs:
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
           HERMES_HOME="$RUNNER_TEMP/hermes-sqlite-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_sqlite.py
 
+      # [CN-fork] D-0039: faster-whisper/onnxruntime/ctranslate2 have no CPython 3.15 wheels, so local speech
+      # recognition is gated off on 3.15 (pyproject python_version < '3.15'); re-enable with those wheels.
       - name: Verify frozen local speech dependencies
+        if: false
         shell: bash
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"

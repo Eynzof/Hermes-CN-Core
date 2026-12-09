@@ -10,7 +10,7 @@ from __future__ import annotations
 
 
 import asyncio
-import orjson
+import json
 
 import pytest
 import pytest_asyncio
@@ -67,7 +67,7 @@ class _IdleAwareServer:
                 for line in str(raw).split("\n"):
                     if not line.strip():
                         continue
-                    frame = orjson.loads(line)
+                    frame = json.loads(line)
                     self.received.append(frame)
                     await self._on_frame(ws, frame)
         except Exception:
@@ -76,12 +76,12 @@ class _IdleAwareServer:
     async def _on_frame(self, ws, frame):
         ftype = frame.get("type")
         if ftype == "hello":
-            await ws.send(orjson.dumps({"type": "descriptor", "descriptor": DESCRIPTOR}).decode('utf-8') + "\n")
+            await ws.send(json.dumps({"type": "descriptor", "descriptor": DESCRIPTOR}) + "\n")
             for f in self._to_push:
-                await ws.send(orjson.dumps(f).decode('utf-8') + "\n")
+                await ws.send(json.dumps(f) + "\n")
         elif ftype == "going_idle":
             self.going_idle_count += 1
-            await ws.send(orjson.dumps({"type": "going_idle_ack"}).decode('utf-8') + "\n")
+            await ws.send(json.dumps({"type": "going_idle_ack"}) + "\n")
         elif ftype == "inbound_ack":
             self.inbound_acks.append(frame.get("bufferId"))
 
@@ -148,9 +148,9 @@ async def test_reconnect_redials_after_unexpected_close():
             for line in str(raw).split("\n"):
                 if not line.strip():
                     continue
-                frame = orjson.loads(line)
+                frame = json.loads(line)
                 if frame.get("type") == "hello":
-                    await ws.send(orjson.dumps({"type": "descriptor", "descriptor": DESCRIPTOR}).decode('utf-8') + "\n")
+                    await ws.send(json.dumps({"type": "descriptor", "descriptor": DESCRIPTOR}) + "\n")
                     if drops["n"] == 0:
                         drops["n"] += 1
                         await ws.close()  # force an unexpected close on the first connection
@@ -227,16 +227,11 @@ async def test_go_dormant_redials_on_wake_and_drains(server):
     finally:
         await t.disconnect()
 
-
-@pytest.mark.asyncio
-async def test_adapter_go_dormant_delegates_to_transport(server):
-    """RelayAdapter.go_dormant() drives the transport's go_dormant (going_idle +
-    dormant close) without the terminal teardown disconnect() does."""
-    from gateway.config import PlatformConfig
-    from gateway.relay.adapter import RelayAdapter
+def _relay_descriptor():
+    """Placeholder descriptor for the adapter tests below."""
     from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
 
-    placeholder = CapabilityDescriptor(
+    return CapabilityDescriptor(
         contract_version=CONTRACT_VERSION,
         platform="discord",
         label="Relay",
@@ -247,6 +242,77 @@ async def test_adapter_go_dormant_delegates_to_transport(server):
         markdown_dialect="plain",
         len_unit="chars",
     )
+
+
+
+def test_adapter_reports_false_when_the_transport_hold_fails():
+    """The runner suspends on the strength of this answer, so a transport that is missing the method or throws must read as 'not held' rather than pass for success on the mere absence of an exception."""
+    from gateway.config import PlatformConfig
+    from gateway.relay.adapter import RelayAdapter
+
+    placeholder = _relay_descriptor()
+
+    class Throwing:
+        def hold_redial(self):
+            raise RuntimeError("transport refused the hold")
+
+        def release_redial(self):
+            raise RuntimeError("transport refused the release")
+
+    class Missing:
+        pass
+
+    for transport in (Throwing(), Missing()):
+        adapter = RelayAdapter(PlatformConfig(), placeholder, transport=transport)
+        assert adapter.hold_redial() is False, type(transport).__name__
+        assert adapter.release_redial() is False, type(transport).__name__
+
+    class Working:
+        def __init__(self):
+            self.calls = []
+
+        def hold_redial(self):
+            self.calls.append("hold")
+
+        def release_redial(self):
+            self.calls.append("release")
+
+    working = Working()
+    adapter = RelayAdapter(PlatformConfig(), placeholder, transport=working)
+    assert adapter.hold_redial() is True
+    assert working.calls == ["hold"]
+
+
+
+
+@pytest.mark.asyncio
+async def test_go_dormant_leaves_the_socket_open_when_the_ack_is_missed(server):
+    """No ack means nothing will suspend us, so closing would only cost a needless disconnect/reconnect cycle while the agent keeps serving."""
+    t = WebSocketRelayTransport(
+        server.url, "discord", "appShared", reconnect=True, reconnect_backoff_s=0.05
+    )
+    await t.connect()
+    try:
+        async def no_ack(timeout_s=None):
+            return False
+
+        t.go_idle = no_ack
+        assert await t.go_dormant() is False
+        assert t._dormant is False, "must not enter the dormant cadence"
+        assert t._ws is not None, "socket must stay open"
+        assert t._closing is False
+    finally:
+        await t.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_adapter_go_dormant_delegates_to_transport(server):
+    """RelayAdapter.go_dormant() drives the transport's go_dormant (going_idle +
+    dormant close) without the terminal teardown disconnect() does."""
+    from gateway.config import PlatformConfig
+    from gateway.relay.adapter import RelayAdapter
+
+    placeholder = _relay_descriptor()
     transport = WebSocketRelayTransport(
         server.url, "discord", "appShared", reconnect=True, reconnect_backoff_s=0.05
     )

@@ -17,7 +17,7 @@ decisions should remain human/AI-overseen.
 from __future__ import annotations
 
 import argparse
-import orjson
+import json
 import shutil
 import subprocess
 import sys
@@ -36,16 +36,16 @@ def kanban_list(tenant: str) -> list[dict]:
     try:
         out = subprocess.run(
             ["hermes", "kanban", "list", "--tenant", tenant, "--json"],
-            capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
         )
         if out.returncode == 0 and out.stdout.strip().startswith("["):
-            return orjson.loads(out.stdout)
-    except (FileNotFoundError, orjson.JSONDecodeError):
+            return json.loads(out.stdout)
+    except (FileNotFoundError, json.JSONDecodeError):
         pass
     # Fallback: textual parse of `hermes kanban list`
     out = subprocess.run(
         ["hermes", "kanban", "list", "--tenant", tenant],
-        capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
     )
     rows = []
     for line in out.stdout.splitlines():
@@ -69,13 +69,13 @@ def kanban_list(tenant: str) -> list[dict]:
 def kanban_show(task_id: str) -> dict | None:
     out = subprocess.run(
         ["hermes", "kanban", "show", task_id, "--json"],
-        capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
     )
     if out.returncode != 0:
         return None
     try:
-        return orjson.loads(out.stdout)
-    except orjson.JSONDecodeError:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
         return None
 
 

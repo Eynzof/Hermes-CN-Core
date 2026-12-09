@@ -42,7 +42,7 @@ def db(tmp_path):
 
 
 def _meta(store, row_id):
-    with store._read_ctx() as conn:
+    with turns._holder(store)._read_ctx() as conn:  # v0.23.6: SessionDB is a facade
         raw = conn.execute(
             "SELECT display_metadata FROM messages WHERE id = ?", (row_id,)
         ).fetchone()[0]
@@ -512,7 +512,7 @@ def test_session_history_rpc_identity_and_failure_opt_in(db, monkeypatch):
 
     @contextlib.contextmanager
     def _db_for(_session):
-        yield db
+        yield db._store  # v0.23.6: gateway handlers take the Persistence handle, not the SessionDB facade
 
     monkeypatch.setattr(srv, "_session_db", _db_for)
     try:

@@ -5,7 +5,7 @@ Validates Excel DCF models for formula errors and common DCF mistakes
 """
 
 import sys
-import orjson
+import json
 from pathlib import Path
 
 
@@ -154,7 +154,7 @@ class DCFModelValidator:
         except KeyError:
             self.warnings.append("DCF sheet not found")
         except Exception as e:
-            self.warnings.append(f"Could not validate terminal growth vs WACC: {str(e)}")
+            self.warnings.append(f"Could not validate terminal growth vs WACC: {e!s}")
 
     def _check_wacc_range(self):
         """Check if WACC is in reasonable range"""
@@ -183,7 +183,7 @@ class DCFModelValidator:
                 self.warnings.append("Could not locate WACC value")
 
         except Exception as e:
-            self.warnings.append(f"Could not validate WACC range: {str(e)}")
+            self.warnings.append(f"Could not validate WACC range: {e!s}")
 
     def _check_terminal_value_proportion(self):
         """Check if terminal value is reasonable proportion of enterprise value"""
@@ -228,7 +228,7 @@ class DCFModelValidator:
                 self.warnings.append("Could not locate terminal value and enterprise value")
 
         except Exception as e:
-            self.warnings.append(f"Could not validate terminal value proportion: {str(e)}")
+            self.warnings.append(f"Could not validate terminal value proportion: {e!s}")
     
 
 
@@ -267,12 +267,12 @@ def main():
         results = validate_dcf_model(excel_file)
 
         # Print results
-        print(orjson.dumps(results, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(results, indent=2))
 
         # Save to file if requested
         if output_file:
             with open(output_file, 'w') as f:
-                f.write(orjson.dumps(results, option=orjson.OPT_INDENT_2).decode('utf-8'))
+                json.dump(results, f, indent=2)
 
         # Exit with error code if validation failed
         sys.exit(0 if results['status'] == 'PASS' else 1)
@@ -283,7 +283,7 @@ def main():
             'status': 'ERROR',
             'error': str(e)
         }
-        print(orjson.dumps(error_result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(error_result, indent=2))
         sys.exit(1)
 
 

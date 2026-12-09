@@ -5,9 +5,14 @@ ripgrep on PATH because the POSIX `command -v` probe and the `find`/`grep`
 shell pipelines can't run there. `ShellFileOperations` now falls back to an
 os.walk-based Python search on the local backend when rg is unavailable. These
 tests exercise that fallback with no shell and no rg/grep/find dependency.
+
+[CN-fork] P-030 on v0.23.6: ``ShellFileOperations._dispatch_search`` routes to the fallback only on
+Windows with the native (in-process) path enabled and no ``rg``; a bare name is wrapped as
+``*name`` there, and hidden entries below the search root are always pruned.
 """
 
 import os
+import sys
 
 import pytest
 
@@ -20,6 +25,26 @@ def ops():
     """A ShellFileOperations whose env is irrelevant — the Python fallback
     methods never touch self.env."""
     return ShellFileOperations(None)
+
+
+class _WinSys:
+    """``sys`` as file_operations sees it, reporting win32 (the real module stays untouched)."""
+
+    platform = "win32"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+@pytest.fixture()
+def local_ops_no_rg(monkeypatch, tmp_path):
+    from terminal_backends.local import LocalEnvironment
+
+    monkeypatch.delenv("HERMES_NATIVE_FILE_READ", raising=False)
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
+    monkeypatch.setattr(fo, "sys", _WinSys())
+    monkeypatch.setattr(ops, "_has_command", lambda cmd: cmd != "rg")
+    return ops
 
 
 def _touch(path, content="", mtime=None):
@@ -42,22 +67,20 @@ def test_files_python_matches_by_name(ops, tmp_path):
     _touch(tmp_path / "notes.txt")
     _touch(tmp_path / "sub" / "gamma.py")
 
-    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0,
-                                   has_hidden_path_ancestor=False)
+    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0)
     assert res.error is None
     names = sorted(os.path.basename(f) for f in res.files)
     assert names == ["alpha.py", "beta.py", "gamma.py"]
     assert res.total_count == 3
 
 
-def test_files_python_bare_name_matches_at_any_depth(ops, tmp_path):
-    # A bare token is wrapped as ``*token`` (mirrors _search_files_rg).
+def test_files_python_bare_name_matches_at_any_depth(local_ops_no_rg, tmp_path):
+    # A bare token is wrapped as ``*token`` by _dispatch_search (mirrors _search_files_rg).
     _touch(tmp_path / "app_config")
     _touch(tmp_path / "deep" / "nested" / "myconfig")
     _touch(tmp_path / "unrelated.txt")
 
-    res = ops._search_files_python("config", str(tmp_path), limit=50, offset=0,
-                                   has_hidden_path_ancestor=False)
+    res = local_ops_no_rg.search("config", path=str(tmp_path), target="files")
     names = sorted(os.path.basename(f) for f in res.files)
     assert names == ["app_config", "myconfig"]
 
@@ -68,8 +91,7 @@ def test_files_python_excludes_hidden_and_vendored_dirs(ops, tmp_path):
     _touch(tmp_path / "node_modules" / "dep.py")
     _touch(tmp_path / ".secret.py")  # hidden file
 
-    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0,
-                                   has_hidden_path_ancestor=False)
+    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0)
     names = [os.path.basename(f) for f in res.files]
     assert names == ["keep.py"]
 
@@ -77,8 +99,7 @@ def test_files_python_excludes_hidden_and_vendored_dirs(ops, tmp_path):
 def test_files_python_includes_hidden_when_root_is_hidden(ops, tmp_path):
     hidden_root = tmp_path / ".config"
     _touch(hidden_root / "settings.py")
-    res = ops._search_files_python("*.py", str(hidden_root), limit=50, offset=0,
-                                   has_hidden_path_ancestor=True)
+    res = ops._search_files_python("*.py", str(hidden_root), limit=50, offset=0)
     assert [os.path.basename(f) for f in res.files] == ["settings.py"]
 
 
@@ -87,21 +108,18 @@ def test_files_python_sorts_newest_first_and_paginates(ops, tmp_path):
     _touch(tmp_path / "mid.py", mtime=2_000)
     _touch(tmp_path / "new.py", mtime=3_000)
 
-    res = ops._search_files_python("*.py", str(tmp_path), limit=2, offset=0,
-                                   has_hidden_path_ancestor=False)
+    res = ops._search_files_python("*.py", str(tmp_path), limit=2, offset=0)
     assert [os.path.basename(f) for f in res.files] == ["new.py", "mid.py"]
     assert res.total_count == 3
     assert res.truncated is True
 
-    res2 = ops._search_files_python("*.py", str(tmp_path), limit=2, offset=2,
-                                    has_hidden_path_ancestor=False)
+    res2 = ops._search_files_python("*.py", str(tmp_path), limit=2, offset=2)
     assert [os.path.basename(f) for f in res2.files] == ["old.py"]
 
 
 def test_files_python_unicode_filename(ops, tmp_path):
     _touch(tmp_path / "配置文件.py")
-    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0,
-                                   has_hidden_path_ancestor=False)
+    res = ops._search_files_python("*.py", str(tmp_path), limit=50, offset=0)
     assert [os.path.basename(f) for f in res.files] == ["配置文件.py"]
 
 
@@ -202,18 +220,6 @@ def test_content_python_invalid_regex_returns_error(ops, tmp_path):
 # --------------------------------------------------------------------------- #
 # Routing: local backend + no rg => fallback, no shell, no "requires rg" error
 # --------------------------------------------------------------------------- #
-
-@pytest.fixture()
-def local_ops_no_rg(monkeypatch, tmp_path):
-    ops = ShellFileOperations(None)
-    monkeypatch.setattr(ops, "_is_local_env", lambda: True)
-    monkeypatch.setattr(fo.shutil, "which", lambda name: None)
-    # _has_command must never be consulted on the local path; make it explode.
-    def _boom(_cmd):
-        raise AssertionError("_has_command must not run on the local backend")
-    monkeypatch.setattr(ops, "_has_command", _boom)
-    return ops
-
 
 def test_search_files_routes_to_python_without_rg(local_ops_no_rg, tmp_path):
     _touch(tmp_path / "found.py")

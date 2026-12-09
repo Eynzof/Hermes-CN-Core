@@ -1,7 +1,7 @@
 """Tests for `_sanitize_tool_error` in model_tools.
 
 Ported from ironclaw#1639 — defense-in-depth on tool exception strings before
-they enter the model's `tool` message content. Note that `orjson.dumps().decode('utf-8')` in
+they enter the model's `tool` message content. Note that `json.dumps()` in
 `handle_function_call` already handles quote/backslash escaping at the wire
 layer; this helper exists to strip structural framing tokens the model
 itself might react to (XML role tags, CDATA, markdown code fences) and to
@@ -9,7 +9,7 @@ cap pathological lengths.
 """
 from __future__ import annotations
 
-from model_tools import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
+from tools.results import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
 
 
 class TestRoleTagStripping:
@@ -84,28 +84,28 @@ class TestHandleFunctionCallIntegration:
     """
 
     def test_exception_path_error_is_sanitized(self):
-        import orjson
-        from model_tools import handle_function_call
+        import json
+        from tools.calls import handle_function_call
         from tools.registry import registry as _registry
 
         # Force a known tool to raise with a payload containing role tags.
         def boom(_args, **_kwargs):
             raise RuntimeError("<tool_call>injected</tool_call> boom")
 
-        # Use a normal registry-dispatched tool deterministically. The sorted
-        # registry now starts with ``agent_swarm``, which is intentionally
-        # intercepted by the agent loop before its registered handler runs.
-        target = "read_file"
-        entry = _registry.get_entry(target)
-        assert entry is not None, "read_file is not registered"
-        original = entry.handler
-        entry.handler = boom
+        all_tools = _registry.get_all_tool_names()
+        assert all_tools, "no tools registered — test environment broken"
+        # [CN-fork] the fork's ``agent_swarm`` sorts first and, like delegate_task, is refused before
+        # its handler runs (``_AGENT_LOOP_TOOLS``); pick a tool whose handler actually runs.
+        from tools.calls import _AGENT_LOOP_TOOLS
+        target = next(name for name in all_tools if name in _registry._tools and name not in _AGENT_LOOP_TOOLS)
+        original = _registry._tools[target].handler
+        _registry._tools[target].handler = boom
         try:
             result_str = handle_function_call(target, {})
         finally:
-            entry.handler = original
+            _registry._tools[target].handler = original
 
-        payload = orjson.loads(result_str)
+        payload = json.loads(result_str)
         assert "error" in payload, payload
         assert payload["error"].startswith("[TOOL_ERROR] "), payload["error"]
         # Role-tag stripping carried through

@@ -5,6 +5,12 @@ early-return waits, new-output-only reads (since_chars / poll offset),
 output_path export on background retrieval, foreground→background promotion
 (promote_on_timeout), interactive mode, session continuation (process_id), and
 kimi-style mode normalization.
+
+[CN-fork] v0.23.6 rewrite: promotion (promote_on_timeout / wait_for_pattern) reuses the official
+``yield_handler`` hand-off of ``BaseEnvironment._wait_for_process`` (the fork's
+``prepare_adopt_local``/``adopt_local`` are gone); truncation is derived from
+``total_output_chars`` > retained buffer; ``poll`` reports ``uptime_seconds``. The per-command
+``exit_code_meaning`` on ``poll`` is not ported (skipped below).
 """
 
 import json
@@ -17,10 +23,9 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.process_registry import (
+from terminal_backends.process_registry import (
     ProcessRegistry,
     ProcessSession,
-    _buffer_append,
     process_registry,
 )
 from tools.terminal_tool import (
@@ -80,7 +85,7 @@ class TestWaitPattern:
 
         def emit_later():
             time.sleep(0.1)
-            _buffer_append(s, "line1\nApplication startup complete\n")
+            s.append_output("line1\nApplication startup complete\n")
 
         t = threading.Thread(target=emit_later)
         t.start()
@@ -152,13 +157,14 @@ class TestWaitSinceChars:
     def test_since_chars_returns_new_output_only(self, registry):
         """since_chars is the continuation cursor: only output produced AFTER
         the cursor is returned (terminal process_id continuation)."""
-        s = _make_session(sid="proc_since", output="old line\n")
+        s = _make_session(sid="proc_since")
+        s.append_output("old line\n")
         registry._running[s.id] = s
-        baseline = len(s.output_buffer)
+        baseline = s.total_output_chars
 
         def emit_later():
             time.sleep(0.1)
-            _buffer_append(s, "new line\n")
+            s.append_output("new line\n")
 
         t = threading.Thread(target=emit_later)
         t.start()
@@ -182,14 +188,14 @@ class TestReadLogExport:
     def test_read_log_exports_full_buffer(self, registry, tmp_path):
         lines = "\n".join([f"line {i}" for i in range(100)])
         s = _make_session(output=lines)
-        s._buffer_overflowed = True  # simulate the 200KB window wrapping
+        s.total_output_chars = len(lines) + 1000  # the rolling window already dropped older output
         registry._running[s.id] = s
 
         out = tmp_path / "proc_output.txt"
         result = registry.read_log(s.id, output_path=str(out))
 
         assert result["full_output_path"] == str(out)
-        assert result["output_total_chars"] == len(lines)
+        assert result["output_total_chars"] == len(lines) + 1000
         assert result["output_truncated"] is True
         assert out.read_text(encoding="utf-8") == lines
 
@@ -218,6 +224,7 @@ class TestPollErgonomics:
         assert result["total_lines"] == 4
         assert result["offset"] == 2
 
+    @pytest.mark.skip(reason="[CN-fork] P-061 (8) poll exit_code_meaning not ported to v0.23.6")
     def test_poll_reports_exit_code_meaning(self, registry):
         s = _make_session(
             exited=True, exit_code=1, output="no matches", command="grep foo bar"
@@ -228,12 +235,12 @@ class TestPollErgonomics:
 
     def test_poll_reports_elapsed_and_truncation(self, registry):
         s = _make_session(output="x")
-        s._buffer_overflowed = True
+        s.total_output_chars = 5  # older output already dropped from the window
         registry._running[s.id] = s
         result = registry.poll(s.id)
-        assert result["elapsed_seconds"] >= 0
+        assert result["uptime_seconds"] >= 0
         assert result["output_truncated"] is True
-        assert result["output_total_chars"] == 1
+        assert result["output_total_chars"] == 5
 
 
 # =========================================================================
@@ -245,7 +252,7 @@ class _TestableEnv:
     """Minimal BaseEnvironment stand-in exposing _wait_for_process."""
 
     def __init__(self):
-        from tools.environments.base import BaseEnvironment
+        from terminal_backends.environment import BaseEnvironment
 
         class _Env(BaseEnvironment):
             def _run_bash(self, cmd_string, *, login=False, timeout=120, stdin_data=None):
@@ -267,76 +274,63 @@ def _slow_process(seconds: float = 30) -> subprocess.Popen:
 
 class TestAdopt:
     def test_wait_for_process_promotes_on_timeout_keeps_running(self, registry):
-        """Foreground timeout with promote_callback keeps the process alive and
-        returns a registry session_id instead of killing (exit 124)."""
+        """Foreground timeout with promote_on_timeout hands the LIVE process to the yield handler
+        (local backend: the process registry adopts it) instead of killing (exit 124)."""
         env = _TestableEnv().env
         proc = _slow_process()
-        session = registry.prepare_adopt_local("sleep", cwd=os.getcwd())
+        handed = []
         try:
-            with patch.object(registry, "_write_checkpoint"):
-                result = env._wait_for_process(
-                    proc,
-                    timeout=1,
-                    bounded_capture=True,
-                    promote_callback=lambda p: registry.adopt_local(session, p),
-                )
-
+            result = env._wait_for_process(
+                proc, timeout=1, bounded_capture=True, promote_on_timeout=True,
+                yield_handler=lambda p, out, held: handed.append(p) or {"session_id": "proc_promoted"},
+            )
             assert result["promoted"] is True, result
-            assert result["session_id"] == session.id
+            assert result["session_id"] == "proc_promoted"
             assert result["timed_out"] is True
-            assert result["returncode"] is None
             assert result["elapsed_seconds"] is not None
-            # The process is STILL RUNNING — not killed.
-            assert proc.poll() is None
-
-            # The registry can poll / kill it like any background process.
-            poll_result = registry.poll(session.id)
-            assert poll_result["status"] == "running"
-            killed = registry.kill_process(session.id)
-            assert killed["status"] == "killed"
-            assert _wait_until(lambda: registry.poll(session.id)["status"] == "exited")
+            assert handed == [proc]
+            assert proc.poll() is None  # STILL RUNNING — not killed
         finally:
             if proc.poll() is None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                proc.kill()
 
     def test_wait_for_process_pattern_match_promotes(self, registry):
-        """wait_for_pattern returns as soon as the regex hits output; the live
-        process is adopted as a background session."""
+        """wait_for_pattern returns as soon as the regex hits output; the live process is handed
+        to the yield handler as a background session."""
         env = _TestableEnv().env
         proc = subprocess.Popen(
-            [sys.executable, "-u", "-c",
-             "import time; print('READY', flush=True); time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            [sys.executable, "-u", "-c", "import time; print('READY', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        session = registry.prepare_adopt_local("readiness", cwd=os.getcwd())
         try:
-            with patch.object(registry, "_write_checkpoint"):
-                result = env._wait_for_process(
-                    proc,
-                    timeout=30,
-                    bounded_capture=True,
-                    wait_for_pattern=r"READY",
-                    promote_callback=lambda p: registry.adopt_local(session, p),
-                )
-
+            result = env._wait_for_process(
+                proc, timeout=30, bounded_capture=True, wait_for_pattern=r"READY",
+                yield_handler=lambda p, out, held: {"session_id": "proc_ready", "output": out},
+            )
             assert result["pattern_matched"] is True, result
             assert result["matched_pattern"] == "READY"
             assert result["promoted"] is True
-            assert result["session_id"] == session.id
-            assert proc.poll() is None  # still running under the registry
+            assert result["session_id"] == "proc_ready"
+            assert proc.poll() is None
         finally:
             if proc.poll() is None:
-                try:
-                    registry.kill_process(session.id)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                proc.kill()
+
+    def test_declining_handler_keeps_the_kill(self, registry):
+        """A handler that declines (returns None, e.g. a remote backend) keeps the historical kill."""
+        env = _TestableEnv().env
+        proc = _slow_process()
+        try:
+            result = env._wait_for_process(
+                proc, timeout=1, bounded_capture=True, promote_on_timeout=True,
+                yield_handler=lambda p, out, held: None,
+            )
+            assert result["returncode"] == 124
+            assert "promoted" not in result
+            assert _wait_until(lambda: proc.poll() is not None, timeout=5.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
     def test_wait_for_process_timeout_without_promote_still_kills(self, registry):
         """Default behavior is unchanged: without promote_callback, timeout
@@ -414,7 +408,7 @@ class TestSessionContinuation:
                     if not chunk:
                         break
                     text = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
-                    _buffer_append(session, text)
+                    session.append_output(text)
             except Exception:
                 pass
 
@@ -446,7 +440,7 @@ class TestSessionContinuation:
         s = _make_session(sid="proc_done", exited=True, exit_code=0)
         registry._finished[s.id] = s
         with patch(
-            "tools.process_registry.process_registry.get",
+            "terminal_backends.process_registry.process_registry.get",
             return_value=s,
         ):
             result = json.loads(
@@ -463,10 +457,11 @@ class TestSessionContinuation:
 
 class TestSchemaSurface:
     def test_process_schema_has_new_params(self):
-        from tools.process_registry import PROCESS_SCHEMA
+        from tools.process_manage_tool import PROCESS_SCHEMA
 
         props = PROCESS_SCHEMA["parameters"]["properties"]
-        for name in ("pattern", "inactivity_timeout", "block", "output_path"):
+        # [CN-fork] v0.23.6: the process-tool `block` alias of `wait` is not ported.
+        for name in ("pattern", "inactivity_timeout", "output_path"):
             assert name in props, f"process schema missing {name}"
 
     def test_terminal_schema_has_new_params(self):
@@ -484,7 +479,8 @@ class TestSchemaSurface:
             assert name in props, f"terminal schema missing {name}"
 
     def test_process_schema_wait_action_mentions_pattern(self):
-        from tools.process_registry import PROCESS_SCHEMA
+        from tools.process_manage_tool import PROCESS_SCHEMA
 
-        desc = PROCESS_SCHEMA["description"]
-        assert "pattern" in desc
+        # v0.23.6: the pattern wait is documented on its parameter, not in the tool description.
+        desc = PROCESS_SCHEMA["parameters"]["properties"]["pattern"]["description"]
+        assert "wait" in desc

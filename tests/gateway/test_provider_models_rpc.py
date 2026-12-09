@@ -358,7 +358,7 @@ def test_glm_discovery_credentials(monkeypatch, saved, requested, explicit_key, 
 
 @pytest.mark.parametrize("key_field", ["api_key", "key_env"])
 def test_glm_listing_keeps_existing_inference_route(tmp_path, monkeypatch, key_field):
-    import yaml
+    import hermes_yaml as yaml
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     base = "https://fixture.test/plan"

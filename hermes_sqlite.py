@@ -33,7 +33,7 @@ PARSE_DECLTYPES = _sqlite3.PARSE_DECLTYPES
 PARSE_COLNAMES = _sqlite3.PARSE_COLNAMES
 
 
-def connect(database: str, **kwargs) -> "_Connection":
+def connect(database: str, **kwargs) -> "_sqlite3.Connection":
     """Connect to a SQLite database.
 
     When ``apsw`` is available, returns an APSW-backed connection that

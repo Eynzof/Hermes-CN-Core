@@ -677,7 +677,7 @@ def _redact(text: str) -> str:
 
 
 def _strip_ansi(text: str) -> str:
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
 
     return strip_ansi(text)
 
@@ -903,7 +903,7 @@ class DelegationTracker:
         if not process_session_id:
             return None
         try:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
 
             return process_registry.get(process_session_id)
         except Exception:

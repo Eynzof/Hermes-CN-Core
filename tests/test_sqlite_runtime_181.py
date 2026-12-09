@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state
+import sqlite_support  # [CN-fork] P-080: the hint moved out of hermes_state in v0.23.6
 
 SMOKE = Path(__file__).resolve().parents[1] / "scripts" / "smoke_runtime_sqlite.py"
 
 
 def test_frozen_runtime_hint_does_not_suggest_hermes_update(monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    hint = hermes_state._wal_reset_repair_hint()
+    hint = sqlite_support.wal_reset_repair_hint()
     assert "hermes update" not in hint
     assert "Desktop" in hint
 
@@ -64,8 +64,11 @@ def test_release_workflow_pins_sqlite_on_every_platform():
     assert "scripts/build_linux_sqlite.sh" in workflow
     assert "python scripts/pin_windows_sqlite.py" in workflow
     assert "matrix.platform == 'win32'" in workflow
-    # Both macOS architectures build with the standalone interpreter, whose
+    # Every platform builds with the standalone interpreter pm/lock.json pins, whose
     # SQLite is fixed; setup-python's macOS CPython links 3.50.4 statically.
-    darwin_x64 = workflow.split('== "darwin-x64" ]]; then', 1)[1].split("fi\n", 1)[0]
-    assert "uv python find --managed-python 3.14.7" in darwin_x64
+    # [CN-fork] D-0039: v0.23.6 takes it from setup-pm (CPython 3.15.2 python-build-standalone)
+    # instead of ``uv python find --managed-python 3.14.7``.
+    assert "uses: ./.github/actions/setup-pm" in workflow
+    assert 'build_python="$HERMES_PYTHON"' in workflow
+    assert "setup-python" not in workflow.split("uses: ./.github/actions/setup-pm", 1)[0].split("steps:")[-1]
     assert "scripts/smoke_runtime_sqlite.py" in workflow

@@ -33,7 +33,7 @@ def encryption_setting() -> str:
     if not cfg.exists():
         return "none"
     try:
-        return (json.loads(cfg.read_text(encoding="utf-8", errors="replace")) or {}).get("encryption", "none")
+        return (json.loads(cfg.read_text(encoding="utf-8")) or {}).get("encryption", "none")
     except (ValueError, OSError):
         return "none"
 
@@ -53,7 +53,16 @@ def ensure_identity() -> Path:
             p.parent.chmod(0o700)
         except OSError:
             pass
-        subprocess.run(["age-keygen", "-o", str(p)], check=True, capture_output=True)
+        # Generate beside the target and move it into place, so a timed-out or failed run
+        # leaves no partial identity that the exists() check above would accept next time.
+        partial = p.with_name(f"{p.name}.partial")
+        partial.unlink(missing_ok=True)
+        try:
+            subprocess.run(["age-keygen", "-o", str(partial)], check=True, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=30)
+            partial.replace(p)
+        finally:
+            partial.unlink(missing_ok=True)
         try:
             p.chmod(0o600)
         except OSError:
@@ -64,7 +73,7 @@ def ensure_identity() -> Path:
 def recipient() -> str:
     """The age public key (recipient) for the identity, parsed from its header."""
     p = ensure_identity()
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in p.read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if s.lower().startswith("# public key:"):
             return s.split(":", 1)[1].strip()

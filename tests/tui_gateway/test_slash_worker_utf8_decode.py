@@ -33,23 +33,16 @@ _CHILD_SCRIPT = (
 def _make_worker(monkeypatch):
     from tui_gateway import server
 
-    real_popen = subprocess.Popen
     captured: dict = {}
 
-    def fake_popen(argv, **kwargs):
-        # NOTE: server.subprocess is the global subprocess module — only
-        # hijack the slash-worker spawn; pass everything else (e.g. the
-        # update-check daemon's git calls) through untouched.  The worker is
-        # spawned through the hidden ``__slash-worker`` CLI subcommand (frozen
-        # portable runtime has no standalone python), so match that token
-        # instead of the old ``-m tui_gateway.slash_worker`` shape.
-        if "__slash-worker" not in argv:
-            return real_popen(argv, **kwargs)
+    def fake_spawn_owned(argv, *, purpose=None, **kwargs):
+        # [CN-fork] v0.23.6 spawns the worker through spawn_owned (own process group); hijack that call and
+        # swap the real slash_worker for a tiny child that emits hostile bytes, keeping the real kwargs.
         captured.update(kwargs)
-        # Swap the real slash_worker for a tiny child that emits hostile bytes.
-        return real_popen([sys.executable, "-c", _CHILD_SCRIPT], **kwargs)
+        kwargs.pop("creationflags", None)
+        return subprocess.Popen([sys.executable, "-c", _CHILD_SCRIPT], **kwargs)
 
-    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(server, "spawn_owned", fake_spawn_owned)  # the bound body reads server globals
     worker = server._SlashWorker(session_key="utf8-test", model="")
     return worker, captured
 

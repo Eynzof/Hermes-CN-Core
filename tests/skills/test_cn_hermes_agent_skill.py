@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-import yaml
+import hermes_yaml as yaml
 
 SKILL = Path(__file__).resolve().parents[2] / "skills" / "autonomous-ai-agents" / "hermes-agent" / "SKILL.md"
 

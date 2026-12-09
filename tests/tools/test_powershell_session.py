@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from tools.environments.powershell_session import (
+from terminal_backends.powershell_session import (
     PSResult,
     PowerShellSession,
     combine_commands,
@@ -191,7 +191,7 @@ class TestSessionReusePerformance:
             [_PS_PATH, "-NoProfile", "-NonInteractive", "-Command", "Write-Output hi"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=30, check=False,
         )
         spawn_ms = (time.perf_counter() - spawn_start) * 1000
 

@@ -254,7 +254,7 @@ def test_spectrum_patch_rewrites_the_imessage_mapper(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
 
-    patched = chunk.read_text(encoding="utf-8", errors="replace")
+    patched = chunk.read_text(encoding="utf-8")
     assert "Preserve mixed text + attachment iMessage payloads" in patched
     # Single-attachment bubbles wrap the text + attachment in a group...
     assert "content: asProviderGroup([textMsg, msg2])" in patched  # rebuild
@@ -275,6 +275,6 @@ def test_spectrum_patch_rewrites_the_imessage_mapper(tmp_path: Path) -> None:
         check=False,
     )
     assert again.returncode == 0, again.stderr
-    assert chunk.read_text(encoding="utf-8", errors="replace") == patched
+    assert chunk.read_text(encoding="utf-8") == patched
 
 

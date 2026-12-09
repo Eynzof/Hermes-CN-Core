@@ -39,10 +39,9 @@ def test_phase_callback_never_raises(monkeypatch):
 
 def test_compaction_status_also_emits_turn_phase(monkeypatch):
     events = _capture(monkeypatch)
-    import agent.conversation_compression as cc
-
-    monkeypatch.setattr(cc, "is_compaction_progress_status", lambda body: True)
-    server._status_update("s1", "lifecycle", "compressing context")
+    # [CN-fork] P-096 on v0.23.6: the producer's callback re-tags a marked lifecycle line
+    # (agent.conversation_compression.compaction_status_kind) before _status_update sees it.
+    server._status_update("s1", "compacting", "compressing context")
     assert events[0][0] == "status.update" and events[0][2]["kind"] == "compacting"
     assert events[1][0] == "turn.phase"
     assert events[1][2]["phase"] == "compacting"
@@ -77,7 +76,7 @@ def test_tool_start_payload_carries_description(monkeypatch):
         server._sessions, "desc-test", {"tool_progress_mode": "all", "tool_started_at": {}}
     )
     server._on_tool_start("desc-test", "tool-1", "terminal", {"command": "pnpm test"})
-    start = [e for e in events if e[0] == "tool.start"][0][2]
+    start = next(e for e in events if e[0] == "tool.start")[2]
     assert start["description"] == "运行 pnpm test"
 
 
@@ -87,5 +86,5 @@ def test_tool_start_omits_empty_description(monkeypatch):
         server._sessions, "desc-test2", {"tool_progress_mode": "all", "tool_started_at": {}}
     )
     server._on_tool_start("desc-test2", "tool-2", "terminal", {})
-    start = [e for e in events if e[0] == "tool.start"][0][2]
+    start = next(e for e in events if e[0] == "tool.start")[2]
     assert "description" not in start

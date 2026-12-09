@@ -4,7 +4,8 @@ Spawns one subprocess per (version, scenario) cell — pinned to either
 origin/main (legacy in-tree providers + class-instantiation lookup) or
 this PR's worktree (plugin-based registry) via `sys.path[0]`. Each
 subprocess clears all browser-related env vars + writes a config.yaml,
-loads `tools.browser_tool._get_cloud_provider()`, and emits a reduced
+loads the tree's cloud-provider resolver (`browser.session_cloud.get_cloud_provider`;
+pre-browser_exec trees: `tools.browser_tool_cloud._get_cloud_provider`), and emits a reduced
 "shape tuple" {is_local, provider_name, is_available} as JSON.
 
 The parent process diffs the shapes per scenario. A diff means the
@@ -18,7 +19,7 @@ Run from the PR worktree:
 """
 from __future__ import annotations
 
-import orjson
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -43,7 +44,7 @@ assert (PR_DIR / "tools" / "browser_tool.py").exists(), (
 # Reduced shape comparison — exact instance addresses obviously differ
 # between subprocesses, so we compare the parts that matter for users.
 SUBPROCESS_SCRIPT = r"""
-import orjson, os, sys, tempfile
+import json, os, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 
 # Isolated HERMES_HOME for the config write.
@@ -60,7 +61,7 @@ for k in (
     os.environ.pop(k, None)
 
 # Apply per-scenario env (passed as JSON via argv[2]).
-scenario_env = orjson.loads(sys.argv[2])
+scenario_env = json.loads(sys.argv[2])
 os.environ.update(scenario_env)
 
 # Apply per-scenario config (passed as YAML body via argv[3]).
@@ -74,33 +75,36 @@ for name in list(sys.modules):
     if name.startswith("tools.") or name.startswith("agent.") or name.startswith("plugins."):
         sys.modules.pop(name, None)
 
-from tools.browser_tool import _get_cloud_provider, _is_local_mode
+try:
+    from browser.session_cloud import get_cloud_provider
+except ImportError:  # the other tree predates the browser_session split
+    from tools.browser_tool_cloud import _get_cloud_provider as get_cloud_provider
 
-provider = _get_cloud_provider()
+provider = get_cloud_provider()
 
-# Pull the human-readable backend name via the API that exists on BOTH
-# legacy (origin/main: CloudBrowserProvider.provider_name()) and the new
-# ABC (BrowserProvider exposes provider_name() as a backward-compat alias
-# returning display_name). Both shapes resolve to the same string —
-# 'Browserbase' / 'Browser Use' / 'Firecrawl' — so we can compare safely.
+# Pull the human-readable backend name: legacy (origin/main: CloudBrowserProvider.provider_name())
+# or the new ABC (BrowserProvider.display_name / is_available()). Both shapes resolve to the same
+# string — 'Browserbase' / 'Browser Use' / 'Firecrawl' — so we can compare safely.
 provider_name = None
 is_available = None
 if provider is not None:
-    pn = getattr(provider, "provider_name", None)
+    pn = getattr(provider, "display_name", None)
+    if pn is None:
+        pn = getattr(provider, "provider_name", None)
     if callable(pn):
         provider_name = pn()
     elif isinstance(pn, str):
         provider_name = pn
-    is_conf = getattr(provider, "is_configured", None)
+    is_conf = getattr(provider, "is_available", None) or getattr(provider, "is_configured", None)
     if callable(is_conf):
         is_available = bool(is_conf())
 
 shape = {
-    "is_local": _is_local_mode(),
+    "is_local": provider is None,
     "provider_name": provider_name,
     "is_available": is_available,
 }
-print(orjson.dumps(shape).decode('utf-8'))
+print(json.dumps(shape))
 """
 
 
@@ -189,12 +193,13 @@ def _run_scenario(repo_path: Path, label: str, config_yaml: str, env: dict) -> d
             "-c",
             SUBPROCESS_SCRIPT,
             str(repo_path),
-            orjson.dumps(env).decode('utf-8'),
+            json.dumps(env),
             config_yaml,
         ],
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     if out.returncode != 0:
         return {
@@ -203,7 +208,7 @@ def _run_scenario(repo_path: Path, label: str, config_yaml: str, env: dict) -> d
             "stderr": out.stderr[-500:],
         }
     try:
-        return orjson.loads(out.stdout.strip().splitlines()[-1])
+        return json.loads(out.stdout.strip().splitlines()[-1])
     except Exception as exc:
         return {"error": f"could not parse output: {exc}", "stdout": out.stdout}
 

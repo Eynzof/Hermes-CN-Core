@@ -11,22 +11,23 @@ Capabilities:
 - Make outbound AI voice calls via Bland.ai or Vapi
 
 This file intentionally uses Python stdlib HTTP clients so the skill can run in a
-minimal environment with no extra pip installs.
+minimal environment with no extra pip installs. Reading Hermes config.yaml is
+optional and requires ruamel.yaml (standalone install: ruamel.yaml==0.18.17).
 """
 
 from __future__ import annotations
 
 import argparse
-import pybase64 as base64
-import orjson
+import base64
+import json
 import os
-from agent.re_compat import re
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from email.utils import parsedate_to_datetime
 from html import escape as xml_escape
 from pathlib import Path
@@ -89,12 +90,14 @@ def _load_root_config() -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        import yaml  # optional dependency; Hermes already ships PyYAML
+        from ruamel.yaml import YAML  # optional dependency; Hermes ships ruamel.yaml
     except Exception:
         return {}
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            data = yaml.safe_load(handle) or {}
+        reader = YAML(typ="safe")
+        reader.version = (1, 1)
+        with path.open("r", encoding="utf-8") as handle:
+            data = reader.load(handle) or {}
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -119,7 +122,7 @@ def _load_dotenv_values(path: Path | None = None) -> dict[str, str]:
     if not env_file.exists():
         return {}
     values: dict[str, str] = {}
-    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -147,7 +150,7 @@ def _load_state(path: Path | None = None) -> dict[str, Any]:
     if not state_file.exists():
         return {"version": STATE_VERSION}
     try:
-        data = orjson.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(state_file.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("version", STATE_VERSION)
             return data
@@ -159,7 +162,7 @@ def _load_state(path: Path | None = None) -> dict[str, Any]:
 def _save_state(state: dict[str, Any], path: Path | None = None) -> Path:
     state_file = path or _state_path()
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(orjson.dumps(state, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS).decode('utf-8') + "\n", encoding="utf-8")
+    state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return state_file
 
 
@@ -174,7 +177,7 @@ def _upsert_env_file(updates: dict[str, str], env_path: Path | None = None) -> P
     path = env_path or _env_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     else:
         lines = []
 
@@ -229,7 +232,7 @@ def _parse_twilio_date(value: str | None) -> datetime | None:
         return None
     try:
         dt = parsedate_to_datetime(value)
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
     except Exception:
         return None
 
@@ -250,7 +253,7 @@ def _json_request(
     request_headers = dict(headers or {})
     body: bytes | None = None
     if json_body is not None:
-        body = orjson.dumps(json_body)
+        body = json.dumps(json_body).encode("utf-8")
         request_headers.setdefault("Content-Type", "application/json")
     elif form is not None:
         body = urllib.parse.urlencode(form, doseq=True).encode("utf-8")
@@ -260,11 +263,11 @@ def _json_request(
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             payload = resp.read().decode("utf-8")
-            return orjson.loads(payload) if payload else {}
+            return json.loads(payload) if payload else {}
     except urllib.error.HTTPError as exc:
         body_text = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         try:
-            parsed = orjson.loads(body_text) if body_text else {}
+            parsed = json.loads(body_text) if body_text else {}
         except Exception:
             parsed = {"raw": body_text}
         raise TelephonyError(f"HTTP {exc.code} from {url}: {parsed or exc.reason}") from exc
@@ -293,7 +296,7 @@ def _twilio_creds() -> tuple[str, str]:
 
 def _twilio_basic_headers() -> dict[str, str]:
     sid, token = _twilio_creds()
-    auth = base64.b64encode(f"{sid}:{token}".encode("utf-8")).decode("ascii")
+    auth = base64.b64encode(f"{sid}:{token}".encode()).decode("ascii")
     return {"Authorization": f"Basic {auth}"}
 
 
@@ -1332,10 +1335,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         result = _dispatch(args)
-        print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     except TelephonyError as exc:
-        print(orjson.dumps({"success": False, "error": str(exc)}, option=orjson.OPT_INDENT_2).decode('utf-8'), file=sys.stderr)
+        print(json.dumps({"success": False, "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr)
         return 1
 
 

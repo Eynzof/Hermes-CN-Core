@@ -34,7 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import import_accelerator as ia  # noqa: E402
+import import_accelerator as ia
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +276,7 @@ def _run_probe(probe: str, timeout: int = 60):
     src = f"ROOT = {str(PROJECT_ROOT)!r}\n" + probe
     result = subprocess.run(
         [sys.executable, "-c", src],
-        capture_output=True, text=True, timeout=timeout, cwd=str(PROJECT_ROOT),
+        capture_output=True, text=True, timeout=timeout, cwd=str(PROJECT_ROOT), check=False,
     )
     assert result.returncode == 0, f"probe failed:\n{result.stderr[-2000:]}"
     lines = [ln for ln in result.stdout.splitlines() if ln.startswith("RESULT ")]
@@ -348,6 +348,8 @@ def test_import_hook_timing_not_slower():
     assert data["accel_ms"] <= max(data["baseline_ms"] * 2.0, 5.0)
 
 
+@pytest.mark.skip(reason="[CN-fork] P-043 lazy built-in tool import was not ported to v0.23.6 "
+                         "(the registry has no build_tool_index); see FORK_NOTES")
 def test_accelerator_preserves_lazy_tool_import_invariant():
     """Installing the accelerator must not eagerly import any self-registering
     tool module — the lazy tool-import optimization (P-043) must still hold with

@@ -44,7 +44,7 @@ import uuid
 from collections import OrderedDict
 from typing import Any
 
-from hermes_state_turns import assistant_message_id, user_message_id  # noqa: F401
+from hermes_state_turns import assistant_message_id, user_message_id
 from tui_gateway import event_replay
 
 # Version of the CN event contract above, announced in gateway.ready as
@@ -73,7 +73,7 @@ _lock = threading.Lock()
 # Only open turns are kept. "bound" is set once a prompt adopted the turn for
 # its inflight record; an unbound open turn was opened by a pre-emitted
 # message.start and belongs to the prompt that is about to start.
-_open_turns: "OrderedDict[str, dict]" = OrderedDict()
+_open_turns: OrderedDict[str, dict] = OrderedDict()
 
 
 def new_turn_id() -> str:
@@ -196,6 +196,17 @@ def stamp(obj: dict) -> None:
         if is_turn_scoped(event_type):
             turn_id = params.get("turn_id")
             state = _open_turns.get(sid)
+            # v0.23.6 merge: upstream ``stream_segments`` already stamped the reply payload with
+            # the prompt turn's id beneath ``_emit``. That id is authoritative: adopt it so the
+            # params-level ``turn_id`` / ``message_id`` and the payload never disagree.
+            payload_now = params.get("payload")
+            upstream_turn = payload_now.get("turn_id") if isinstance(payload_now, dict) else None
+            if upstream_turn and event_type.startswith("message."):
+                if state is None or state["turn_id"] != upstream_turn:
+                    keep_cmid = state.get("client_message_id") if state is not None else None
+                    keep_bound = bool(state["bound"]) if state is not None else False
+                    state = _remember(sid, upstream_turn, bound=keep_bound, client_message_id=keep_cmid)
+                turn_id = turn_id or upstream_turn
             if not turn_id and state is not None:
                 turn_id = state["turn_id"]
             if not turn_id and event_type == "message.start":
@@ -207,7 +218,7 @@ def stamp(obj: dict) -> None:
                 params.setdefault("message_id", assistant_message_id(turn_id))
                 if own is not None and own.get("client_message_id"):
                     params.setdefault("client_message_id", own["client_message_id"])
-                if event_type.startswith("message."):
+                if event_type.startswith("message.") and not upstream_turn:
                     payload = params.get("payload")
                     stamped = _stamp_reply_payload(own, turn_id, event_type, payload)
                     if stamped is not payload:

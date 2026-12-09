@@ -10,7 +10,7 @@ Usage:
 """
 
 import argparse
-import orjson
+import json
 import os
 import sys
 
@@ -89,7 +89,7 @@ def list_courses(args):
         }
         for c in courses
     ]
-    print(orjson.dumps(output, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(output, indent=2))
 
 
 def list_assignments(args):
@@ -117,7 +117,7 @@ def list_assignments(args):
         }
         for a in assignments
     ]
-    print(orjson.dumps(output, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(output, indent=2))
 
 
 # =========================================================================

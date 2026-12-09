@@ -1,0 +1,46 @@
+diff --git a/weixin/adapter.py b/weixin/adapter.py
+index 087bc15..b58d23e 100644
+--- a/weixin/adapter.py
++++ b/weixin/adapter.py
+@@ -61,6 +61,8 @@ EP_GET_BOT_QR, EP_GET_QR_STATUS = "ilink/bot/get_bot_qrcode", "ilink/bot/get_qrc
+ LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000, 15_000, 10_000, 35_000
+ MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
+ SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
++# [CN-fork] P-075: session-expired retries back off 5s, 10s, 20s ... capped at 5 minutes (was a flat 600s sleep).
++SESSION_EXPIRED_BASE_BACKOFF_SECONDS, SESSION_EXPIRED_MAX_BACKOFF_SECONDS = 5, 300
+ MESSAGE_DEDUP_TTL_SECONDS = 300
+ MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4  # getuploadurl media_type
+ ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5  # item_list entry types
+@@ -822,6 +824,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+         sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
+         timeout_ms = LONG_POLL_TIMEOUT_MS
+         consecutive_failures = 0
++        expired_streak = 0  # [CN-fork] P-075
+ 
+         async def backoff() -> int:
+             """Sleep for the failure streak; returns the new streak count (0 after a full streak)."""
+@@ -838,8 +841,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
+                 if ret not in {0, None} or errcode not in {0, None}:
+                     if _is_session_expired(response, ret, errcode):
+-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
+-                        await asyncio.sleep(600)
++                        # [CN-fork] P-075: back off 5s, 10s, 20s ... capped at 5 minutes instead of a flat
++                        # 10-minute sleep: every user message waited out the whole pause even when the
++                        # session came back within seconds (Core #137).
++                        delay = min(SESSION_EXPIRED_MAX_BACKOFF_SECONDS,
++                                    SESSION_EXPIRED_BASE_BACKOFF_SECONDS * (2 ** expired_streak))
++                        expired_streak += 1
++                        logger.error("[%s] Session expired; retrying in %ss", self.name, delay)
++                        await asyncio.sleep(delay)
+                         consecutive_failures = 0
+                         continue
+                     consecutive_failures += 1
+@@ -848,6 +857,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                     consecutive_failures = await backoff()
+                     continue
+                 consecutive_failures = 0
++                expired_streak = 0  # [CN-fork] P-075: a healthy poll resets the session-expired backoff
+                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
+                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
+                 for message in response.get("msgs") or []:

@@ -24,7 +24,7 @@ def extension_dir() -> Path:
 
 
 def _wheel_lock() -> dict:
-    return json.loads(Path(__file__).with_name("hindsight-wheels.json").read_text(encoding="utf-8"))
+    return json.loads(Path(__file__).with_name("hindsight-wheels.json").read_text(encoding="utf-8-sig"))
 
 
 def _verified_paths(folder: Path, lock: dict) -> list[Path]:

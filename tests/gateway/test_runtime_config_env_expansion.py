@@ -1,8 +1,7 @@
 """Regression tests for gateway runtime config env-var expansion."""
 from __future__ import annotations
 
-
-import orjson
+import json
 
 import pytest
 
@@ -27,8 +26,8 @@ def gateway_home(monkeypatch, tmp_path):
 def test_load_prefill_messages_prefers_top_level_over_legacy(monkeypatch, gateway_home):
     top_level = [{"role": "system", "content": "top-level"}]
     legacy = [{"role": "system", "content": "legacy"}]
-    (gateway_home / "top.json").write_text(orjson.dumps(top_level).decode('utf-8'), encoding="utf-8")
-    (gateway_home / "legacy.json").write_text(orjson.dumps(legacy).decode('utf-8'), encoding="utf-8")
+    (gateway_home / "top.json").write_text(json.dumps(top_level), encoding="utf-8")
+    (gateway_home / "legacy.json").write_text(json.dumps(legacy), encoding="utf-8")
     _write_config(
         gateway_home,
         "prefill_messages_file: top.json\n"

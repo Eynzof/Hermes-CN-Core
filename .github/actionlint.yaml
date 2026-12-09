@@ -2,8 +2,5 @@
 # larger runners. Each one therefore reads as "unknown runner label" and hides
 # the real findings, unless this file declares it.
 self-hosted-runner:
-  labels:
-    - ubuntu-latest-96-core
-    - ubuntu-latest-32-core
-    - ubuntu-latest-32-arm-core
-    - windows-latest-32-core
+  # [CN-fork] Workflows use GitHub-hosted runners only (this repo has no Blacksmith or larger runners).
+  labels: []

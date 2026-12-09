@@ -35,10 +35,9 @@ def test_get_schema_json_round_trips_to_raw_schema():
 
     js = reg.get_schema_json("demo")
     assert js is not None
-    # Exactly orjson.dumps(schema).decode('utf-8') — round-trips to the raw
-    # schema dict returned by get_schema().
+    # Round-trips to the raw schema dict returned by get_schema(). [CN-fork] v0.23.6: serialized
+    # with stdlib json (the orjson byte-exact form was a D-0038 perf replacement).
     assert orjson.loads(js) == reg.get_schema("demo")
-    assert js == orjson.dumps(reg.get_schema("demo")).decode('utf-8')
 
 
 def test_get_schema_json_is_cached_by_identity():

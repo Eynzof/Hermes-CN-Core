@@ -1,6 +1,5 @@
 # nix/python.nix — uv2nix virtual environment builder
 {
-  python312,
   lib,
   callPackage,
   uv2nix,
@@ -11,8 +10,16 @@
   # edits from invalidating the venv derivation.
   pythonSrc,
   dependency-groups ? [ "all" ],
+  # nixpkgs Python packages the user adds (extraPythonPackages), built for this interpreter.
+  extraPythonPackages ? [ ],
 }:
 let
+  # The interpreter family comes from pm/lock.json (pythonLock.nix owns the
+  # selection); every override below must be built for THAT interpreter.
+  pythonLock = callPackage ./pythonLock.nix { };
+  python = pythonLock.interpreter;
+  pythonPackages = python.pkgs;
+
   workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = pythonSrc; };
   hacks = callPackage pyproject-nix.build.hacks { };
 
@@ -40,11 +47,85 @@ let
       };
     };
 
-  # Legacy packages that ship only sdists with setup.py/setup.cfg and no
-  # pyproject.toml need setuptools supplied explicitly as a build dep.
+  # extraPythonPackages join the venv as prebuilt members, the way the voice stack does, so the
+  # application imports them from its own site-packages whatever PYTHONPATH it was started with.
+  # They take names of their own: a locked package of the same name stays the lock's.
+  extraModules = lib.filter (package: package ? pythonModule)
+    (pythonPackages.requiredPythonModules extraPythonPackages);
+  extraName = package: "nixpkgs-extra-${package.pname}";
+  extraOverlay =
+    final: _prev:
+    lib.listToAttrs (
+      map (package: lib.nameValuePair (extraName package) (mkPrebuiltOverride final package { })) extraModules
+    );
+  venvMembers =
+    { hermes-agent = dependency-groups; }
+    // lib.listToAttrs (map (package: lib.nameValuePair (extraName package) [ ]) extraModules);
+
   buildSystemOverrides =
     final: prev:
-    builtins.mapAttrs
+    {
+      # The locked sdist has no build-system metadata; setup.py imports
+      # setuptools and uses CFFI to compile the bundled libolm.
+      python-olm = prev.python-olm.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          cffi = [ ];
+        };
+      });
+      # [kittentts] locks misaki as a git source. uv.lock records no build
+      # backend for it, so supply the hatchling its pyproject declares.
+      misaki = prev.misaki.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          hatchling = [ ];
+        };
+      });
+      # [CN-fork] P-048: the fork runs Python 3.15 (upstream v0.23.6 stops at <3.15). These locked
+      # packages publish no cp315 wheel for Linux yet, so nix builds their sdists, and uv.lock records
+      # no build backend for an sdist. Supply what each sdist's pyproject [build-system] requires.
+      # The list is every sdist-only package in `uv pip compile --all-extras --group dev` for
+      # Python 3.15 on x86_64/aarch64 manylinux (2026-12-09), not only the ones a CI run hit first.
+      httptools = prev.httptools.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+        };
+      });
+      lz4 = prev.lz4.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          setuptools-scm = [ ];
+          wheel = [ ];
+        };
+      });
+      pilk = prev.pilk.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          wheel = [ ];
+        };
+      });
+      pyyaml = prev.pyyaml.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          cython = [ ];
+        };
+      });
+      ruamel-yaml-clib = prev.ruamel-yaml-clib.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          wheel = [ ];
+        };
+      });
+      zstandard = prev.zstandard.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          cffi = [ ];
+          packaging = [ ];
+        };
+      });
+    }
+    # CN fork: legacy packages kept by the CN extras (dingtalk's alibabacloud SDK, ripgrepy) ship
+    # only sdists with setup.py/setup.cfg and no pyproject.toml, so setuptools is supplied explicitly.
+    // builtins.mapAttrs
       (
         name: _:
         prev.${name}.overrideAttrs (old: {
@@ -66,30 +147,30 @@ let
     final: _prev:
     if isAarch64Darwin then
       {
-        numpy = mkPrebuiltOverride final python312.pkgs.numpy { };
+        numpy = mkPrebuiltOverride final pythonPackages.numpy { };
 
-        pyarrow = mkPrebuiltOverride final python312.pkgs.pyarrow { };
+        pyarrow = mkPrebuiltOverride final pythonPackages.pyarrow { };
 
-        av = mkPrebuiltOverride final python312.pkgs.av { };
+        av = mkPrebuiltOverride final pythonPackages.av { };
 
-        humanfriendly = mkPrebuiltOverride final python312.pkgs.humanfriendly { };
+        humanfriendly = mkPrebuiltOverride final pythonPackages.humanfriendly { };
 
-        coloredlogs = mkPrebuiltOverride final python312.pkgs.coloredlogs {
+        coloredlogs = mkPrebuiltOverride final pythonPackages.coloredlogs {
           humanfriendly = [ ];
         };
 
-        onnxruntime = mkPrebuiltOverride final python312.pkgs.onnxruntime {
+        onnxruntime = mkPrebuiltOverride final pythonPackages.onnxruntime {
           coloredlogs = [ ];
           numpy = [ ];
           packaging = [ ];
         };
 
-        ctranslate2 = mkPrebuiltOverride final python312.pkgs.ctranslate2 {
+        ctranslate2 = mkPrebuiltOverride final pythonPackages.ctranslate2 {
           numpy = [ ];
           pyyaml = [ ];
         };
 
-        faster-whisper = mkPrebuiltOverride final python312.pkgs.faster-whisper {
+        faster-whisper = mkPrebuiltOverride final pythonPackages.faster-whisper {
           av = [ ];
           ctranslate2 = [ ];
           huggingface-hub = [ ];
@@ -103,7 +184,7 @@ let
 
   pythonSet =
     (callPackage pyproject-nix.build.packages {
-      python = python312;
+      inherit python;
     }).overrideScope
       (
         lib.composeManyExtensions [
@@ -111,6 +192,7 @@ let
           overlay
           buildSystemOverrides
           pythonPackageOverrides
+          extraOverlay
           # ``setup.py`` permits wheel/sdist creation only from the sealed
           # Hermes derivation. This is deliberately a derivation environment
           # variable, not a devShell variable: ``nix develop -c uv build``
@@ -149,10 +231,8 @@ let
   );
 in
 {
-  venv = pythonSet.mkVirtualEnv "hermes-agent-env" {
-    hermes-agent = dependency-groups;
-  };
-  editableVenv = editableSet.mkVirtualEnv "hermes-agent-editable-env" {
-    hermes-agent = dependency-groups;
-  };
+  inherit python;
+
+  venv = pythonSet.mkVirtualEnv "hermes-agent-env" venvMembers;
+  editableVenv = editableSet.mkVirtualEnv "hermes-agent-editable-env" venvMembers;
 }

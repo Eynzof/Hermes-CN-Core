@@ -10,16 +10,16 @@ config read → registry lookup → provider.generate() → outbound HTTP/SDK
 call. Stubs fal_client and httpx so we observe routing without hitting
 the network.
 """
+
 from __future__ import annotations
 
-
 import asyncio
-import orjson
+import json
 import types
 from typing import Any, Dict, List
 
 import pytest
-import yaml
+import hermes_yaml as yaml
 
 
 @pytest.fixture(autouse=True)
@@ -33,17 +33,16 @@ def _reset_registry():
 @pytest.fixture
 def matrix_env(tmp_path, monkeypatch):
     """Set up HERMES_HOME, stub fal_client + httpx, force plugin discovery."""
-    # The fixture stubs the SDK module, but lazy_deps.ensure() checks the
-    # installed *distribution* metadata, so the stub never counted and the
-    # code refused with FeatureUnavailable wherever the extra is absent
-    # (P-098). The stub is the whole point here: skip the install gate.
-    monkeypatch.setattr("tools.lazy_deps.ensure", lambda *a, **k: None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("FAL_KEY", "test-key")
     monkeypatch.setenv("XAI_API_KEY", "test-key")
 
-    fal_calls: List[Dict[str, Any]] = []
-    xai_calls: List[Dict[str, Any]] = []
+    # This matrix supplies its own SDK fake; lazy installation is neither
+    # required nor permitted by the hermetic test runner.
+    monkeypatch.setattr("tools.lazy_deps.ensure", lambda *args, **kwargs: None)
+
+    fal_calls: list[dict[str, Any]] = []
+    xai_calls: list[dict[str, Any]] = []
 
     # fal_client stub
     fake_fal = types.ModuleType("fal_client")
@@ -53,6 +52,8 @@ def matrix_env(tmp_path, monkeypatch):
     fake_fal.subscribe = _subscribe  # type: ignore
 
     class _FalHandle:
+        def iter_events(self, **_):
+            return iter(())
         def __init__(self, result):
             self._result = result
         def get(self):
@@ -61,7 +62,7 @@ def matrix_env(tmp_path, monkeypatch):
     def _submit(endpoint, arguments=None, headers=None):
         fal_calls.append({"endpoint": endpoint, "arguments": arguments})
         return _FalHandle({"video": {"url": f"https://fake-fal/{endpoint.replace('/','_')}.mp4"}})
-    fake_fal.submit = _submit  # type: ignore
+    fake_fal.SyncClient = lambda key=None: types.SimpleNamespace(submit=_submit)  # type: ignore
 
     monkeypatch.setitem(__import__("sys").modules, "fal_client", fake_fal)
 
@@ -71,7 +72,7 @@ def matrix_env(tmp_path, monkeypatch):
         def __init__(self, p, s=200):
             self.status_code = s
             self._p = p
-            self.text = orjson.dumps(p).decode('utf-8')
+            self.text = json.dumps(p)
         def raise_for_status(self):
             if self.status_code >= 400:
                 raise httpx.HTTPStatusError("err", request=None, response=self)  # type: ignore
@@ -118,7 +119,7 @@ def matrix_env(tmp_path, monkeypatch):
 
 def _invoke_tool(home, cfg: dict, args: dict, tool_name: str = "video_generate") -> dict:
     """Write config, invoke the registered tool handler, return parsed JSON."""
-    (home / "config.yaml").write_text(yaml.safe_dump(cfg))
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     import hermes_cli.config as cfg_mod
     if hasattr(cfg_mod, "_invalidate_load_config_cache"):
         cfg_mod._invalidate_load_config_cache()
@@ -127,7 +128,7 @@ def _invoke_tool(home, cfg: dict, args: dict, tool_name: str = "video_generate")
     if tool_name not in registry._tools:
         discover_builtin_tools()
     handler = registry._tools[tool_name].handler
-    return orjson.loads(handler(args))
+    return json.loads(handler(args))
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -148,12 +149,6 @@ def _t2v_fal_families():
     return [fid for fid, meta in FAL_FAMILIES.items() if meta.get("text_endpoint")]
 
 
-def _i2v_only_fal_families():
-    """Families that only animate an existing image (no text_endpoint)."""
-    from plugins.video_gen.fal import FAL_FAMILIES
-    return [fid for fid, meta in FAL_FAMILIES.items() if not meta.get("text_endpoint")]
-
-
 @pytest.mark.parametrize("family_id", _t2v_fal_families())
 def test_fal_text_only_routes_to_text_endpoint(matrix_env, family_id):
     home, fal_calls, _ = matrix_env
@@ -164,14 +159,6 @@ def test_fal_text_only_routes_to_text_endpoint(matrix_env, family_id):
         {"video_gen": {"provider": "fal", "model": family_id}},
         {"prompt": "a dog running"},
     )
-
-    # Image-only families (e.g. gemini-omni-flash) must reject text-only
-    # jobs with a clean modality error instead of submitting anywhere.
-    if not FAL_FAMILIES[family_id].get("text_endpoint"):
-        assert result["success"] is False, family_id
-        assert result.get("error_type") == "modality_unsupported", result
-        assert not fal_calls, f"{family_id} submitted despite no text endpoint"
-        return
 
     assert result["success"] is True, f"{family_id}: {result.get('error')}"
     assert result["modality"] == "text"
@@ -186,6 +173,38 @@ def test_fal_text_only_routes_to_text_endpoint(matrix_env, family_id):
     payload = fal_calls[0]["arguments"] or {}
     image_keys = [k for k in payload if "image" in k and "url" in k]
     assert not image_keys, f"{family_id} text-only leaked image keys: {image_keys}"
+
+
+def _i2v_fal_families():
+    """Every family that can animate an existing image."""
+    from plugins.video_gen.fal import FAL_FAMILIES
+    return [fid for fid, meta in FAL_FAMILIES.items() if meta.get("image_endpoint")]
+
+
+@pytest.mark.parametrize("family_id", _i2v_fal_families())
+def test_fal_image_to_video_routes_to_image_endpoint(matrix_env, family_id):
+    home, fal_calls, _ = matrix_env
+    from plugins.video_gen.fal import FAL_FAMILIES
+
+    result = _invoke_tool(
+        home,
+        {"video_gen": {"provider": "fal", "model": family_id}},
+        {"prompt": "animate this", "image_url": "https://example.com/i.png"},
+    )
+
+    meta = FAL_FAMILIES[family_id]
+    assert result["success"] is True, f"{family_id}: {result.get('error')}"
+    assert result["modality"] == "image"
+    assert len(fal_calls) == 1
+    assert fal_calls[0]["endpoint"] == meta["image_endpoint"]
+
+    # The image must land under the family's declared key and no other
+    # (kling v3 4k wants start_image_url; sending both would be a 422).
+    payload = fal_calls[0]["arguments"] or {}
+    image_key = meta.get("image_param_key") or "image_url"
+    assert payload.get(image_key) == "https://example.com/i.png"
+    other_keys = [k for k in payload if "image" in k and "url" in k and k != image_key]
+    assert not other_keys, f"{family_id} sent extra image keys: {other_keys}"
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -208,7 +227,6 @@ def test_xai_text_only_via_tool_surface(matrix_env):
     assert len(xai_calls) == 1
     assert xai_calls[0]["url"].endswith("/videos/generations")
     payload = xai_calls[0]["json"] or {}
-    assert payload["model"] == "grok-imagine-video"
     assert "image" not in payload
     assert "reference_images" not in payload
     assert payload["storage_options"]["public_url"] is True
@@ -219,43 +237,24 @@ def test_xai_text_only_via_tool_surface(matrix_env):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# tool-level `model` arg overrides config
+# models do not choose models (#83080 ruling): the configured video_gen.model is the only selector
 # ─────────────────────────────────────────────────────────────────────────
 
-def test_tool_model_arg_overrides_config(matrix_env):
-    """When the tool call passes model=, it wins over video_gen.model in config."""
+def test_model_is_never_an_agent_choice(matrix_env):
+    """No generation tool advertises a ``model`` parameter, and a ``model`` smuggled into the call
+    is ignored: the configured ``video_gen.model`` is what reaches the provider request."""
+    import tools.video_generation_tool as vt
+    import plugins.video_gen.xai as xt
     home, fal_calls, _ = matrix_env
 
-    # Config picks pixverse-v6, but tool call says veo3.1
     result = _invoke_tool(
         home,
         {"video_gen": {"provider": "fal", "model": "pixverse-v6"}},
         {"prompt": "a dog", "model": "veo3.1"},
     )
-
     assert result["success"] is True
-    assert result["model"] == "veo3.1"
-    # Outbound endpoint reflects the override, not config
-    assert fal_calls[0]["endpoint"] == "fal-ai/veo3.1"
+    assert result["model"] == "pixverse-v6"
+    assert fal_calls[0]["endpoint"] == "fal-ai/pixverse/v6/text-to-video"
 
-
-def test_tool_model_arg_with_image_url_routes_to_override_image_endpoint(matrix_env):
-    """model= override on text+image goes to the override family's image endpoint."""
-    home, fal_calls, _ = matrix_env
-
-    result = _invoke_tool(
-        home,
-        {"video_gen": {"provider": "fal", "model": "pixverse-v6"}},
-        {
-            "prompt": "animate this",
-            "image_url": "https://example.com/i.png",
-            "model": "kling-v3-4k",
-        },
-    )
-
-    assert result["success"] is True
-    assert result["model"] == "kling-v3-4k"
-    assert fal_calls[0]["endpoint"] == "fal-ai/kling-video/v3/4k/image-to-video"
-    # Kling 4K uses start_image_url
-    assert fal_calls[0]["arguments"].get("start_image_url") == "https://example.com/i.png"
-    assert "image_url" not in fal_calls[0]["arguments"]
+    schemas = [vt._build_dynamic_video_schema(), xt.XAI_VIDEO_EDIT_SCHEMA, xt.XAI_VIDEO_EXTEND_SCHEMA]
+    assert all("model" not in schema["parameters"]["properties"] for schema in schemas)

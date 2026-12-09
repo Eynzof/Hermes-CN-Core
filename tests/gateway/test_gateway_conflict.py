@@ -3,14 +3,13 @@
 Covers:
 - ``gateway.status``: structured ``error_detail`` round-trip, the top-level
   ``gateway_conflict`` marker, and ``classify_port_conflict`` owner resolution.
-- ``feishu._classify_address_in_use``: EADDRINUSE detection through a wrapped
-  exception chain (incl. the Windows WSAEADDRINUSE code).
+- (feishu ``_classify_address_in_use`` moved with the plugin to the catalog
+  mirror; see ``tests/cn_plugin_mirror/test_feishu_cn.py``.)
 - ``hermes_cli.gateway`` restart path: a desktop-managed restart that finds a
   foreign Windows gateway service declines (records a conflict) unless an
   explicit force-takeover is requested; non-desktop restarts are unchanged.
 """
 
-import errno
 import os
 import sys
 import types
@@ -109,34 +108,6 @@ def test_classify_port_conflict_local_owner(runtime_dir, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# feishu._classify_address_in_use
-# --------------------------------------------------------------------------- #
-def test_classify_address_in_use_detects_eaddrinuse(runtime_dir):
-    from plugins.platforms.feishu.adapter import _classify_address_in_use
-
-    wrapped = RuntimeError("startup failed")
-    wrapped.__cause__ = OSError(errno.EADDRINUSE, "Address already in use")
-    detail = _classify_address_in_use(wrapped, 8765)
-    assert detail is not None
-    assert detail["kind"] == "port"
-    assert detail["port"] == 8765
-
-
-def test_classify_address_in_use_windows_code(runtime_dir):
-    from plugins.platforms.feishu.adapter import _classify_address_in_use
-
-    win = OSError()
-    win.errno = 10048  # WSAEADDRINUSE
-    assert _classify_address_in_use(win, 8765) is not None
-
-
-def test_classify_address_in_use_ignores_other_errors(runtime_dir):
-    from plugins.platforms.feishu.adapter import _classify_address_in_use
-
-    assert _classify_address_in_use(ValueError("nope"), 8765) is None
-
-
-# --------------------------------------------------------------------------- #
 # hermes_cli.gateway restart path
 # --------------------------------------------------------------------------- #
 def _restart_args():
@@ -216,11 +187,12 @@ def test_desktop_managed_force_takeover(runtime_dir, windows_restart_env, monkey
     gw._gateway_command_inner(_restart_args())
 
     # Took over: stopped the foreign service and ran a desktop-managed gateway
-    # with --replace.
+    # through upstream's start_restart_replacement (v0.23.6 dropped run_gateway(replace=True):
+    # the old owner is stopped and waited out first, then the replacement starts plainly).
     fake_win.stop.assert_called_once()
     fake_win.restart.assert_not_called()
     run_gateway.assert_called_once()
-    assert run_gateway.call_args.kwargs.get("replace") is True
+    assert "replace" not in run_gateway.call_args.kwargs
 
 
 def test_non_desktop_windows_uses_service_restart(runtime_dir, windows_restart_env, monkeypatch):

@@ -1,4 +1,4 @@
-"""Unit tests for ``tools/environments/windows_env.py``.
+"""Unit tests for ``terminal_backends/windows_env.py``.
 
 Tests cover:
 - ``_expand_registry_string`` — behavior with REG_EXPAND_SZ and fallback
@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 # ``winreg`` is a Windows-only stdlib module, and these tests patch
-# ``tools.environments.windows_env.winreg.*`` (which only exists on win32).
+# ``terminal_backends.windows_env.winreg.*`` (which only exists on win32).
 # Skip the whole module cleanly off-Windows (e.g. Linux/macOS CI) instead of
 # failing collection with ImportError.
 winreg = pytest.importorskip("winreg")
@@ -34,17 +34,17 @@ class TestExpandRegistryString:
 
     def test_no_percent_no_change(self):
         """A string without ``%`` is returned unchanged."""
-        from tools.environments.windows_env import _expand_registry_string
+        from terminal_backends.windows_env import _expand_registry_string
 
         # No %% → no expansion attempted
         assert _expand_registry_string(r"C:\Windows") == r"C:\Windows"
 
     def test_expand_via_ctypes(self):
         """When the ctypes API succeeds, its result is returned."""
-        from tools.environments.windows_env import _expand_registry_string
+        from terminal_backends.windows_env import _expand_registry_string
 
         with patch(
-            "tools.environments.windows_env.ctypes.windll.kernel32.ExpandEnvironmentStringsW"
+            "terminal_backends.windows_env.ctypes.windll.kernel32.ExpandEnvironmentStringsW"
         ) as mock_expand:
             # Two calls: first gets buffer size, second fills buffer
             mock_expand.side_effect = [
@@ -52,7 +52,7 @@ class TestExpandRegistryString:
                 None,  # write to buffer
             ]
             with patch(
-                "tools.environments.windows_env.ctypes.create_unicode_buffer",
+                "terminal_backends.windows_env.ctypes.create_unicode_buffer",
                 return_value=MagicMock(value="C:\\ProgramData"),
             ) as mock_buf:
                 result = _expand_registry_string("%PROGRAMDATA%")
@@ -61,10 +61,10 @@ class TestExpandRegistryString:
 
     def test_ctypes_fallback_to_expandvars(self):
         """When ctypes raises, fall back to ``os.path.expandvars``."""
-        from tools.environments.windows_env import _expand_registry_string
+        from terminal_backends.windows_env import _expand_registry_string
 
         with patch(
-            "tools.environments.windows_env.ctypes.windll.kernel32.ExpandEnvironmentStringsW",
+            "terminal_backends.windows_env.ctypes.windll.kernel32.ExpandEnvironmentStringsW",
             side_effect=OSError("access denied"),
         ):
             result = _expand_registry_string("%PATH%")
@@ -83,16 +83,16 @@ class TestReadRegistryValue:
 
     def test_value_found(self):
         """A valid string value returns ``(value, type)``."""
-        from tools.environments.windows_env import _read_registry_value
+        from terminal_backends.windows_env import _read_registry_value
 
         mock_key = MagicMock()
         mock_key.__enter__.return_value = mock_key
         with patch(
-            "tools.environments.windows_env.winreg.OpenKey",
+            "terminal_backends.windows_env.winreg.OpenKey",
             return_value=mock_key,
-        ) as mock_open:
+        ):
             with patch(
-                "tools.environments.windows_env.winreg.QueryValueEx",
+                "terminal_backends.windows_env.winreg.QueryValueEx",
                 return_value=(r"C:\Windows;C:\System32", 1),
             ):
                 val, rtype = _read_registry_value(0x80000002, "SomeKey", "Path")
@@ -101,10 +101,10 @@ class TestReadRegistryValue:
 
     def test_value_missing(self):
         """A missing key returns ``(None, None)``."""
-        from tools.environments.windows_env import _read_registry_value
+        from terminal_backends.windows_env import _read_registry_value
 
         with patch(
-            "tools.environments.windows_env.winreg.OpenKey",
+            "terminal_backends.windows_env.winreg.OpenKey",
             side_effect=FileNotFoundError,
         ):
             val, rtype = _read_registry_value(0x80000002, "Missing", "Path")
@@ -113,16 +113,16 @@ class TestReadRegistryValue:
 
     def test_non_string_value(self):
         """Non-string registry values return ``(None, None)``."""
-        from tools.environments.windows_env import _read_registry_value
+        from terminal_backends.windows_env import _read_registry_value
 
         mock_key = MagicMock()
         mock_key.__enter__.return_value = mock_key
         with patch(
-            "tools.environments.windows_env.winreg.OpenKey",
+            "terminal_backends.windows_env.winreg.OpenKey",
             return_value=mock_key,
         ):
             with patch(
-                "tools.environments.windows_env.winreg.QueryValueEx",
+                "terminal_backends.windows_env.winreg.QueryValueEx",
                 return_value=(b"binarydata", 3),
             ):
                 val, rtype = _read_registry_value(0x80000002, "SomeKey", "Binary")
@@ -140,7 +140,7 @@ class TestMergeDedupPaths:
 
     def test_basic_merge(self):
         """Simple semicolon paths are merged."""
-        from tools.environments.windows_env import _merge_dedup_paths
+        from terminal_backends.windows_env import _merge_dedup_paths
 
         result = _merge_dedup_paths(
             r"C:\Windows;C:\System32",
@@ -150,7 +150,7 @@ class TestMergeDedupPaths:
 
     def test_dedup_case_insensitive(self):
         """Duplicates (case-insensitive) are removed, first occurrence wins."""
-        from tools.environments.windows_env import _merge_dedup_paths
+        from terminal_backends.windows_env import _merge_dedup_paths
 
         result = _merge_dedup_paths(
             r"C:\Windows;C:\System32",
@@ -160,7 +160,7 @@ class TestMergeDedupPaths:
 
     def test_empty_and_whitespace(self):
         """Empty entries and whitespace-only entries are skipped."""
-        from tools.environments.windows_env import _merge_dedup_paths
+        from terminal_backends.windows_env import _merge_dedup_paths
 
         result = _merge_dedup_paths(
             r"C:\Windows;; ;C:\System32",
@@ -169,7 +169,7 @@ class TestMergeDedupPaths:
 
     def test_multiple_sources(self):
         """Multiple positional sources are all merged."""
-        from tools.environments.windows_env import _merge_dedup_paths
+        from terminal_backends.windows_env import _merge_dedup_paths
 
         result = _merge_dedup_paths(
             r"C:\A",
@@ -193,7 +193,7 @@ class TestRefreshEnvFromRegistry:
         # Environment keys don't change between these tests, so without a reset
         # the second test's refresh would be skipped and its mocked values never
         # applied. Reset around each test so every one exercises a real read.
-        from tools.environments.windows_env import _reset_registry_env_cache
+        from terminal_backends.windows_env import _reset_registry_env_cache
 
         _reset_registry_env_cache()
         yield
@@ -202,7 +202,7 @@ class TestRefreshEnvFromRegistry:
     def test_non_windows_noop(self):
         """On non-Windows platforms the function is a no-op."""
         with patch("sys.platform", "linux"):
-            from tools.environments.windows_env import refresh_env_from_registry
+            from terminal_backends.windows_env import refresh_env_from_registry
 
             original_path = os.environ.get("PATH", "")
             original_pathext = os.environ.get("PATHEXT", "")
@@ -214,7 +214,7 @@ class TestRefreshEnvFromRegistry:
 
     def test_updates_path_and_pathext(self):
         """On Windows, PATH and PATHEXT are refreshed from mock registry."""
-        from tools.environments.windows_env import (
+        from terminal_backends.windows_env import (
             _read_registry_value,
             refresh_env_from_registry,
         )
@@ -234,7 +234,7 @@ class TestRefreshEnvFromRegistry:
             return None, None
 
         with patch(
-            "tools.environments.windows_env._read_registry_value",
+            "terminal_backends.windows_env._read_registry_value",
             side_effect=mock_read_registry,
         ), patch("sys.platform", "win32"):
             refresh_env_from_registry()
@@ -250,7 +250,7 @@ class TestRefreshEnvFromRegistry:
 
     def test_reg_expand_sz_is_expanded(self):
         """REG_EXPAND_SZ values are expanded before merging."""
-        from tools.environments.windows_env import refresh_env_from_registry
+        from terminal_backends.windows_env import refresh_env_from_registry
 
         def mock_read_registry(hive, subkey, name):
             if name == "Path":
@@ -264,10 +264,10 @@ class TestRefreshEnvFromRegistry:
             return None, None
 
         with patch(
-            "tools.environments.windows_env._read_registry_value",
+            "terminal_backends.windows_env._read_registry_value",
             side_effect=mock_read_registry,
         ), patch(
-            "tools.environments.windows_env._expand_registry_string",
+            "terminal_backends.windows_env._expand_registry_string",
             return_value=r"C:\Windows;C:\Windows\System32",
         ), patch(
             "sys.platform", "win32"
@@ -280,7 +280,7 @@ class TestRefreshEnvFromRegistry:
 
     def test_merge_dedup_applied(self):
         """Duplicate entries from HKLM + HKCU are deduplicated."""
-        from tools.environments.windows_env import refresh_env_from_registry
+        from terminal_backends.windows_env import refresh_env_from_registry
 
         def mock_read_registry(hive, subkey, name):
             if name == "Path":
@@ -290,7 +290,7 @@ class TestRefreshEnvFromRegistry:
             return None, None
 
         with patch(
-            "tools.environments.windows_env._read_registry_value",
+            "terminal_backends.windows_env._read_registry_value",
             side_effect=mock_read_registry,
         ), patch("sys.platform", "win32"):
             refresh_env_from_registry()
@@ -317,7 +317,7 @@ class TestRefreshEnvCache:
 
     @pytest.fixture(autouse=True)
     def _reset_cache(self):
-        from tools.environments.windows_env import _reset_registry_env_cache
+        from terminal_backends.windows_env import _reset_registry_env_cache
 
         _reset_registry_env_cache()
         yield
@@ -325,7 +325,7 @@ class TestRefreshEnvCache:
 
     def test_repeated_calls_read_registry_once(self):
         """Ten calls with an unchanged signature do exactly one real read."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         calls = {"n": 0}
         with patch.object(
@@ -340,7 +340,7 @@ class TestRefreshEnvCache:
 
     def test_signature_change_triggers_reread(self):
         """A changed key signature (e.g. a tool install edited PATH) re-reads."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         calls = {"n": 0}
         # call1 miss, call2 hit, call3 miss (changed), call4 hit
@@ -357,7 +357,7 @@ class TestRefreshEnvCache:
 
     def test_force_bypasses_cache(self):
         """``force=True`` reads even when the signature is unchanged."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         calls = {"n": 0}
         with patch.object(
@@ -373,7 +373,7 @@ class TestRefreshEnvCache:
 
     def test_unreadable_signature_never_skips(self):
         """When the signature can't be read (None), every call refreshes."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         calls = {"n": 0}
         with patch.object(
@@ -388,7 +388,7 @@ class TestRefreshEnvCache:
 
     def test_non_windows_never_reads(self):
         """Off Windows the cache wrapper short-circuits before any read."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         calls = {"n": 0}
         with patch.object(

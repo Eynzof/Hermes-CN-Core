@@ -13,7 +13,7 @@ Output: ``website/static/api/automation-blueprints-index.json`` (served at
 
 from __future__ import annotations
 
-import orjson
+import json
 import sys
 from pathlib import Path
 
@@ -41,7 +41,7 @@ def main() -> int:
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUTPUT, "w", encoding="utf-8") as f:
-        f.write(orjson.dumps(index).decode('utf-8'))
+        json.dump(index, f, separators=(",", ":"))
     sys.stderr.write(f"extract-automation-blueprints: wrote {len(index)} blueprints -> {OUTPUT}\n")
     return 0
 

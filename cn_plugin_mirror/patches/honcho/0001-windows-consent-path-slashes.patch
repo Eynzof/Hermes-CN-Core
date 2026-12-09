@@ -1,0 +1,15 @@
+diff --git a/hermes-plugin-honcho/oauth_flow.py b/hermes-plugin-honcho/oauth_flow.py
+index 3cfbd5f..7af35f3 100644
+--- a/hermes-plugin-honcho/oauth_flow.py
++++ b/hermes-plugin-honcho/oauth_flow.py
+@@ -49,7 +49,9 @@ def _display_config_path(path: object) -> str:
+     """Home-relative display string for the consent screen (never the write path); outside ``$HOME``, the bare name."""
+     p = Path(str(path))
+     try:
+-        return "~/" + str(p.relative_to(Path.home()))
++        # [CN-fork] e3725e3726 (Windows): this string rides the authorize URL to the consent screen, so it
++        # must use forward slashes even on Windows.
++        return "~/" + p.relative_to(Path.home()).as_posix()
+     except ValueError:
+         return p.name
+ 

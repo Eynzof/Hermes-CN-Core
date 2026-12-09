@@ -148,7 +148,7 @@ def test_agent_init_path_triggers_no_wmi():
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        timeout=300,
+        timeout=300, check=False,
     )
     assert r.returncode == 0, f"probe failed:\n{r.stderr[-2000:]}"
     lines = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")]
@@ -225,7 +225,7 @@ def test_precompile_cli_smoke(tmp_path):
 def test_suggest_defender_exclusion_platform_gated():
     """Returns an actionable hint on Windows (embedding the home path); ``None``
     off Windows."""
-    from tools.environments.windows_env import suggest_defender_exclusion
+    from terminal_backends.windows_env import suggest_defender_exclusion
 
     result = suggest_defender_exclusion(home=r"X:\hermes-home")
     if _WIN:
@@ -237,7 +237,7 @@ def test_suggest_defender_exclusion_platform_gated():
 
 def test_suggest_defender_exclusion_noop_when_not_windows(monkeypatch):
     """Forcing a non-Windows platform makes the hint an inert ``None``."""
-    import tools.environments.windows_env as we
+    import terminal_backends.windows_env as we
 
     monkeypatch.setattr(we.sys, "platform", "linux")
     assert we.suggest_defender_exclusion(home="/tmp/hermes") is None

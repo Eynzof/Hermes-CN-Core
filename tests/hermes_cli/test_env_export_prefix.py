@@ -13,8 +13,8 @@ the var). See PR #6659.
 These assert the behavior contract (prefix stripped → canonical key resolves),
 not the literal parser source.
 """
-from __future__ import annotations
 
+from __future__ import annotations
 
 import tempfile
 from pathlib import Path
@@ -63,7 +63,7 @@ def test_skills_tool_load_env_strips_export_prefix(tmp_path, monkeypatch):
 
     saved = sys.modules.pop("tools.skills_tool", None)
     try:
-        import tools.skills_tool as skills_tool
+        from tools import skills_tool
 
         with patch.object(skills_tool, "get_hermes_home", return_value=tmp_path):
             env = skills_tool.load_env()
@@ -133,7 +133,7 @@ def test_has_any_provider_configured_with_export_prefix(tmp_path):
         cwd=str(repo_root),
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=180, check=False,
     )
     assert result.returncode == 0, (
         "subprocess _has_any_provider_configured check failed:\n"

@@ -33,7 +33,7 @@ def test_staging_checks_wheel_metadata_and_actual_architecture(tmp_path, archite
     collector = script.read_text().rsplit("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
     result = subprocess.run(
         [sys.executable, "-", str(source), str(output), "source-commit", "14.0"],
-        input=collector, capture_output=True, text=True,
+        input=collector, capture_output=True, text=True, check=False,
     )
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
     if accepted:

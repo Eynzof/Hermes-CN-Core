@@ -8,7 +8,7 @@ def _write_config(tmp_path, body: str):
 
 
 def _read_config(tmp_path) -> str:
-    return (tmp_path / "config.yaml").read_text(encoding="utf-8", errors="replace")
+    return (tmp_path / "config.yaml").read_text(encoding="utf-8")
 
 
 

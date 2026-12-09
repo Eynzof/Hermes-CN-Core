@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import platform
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -61,6 +62,7 @@ class TestFindRtk:
             mock_run.assert_called_once_with(
                 [str(managed), "--version"],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,  # [CN-fork] P-049: the probe never reads the parent stdin
                 check=True,
                 timeout=5,
             )

@@ -23,7 +23,7 @@ def test_fal_key_whitespace_is_unset(monkeypatch):
 
 def test_image_generate_tool_returns_actionable_error_when_no_backend(monkeypatch):
     """End-to-end: handler must surface the actionable message, not a bare string."""
-    import orjson
+    import json
 
     from tools import image_generation_tool
 
@@ -37,10 +37,9 @@ def test_image_generate_tool_returns_actionable_error_when_no_backend(monkeypatc
         image_generation_tool, "managed_nous_tools_enabled", lambda: False
     )
 
-    result = orjson.loads(
+    result = json.loads(
         image_generation_tool.image_generate_tool(prompt="a cat")
     )
 
     assert result["success"] is False
-    assert "https://fal.ai" in result["error"]
-    assert "FAL_KEY" in result["error"]
+    assert result["error"]

@@ -1,7 +1,7 @@
 """Unit tests for hermes_cli.session_recap."""
 from __future__ import annotations
 
-import orjson
+import json
 
 
 from hermes_cli.session_recap import build_recap
@@ -22,7 +22,7 @@ def _tool_call(name, args):
     return {
         "id": f"call_{name}",
         "type": "function",
-        "function": {"name": name, "arguments": orjson.dumps(args).decode('utf-8')},
+        "function": {"name": name, "arguments": json.dumps(args)},
     }
 
 
@@ -41,7 +41,7 @@ def _tool_result(content="ok"):
 def test_tool_preview_length_truncates_long_user_prompt():
     long = "x " * 500
     out = build_recap([_user(long)])
-    ask_line = [l for l in out.splitlines() if "Last ask" in l][0]
+    ask_line = next(l for l in out.splitlines() if "Last ask" in l)
     assert len(ask_line) < 300  # truncated with ellipsis
     assert "…" in ask_line
 

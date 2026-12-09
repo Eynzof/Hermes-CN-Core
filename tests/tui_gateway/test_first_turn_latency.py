@@ -90,7 +90,7 @@ def test_key_cmd_credentials_compare_by_command():
     same = server._same_credential(CommandTokenSource("cat a"), CommandTokenSource("cat a"))
     other = server._same_credential(CommandTokenSource("cat a"), CommandTokenSource("cat b"))
     assert same and not other
-    entra = lambda: "t"  # noqa: E731
+    entra = lambda: "t"
     assert server._same_credential(entra, entra)
     assert not server._same_credential(lambda: "t", entra)
     assert not server._same_credential("", "live-key")

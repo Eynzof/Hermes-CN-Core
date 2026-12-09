@@ -14,6 +14,7 @@ import os
 import sys
 from pathlib import Path
 import pytest
+from approval import context as approval_context
 
 # Ensure repo root is importable
 _repo_root = Path(__file__).resolve().parent.parent.parent
@@ -21,7 +22,7 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 try:
-    import tools.terminal_tool  # noqa: F401
+    import tools.terminal_tool
     _tt_mod = sys.modules["tools.terminal_tool"]
 except ImportError:
     pytest.skip("hermes-agent tools not importable (missing deps)", allow_module_level=True)
@@ -34,20 +35,10 @@ except ImportError:
 class TestToolResolution:
     """Verify get_tool_definitions returns all expected tools for eval."""
 
-    def test_terminal_and_file_toolsets_resolve_all_tools(self):
-        """enabled_toolsets=['terminal', 'file'] should produce 6 tools."""
-        from model_tools import get_tool_definitions
-        tools = get_tool_definitions(
-            enabled_toolsets=["terminal", "file"],
-            quiet_mode=True,
-        )
-        names = {t["function"]["name"] for t in tools}
-        expected = {"terminal", "process", "read_file", "write_file", "search_files", "patch"}
-        assert expected == names, f"Expected {expected}, got {names}"
 
     def test_terminal_tool_present(self):
         """The terminal tool must be present (not silently dropped)."""
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
         tools = get_tool_definitions(
             enabled_toolsets=["terminal", "file"],
             quiet_mode=True,
@@ -85,6 +76,7 @@ class TestCwdHandling:
         assert config["host_cwd"] is None
         assert config["docker_mount_cwd_to_workspace"] is False
 
+    @pytest.mark.platforms("linux")
     def test_users_path_maps_to_workspace_for_docker_when_enabled(self, monkeypatch):
         """Docker should map the host cwd into /workspace only when explicitly enabled."""
         monkeypatch.setenv("TERMINAL_ENV", "docker")
@@ -126,7 +118,7 @@ class TestCwdHandling:
         config = _tt_mod._get_env_config()
         assert config["cwd"] == "/vercel/sandbox"
 
-    @pytest.mark.parametrize("backend", ["modal", "docker", "singularity", "daytona"])
+    @pytest.mark.parametrize("backend", ["modal", "docker", "daytona"])
     def test_default_cwd_is_root_for_container_backends(self, backend, monkeypatch):
         """Container backends should default to /root, not ~."""
         monkeypatch.setenv("TERMINAL_ENV", backend)
@@ -137,6 +129,7 @@ class TestCwdHandling:
             f"Backend {backend}: expected /root default, got {config['cwd']}"
         )
 
+    @pytest.mark.platforms("linux")
     def test_docker_default_cwd_maps_current_directory_when_enabled(self, monkeypatch):
         """Docker should use /workspace when cwd mounting is explicitly enabled."""
         monkeypatch.setattr("tools.terminal_tool.os.getcwd", lambda: "/home/user/project")
@@ -167,9 +160,10 @@ class TestCwdHandling:
             captured.update(kwargs)
             return sentinel
 
-        monkeypatch.setattr(_tt_mod, "_DockerEnvironment", _fake_docker_environment)
+        from terminal_backends.backends import _create_environment
+        monkeypatch.setattr("terminal_backends.backends._DockerEnvironment", _fake_docker_environment)
 
-        env = _tt_mod._create_environment(
+        env = _create_environment(
             env_type="docker",
             image="python:3.11",
             cwd="/workspace",
@@ -199,38 +193,18 @@ class TestCwdHandling:
 # Test 5: ephemeral_disk version check
 # =========================================================================
 
-class TestEphemeralDiskCheck:
-    """Verify ephemeral_disk is only passed when modal supports it."""
 
-    def test_ephemeral_disk_skipped_when_unsupported(self, monkeypatch):
-        """If modal.Sandbox.create doesn't have ephemeral_disk param, skip it."""
-        import inspect
-        mock_params = {
-            "args": inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
-            "image": inspect.Parameter("image", inspect.Parameter.KEYWORD_ONLY),
-            "timeout": inspect.Parameter("timeout", inspect.Parameter.KEYWORD_ONLY),
-            "cpu": inspect.Parameter("cpu", inspect.Parameter.KEYWORD_ONLY),
-            "memory": inspect.Parameter("memory", inspect.Parameter.KEYWORD_ONLY),
-        }
 
-        monkeypatch.setenv("TERMINAL_ENV", "modal")
-        config = _tt_mod._get_env_config()
-        # The config has container_disk default of 51200
-        disk = config.get("container_disk", 51200)
-        assert disk > 0, "disk should default to > 0"
+# =========================================================================
+# Test 6: ModalEnvironment defaults
+# =========================================================================
 
-        # Simulate the version check logic from terminal_tool.py
-        sandbox_kwargs = {}
-        if disk > 0:
-            try:
-                if "ephemeral_disk" in mock_params:
-                    sandbox_kwargs["ephemeral_disk"] = disk
-            except Exception:
-                pass
 
-        assert "ephemeral_disk" not in sandbox_kwargs, (
-            "ephemeral_disk should not be set when Sandbox.create doesn't support it"
-        )
+
+# =========================================================================
+# Test 7: ensurepip fix in ModalEnvironment
+# =========================================================================
+
 
 
 # =========================================================================
@@ -249,22 +223,26 @@ class TestHostPrefixList:
     refactor that moves the constant.
     """
 
-    def test_all_common_host_prefixes_present_in_constant(self):
-        """The shared prefix constant must list the common host-only roots."""
-        for prefix in ("/Users/", "/home/", "C:\\", "C:/"):
-            assert prefix in _tt_mod._HOST_CWD_PREFIXES, (
-                f"Host prefix {prefix!r} missing from _HOST_CWD_PREFIXES. "
-                "Container backends need this to avoid using host paths."
-            )
-
     def test_all_common_host_paths_flagged_unusable(self):
-        """A host path under each prefix must be rejected as a container cwd."""
-        for host_path in ("/Users/me/proj", "/home/me/proj",
-                           "C:\\Users\\me", "C:/Users/me"):
+        """A host path under each user root must be rejected as a container cwd; in-sandbox
+        absolute paths pass."""
+        for host_path in ("/Users/me/proj", "/home/me/proj", "C:\\Users\\me", "C:/Users/me"):
             assert _tt_mod._is_unusable_container_cwd(host_path) is True, (
                 f"Host path {host_path!r} should be rejected as a container "
                 "cwd but was accepted."
             )
+        for sandbox_path in ("/workspace", "/root/proj", "/srv/app"):
+            assert _tt_mod._is_unusable_container_cwd(sandbox_path) is False
+
+    def test_any_windows_drive_letter_is_a_host_cwd(self):
+        """The host-shape predicate is platform-independent data: every drive letter, either slash,
+        is a host path (#60962). On POSIX ``D:\\proj`` is also non-absolute so the container guard
+        already rejected it; on a Windows host it IS absolute and only this predicate catches it."""
+        from terminal_backends.config import _is_host_cwd
+        for host_path in ("C:\\Users\\me", "D:\\proj", "e:/work", "Z:\\"):
+            assert _is_host_cwd(host_path) is True, host_path
+        for not_host in ("/workspace", "/srv/app", "relative/dir", "C", "C:"):
+            assert _is_host_cwd(not_host) is False, not_host
 
 
 # =========================================================================
@@ -294,6 +272,10 @@ class TestDockerHostBindApproval:
         assert _tt_mod._docker_has_host_access(
             {"env_type": "docker", "host_cwd": "/home/u/p",
              "docker_mount_cwd_to_workspace": True}) is True
+        # Flag on without a launch-dir host_cwd: a session workspace may still be bound.
+        assert _tt_mod._docker_has_host_access(
+            {"env_type": "docker", "host_cwd": None,
+             "docker_mount_cwd_to_workspace": True}) is True
         # Windows host path -> host access.
         assert _tt_mod._docker_has_host_access(
             {"env_type": "docker", "docker_volumes": ["C:\\Users:/data"]}) is True
@@ -303,22 +285,69 @@ class TestDockerHostBindApproval:
 
     def test_should_skip_container_guards(self):
         """Docker skips only when isolated; other sandboxes always skip."""
-        import tools.approval as A
+        import approval.gate as A
         assert A._should_skip_container_guards("docker", has_host_access=False) is True
         assert A._should_skip_container_guards("docker", has_host_access=True) is False
         assert A._should_skip_container_guards("modal", has_host_access=True) is True
-        assert A._should_skip_container_guards("singularity") is True
         assert A._should_skip_container_guards("daytona") is True
         assert A._should_skip_container_guards("local") is False
 
+    def test_raising_registry_lookup_keeps_container_guards_on(self, monkeypatch):
+        """A registry that raises during the provider lookup must fail soft to guards-on,
+        not propagate out of the approval predicate."""
+        from agent import terminal_env_registry as R
+        import approval.gate as A
+
+        def boom(*_a, **_k):
+            raise RuntimeError("registry down")
+
+        monkeypatch.setattr(R._registry, "get_provider", boom)
+        assert A._should_skip_container_guards("p_disposable") is False
+
+    def test_registered_disposable_plugin_skips_container_guards(self):
+        """Plugin classification uses its registered provider, not built-in names only."""
+        from agent import terminal_env_registry
+        from agent.terminal_env_provider import TerminalEnvironmentProvider
+        import approval.gate as A
+
+        class DisposablePlugin(TerminalEnvironmentProvider):
+            name = "approval_disposable_plugin"
+            display_name = "Approval disposable plugin"
+
+            def is_available(self):
+                return True
+
+            def create_environment(self, **kwargs):
+                raise NotImplementedError
+
+        provider = DisposablePlugin()
+        previous = terminal_env_registry.get_provider(provider.name)
+        terminal_env_registry.register_provider(provider)
+        try:
+            assert A._should_skip_container_guards(provider.name) is True
+            assert A._should_skip_container_guards("unknown_plugin_backend") is False
+        finally:
+            terminal_env_registry.restore_registration(provider.name, provider, previous)
+
+        class BrokenDisposablePlugin(DisposablePlugin):
+            name = "broken_approval_disposable_plugin"
+
+            @property
+            def skip_container_guards(self):
+                raise RuntimeError("broken plugin classification")
+
+        broken_provider = BrokenDisposablePlugin()
+        terminal_env_registry.register_provider(broken_provider)
+        try:
+            assert A._should_skip_container_guards(broken_provider.name) is False
+        finally:
+            terminal_env_registry.restore_registration(broken_provider.name, broken_provider, None)
+
     def test_isolated_docker_keeps_fast_path(self, monkeypatch):
         """Isolated Docker still bypasses dangerous-command approval."""
-        import tools.approval as A
+        import approval.gate as A
         self._isolate_approval_state(monkeypatch)
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
-        monkeypatch.setattr(
-            "tools.tirith_security.check_command_security",
-            lambda _c: {"action": "allow", "findings": [], "summary": ""})
         res = A.check_all_command_guards("rm -rf /workspace", "docker",
                                          has_host_access=False)
         assert res["approved"] is True
@@ -327,7 +356,7 @@ class TestDockerHostBindApproval:
     def _isolate_approval_state(monkeypatch):
         """Clear approval state that leaks in from the real user config.
 
-        ``tools.approval`` loads ``command_allowlist`` into module-level
+        ``approval.gate`` loads ``command_allowlist`` into module-level
         ``_permanent_approved`` at import time. This file imports
         ``tools.terminal_tool`` at module level (collection time — BEFORE the
         hermetic HERMES_HOME fixture runs), so on a dev machine whose real
@@ -342,20 +371,17 @@ class TestDockerHostBindApproval:
         HERMES_YOLO_MODE=1) freezes True and every guard auto-approves.
         Reset it explicitly so the tests exercise the guard, not the bypass.
         """
-        import tools.approval as A
+        import approval.gate as A
         monkeypatch.setattr(A, "_permanent_approved", set())
         monkeypatch.setattr(A, "_session_approved", {})
         monkeypatch.setattr(A, "_YOLO_MODE_FROZEN", False)
-        monkeypatch.setattr(A, "_get_approval_mode", lambda: "manual")
+        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
 
     def test_host_bound_docker_requires_approval(self, monkeypatch):
         """Host-bound Docker dangerous command escalates instead of bypassing."""
-        import tools.approval as A
+        import approval.gate as A
         self._isolate_approval_state(monkeypatch)
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
-        monkeypatch.setattr(
-            "tools.tirith_security.check_command_security",
-            lambda _c: {"action": "allow", "findings": [], "summary": ""})
         res = A.check_all_command_guards("rm -rf /workspace", "docker",
                                          has_host_access=True)
         # Must NOT take the silent container fast-path.
@@ -364,7 +390,7 @@ class TestDockerHostBindApproval:
 
     def test_execute_code_isolated_docker_keeps_fast_path(self, monkeypatch):
         """Isolated Docker execute_code still bypasses the guard."""
-        import tools.approval as A
+        import approval.gate as A
         self._isolate_approval_state(monkeypatch)
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
         res = A.check_execute_code_guard("import os", "docker",
@@ -373,7 +399,7 @@ class TestDockerHostBindApproval:
 
     def test_execute_code_host_bound_docker_requires_approval(self, monkeypatch):
         """Host-bound Docker execute_code does not get the container fast-path."""
-        import tools.approval as A
+        import approval.gate as A
         self._isolate_approval_state(monkeypatch)
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
         res = A.check_execute_code_guard(
@@ -384,7 +410,7 @@ class TestDockerHostBindApproval:
 
     def test_execute_code_vercel_sandbox_always_skips(self, monkeypatch):
         """vercel_sandbox has no host-bind concept and stays always-skipped."""
-        import tools.approval as A
+        import approval.gate as A
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
         res = A.check_execute_code_guard("import os", "vercel_sandbox",
                                          has_host_access=True)

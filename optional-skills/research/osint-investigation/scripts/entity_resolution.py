@@ -25,7 +25,7 @@ from pathlib import Path
 
 # Allow running directly or as a module.
 sys.path.insert(0, str(Path(__file__).parent))
-from _normalize import (  # noqa: E402
+from _normalize import (
     normalize_name,
     normalize_aggressive,
     token_overlap_ratio,
@@ -40,7 +40,7 @@ CONFIDENCE = {
 
 def _read_csv(path: str, name_col: str) -> list[dict[str, str]]:
     rows = []
-    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+    with open(path, newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
         if name_col not in (reader.fieldnames or []):
             raise SystemExit(
@@ -171,7 +171,7 @@ def resolve(
         "overlap_ratio",
         "shared_tokens",
     ]
-    with open(out_path, "w", newline="", encoding="utf-8", errors="replace") as fh:
+    with open(out_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(out_rows)

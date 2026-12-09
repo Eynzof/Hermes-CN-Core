@@ -1,6 +1,6 @@
 """Tests for optional-skills/productivity/memento-flashcards/scripts/youtube_quiz.py"""
 
-import orjson
+import json
 import sys
 from pathlib import Path
 from unittest import mock
@@ -18,7 +18,7 @@ def _run(capsys, argv: list[str]) -> dict:
     with mock.patch("sys.argv", ["youtube_quiz"] + argv):
         youtube_quiz.main()
     captured = capsys.readouterr()
-    return orjson.loads(captured.out)
+    return json.loads(captured.out)
 
 
 class TestNormalizeSegments:
@@ -74,7 +74,7 @@ class TestFetchWithMockedAPI:
                 _run(capsys, ["fetch", "bad_id"])
 
         captured = capsys.readouterr()
-        result = orjson.loads(captured.out)
+        result = json.loads(captured.out)
         assert result["ok"] is False
         assert result["error"] == "transcript_unavailable"
 

@@ -25,12 +25,12 @@ Stdlib-only. Python 3.10+.
 from __future__ import annotations
 
 import argparse
-import orjson
+import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (  # noqa: E402
+from _common import (
     DEFAULT_LOCAL_HOST, ENV_API_KEY,
     emit_json, folder_aliases_for, http_get, is_cloud_host,
     iter_embedding_refs, iter_model_deps, iter_nodes, parse_model_list,
@@ -409,12 +409,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         with wf_path.open(encoding="utf-8-sig") as f:
-            payload = orjson.loads(f.read())
+            payload = json.load(f)
         workflow = unwrap_workflow(payload)
     except ValueError as e:
         emit_json({"error": str(e)})
         return 1
-    except orjson.JSONDecodeError as e:
+    except json.JSONDecodeError as e:
         emit_json({"error": f"Invalid JSON: {e}"})
         return 1
 

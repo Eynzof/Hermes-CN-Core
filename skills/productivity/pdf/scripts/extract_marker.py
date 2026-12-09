@@ -31,11 +31,11 @@ def convert(path, output_dir=None, output_format="markdown", use_llm=False):
     rendered = converter(path)
 
     if output_format == "json":
-        import orjson
-        print(orjson.dumps({
+        import json
+        print(json.dumps({
             "markdown": rendered.markdown,
             "metadata": rendered.metadata if hasattr(rendered, "metadata") else {},
-        }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        }, indent=2, ensure_ascii=False))
     else:
         print(rendered.markdown)
 

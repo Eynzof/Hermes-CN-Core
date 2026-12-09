@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Fetch YouTube transcripts for Memento quiz generation.
 
-Requires: pip install youtube-transcript-api
+Requires the isolated PM helper environment described in memento-flashcards/SKILL.md.
 The quiz question *generation* is done by the agent's LLM — this script only fetches transcripts.
 """
 
 import argparse
-import orjson
-from agent.re_compat import re
+import json
+import re
 import sys
 
 
 def _out(obj: object) -> None:
-    sys.stdout.write(orjson.dumps(obj, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    json.dump(obj, sys.stdout, indent=2, ensure_ascii=False)
     sys.stdout.write("\n")
 
 
@@ -27,12 +27,12 @@ def _normalize_segments(segments: list) -> str:
 
 def cmd_fetch(args: argparse.Namespace) -> None:
     try:
-        import youtube_transcript_api  # noqa: F811
+        import youtube_transcript_api
     except ImportError:
         _out({
             "ok": False,
             "error": "missing_dependency",
-            "message": "Run: pip install youtube-transcript-api",
+            "message": "Use the isolated PM helper environment described in memento-flashcards/SKILL.md.",
         })
         sys.exit(1)
 

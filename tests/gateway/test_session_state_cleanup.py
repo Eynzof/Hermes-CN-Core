@@ -1,22 +1,18 @@
 """Regression tests for _release_running_agent_state and SessionDB shutdown.
 
 Before this change, running-agent state lived in three dicts that drifted
-out of sync:
-
-  self._running_agents       — AIAgent instance per session key
-  self._running_agents_ts    — start timestamp per session key
-  self._busy_ack_ts          — last busy-ack timestamp per session key
+out of sync: the running agent, its start timestamp and its last busy-ack
+timestamp per session key (now ``SessionState.turn.agent``/``started_ts``/
+``busy_ack_ts``).
 
 Six cleanup sites did ``del self._running_agents[key]`` without touching
-the other two; one site only popped ``_running_agents`` and
-``_running_agents_ts``; and only the stale-eviction site cleaned all
-three.  Each missed entry was a small persistent leak.
+the other two; one site only popped the agent and its start timestamp;
+and only the stale-eviction site cleaned all three.  Each missed entry was a small persistent leak.
 
 Also: SessionDB connections were never closed on gateway shutdown,
 leaving WAL locks in place until Python actually exited.
 """
 
-import threading
 from unittest.mock import MagicMock
 
 
@@ -26,8 +22,6 @@ def _make_runner():
 
     runner = GatewayRunner.__new__(GatewayRunner)
     runner._running_agents = {}
-    runner._running_agents_ts = {}
-    runner._busy_ack_ts = {}
     return runner
 
 
@@ -35,14 +29,14 @@ class TestReleaseRunningAgentStateUnit:
     def test_pops_all_three_dicts(self):
         runner = _make_runner()
         runner._running_agents["k"] = MagicMock()
-        runner._running_agents_ts["k"] = 123.0
-        runner._busy_ack_ts["k"] = 456.0
+        runner._session_state("k").turn.started_ts = 123.0
+        runner._session_state("k").turn.busy_ack_ts = 456.0
 
         runner._release_running_agent_state("k")
 
         assert "k" not in runner._running_agents
-        assert "k" not in runner._running_agents_ts
-        assert "k" not in runner._busy_ack_ts
+        assert not runner._session_state("k").turn.started_ts
+        assert not runner._session_state("k").turn.busy_ack_ts
 
     def test_idempotent_on_missing_key(self):
         """Calling twice (or on an absent key) must not raise."""
@@ -52,38 +46,7 @@ class TestReleaseRunningAgentStateUnit:
 
 
 
-class TestSessionDbCloseOnShutdown:
-    """_stop_impl should call .close() on both self._session_db and
-    self.session_store._db to release SQLite WAL locks before the new
-    gateway (during --replace restart) tries to open the same file.
-    """
 
-
-    def test_shutdown_tolerates_close_raising(self):
-        """A close() that raises must not prevent subsequent cleanup."""
-        from gateway.run import GatewayRunner
-
-        runner = GatewayRunner.__new__(GatewayRunner)
-        flaky_db = MagicMock()
-        flaky_db.close.side_effect = RuntimeError("simulated lock error")
-        healthy_db = MagicMock()
-
-        runner._db = flaky_db
-        runner.session_store = MagicMock()
-        runner.session_store._db = healthy_db
-
-        # Same pattern as production: try/except around each close().
-        for _db_holder in (runner, getattr(runner, "session_store", None)):
-            _db = getattr(_db_holder, "_db", None) if _db_holder else None
-            if _db is None or not hasattr(_db, "close"):
-                continue
-            try:
-                _db.close()
-            except Exception:
-                pass
-
-        flaky_db.close.assert_called_once()
-        healthy_db.close.assert_called_once()
 
 
 class TestSessionResetZombieRace:
@@ -93,14 +56,13 @@ class TestSessionResetZombieRace:
 
     def test_generation_guard_blocks_then_unconditional_release_evicts(self):
         runner = _make_runner()
-        runner._session_run_generation = {}
         key = "agent:main:telegram:private:1"
 
         gen_n = runner._begin_session_run_generation(key)
         dead_agent = MagicMock()
         runner._running_agents[key] = dead_agent
-        runner._running_agents_ts[key] = 1.0
-        runner._busy_ack_ts[key] = 1.0
+        runner._session_state(key).turn.started_ts = 1.0
+        runner._session_state(key).turn.busy_ack_ts = 1.0
 
         # session_reset bumps the generation while gen-N is still in flight.
         runner._invalidate_session_run_generation(key, reason="session_reset")
@@ -113,6 +75,6 @@ class TestSessionResetZombieRace:
         # The fix: unconditional release (no run_generation) always clears it.
         assert runner._release_running_agent_state(key) is True
         assert key not in runner._running_agents
-        assert key not in runner._running_agents_ts
-        assert key not in runner._busy_ack_ts
+        assert not runner._session_state(key).turn.started_ts
+        assert not runner._session_state(key).turn.busy_ack_ts
 

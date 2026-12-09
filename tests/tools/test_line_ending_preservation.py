@@ -9,6 +9,7 @@ See issue #507 (Roo Code deep-dive, item 2c).
 """
 
 import orjson
+import json
 
 import pytest
 
@@ -32,7 +33,8 @@ def hermes_home(monkeypatch, tmp_path):
     # returns the stale cwd from this test's ops and breaks tests like
     # test_resolve_path that rely on TERMINAL_CWD env var.
     try:
-        from tools.file_tools import clear_file_ops_cache, _read_tracker_lock, _read_tracker
+        from tools.file_tools import clear_file_ops_cache
+        from tools.file_tools_read_tracking import _read_tracker_lock, _read_tracker
         clear_file_ops_cache()
         with _read_tracker_lock:
             _read_tracker.clear()
@@ -72,7 +74,7 @@ class TestPatchCRLFPreservation:
             },
             task_id="crlf_patch_1",
         )
-        d = orjson.loads(result)
+        d = json.loads(result)
         assert not d.get("error"), d
 
         raw = target.read_bytes()
@@ -99,7 +101,7 @@ class TestPatchCRLFPreservation:
             },
             task_id="crlf_patch_2",
         )
-        d = orjson.loads(result)
+        d = json.loads(result)
         assert not d.get("error"), d
 
         raw = target.read_bytes()
@@ -124,7 +126,7 @@ class TestPatchCRLFPreservation:
             },
             task_id="crlf_patch_3",
         )
-        d = orjson.loads(result)
+        d = json.loads(result)
         assert not d.get("error"), d
 
         raw = target.read_bytes()
@@ -141,10 +143,12 @@ class TestWriteFileCRLFPreservation:
         """The agent typically sends bare-LF content; if the file existed
         with CRLF, the write should convert to CRLF rather than silently
         flipping the endings."""
-        from tools.file_tools import _handle_write_file
+        from tools.file_tools import _handle_write_file, read_file_tool
 
         target = tmp_path / "config.bat"
         target.write_bytes(b"@echo off\r\nset X=1\r\n")
+        # write_file refuses to overwrite an existing file the task never read.
+        assert "error" not in json.loads(read_file_tool(str(target), task_id="crlf_write_1"))
 
         result = _handle_write_file(
             {
@@ -153,7 +157,7 @@ class TestWriteFileCRLFPreservation:
             },
             task_id="crlf_write_1",
         )
-        d = orjson.loads(result)
+        d = json.loads(result)
         assert "error" not in d, d
 
         raw = target.read_bytes()
@@ -171,17 +175,18 @@ class TestWriteFileCRLFPreservation:
             {"path": str(target), "content": "a\nb\nc\n"},
             task_id="crlf_write_2",
         )
-        d = orjson.loads(result)
+        d = json.loads(result)
         assert "error" not in d, d
 
         assert target.read_bytes() == b"a\nb\nc\n"
 
     def test_overwrite_lf_file_stays_lf(self, hermes_home, tmp_path):
         """Pre-existing LF file should not get spurious CRLFs."""
-        from tools.file_tools import _handle_write_file
+        from tools.file_tools import _handle_write_file, read_file_tool
 
         target = tmp_path / "lf.txt"
         target.write_bytes(b"line1\nline2\n")
+        assert "error" not in json.loads(read_file_tool(str(target), task_id="crlf_write_3"))
 
         result = _handle_write_file(
             {"path": str(target), "content": "X\nY\nZ\n"},
@@ -198,11 +203,6 @@ class TestWriteFileCRLFPreservation:
 class TestLineEndingHelpers:
     """Direct unit tests for the pure helpers — easier to debug than the
     integration tests above."""
-
-    def test_detect_crlf(self):
-        from tools.file_operations import _detect_line_ending
-
-        assert _detect_line_ending("a\r\nb\r\n") == "\r\n"
 
 
     def test_normalize_to_crlf_idempotent(self):

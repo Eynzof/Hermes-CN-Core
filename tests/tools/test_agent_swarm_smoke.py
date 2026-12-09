@@ -177,7 +177,7 @@ def test_swarm_scheduler_single():
 # ── Subagent runner import guard tests ─────────────────────────────────
 #
 # Regression: agent_swarm's build_and_run_subagent() does a lazy import:
-#   from tools.delegate_tool import _build_child_agent, _run_child_turn
+#   from agent.subagents.spawn import _build_child_agent, _run_child_turn
 # The function _run_child_turn was never implemented in delegate_tool.py,
 # causing ImportError whenever agent_swarm tried to spawn a subagent.
 # These tests verify the missing-function gap is closed.
@@ -189,9 +189,9 @@ def test_build_and_run_subagent_imports_exist():
     """Verify _run_child_turn is importable from delegate_tool.
 
     Before the fix, this raised:
-      ImportError: cannot import name '_run_child_turn' from 'tools.delegate_tool'
+      ImportError: cannot import name '_run_child_turn' from 'agent.subagents.spawn'
     """
-    from tools.delegate_tool import (
+    from agent.subagents.spawn import (
         _build_child_agent,
         _run_child_turn,
     )
@@ -264,26 +264,26 @@ def test_build_and_run_subagent_calls_credential_resolution():
     parent.model = "gpt-4"
 
     # _load_config and _resolve_delegation_credentials are lazily imported
-    # inside build_and_run_subagent() from tools.delegate_tool, so we must
-    # patch them at their definition site (tools.delegate_tool).
+    # inside build_and_run_subagent() from agent.subagents.spawn, so we must
+    # patch them at their definition site (agent.subagents.spawn).
     with patch(
-        "tools.delegate_tool._load_config", return_value=mock_cfg
+        "agent.subagents.spawn._load_config", return_value=mock_cfg
     ):
         with patch(
-            "tools.delegate_tool._resolve_delegation_credentials",
+            "agent.subagents.spawn._resolve_delegation_credentials",
             return_value=expected_creds,
         ) as mock_resolve:
             with patch(
-                "tools.delegate_tool._build_child_agent",
+                "agent.subagents.spawn._build_child_agent",
                 return_value=MagicMock(),
             ) as mock_build:
                 with patch(
-                    "tools.delegate_tool._run_child_turn",
+                    "agent.subagents.spawn._run_child_turn",
                     return_value={"status": "completed", "summary": "ok"},
                 ):
                     from tools.subagent_runner import build_and_run_subagent
 
-                    result = build_and_run_subagent(
+                    build_and_run_subagent(
                         goal="test goal",
                         parent_agent=parent,
                     )
@@ -346,23 +346,23 @@ def test_build_and_run_subagent_no_delegation_config_inherits_parent():
     parent.model = "gpt-4"
 
     with patch(
-        "tools.delegate_tool._load_config", return_value={}
+        "agent.subagents.spawn._load_config", return_value={}
     ):
         with patch(
-            "tools.delegate_tool._resolve_delegation_credentials",
+            "agent.subagents.spawn._resolve_delegation_credentials",
             return_value=expected_creds,
         ):
             with patch(
-                "tools.delegate_tool._build_child_agent",
+                "agent.subagents.spawn._build_child_agent",
                 return_value=MagicMock(),
             ) as mock_build:
                 with patch(
-                    "tools.delegate_tool._run_child_turn",
+                    "agent.subagents.spawn._run_child_turn",
                     return_value={"status": "completed", "summary": "ok"},
                 ):
                     from tools.subagent_runner import build_and_run_subagent
 
-                    result = build_and_run_subagent(
+                    build_and_run_subagent(
                         goal="test goal",
                         parent_agent=parent,
                     )
@@ -378,17 +378,18 @@ def test_build_and_run_subagent_no_delegation_config_inherits_parent():
     assert build_kwargs.get("model") is None
 
 
-# ── _inherit_parent_base_url tests ─────────────────────────────────────
+# ── parent endpoint inheritance ────────────────────────────────────────
+# [CN-fork] v0.23.6: the fork's _inherit_parent_base_url is upstream's _inherit_parent_endpoint
+# (#90009), which returns the live (base_url, api_key) pair from one source.
 
 def test_inherit_parent_base_url_empty_fallback_uses_client_kwargs():
     """When fallback_base_url is empty but parent._client_kwargs has a
-    live URL, _inherit_parent_base_url returns the live URL and logs a
-    warning.
+    live URL, _inherit_parent_endpoint returns the live URL.
 
     Regression: an empty agent.base_url could silently redirect subagents
     to the wrong endpoint (e.g. OpenAI default instead of DeepSeek).
     """
-    from tools.delegate_tool import _inherit_parent_base_url
+    from agent.subagents.config import _inherit_parent_endpoint
     from unittest.mock import MagicMock, PropertyMock
 
     parent = MagicMock()
@@ -400,7 +401,7 @@ def test_inherit_parent_base_url_empty_fallback_uses_client_kwargs():
     }
 
     # The fallback (from parent_agent.base_url) is empty
-    result = _inherit_parent_base_url(parent, fallback_base_url="")
+    result = _inherit_parent_endpoint(parent, "", None)[0]
 
     # Should return the _client_kwargs URL, not the empty fallback
     assert result == "https://api.deepseek.com/v1", (
@@ -412,7 +413,7 @@ def test_inherit_parent_base_url_no_mismatch_returns_fallback():
     """When parent._client_kwargs matches fallback_base_url, the
     fallback is returned unchanged (no override needed).
     """
-    from tools.delegate_tool import _inherit_parent_base_url
+    from agent.subagents.config import _inherit_parent_endpoint
     from unittest.mock import MagicMock
 
     parent = MagicMock()
@@ -422,20 +423,21 @@ def test_inherit_parent_base_url_no_mismatch_returns_fallback():
     }
     parent.client = None
 
-    result = _inherit_parent_base_url(parent, fallback_base_url="https://api.deepseek.com/v1")
+    result = _inherit_parent_endpoint(parent, "https://api.deepseek.com/v1", None)[0]
     assert result == "https://api.deepseek.com/v1"
 
 
 def test_inherit_parent_base_url_no_client_kwargs_returns_fallback():
     """When parent has no _client_kwargs, the fallback is returned."""
-    from tools.delegate_tool import _inherit_parent_base_url
+    from agent.subagents.config import _inherit_parent_endpoint
     from unittest.mock import MagicMock
 
     parent = MagicMock()
     parent.base_url = "https://api.openai.com/v1"
-    # No _client_kwargs attribute
+    parent._client_kwargs = None  # no live client kwargs
+    parent.client = None          # native runtime: no OpenAI-wire client
 
-    result = _inherit_parent_base_url(parent, fallback_base_url="https://api.openai.com/v1")
+    result = _inherit_parent_endpoint(parent, "https://api.openai.com/v1", None)[0]
     assert result == "https://api.openai.com/v1"
 
 

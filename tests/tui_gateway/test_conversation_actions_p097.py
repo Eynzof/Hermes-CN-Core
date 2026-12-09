@@ -7,30 +7,29 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.messages import ConversationRequest
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import server
+
+# [CN-fork] P-097 on v0.23.6: the store is upstream's persistence (``hermes_state.SessionDB`` is a
+# deprecated shim the tui_gateway store helpers no longer accept).
 
 
 @pytest.fixture()
 def durable_session(tmp_path):
     old_db = server._db
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     installed: list[str] = []
 
     def install(history: list[dict], **extra):
         sid = f"convact-sid-{len(installed)}"
         key = f"convact-key-{len(installed)}"
         installed.append(sid)
-        db.create_session(key, source="tui")
-        for m in history:
-            db.append_message(
-                key,
-                m["role"],
-                m.get("content"),
-                tool_calls=m.get("tool_calls"),
-                tool_call_id=m.get("tool_call_id"),
-            )
-        durable = db.get_messages_as_conversation(key, include_row_ids=True)
+        seed_session(db, key, "tui")
+        seed_messages(db, key, *history)
+        durable = conversation(db, key, ConversationRequest(include_row_ids=True))
         agent = SimpleNamespace(
             _session_messages=list(durable),
             _last_flushed_db_idx=len(durable),
@@ -61,8 +60,8 @@ def _call(name: str, params: dict) -> dict:
     return server._methods[name]("rid", params)
 
 
-def _contents(db: SessionDB, key: str) -> list:
-    return [m.get("content") for m in db.get_messages_as_conversation(key)]
+def _contents(db, key: str) -> list:
+    return [m.get("content") for m in conversation(db, key)]
 
 
 TOOL_TURN = [
@@ -343,7 +342,7 @@ def test_branch_at_row_copies_prefix_and_leaves_parent_untouched(
 
 
 def test_branch_through_last_row_copies_everything_visible(durable_session, monkeypatch, tmp_path):
-    db, install = durable_session
+    _db, install = durable_session
     sid, _key, session = install(TOOL_TURN, cols=80, source="tui", cwd=str(tmp_path))
     _patch_branch_agent(monkeypatch, tmp_path)
     last = session["history"][-1]["_row_id"]

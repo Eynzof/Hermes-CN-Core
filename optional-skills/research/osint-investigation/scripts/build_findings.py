@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import orjson
+import json
 from collections import defaultdict
 from pathlib import Path
 
@@ -38,7 +38,7 @@ SEVERITY_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
 
 def _read_cross_links(path: str) -> list[dict[str, str]]:
-    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+    with open(path, newline="", encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
 
 
@@ -141,7 +141,7 @@ def build_findings(
 
     # 3. Timing-based findings.
     if timing_path and Path(timing_path).exists():
-        timing = orjson.loads(Path(timing_path).read_text(encoding="utf-8"))
+        timing = json.loads(Path(timing_path).read_text(encoding="utf-8"))
         for r in timing.get("results", []):
             if not r.get("significant"):
                 continue
@@ -190,7 +190,7 @@ def build_findings(
         },
         "findings": findings,
     }
-    Path(out_path).write_text(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode('utf-8'), encoding="utf-8")
+    Path(out_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
 
 

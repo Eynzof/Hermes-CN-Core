@@ -2,7 +2,7 @@
 
 import io
 
-import tools.mcp_tool as mcp_tool
+from tools.mcp import config as mcp_tool
 
 
 def _header(monkeypatch, argv):

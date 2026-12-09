@@ -2,8 +2,9 @@
 
 The desktop-managed runtime redirects third-party framework / tooling caches
 under ``<HERMES_HOME>/cache`` so they follow HERMES_HOME onto the chosen install
-drive instead of bloating C: on Windows. These tests pin the gating, the
-``setdefault`` semantics, and the temp-dir handling.
+drive instead of bloating C: on Windows. These tests pin the gating and the
+``setdefault`` semantics. [CN-fork] P-026 rewrite (v0.23.6): temp dirs are upstream's
+``HERMES_HOME/cache/scratch`` (``SCRATCH_TMP_ENV_VARS``), so the fork no longer sets TMPDIR/TMP/TEMP.
 """
 
 import os
@@ -13,12 +14,11 @@ import pytest
 
 from hermes_constants import (
     _MANAGED_CACHE_ENV_DIRS,
-    _MANAGED_TMP_ENV_VARS,
     configure_managed_runtime_caches,
     get_hermes_home,
 )
 
-_ALL_VARS = tuple(_MANAGED_CACHE_ENV_DIRS) + _MANAGED_TMP_ENV_VARS
+_ALL_VARS = tuple(_MANAGED_CACHE_ENV_DIRS)
 
 
 @pytest.fixture(autouse=True)
@@ -51,11 +51,6 @@ def test_sets_cache_vars_under_hermes_home_when_managed(monkeypatch, tmp_path):
     for var, subdir in _MANAGED_CACHE_ENV_DIRS.items():
         assert Path(os.environ[var]) == cache.joinpath(*subdir.split("/"))
 
-    tmp_dir = cache / "tmp"
-    assert tmp_dir.is_dir(), "managed temp dir should be created"
-    for var in _MANAGED_TMP_ENV_VARS:
-        assert Path(os.environ[var]) == tmp_dir
-
 
 def test_setdefault_never_overrides_explicit_value(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
@@ -66,16 +61,3 @@ def test_setdefault_never_overrides_explicit_value(monkeypatch, tmp_path):
 
     assert os.environ["HF_HOME"] == "/custom/hf"
 
-
-def test_temp_left_alone_when_already_configured(monkeypatch, tmp_path):
-    monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("TEMP", "/preset/temp")
-
-    configure_managed_runtime_caches()
-
-    # An already-configured temp dir is respected and the trio stays consistent
-    # (we don't half-set TMPDIR/TMP around a user's TEMP).
-    assert os.environ["TEMP"] == "/preset/temp"
-    assert "TMPDIR" not in os.environ
-    assert "TMP" not in os.environ

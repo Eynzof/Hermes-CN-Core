@@ -5,14 +5,14 @@ Zero external dependencies - Python stdlib only.
 """
 
 import argparse
-import orjson
+import json
 import os
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from http.cookiejar import CookieJar
 
 # ---------------------------------------------------------------------------
@@ -38,7 +38,7 @@ _crumb: str | None = None
 
 
 def print_json(data: dict | list) -> None:
-    print(orjson.dumps(data, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def fmt_price(value) -> str | None:
@@ -93,7 +93,7 @@ def ts_to_date(ts) -> str | None:
     if ts is None:
         return None
     try:
-        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d")
     except (OSError, ValueError, TypeError):
         return None
 
@@ -116,25 +116,21 @@ def _build_request(url: str, headers: dict | None = None) -> urllib.request.Requ
 
 def fetch_url(url: str, headers: dict | None = None, retries: int = MAX_RETRIES) -> dict | list | None:
     """Fetch a URL, parse JSON, retry on transient errors."""
-    last_err = None
     for attempt in range(retries):
         try:
             req = _build_request(url, headers)
             with _opener.open(req, timeout=15) as resp:
                 raw = resp.read()
-                return orjson.loads(raw.decode("utf-8", errors="replace"))
+                return json.loads(raw.decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
-            last_err = e
             if e.code in {404, 400}:
                 break  # no point retrying
             wait = BACKOFF_BASE ** attempt
             time.sleep(wait)
-        except urllib.error.URLError as e:
-            last_err = e
+        except urllib.error.URLError:
             wait = BACKOFF_BASE ** attempt
             time.sleep(wait)
-        except orjson.JSONDecodeError as e:
-            last_err = e
+        except json.JSONDecodeError:
             break
     return None
 
@@ -572,7 +568,6 @@ def cmd_compare(symbols: list[str]) -> None:
         # 52w performance: (current - 52w_low) / (52w_high - 52w_low)
         try:
             price_f = float(entry["price"]) if entry["price"] else None
-            high_f = float(entry["52w_high"]) if entry["52w_high"] else None
             low_f = float(entry["52w_low"]) if entry["52w_low"] else None
             if price_f and low_f and price_f > 0 and low_f > 0:
                 perf = ((price_f - low_f) / low_f) * 100

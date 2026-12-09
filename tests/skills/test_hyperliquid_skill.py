@@ -1,7 +1,7 @@
 
 from __future__ import annotations
 import importlib.util
-import orjson
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -77,7 +77,7 @@ def test_main_markets_json_prints_normalized_payload(capsys):
         exit_code = mod.main(["markets", "--limit", "1", "--json"])
 
     stdout = capsys.readouterr().out
-    rendered = orjson.loads(stdout)
+    rendered = json.loads(stdout)
 
     assert exit_code == 0
     assert rendered["count"] == 1

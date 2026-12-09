@@ -11,16 +11,17 @@ Hermes tools are self-registering functions grouped into toolsets and executed t
 Primary files:
 
 - `tools/registry.py`
-- `model_tools.py`
-- `toolsets.py`
+- `tools/schemas.py`
+- `tools/calls.py`
+- `tools/toolsets.py`
 - `tools/terminal_tool.py`
-- `tools/environments/*`
+- `terminal_backends/*`
 
 ## Tool registration model
 
 Each tool module calls `registry.register(...)` at import time.
 
-`model_tools.py` is responsible for importing/discovering tool modules and building the schema list used by the model.
+`tools/schemas.py` is responsible for importing/discovering tool modules and building the schema list used by the model; `tools/calls.py` runs one tool call.
 
 ### How `registry.register()` works
 
@@ -46,26 +47,24 @@ Each call creates a `ToolEntry` stored in the singleton `ToolRegistry._tools` di
 
 ### Discovery: `discover_builtin_tools()`
 
-When `model_tools.py` is imported, it calls `discover_builtin_tools()` from `tools/registry.py`. This function scans every `tools/*.py` file using AST parsing to find modules that contain top-level `registry.register()` calls, then imports them:
+When `tools/schemas.py` is imported, it calls `discover_builtin_tools()` from `tools/registry.py`. This function imports every module named in `_TOOL_MODULES`, the list of built-in tool modules, in order:
 
 ```python
 # tools/registry.py (simplified)
-def discover_builtin_tools(tools_dir=None):
-    tools_path = Path(tools_dir) if tools_dir else Path(__file__).parent
-    for path in sorted(tools_path.glob("*.py")):
-        if path.name in {"__init__.py", "registry.py", "mcp_tool.py"}:
-            continue
-        if _module_registers_tools(path):  # AST check for top-level registry.register()
-            importlib.import_module(f"tools.{path.stem}")
+_TOOL_MODULES = ("tools.browser_cdp_tool", "tools.clarify_tool", ...)
+
+def discover_builtin_tools():
+    for name in _TOOL_MODULES:
+        importlib.import_module(name)
 ```
 
-This auto-discovery means new tool files are picked up automatically — no manual list to maintain. The AST check only matches top-level `registry.register()` calls (not calls inside functions), so helper modules in `tools/` are not imported.
+Nothing is scanned at startup. `scripts/check_tool_discovery.py`, part of `just check`, parses every tracked file under `tools/` and fails when a module with a top-level `registry.register()` call is missing from the list, or a listed module registers nothing. Helper modules in `tools/` are not listed and not imported.
 
 Each import triggers the module's `registry.register()` calls. Errors in optional tools (e.g., missing `fal_client` for image generation) are caught and logged — they don't prevent other tools from loading.
 
 After core tool discovery, MCP tools and plugin tools are also discovered:
 
-1. **MCP tools** — `tools.mcp_tool.discover_mcp_tools()` reads MCP server config and registers tools from external servers.
+1. **MCP tools** — `tools.mcp.discovery.discover_mcp_tools()` (re-exported by the `tools.mcp.client` facade) reads MCP server config and registers tools from external servers.
 2. **Plugin tools** — `hermes_cli.plugins.discover_plugins()` loads user/project/pip plugins that may register additional tools.
 
 ## Tool availability checking (`check_fn`)
@@ -74,7 +73,7 @@ Each tool can optionally provide a `check_fn` — a callable that returns `True`
 
 - **API key present** — e.g., `lambda: bool(os.environ.get("SERP_API_KEY"))` for web search
 - **Service running** — e.g., checking if the Honcho server is configured
-- **Binary installed** — e.g., verifying `playwright` is available for browser tools
+- **Dependency installed** — e.g., verifying `browser-harness` is importable for `browser_exec`
 
 When `registry.get_definitions()` builds the schema list for the model, it runs each tool's `check_fn()`:
 
@@ -105,7 +104,7 @@ Toolsets are named bundles of tools. Hermes resolves them through:
 
 ### How `get_tool_definitions()` filters tools
 
-The main entry point is `model_tools.get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode)`:
+The main entry point is `tools.schemas.get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode)`:
 
 1. **If `enabled_toolsets` is provided** — only tools from those toolsets are included. Each toolset name is resolved via `resolve_toolset()` which expands composite toolsets into individual tool names.
 
@@ -115,7 +114,7 @@ The main entry point is `model_tools.get_tool_definitions(enabled_toolsets, disa
 
 4. **Registry filtering** — the resolved tool name set is passed to `registry.get_definitions()`, which applies `check_fn` filtering and returns OpenAI-format schemas.
 
-5. **Dynamic schema patching** — after filtering, `execute_code` and `browser_navigate` schemas are dynamically adjusted to only reference tools that actually passed filtering (prevents model hallucination of unavailable tools).
+5. **Dynamic schema patching** — after filtering, schemas such as `execute_code`, `browser_cdp` and `delegate_task` are dynamically adjusted to only reference tools that actually passed filtering (prevents model hallucination of unavailable tools).
 
 ### Legacy toolset names
 
@@ -132,9 +131,9 @@ When the model returns a `tool_call`, the flow is:
 ```
 Model response with tool_call
     ↓
-run_agent.py agent loop
+agent loop (`agent/conversation_loop.py`, via `run_agent.py`'s `AIAgent` facade)
     ↓
-model_tools.handle_function_call(name, args, task_id, user_task)
+tools.calls.handle_function_call(name, args, task_id, user_task)
     ↓
 [Agent-loop tools?] → handled directly by agent loop (todo, memory, session_search, delegate_task)
     ↓
@@ -144,7 +143,7 @@ registry.dispatch(name, args, **kwargs)
     ↓
 Look up ToolEntry by name
     ↓
-[Async handler?] → bridge via _run_async()
+[Async handler?] → bridge via run_async()
 [Sync handler?]  → call directly
     ↓
 Return result string (or JSON error)
@@ -166,7 +165,7 @@ This ensures the model always receives a well-formed JSON string, never an unhan
 
 Four tools are intercepted before registry dispatch because they need agent-level state (TodoStore, MemoryStore, etc.):
 
-- `todo` — planning/task tracking
+- `todo_list` — planning/task tracking
 - `memory` — persistent memory writes
 - `session_search` — cross-session recall
 - `delegate_task` — spawns subagent sessions
@@ -175,7 +174,7 @@ These tools' schemas are still registered in the registry (for `get_tool_definit
 
 ### Async bridging
 
-When a tool handler is async, `_run_async()` bridges it to the sync dispatch path:
+When a tool handler is async, `run_async()` bridges it to the sync dispatch path:
 
 - **CLI path (no running loop)** — uses a persistent event loop to keep cached async clients alive
 - **Gateway path (running loop)** — spins up a disposable thread with `asyncio.run()`
@@ -183,7 +182,7 @@ When a tool handler is async, `_run_async()` bridges it to the sync dispatch pat
 
 ## The DANGEROUS_PATTERNS approval flow
 
-The terminal tool integrates a dangerous-command approval system defined in `tools/approval.py`:
+The terminal tool integrates a dangerous-command approval system defined in `approval/gate.py`:
 
 1. **Pattern detection** — `DANGEROUS_PATTERNS` is a list of `(regex, description)` tuples covering destructive operations:
    - Recursive deletes (`rm -rf`)
@@ -205,72 +204,6 @@ The terminal tool integrates a dangerous-command approval system defined in `too
 
 5. **Permanent allowlist** — the "allow permanently" option writes the pattern to `config.yaml`'s `command_allowlist`, persisting across sessions.
 
-## rtk CLI Proxy Integration
-
-[rtk](https://github.com/rtk-ai/rtk) is a **high-performance CLI proxy** that
-filters and compresses command output before it reaches the LLM context. It
-is a command wrapper — it intercepts shell commands (e.g. `git status` →
-`rtk git status`), runs them, and applies smart filtering, grouping,
-truncation, and deduplication to reduce token consumption by 60-90%. It is
-written in Rust as a single binary.
-
-### How it integrates
-
-Known commands (git, cargo, pytest, npm, etc.) are transparently prepended
-with `rtk` before execution via `tools/terminal_command_rewrite.py`.
-
-The flow is:
-
-1. **`tools/terminal_tool.py`** checks `_rtk_available()` from
-   `tools/rtk_provision.py`. If available, it calls
-   `_maybe_rewrite_shell_command_with_rtk()`.
-2. **`tools/terminal_command_rewrite.py`** checks if the command is in its
-   known list (git, cargo, pytest, npm, pip, etc.) and rewrites it with
-   `rtk` prefix. Returns `(rewritten_command, True)` or `(original, False)`.
-3. **`tools/terminal_post_process.py`** — if rtk already handled dedup
-   (`rtk_rewritten=True`), Python-level dedup is skipped. If rtk is
-   installed but the command wasn't rewritten, Python dedup runs as
-   fallback. If rtk is **not installed at all**, all dedup is skipped.
-
-### Detection (`tools/rtk_provision.py`)
-
-`_rtk_available()` is cached via `@functools.lru_cache` for the process
-lifetime. The detection order is:
-
-1. Managed copy in `get_managed_tools_dir()` (Hermes-downloaded)
-2. Legacy copy in `$HERMES_HOME/bin`
-3. System `PATH` via `shutil.which`
-
-Each candidate is verified by running `rtk --version`.
-
-### Graceful degradation
-
-rtk download is **optional** — failure does not crash the installer:
-
-- **Windows (`install.ps1`):** `Install-ManagedRtk()` catches all errors,
-  logs a warning via `Write-Warn`, and returns without throwing. The caller
-  (`Install-SystemPackages()`) re-checks `Test-RtkBinary` and warns if rtk
-  is unavailable. `Invoke-EnsureMode()` follows the same pattern.
-- **Linux/macOS (`install.sh`):** Already handles this — `_install_rtk_direct`
-  returns 1 on failure, caller logs a warning and continues.
-- **Runtime:** When rtk is not installed, `_token_filter_output()` skips all
-  dedup and returns the origin output (after ANSI stripping and line-ending
-  normalization). Line truncation and byte-cap features still work.
-
-### Chinese mirror requirement
-
-The `rtk` binary is downloaded from GitHub Releases
-(`github.com/rtk-ai/rtk`). For Chinese users, the download URL in
-`Install-ManagedRtk()` (install.ps1) and `_install_rtk_direct` (install.sh)
-**must be mirrored** to a China-accessible source (e.g., CDN, Gitee
-releases, or internal artifact registry) to avoid network failures caused
-by GitHub access restrictions.
-
-Key files to update:
-
-- `scripts/install.ps1` — `$assetUrl` in `Install-ManagedRtk()` (line ~1179)
-- `scripts/install.sh` — download URL in `_install_rtk_direct`
-- `tools/rtk_provision.py` — `RTK_VERSION` constant (for reference)
 ## Terminal/runtime environments
 
 The terminal system supports multiple backends:
@@ -278,10 +211,10 @@ The terminal system supports multiple backends:
 - local
 - docker
 - ssh
-- singularity
 - modal
 - daytona
 - vercel_sandbox
+- plugin backends registered through `ctx.register_terminal_environment_provider` (e.g. `singularity`)
 
 It also supports:
 
@@ -289,6 +222,20 @@ It also supports:
 - background process management
 - PTY mode
 - approval callbacks for dangerous commands
+
+`terminal_backends/process_registry_checkpoint.py` owns running-process checkpoints and
+PID-safe adoption. Completed output is separate: `terminal_backends/process_registry_results.py`
+writes one atomic, redacted receipt per process under the profile's
+`logs/process-results/`. Producers cannot overwrite another parent's results by
+rewriting the shared PID checkpoint. The registry persists the receipt before
+releasing its completion event; one-shot linger waits on that event. The existing
+process query methods load retained snapshots without adopting PIDs or enqueuing
+notifications. Reads require the commissioning durable session or its compression
+continuation; knowing a handle alone does not authorize a retained result read.
+The registry captures that owner before starting any output reader, including on
+CLI and non-notifying processes, and preserves the producer's profile context in
+reader threads. Receipt redaction is forced independently of live-output opt-out;
+retention is bounded by age and count.
 
 ## Concurrency
 

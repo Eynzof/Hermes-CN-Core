@@ -12,7 +12,7 @@ Exits 0 on success (workbook recomputed and resaved in place), non-zero on
 failure. Writes status JSON to stdout either way.
 """
 
-import orjson
+import json
 import shutil
 import subprocess
 import sys
@@ -53,7 +53,7 @@ def recalc(xlsx_path: str, timeout: int = 60) -> dict:
                     "--outdir",
                     td,
                 ],
-                check=True,
+                stdin=subprocess.DEVNULL, check=True,
                 capture_output=True,
                 timeout=timeout,
             )
@@ -80,7 +80,7 @@ def main():
         sys.exit(2)
     timeout = int(sys.argv[2]) if len(sys.argv) > 2 else 60
     result = recalc(sys.argv[1], timeout=timeout)
-    print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(result, indent=2))
     sys.exit(0 if result["status"] == "success" else 1)
 
 

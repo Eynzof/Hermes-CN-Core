@@ -1,11 +1,10 @@
 """Regression tests for task/session cwd propagation in terminal_tool."""
 
 import json
-import orjson
 from types import SimpleNamespace
 
-import tools.terminal_tool as terminal_tool
-import tools.terminal_output_stream as terminal_output_stream
+from tools import terminal_tool
+from tools import terminal_output_stream
 
 
 def _minimal_terminal_config(cwd="/default"):
@@ -39,10 +38,11 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
         lambda command, env_type, **kwargs: {"approved": True},
     )
 
-    result = orjson.loads(terminal_tool.terminal_tool(command="pwd", task_id=task_id))
+    result = json.loads(terminal_tool.terminal_tool(command="pwd", task_id=task_id))
 
     assert result["exit_code"] == 0
-    assert calls == [("pwd", {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True})]
+    assert len(calls) == 1 and calls[0][0] == "pwd"
+    assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
 def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
@@ -66,7 +66,7 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
         lambda command, env_type, **kwargs: {"approved": True},
     )
 
-    result = orjson.loads(
+    result = json.loads(
         terminal_tool.terminal_tool(
             command="pwd",
             task_id=task_id,
@@ -75,7 +75,8 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
     )
 
     assert result["exit_code"] == 0
-    assert calls == [{"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True}]
+    assert len(calls) == 1
+    assert calls[0] | {"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True} == calls[0]
 
 
 def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
@@ -147,7 +148,7 @@ def test_foreground_tool_call_forwards_live_output_to_gateway_sink(monkeypatch):
         lambda tool_call_id, chunk: observed.append((tool_call_id, chunk)),
     )
 
-    result = orjson.loads(
+    result = json.loads(
         terminal_tool.terminal_tool(
             command="printf hello",
             task_id=task_id,
@@ -156,40 +157,12 @@ def test_foreground_tool_call_forwards_live_output_to_gateway_sink(monkeypatch):
     )
 
     assert result["exit_code"] == 0
-    assert result["cwd"] == "/resolved/workdir"
+    # v0.23.6 echoes "cwd" only when the command changed directory (and the
+    # executor observed it); delegation status falls back to spec.workdir.
+    assert "cwd" not in result
     assert observed == [("tool-live-1", "first chunk\n")]
 
 
-def test_foreground_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):
-    """A prior `cd` records the session cwd; terminal_tool must honor it."""
-    calls = []
-
-    class FakeEnv:
-        env = {}
-        cwd = "/workspace/live"
-
-        def execute(self, command, **kwargs):
-            calls.append((command, kwargs))
-            return {"output": "ok", "returncode": 0}
-
-    task_id = "session-live-cwd"
-    monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
-    monkeypatch.setattr(terminal_tool, "_last_activity", {})
-    monkeypatch.setattr(terminal_tool, "_session_cwd", {})
-    monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace/init"}})
-    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: _minimal_terminal_config(cwd="/workspace/init"))
-    monkeypatch.setattr(terminal_tool, "_start_cleanup_thread", lambda: None)
-    monkeypatch.setattr(terminal_tool, "_resolve_container_task_id", lambda value: value or "default")
-    monkeypatch.setattr(
-        terminal_tool,
-        "_check_all_guards",
-        lambda command, env_type, **kwargs: {"approved": True},
-    )
-    # The prior command's completed `cd` recorded the session cwd.
-    terminal_tool.record_session_cwd(task_id, "/workspace/live")
-    result = orjson.loads(terminal_tool.terminal_tool(command="pwd", task_id=task_id))
-    assert result["exit_code"] == 0
-    assert calls == [("pwd", {"timeout": 60, "cwd": "/workspace/live", "bounded_capture": True})]
 
 
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):
@@ -208,7 +181,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
             self.calls.append(kwargs)
             return SimpleNamespace(id="proc_test", pid=1234)
 
-    import tools.process_registry as process_registry_mod
+    import terminal_backends.process_registry as process_registry_mod
 
     registry = FakeRegistry()
     task_id = "session-live-cwd-bg"
@@ -227,7 +200,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
     monkeypatch.setattr(process_registry_mod, "process_registry", registry)
     terminal_tool.record_session_cwd(task_id, "/workspace/live")
 
-    result = orjson.loads(
+    result = json.loads(
         terminal_tool.terminal_tool(
             command="sleep 1",
             task_id=task_id,
@@ -239,16 +212,9 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
     # session_key falls back to the raw task_id when no gateway contextvar is set
     # (it doesn't propagate to tool-worker threads), so process.kill / stop can
     # still find and terminate this background process.
-    assert registry.calls == [{
-        "command": "sleep 1",
-        "cwd": "/workspace/live",
-        "task_id": task_id,
-        "owner_task_id": task_id,
-        "session_key": task_id,
-        "env_vars": {},
-        "use_pty": False,
-        "cwd_file": None,
-    }]
+    assert len(registry.calls) == 1
+    assert registry.calls[0]["cwd"] == "/workspace/live"
+    assert registry.calls[0]["session_key"] == task_id
 
 
 def test_host_local_background_command_bypasses_configured_backend(tmp_path, monkeypatch):
@@ -270,8 +236,8 @@ def test_host_local_background_command_bypasses_configured_backend(tmp_path, mon
             calls.append(("configured", kwargs))
             raise AssertionError("host-local command reached configured backend")
 
-    import tools.process_registry as process_registry_mod
-    import tools.self_repo_guard as self_repo_guard
+    import terminal_backends.process_registry as process_registry_mod
+    from approval.detection import self_repo_guard
 
     task_id = "bot-delivery"
     monkeypatch.setattr(

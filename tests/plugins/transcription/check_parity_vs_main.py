@@ -32,8 +32,7 @@ Run from the PR worktree::
 """
 from __future__ import annotations
 
-
-import orjson
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -44,23 +43,23 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def _resolve_main_dir() -> Path:
     candidate = REPO_ROOT.parent.parent
-    if (candidate / "tools" / "transcription_tools.py").exists() and candidate != REPO_ROOT:
+    if (candidate / "speech" / "transcription" / "transcriber.py").exists() and candidate != REPO_ROOT:
         return candidate
     sibling = REPO_ROOT.parent / "hermes-agent-main"
-    if (sibling / "tools" / "transcription_tools.py").exists():
+    if (sibling / "speech" / "transcription" / "transcriber.py").exists():
         return sibling
     return REPO_ROOT
 
 
 MAIN_DIR = _resolve_main_dir()
 PR_DIR = REPO_ROOT
-assert (PR_DIR / "tools" / "transcription_tools.py").exists(), (
+assert (PR_DIR / "speech" / "transcription" / "transcriber.py").exists(), (
     f"PR_DIR={PR_DIR} doesn't look like a hermes-agent checkout"
 )
 
 
 SUBPROCESS_SCRIPT = r"""
-import orjson, os, sys, tempfile
+import json, os, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 
 # Isolated HERMES_HOME so the config write is hermetic.
@@ -75,7 +74,7 @@ for k in (
 ):
     os.environ.pop(k, None)
 
-scenario_env = orjson.loads(sys.argv[2])
+scenario_env = json.loads(sys.argv[2])
 os.environ.update(scenario_env)
 
 config_yaml = sys.argv[3]
@@ -88,6 +87,7 @@ with open(config_path, "w") as f:
 # Fresh import — must not have anything cached from prior runs.
 for name in list(sys.modules):
     if (name.startswith("tools.")
+            or name.startswith("speech.")
             or name.startswith("agent.")
             or name.startswith("plugins.")
             or name.startswith("hermes_cli.")):
@@ -122,7 +122,7 @@ try:
 except ImportError:
     pass
 
-import tools.transcription_tools as tt
+import speech.transcription.transcriber as tt
 
 # Use a real (but empty) audio file so _validate_audio_file passes.
 audio_path = os.path.join(home, "audio.ogg")
@@ -171,7 +171,7 @@ try:
 except Exception as exc:
     shape = {"dispatch_kind": "exception", "provider_name": None, "success": False,
              "error_text": repr(exc)}
-    print(orjson.dumps(shape).decode('utf-8'))
+    print(json.dumps(shape))
     sys.exit(0)
 
 dispatch_kind = "unknown"
@@ -204,7 +204,7 @@ shape = {
     "provider_name": provider_name,
     "success": success,
 }
-print(orjson.dumps(shape).decode('utf-8'))
+print(json.dumps(shape))
 """
 
 
@@ -310,13 +310,14 @@ def _run_scenario(repo_path: Path, label: str, config_yaml: str, env: dict, plug
             "-c",
             SUBPROCESS_SCRIPT,
             str(repo_path),
-            orjson.dumps(env).decode('utf-8'),
+            json.dumps(env),
             config_yaml,
             plugin_register,
         ],
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     if out.returncode != 0:
         return {
@@ -325,7 +326,7 @@ def _run_scenario(repo_path: Path, label: str, config_yaml: str, env: dict, plug
             "stderr": out.stderr[-500:],
         }
     try:
-        return orjson.loads(out.stdout.strip().splitlines()[-1])
+        return json.loads(out.stdout.strip().splitlines()[-1])
     except Exception as exc:
         return {"error": f"could not parse output: {exc}", "stdout": out.stdout}
 

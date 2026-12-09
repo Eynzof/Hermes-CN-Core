@@ -73,8 +73,8 @@ Do not merge upstream directly on `main`, and do not rebase published
 Run after every upstream sync and before every `runtime-v*` tag.
 
 ```bash
-python -m venv /tmp/hermes-cn-test
-source /tmp/hermes-cn-test/bin/activate
+python -m venv ~/.cache/hermes-cn-test
+source ~/.cache/hermes-cn-test/bin/activate
 pip install -e .
 
 hermes dashboard --no-open &
@@ -93,7 +93,7 @@ curl -sS http://127.0.0.1:9119/openapi.json | jq '.paths | has("/api/v2/events")
 
 kill %1
 deactivate
-rm -rf /tmp/hermes-cn-test
+rm -rf ~/.cache/hermes-cn-test
 ```
 
 If the smoke test fails, do not merge the sync PR and do not cut a
@@ -112,6 +112,16 @@ If a patch is broadly useful, create a separate `upstream-pr/*` branch
 from `upstream/main` and cherry-pick only that patch's minimal change.
 Do not open official upstream PRs from `origin/main`, because it carries
 CN-specific and desktop-runtime changes.
+
+## Scope: upstream kernel only (Enzo decision D-0035)
+
+This fork tracks only the upstream **kernel**. Upstream documentation and website (`website/`, upstream
+`docs/`, translated README/CONTRIBUTING/SECURITY files) and the upstream desktop app (`apps/`) are not
+maintained. On every sync these paths take upstream verbatim (conflicts resolve to theirs, upstream deletions
+are followed); no fork patches, conflict work, tests or CI fixes are spent on them. Fork-owned docs
+(`FORK_NOTES*.md`, `MAINTAINING*.md`, fork-added `docs/RUNTIME_*.md`) and the front-page `README.md` /
+`README.zh-CN.md` keep the fork version. When upstream moves a feature out of core into the plugin catalog,
+the plugins CN Desktop needs ship in `cn_plugin_mirror/` at their catalog pins (P-110, D-0036).
 
 ## Conflict Handling
 

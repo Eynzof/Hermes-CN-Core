@@ -14,21 +14,31 @@ These tests force the in-process Windows path on the Linux/macOS CI runner
 (``_IS_WINDOWS`` monkeypatched True + a real ``LocalEnvironment``) and, for the
 encoding case, substitute a concrete ``gbk`` fallback codec (the production
 ``mbcs`` alias exists only on Windows).
+
+[CN-fork] v0.23.6: #2 is covered by the official native read path (``_native_read_enabled``, extended
+to the local Windows backend by P-033). #3 (GBK/cp936 decode of in-process reads) is NOT ported yet —
+those cases are skipped until Enzo decides (see FORK_NOTES P-037).
 """
 
 import pytest
 
-import tools.file_operations as fops_mod
-from tools.file_operations import _decode_file_bytes, ShellFileOperations
-from tools.environments.local import LocalEnvironment
+from tools.file_operations import ShellFileOperations
+
+try:  # P-037 #3 helper; absent until the GBK decode is ported
+    from tools.file_operations import _decode_file_bytes
+except ImportError:
+    _decode_file_bytes = None
+
+_P037_DECODE_SKIP = pytest.mark.skip(reason="[CN-fork] P-037 #3 GBK decode not ported to v0.23.6 (pending Enzo)")
+from terminal_backends.local import LocalEnvironment
 
 
 @pytest.fixture()
 def win_local_ops(monkeypatch):
     """ShellFileOperations forced onto the in-process Windows disk path."""
-    monkeypatch.setattr(fops_mod, "_IS_WINDOWS", True)
+    monkeypatch.delenv("HERMES_NATIVE_FILE_READ", raising=False)
     ops = ShellFileOperations(LocalEnvironment())
-    assert ops._use_inproc_io() is True
+    assert ops._native_read_enabled() is True
     return ops
 
 
@@ -36,9 +46,10 @@ def win_local_ops(monkeypatch):
 # #3 — _decode_file_bytes: encoding-aware decode (unit)
 # ---------------------------------------------------------------------------
 
+@_P037_DECODE_SKIP
 class TestDecodeFileBytes:
     def test_utf8_decodes_directly(self):
-        assert _decode_file_bytes("héllo 中文".encode("utf-8")) == "héllo 中文"
+        assert _decode_file_bytes("héllo 中文".encode()) == "héllo 中文"
 
     def test_legacy_fallback_decodes_cleanly(self):
         data = "你好世界".encode("gbk")
@@ -60,7 +71,7 @@ class TestDecodeFileBytes:
 
     def test_utf8_preferred_over_fallback(self):
         # Valid UTF-8 must decode as UTF-8 even when a fallback is offered.
-        data = "数据".encode("utf-8")
+        data = "数据".encode()
         assert _decode_file_bytes(data, fallbacks=("latin-1",)) == "数据"
 
 
@@ -106,6 +117,7 @@ class TestPatchReplaceUsesInProcessReads:
 # #2 + #3 — the silent-data-loss scenario: patch a GBK-encoded file
 # ---------------------------------------------------------------------------
 
+@_P037_DECODE_SKIP
 class TestLegacyEncodingRoundTrip:
     def test_read_file_decodes_gbk_inproc(self, win_local_ops, tmp_path, monkeypatch):
         monkeypatch.setattr(fops_mod, "_INPROC_FALLBACK_ENCODINGS", ("gbk",))

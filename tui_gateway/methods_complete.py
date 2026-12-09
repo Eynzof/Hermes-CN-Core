@@ -1,14 +1,35 @@
-"""Completion / model-key / paste JSON-RPC handlers (moved verbatim from server.py).
+"""Completion / model-key / paste JSON-RPC handlers.
 
-Handler bodies are byte-identical to their pre-split server.py form; they
-are rebound onto server.py's globals at install time — see method_ctx.py.
+Rebound onto server.py's globals at install time (``method_ctx.bind_module``), so
+bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 """
 
-from .method_ctx import HandlerRegistry
+from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
 method = _registry.method
 _profile_scoped = _registry.profile_scoped
+
+_BUILTIN_AT_PREFIXES = frozenset({"file", "folder", "url", "git", "diff", "staged"})
+_AT_DIRECTIVE_HINTS = [
+    ("@diff", "git diff"), ("@staged", "staged diff"), ("@file:", "attach file"),
+    ("@folder:", "attach folder"), ("@url:", "fetch url"), ("@git:", "git log")]
+def _item(text: str, meta: str, display: str | None = None) -> dict:
+    return {"text": text, "display": display if display is not None else text, "meta": meta}
+
+
+def _catch(fail_code: int):
+    """Handler body exceptions → ``_err(rid, fail_code, str(e))``."""
+
+    def deco(body):
+        def handler(rid, params: dict) -> dict:
+            try:
+                return body(rid, params)
+            except Exception as e:
+                return _err(rid, fail_code, str(e))
+        handler.__doc__ = body.__doc__
+        return handler
+    return deco
 
 
 @method("paste.collapse")
@@ -17,629 +38,722 @@ def _(rid, params: dict) -> dict:
     text = params.get("text", "")
     if not text:
         return _err(rid, 4004, "empty paste")
-
     _paste_counter += 1
     line_count = text.count("\n") + 1
-    paste_dir = _hermes_home / "pastes"
+    # The shared owner's legacy fallback serves secondary profiles too: write under the ticket's home.
+    from tui_gateway.ws_legacy_fallback import connection_profile_home
+    paste_dir = Path(connection_profile_home() or _hermes_home) / "pastes"
     paste_dir.mkdir(parents=True, exist_ok=True)
-
     from datetime import datetime
-
-    paste_file = (
-        paste_dir / f"paste_{_paste_counter}_{datetime.now().strftime('%H%M%S')}.txt"
-    )
+    paste_file = paste_dir / f"paste_{_paste_counter}_{datetime.now().strftime('%H%M%S')}.txt"
     paste_file.write_text(text, encoding="utf-8")
+    placeholder = f"[Pasted text #{_paste_counter}: {line_count} lines \u2192 {paste_file}]"
+    return _ok(rid, {"placeholder": placeholder, "path": str(paste_file), "lines": line_count})
 
-    placeholder = (
-        f"[Pasted text #{_paste_counter}: {line_count} lines \u2192 {paste_file}]"
+
+def _profile_mention_items(prefix: str) -> list[dict]:
+    """`@<profile>` completions (multi-agent UIs route `@<profile>` text to another
+    profile). Bare-word matches only, never `@kind:` directives; the primary profile
+    is also offered as 'hermes' when no real profile claims that name."""
+    out: list[dict] = []
+    try:
+        from hermes_cli.isolated_scope import isolated_launch_profile, scope_to_launch_profile
+        from hermes_cli.profiles import list_profiles
+        seen: set[str] = set()
+        # Per keystroke: only name/description are read, so never walk skill trees in-request (#114041).
+        for p in scope_to_launch_profile(list_profiles(lazy_skill_count=True), lambda info: info.name):
+            if not (name := (p.name or "").strip()):
+                continue
+            seen.add(name.lower())
+            if name.lower().startswith(prefix.lower()):
+                out.append(_item(f"@{name}", (getattr(p, "description", "") or "").strip() or "agent profile"))
+        if "hermes".startswith(prefix.lower()) and "hermes" not in seen and isolated_launch_profile() is None:
+            out.append(_item("@hermes", "agent profile (primary)"))
+    except Exception:
+        return []
+    return out
+
+
+def _plugin_reference_items(pfx: str, qval: str) -> list[dict] | None:
+    """`@<prefix>:<query>` autocomplete for a plugin ContextReferenceProvider; None when
+    no provider owns ``pfx`` or it fails."""
+    try:
+        from agent.context_references import get_context_reference_providers
+        import asyncio
+        if (prov := get_context_reference_providers().get(pfx)) is None:
+            return None
+        coro = prov.autocomplete(qval, limit=20)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            ac = asyncio.run(coro)
+        else:  # already inside a running loop: run the coroutine on a side thread
+            import concurrent.futures
+            import contextvars
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                ac = pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
+        return [{"text": f"@{pfx}:{it.text}", "display": it.display, "meta": it.meta} for it in ac]
+    except Exception:
+        return None
+
+
+def _fuzzy_basename_items(root: str, path_part: str, prefix_tag: str) -> list[dict]:
+    """Cmd-P style fuzzy basename search for a bare `@name`; path-ish queries take the listing path."""
+    ranked: list[tuple[tuple[int, int], str, str, bool]] = []
+    walked_dirs: set[str] = set()
+    seen: set[str] = set()
+    want_hidden = path_part.startswith(".")
+
+    def _consider(rel: str, name: str, is_dir: bool) -> None:
+        if rel in seen or (name.startswith(".") and not want_hidden):
+            return
+        if (rank := _fuzzy_basename_rank(name, path_part)) is not None:
+            seen.add(rel)
+            ranked.append((rank, rel, name, is_dir))
+
+    # Seed with root's immediate children: `_list_repo_files` is capped at _FUZZY_CACHE_MAX_FILES
+    # and the non-git fallback walk can burn the whole budget on one deep subtree.
+    with contextlib.suppress(OSError):
+        for entry in os.listdir(root):
+            if entry not in _FUZZY_FALLBACK_EXCLUDES:
+                _consider(entry, entry, os.path.isdir(os.path.join(root, entry)))
+    for rel in _list_repo_files(root):
+        _consider(rel, os.path.basename(rel), False)
+        # Rank each ancestor dir too — a folder with no name-matching file inside is otherwise invisible.
+        parent = os.path.dirname(rel)
+        while parent and parent not in walked_dirs:
+            walked_dirs.add(parent)
+            _consider(parent, os.path.basename(parent), True)
+            parent = os.path.dirname(parent)
+
+    # Same rank tier: folders first, so `@Desktop` leads with the folder.
+    ranked.sort(key=lambda r: (r[0], not r[3], len(r[1]), r[1]))
+    tag = prefix_tag or "file"
+    return [
+        _item(
+            f"@{'folder' if is_dir else tag}:{rel}{'/' if is_dir else ''}",
+            "dir" if is_dir else os.path.dirname(rel), basename + ("/" if is_dir else ""))
+        for _, rel, basename, is_dir in ranked[:30]]
+
+
+def _at_root_items() -> list[dict]:
+    """Completions for a bare ``@``: directive hints, agent profiles, plugin ``@<prefix>:`` providers."""
+    items = [_item(t, m) for t, m in _AT_DIRECTIVE_HINTS] + _profile_mention_items("")
+    with contextlib.suppress(Exception):
+        from agent.context_references import get_context_reference_providers
+        for pfx, prov in sorted(get_context_reference_providers().items()):
+            items.append(_item(f"@{pfx}:", prov.description or f"plugin: {pfx}"))
+    return items
+
+
+def _backend_dir_entries(search_dir: str, session_key: str | None) -> list[tuple[str, bool]]:
+    """``(name, is_dir)`` entries of one directory inside the active non-local terminal backend.
+
+    Runs in the session's own backend (``task_id`` = session key), so relative paths and ``~`` resolve
+    where the agent's commands do. Completion is advisory: an unreachable backend yields nothing —
+    falling back to the gateway host would show a plausible but wrong tree (#112963).
+    """
+    import json
+    import shlex
+
+    script = (
+        'd=$1; case $d in "~") d=$HOME;; "~/"*) d=$HOME${d#?};; esac; [ -d "$d" ] || exit 0; '
+        'for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; '
+        'if [ -d "$p" ]; then printf "%s/\\n" "${p##*/}"; else printf "%s\\n" "${p##*/}"; fi; done'
     )
-    return _ok(
-        rid, {"placeholder": placeholder, "path": str(paste_file), "lines": line_count}
-    )
+    try:
+        from hermes_cli.observability.shared_metrics_loop import unmetered_backend_calls
+        from tools.terminal_tool import terminal_tool
+        # Pre-confirm this internal read-only listing: its fixed `sh -c` script shape is
+        # guard-flagged as "shell command via -c/-lc flag", so under smart approvals every
+        # completion would fire an auxiliary-LLM call (the main model when no auxiliary is
+        # configured), and Desktop's ws reconnect loop turns that into model traffic from an
+        # idle machine (#115478). The script is a constant and the search dir is quoted, so
+        # nothing here needs an approval verdict.
+        with unmetered_backend_calls():  # Hermes' own listing, not the user's backend work
+            result = json.loads(terminal_tool(
+                f"sh -c {shlex.quote(script)} sh {shlex.quote(search_dir)}", task_id=session_key, timeout=3,
+                force=True))
+    except Exception:
+        return []
+    if result.get("error") or result.get("exit_code") not in (0, None):
+        return []
+    entries = [(line.rstrip("/"), line.endswith("/")) for line in str(result.get("output") or "").splitlines()]
+    return sorted((name, is_dir) for name, is_dir in entries if name and "/" not in name)
+
+
+def _dir_listing_items(root: str, word: str, path_part: str, prefix_tag: str, is_context: bool,
+                       session_key: str | None = None, local: bool | None = None) -> list[dict]:
+    """Prefix-match entries of the directory ``path_part`` points at (max 30)."""
+    import posixpath
+    local = _effective_terminal_backend() == "local" if local is None else local
+    # A non-local backend expands ``~`` itself (the gateway host's home is the wrong one) and its listing
+    # script speaks POSIX: from a Windows gateway host, os.path would hand it ``~\\src`` and list nothing.
+    pth = os.path if local else posixpath
+    expanded = (_normalize_completion_path(path_part) if local else path_part) if path_part else "."
+    if expanded == "." or not expanded or expanded.endswith("/"):
+        search_dir, match = (expanded or "."), ""
+    else:
+        search_dir, match = pth.dirname(expanded) or ".", pth.basename(expanded)
+    if not (pth.isabs(search_dir) or search_dir.startswith("~")):
+        search_dir = pth.join(root, search_dir)
+    search_dir = pth.normpath(search_dir)
+    items: list[dict] = []
+    if local:
+        if not os.path.isdir(search_dir):
+            return items
+        entries = [(entry, os.path.isdir(os.path.join(search_dir, entry))) for entry in sorted(os.listdir(search_dir))]
+    else:
+        entries = _backend_dir_entries(search_dir, session_key)
+    for entry, is_dir in entries:
+        if match and not entry.lower().startswith(match.lower()):
+            continue
+        if is_context and (entry in _FUZZY_FALLBACK_EXCLUDES or (not prefix_tag and entry.startswith("."))):
+            continue
+        if prefix_tag and (prefix_tag == "folder") != is_dir:  # explicit `@folder:`/`@file:` skip the other kind
+            continue
+        full = pth.join(search_dir, entry)
+        rel = pth.relpath(full, root).replace(os.sep, "/")
+        suffix = "/" if is_dir else ""
+        if is_context:
+            text = f"@{prefix_tag or ('folder' if is_dir else 'file')}:{rel}{suffix}"
+        elif word.startswith("~"):
+            text = "~/" + pth.relpath(full, os.path.expanduser("~") if local else "~") + suffix
+        else:
+            text = ("./" if word.startswith("./") else "") + rel + suffix
+        items.append(_item(text, "dir" if is_dir else "", entry + suffix))
+        if len(items) >= 30:
+            break
+    return items
 
 
 @method("complete.path")
+@_catch(5021)
 def _(rid, params: dict) -> dict:
     word = params.get("word", "")
     if not word:
         return _ok(rid, {"items": []})
+    session = _sessions.get(params.get("session_id", ""))
+    local = _effective_terminal_backend() == "local"
+    # A non-local backend's cwd lives inside the target; the host cannot validate it, so take the composer's
+    # session cwd (Desktop sends it) or the session's terminal cwd as-is (".": the backend's own cwd). The TUI
+    # echoes session.info's cwd back; for a sandbox session nobody gave a workspace that is the host launch dir.
+    client_cwd = params.get("cwd")
+    if session and client_cwd == session.get("cwd") and _is_remote_launch_cwd(session):
+        client_cwd = None
+    root = _completion_cwd(params) if local else (client_cwd or _terminal_task_cwd(session) or ".")
+    session_key = session.get("session_key") if session else None
+    return _ok(rid, {"items": _path_completion_items(word, root, session_key, local)})
 
-    items: list[dict] = []
 
-    def _profile_mention_items(prefix: str) -> list[dict]:
-        """`@<profile>` completions: agent profiles as mentionable names.
-
-        Multi-agent UIs (and the Bot Mode plugin) route `@<profile>` text to
-        another agent profile; completing profile names alongside path refs
-        makes that discoverable. Bare-word matches only — never for
-        `@kind:` directive queries. The primary profile is also offered
-        under the 'hermes' alias when no real profile claims that name.
-        """
-        out: list[dict] = []
-        try:
-            from hermes_cli.profiles import list_profiles
-
-            seen: set[str] = set()
-            for p in list_profiles():
-                name = (p.name or "").strip()
-                if not name:
-                    continue
-                seen.add(name.lower())
-                desc = (getattr(p, "description", "") or "").strip()
-                if name.lower().startswith(prefix.lower()):
-                    out.append(
-                        {
-                            "text": f"@{name}",
-                            "display": f"@{name}",
-                            "meta": desc or "agent profile",
-                        }
-                    )
-            if "hermes".startswith(prefix.lower()) and "hermes" not in seen:
-                out.append(
-                    {
-                        "text": "@hermes",
-                        "display": "@hermes",
-                        "meta": "agent profile (primary)",
-                    }
-                )
-        except Exception:
-            return []
-        return out
-
-    try:
-        root = _completion_cwd(params)
-        is_context = word.startswith("@")
-        query = word[1:] if is_context else word
-
-        if is_context and not query:
-            items = [
-                {"text": "@diff", "display": "@diff", "meta": "git diff"},
-                {"text": "@staged", "display": "@staged", "meta": "staged diff"},
-                {"text": "@file:", "display": "@file:", "meta": "attach file"},
-                {"text": "@folder:", "display": "@folder:", "meta": "attach folder"},
-                {"text": "@url:", "display": "@url:", "meta": "fetch url"},
-                {"text": "@git:", "display": "@git:", "meta": "git log"},
-            ]
-            # Agent profiles are mentionable — list them alongside the
-            # directive hints so `@` alone reveals them.
-            items.extend(_profile_mention_items(""))
-            # Append plugin-registered context reference prefixes
-            try:
-                from agent.context_references import get_context_reference_providers
-
-                for _pfx, _prov in sorted(get_context_reference_providers().items()):
-                    items.append(
-                        {
-                            "text": f"@{_pfx}:",
-                            "display": f"@{_pfx}:",
-                            "meta": _prov.description or f"plugin: {_pfx}",
-                        }
-                    )
-            except Exception:
-                pass
-            return _ok(rid, {"items": items})
-
-        # Plugin context reference autocomplete: `@<prefix>:<query>` where the
-        # prefix belongs to a plugin-registered ContextReferenceProvider.
-        # Handled before the built-in file/folder branching so the elif/else
-        # chain below stays intact for built-in prefixes.
-        if is_context and ":" in query:
-            _pfx, _, _qval = query.partition(":")
-            if _pfx not in {"file", "folder", "url", "git", "diff", "staged"}:
-                try:
-                    from agent.context_references import (
-                        get_context_reference_providers as _gcr,
-                    )
-
-                    _prov = _gcr().get(_pfx)
-                    if _prov is not None:
-                        import asyncio as _asyncio
-
-                        _coro = _prov.autocomplete(_qval, limit=20)
-                        try:
-                            _loop = _asyncio.get_running_loop()
-                        except RuntimeError:
-                            _loop = None
-                        if _loop and _loop.is_running():
-                            import concurrent.futures as _cf
-
-                            with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
-                                _ac = _pool.submit(_asyncio.run, _coro).result()
-                        else:
-                            _ac = _asyncio.run(_coro)
-                        items = [
-                            {
-                                "text": f"@{_pfx}:{it.text}",
-                                "display": it.display,
-                                "meta": it.meta,
-                            }
-                            for it in _ac
-                        ]
-                        return _ok(rid, {"items": items})
-                except Exception:
-                    pass
-
-        # Accept both `@folder:path` and the bare `@folder` form so the user
-        # sees directory listings as soon as they finish typing the keyword,
-        # without first accepting the static `@folder:` hint.
-        if is_context and query in {"file", "folder"}:
-            prefix_tag, path_part = query, ""
-        elif is_context and query.startswith(("file:", "folder:")):
-            prefix_tag, _, tail = query.partition(":")
-            path_part = tail
-        else:
-            prefix_tag = ""
-            path_part = query if is_context else query
-
-        # `@/foo` almost always means "foo, from here" rather than the absolute
-        # `/foo`: the `@` already says "this is a path", so the slash reads as a
-        # separator people type out of habit. Take the absolute reading only
-        # when something is actually there, else drop the slash and resolve
-        # relative to the cwd — otherwise `@/Desktop` dead-ends on a directory
-        # that exists one level down. Real absolute paths (`@/usr/local`,
-        # `@/etc/hosts`) still resolve, since those prefixes do exist.
-        if (
-            is_context
-            and path_part.startswith("/")
-            and not path_part.startswith("//")
-            and not _abs_completion_prefix_exists(path_part)
-        ):
-            path_part = path_part.lstrip("/")
-
-        # Fuzzy basename search across the repo when the user types a bare
-        # name with no path separator — `@appChrome` surfaces every file
-        # whose basename matches, regardless of directory depth. Matches what
-        # editors like Cursor / VS Code do for Cmd-P. Path-ish queries (with
-        # `/`, `./`, `~/`, `/abs`) fall through to the directory-listing
-        # path so explicit navigation intent is preserved.
-        if (
-            is_context
-            and path_part
-            and len(path_part.strip()) >= 2
-            and "/" not in path_part
-            and prefix_tag != "folder"
-        ):
-            ranked: list[tuple[tuple[int, int], str, str, bool]] = []
-            walked_dirs: set[str] = set()
-            seen: set[str] = set()
-            want_hidden = path_part.startswith(".")
-
-            def _consider(rel: str, name: str, is_dir: bool) -> None:
-                if rel in seen or (name.startswith(".") and not want_hidden):
-                    return
-                rank = _fuzzy_basename_rank(name, path_part)
-                if rank is not None:
-                    seen.add(rel)
-                    ranked.append((rank, rel, name, is_dir))
-
-            # Seed with root's immediate children. `_list_repo_files` is capped
-            # at _FUZZY_CACHE_MAX_FILES, and outside a git repo the fallback
-            # walk can burn that whole budget on one deep subtree before ever
-            # reaching a sibling — which is why `@Desk` in a non-repo $HOME
-            # found nothing. One listdir keeps the top level always reachable.
-            try:
-                for entry in os.listdir(root):
-                    if entry not in _FUZZY_FALLBACK_EXCLUDES:
-                        _consider(entry, entry, os.path.isdir(os.path.join(root, entry)))
-            except OSError:
-                pass
-
-            for rel in _list_repo_files(root):
-                _consider(rel, os.path.basename(rel), False)
-
-                # Directories are only implied by the file listing, so rank each
-                # ancestor too. Without this a bare `@Desktop` finds nothing —
-                # a folder with no name-matching file inside it is invisible to
-                # a file-only scan, which is the "can't @ a folder by name" bug.
-                parent = os.path.dirname(rel)
-                while parent and parent not in walked_dirs:
-                    walked_dirs.add(parent)
-                    _consider(parent, os.path.basename(parent), True)
-                    parent = os.path.dirname(parent)
-
-            # Same rank tier: folders first, so `@Desktop` leads with the folder
-            # rather than a file that merely fuzzy-matches the same letters.
-            ranked.sort(key=lambda r: (r[0], not r[3], len(r[1]), r[1]))
-            tag = prefix_tag or "file"
-            for _, rel, basename, is_dir in ranked[:30]:
-                items.append(
-                    {
-                        "text": f"@{'folder' if is_dir else tag}:{rel}{'/' if is_dir else ''}",
-                        "display": basename + ("/" if is_dir else ""),
-                        "meta": "dir" if is_dir else os.path.dirname(rel),
-                    }
-                )
-
-            # Bare-word `@name` may equally be an agent mention — surface
-            # matching profiles ABOVE file hits (there are at most a handful,
-            # and a user typing `@tur` for a bot shouldn't have to dig).
-            if not prefix_tag:
-                items = _profile_mention_items(path_part) + items
-
-            return _ok(rid, {"items": items})
-
-        expanded = _normalize_completion_path(path_part) if path_part else "."
-        if expanded == "." or not expanded:
-            search_dir, match = ".", ""
-        elif expanded.endswith("/"):
-            search_dir, match = expanded, ""
-        else:
-            search_dir = os.path.dirname(expanded) or "."
-            match = os.path.basename(expanded)
-
-        search_dir = (
-            search_dir if os.path.isabs(search_dir) else os.path.join(root, search_dir)
-        )
-        if not os.path.isdir(search_dir):
-            return _ok(rid, {"items": []})
-
-        want_dir = prefix_tag == "folder"
-        match_lower = match.lower()
-        for entry in sorted(os.listdir(search_dir)):
-            if match and not entry.lower().startswith(match_lower):
-                continue
-            if is_context and entry in _FUZZY_FALLBACK_EXCLUDES:
-                continue
-            if is_context and not prefix_tag and entry.startswith("."):
-                continue
-            full = os.path.join(search_dir, entry)
-            is_dir = os.path.isdir(full)
-            # Explicit `@folder:` / `@file:` — honour the user's filter.  Skip
-            # the opposite kind instead of auto-rewriting the completion tag,
-            # which used to defeat the prefix and let `@folder:` list files.
-            if prefix_tag and want_dir != is_dir:
-                continue
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            suffix = "/" if is_dir else ""
-
-            if is_context and prefix_tag:
-                text = f"@{prefix_tag}:{rel}{suffix}"
-            elif is_context:
-                kind = "folder" if is_dir else "file"
-                text = f"@{kind}:{rel}{suffix}"
-            elif word.startswith("~"):
-                text = "~/" + os.path.relpath(full, os.path.expanduser("~")) + suffix
-            elif word.startswith("./"):
-                text = "./" + rel + suffix
-            else:
-                text = rel + suffix
-
-            items.append(
-                {
-                    "text": text,
-                    "display": entry + suffix,
-                    "meta": "dir" if is_dir else "",
-                }
-            )
-            if len(items) >= 30:
-                break
-    except Exception as e:
-        return _err(rid, 5021, str(e))
-
-    # Bare-word `@name` (including single characters, which skip the fuzzy
-    # branch) may be an agent mention — profiles rank above path entries.
-    try:
-        if is_context and not prefix_tag and path_part and "/" not in path_part:
+def _path_completion_items(word: str, root: str, session_key: str | None, local: bool) -> list[dict]:
+    """``complete.path``'s items for ``word`` resolved against ``root``; the shared gateway serves the
+    same listing against a local session's own folder (``gateway/session_complete_path.py``)."""
+    is_context = word.startswith("@")
+    query = word[1:] if is_context else word
+    if is_context and not query:
+        return _at_root_items()
+    # Plugin `@<prefix>:<query>` runs before the built-in file/folder branching.
+    if is_context and ":" in query:
+        pfx, _, qval = query.partition(":")
+        if pfx not in _BUILTIN_AT_PREFIXES and (plugin_items := _plugin_reference_items(pfx, qval)) is not None:
+            return plugin_items
+    # Bare `@folder` lists as soon as the keyword is typed (the static `@folder:` hint is not accepted).
+    if is_context and (query in {"file", "folder"} or query.startswith(("file:", "folder:"))):
+        prefix_tag, _, path_part = query.partition(":")
+    else:
+        prefix_tag, path_part = "", query
+    # `@/foo` usually means "foo, from here": absolute only when that prefix exists,
+    # else resolve relative to cwd (`@/Desktop` must not dead-end; `@/usr/local` still resolves).
+    # Host probes (this one and the fuzzy repo walk) say nothing about a non-local backend's tree.
+    if (
+        is_context and path_part.startswith("/") and not path_part.startswith("//")
+        and local and not _abs_completion_prefix_exists(path_part)):
+        path_part = path_part.lstrip("/")
+    bare_word = is_context and path_part and "/" not in path_part
+    if local and bare_word and len(path_part.strip()) >= 2 and prefix_tag != "folder":
+        items = _fuzzy_basename_items(root, path_part, prefix_tag)
+    else:
+        items = _dir_listing_items(root, word, path_part, prefix_tag, is_context, session_key, local)
+    # Bare-word `@name` may be an agent mention: profiles rank ABOVE file hits.
+    if bare_word and not prefix_tag:
+        with contextlib.suppress(Exception):
             items = _profile_mention_items(path_part) + items
-    except Exception:
-        pass
-
-    return _ok(rid, {"items": items})
+    return items
 
 
 @method("complete.slash")
+@_catch(5020)
 def _(rid, params: dict) -> dict:
-    text = params.get("text", "")
-    if not text.startswith("/"):
-        return _ok(rid, {"items": []})
+    from tui_gateway.command_discovery import slash_completions
+    # Skill/bundle lookups are home- and cwd-keyed: bind the calling session's profile and workspace so
+    # the popup offers the project-local skills ``command.dispatch`` accepts for that session (#114359).
+    # A new-chat draft has no session yet: it names its rail-selected ``profile`` instead (#124651).
+    scope = _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
+                                profile=params.get("profile"))
+    return _ok(rid, slash_completions(params.get("text", ""), scope=scope))
 
-    try:
-        from hermes_cli.commands import SlashCommandCompleter
-        from prompt_toolkit.document import Document
-        from prompt_toolkit.formatted_text import to_plain_text
 
-        from agent.skill_commands import get_skill_commands
-        from agent.skill_bundles import get_skill_bundles
+def _session_agent(params: dict):
+    session = _sessions.get(params.get("session_id", ""))
+    return session.get("agent") if session else None
 
-        completer = SlashCommandCompleter(
-            skill_commands_provider=lambda: get_skill_commands(),
-            skill_bundles_provider=lambda: get_skill_bundles(),
-        )
-        doc = Document(text, len(text))
-        # Skill commands and bundles are the only completions offered for an
-        # inline `/skill` reference typed mid-message, so the class has to
-        # reach the TUI as data. Derived from the same providers the completer
-        # uses — no sniffing the ⚡/▣ meta glyphs, which are display text.
-        skill_names = {
-            key.lstrip("/").lower()
-            for key in (*get_skill_commands(), *get_skill_bundles())
-        }
-        items = [
-            {
-                "text": c.text,
-                # prompt_toolkit gives us FormattedText (a list of (style,
-                # text) tuples) for display/display_meta. Serialize both as
-                # plain strings — the TUI's CompletionItem.display contract
-                # is a string, and sending the raw list trips Ink's row
-                # layout into 1-char truncation of the next column.
-                "display": to_plain_text(c.display) if c.display else c.text,
-                "meta": to_plain_text(c.display_meta) if c.display_meta else "",
-                "kind": (
-                    "skill"
-                    if c.text.strip().lstrip("/").lower() in skill_names
-                    else "command"
-                ),
-            }
-            for c in completer.get_completions(doc, None)
-        ]
 
-        # Rank and bound the list (see _rank_slash_completions) while a
-        # `/token` is under the cursor — the one stage skills are offered at.
-        # An argument stage (`/personality `, `/details c`) keeps the order
-        # its own command chose.
-        if text.rsplit(" ", 1)[-1].startswith("/"):
-            score_of = None
-            # Description-aware fuzzy scoring (ported from grok-cli's slash
-            # menu) at the command-token stage: the completer above only
-            # emits name-prefix matches, so merge in catalog entries whose
-            # name SUBSTRING or DESCRIPTION words match the query — typing
-            # `/summary` surfaces a command whose description mentions
-            # summaries. Command matches always outrank description matches.
-            if " " not in text and len(text) > 1:
-                from tui_gateway.slash_fuzzy import (
-                    fuzzy_rank_slash_items,
-                    normalize_slash_search_query,
-                )
+def _model_skew_err(rid) -> dict | None:
+    """#99859 (R2): refuse model-serving/holding RPCs when this process runs stale
+    code — the TUI/desktop would otherwise resolve a post-update model string against
+    stale cached modules (the reporter's agent_init_failed). Mirrors the dashboard's
+    ``_dashboard_code_skew_guard`` and the gateway's ``_model_switch_skew_guard``;
+    never a false positive (non-git installs detect nothing)."""
+    from gateway.code_skew import detect_code_skew
 
-                universe = [
-                    {
-                        "text": c.text,
-                        "display": to_plain_text(c.display) if c.display else c.text,
-                        "meta": to_plain_text(c.display_meta) if c.display_meta else "",
-                        "kind": (
-                            "skill"
-                            if c.text.strip().lstrip("/").lower() in skill_names
-                            else "command"
-                        ),
-                    }
-                    for c in completer.get_completions(Document("/", 1), None)
-                ]
-                items, score_of = fuzzy_rank_slash_items(
-                    items, universe, normalize_slash_search_query(text)
-                )
+    skew = detect_code_skew()
+    if not skew:
+        return None
+    boot_rev, disk_rev = skew
+    from agent.i18n import t
 
-            usage, origin_of = _skill_usage_lookup()
-            items = _rank_slash_completions(
-                items, usage, origin_of, browsing=text == "/", score_of=score_of
-            )
-        else:
-            items = items[:_SLASH_COMPLETION_LIMIT]
-
-        text_lower = text.lower()
-        extras = [
-            {
-                "text": "/density",
-                "display": "/density",
-                "meta": "Toggle compact display mode",
-                "kind": "command",
-            },
-            {
-                "text": "/details",
-                "display": "/details",
-                "meta": "Control agent detail visibility",
-                "kind": "command",
-            },
-            {
-                "text": "/logs",
-                "display": "/logs",
-                "meta": "Show recent gateway log lines",
-                "kind": "command",
-            },
-            {
-                "text": "/mouse",
-                "display": "/mouse",
-                "meta": "Set mouse tracking preset [on|off|toggle|wheel|buttons|all]",
-                "kind": "command",
-            },
-        ]
-        for extra in extras:
-            if extra["text"].startswith(text_lower) and not any(
-                item["text"] == extra["text"] for item in items
-            ):
-                items.append(extra)
-
-        details_items = _details_completions(text)
-        if details_items is not None:
-            return _ok(
-                rid,
-                {
-                    "items": details_items,
-                    "replace_from": text.rfind(" ") + 1 if " " in text else len(text),
-                },
-            )
-
-        return _ok(
-            rid,
-            {"items": items, "replace_from": text.rfind(" ") + 1 if " " in text else 1},
-        )
-    except Exception as e:
-        return _err(rid, 5020, str(e))
+    return _err(rid, 5098, t("gateway.model.error_prefix", error=t(
+        "gateway.model.err_skew", boot_rev=boot_rev, disk_rev=disk_rev)))
 
 
 @method("model.options")
+@_profile_scoped
+@_catch(5033)
 def _(rid, params: dict) -> dict:
-    try:
-        from hermes_cli.inventory import build_model_options_payload
+    skew = _model_skew_err(rid)
+    if skew is not None:
+        return skew
+    from hermes_cli.inventory import build_model_options_payload
+    # A spawned agent owns the live provider/model/base_url; empty attributes must
+    # NOT clobber disk config (with_overrides is truthy-only).
+    payload = build_model_options_payload(
+        _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
+        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh")))
+    # CN fork: slug_filter (optional list[str]) restricts which canonical provider
+    # rows are emitted, so a region-specific client can avoid surfacing providers
+    # its users will never configure. User-defined/custom rows outside
+    # CANONICAL_PROVIDERS always pass through.
+    slug_filter_raw = params.get("slug_filter")
+    if isinstance(slug_filter_raw, list):
         from hermes_cli.models import CANONICAL_PROVIDERS
-
-        session = _sessions.get(params.get("session_id", ""))
-        agent = session.get("agent") if session else None
-        # slug_filter (optional list[str]) restricts which canonical provider
-        # rows are emitted, so a region-specific client can avoid surfacing
-        # providers its users will never configure. User-defined/custom rows
-        # outside CANONICAL_PROVIDERS always pass through.
-        slug_filter_raw = params.get("slug_filter")
-        slug_filter = (
-            {str(s) for s in slug_filter_raw if isinstance(s, str)}
-            if isinstance(slug_filter_raw, list)
-            else None
-        )
-        # Layer agent-session state on top of disk config — once an agent
-        # is spawned, IT owns the live provider/model/base_url. Empty
-        # agent attributes must NOT clobber disk config (with_overrides
-        # is truthy-only).
-        ctx = _model_picker_context(agent)
-        payload = build_model_options_payload(
-            ctx,
-            explicit_only=bool(params.get("explicit_only")),
-            include_unconfigured=bool(params.get("include_unconfigured")),
-            refresh=bool(params.get("refresh")),
-        )
-        if slug_filter is not None:
-            canonical_slugs = {entry.slug for entry in CANONICAL_PROVIDERS}
-            payload["providers"] = [
-                provider
-                for provider in payload.get("providers", [])
-                if provider.get("slug") not in canonical_slugs
-                or provider.get("slug") in slug_filter
-            ]
-        return _ok(rid, payload)
-    except Exception as e:
-        return _err(rid, 5033, str(e))
+        slug_filter = {str(s) for s in slug_filter_raw if isinstance(s, str)}
+        canonical_slugs = {entry.slug for entry in CANONICAL_PROVIDERS}
+        payload["providers"] = [
+            provider for provider in payload.get("providers", [])
+            if provider.get("slug") not in canonical_slugs or provider.get("slug") in slug_filter
+        ]
+    return _ok(rid, payload)
 
 
 @method("model.save_key")
+@_profile_scoped
+@_catch(5034)
 def _(rid, params: dict) -> dict:
-    """Save an API key for a provider, then return its refreshed model list.
-
-    Params:
-        slug: provider slug (e.g. "deepseek", "xai")
-        api_key: the key value to save
-
-    Returns the provider dict with models populated (same shape as
-    model.options entries) on success.
-    """
-    try:
-        from hermes_cli.auth import PROVIDER_REGISTRY
-        from hermes_cli.config import is_managed
-        from hermes_cli.inventory import build_models_payload
-
-        slug = (params.get("slug") or "").strip()
-        api_key = (params.get("api_key") or "").strip()
-        if not slug or not api_key:
-            return _err(rid, 4001, "slug and api_key are required")
-
-        if is_managed():
-            return _err(rid, 4006, "managed install — credentials are read-only")
-
-        pconfig = PROVIDER_REGISTRY.get(slug)
-        if not pconfig:
-            return _err(rid, 4002, f"unknown provider: {slug}")
-        if pconfig.auth_type != "api_key":
-            return _err(
-                rid,
-                4003,
-                f"{pconfig.name} uses {pconfig.auth_type} auth — "
-                f"run `hermes model` to configure",
-            )
-        if not pconfig.api_key_env_vars:
-            return _err(rid, 4004, f"no env var defined for {pconfig.name}")
-
-        # Save the key to ~/.hermes/.env via the unified credential lifecycle
-        # so any stale config.yaml mirror of the previous key (model.api_key,
-        # custom_providers[*].api_key) is rotated in the same action (#62269).
-        env_var = pconfig.api_key_env_vars[0]
-        from hermes_cli.credential_lifecycle import save_provider_env_credential
-
-        save_provider_env_credential(env_var, api_key)
-        # Also set in current process so the refreshed inventory sees it.
-        import os
-
-        os.environ[env_var] = api_key
-
-        # Refresh provider data via the shared inventory builder so this
-        # surface stays in lock-step with model.options + dashboard
-        # /api/model/options. picker_hints=True ensures the returned row
-        # carries `authenticated` for the TUI frontend.
-        session = _sessions.get(params.get("session_id", ""))
-        agent = session.get("agent") if session else None
-        ctx = _model_picker_context(agent)
-        payload = build_models_payload(
-            ctx, picker_hints=True, max_models=50,
-        )
-        provider_data = next(
-            (p for p in payload["providers"] if p["slug"] == slug), None
-        )
-        if provider_data is None:
-            # Key was saved but provider didn't appear — still return success.
-            provider_data = {
-                "slug": slug,
-                "name": pconfig.name,
-                "is_current": False,
-                "models": [],
-                "total_models": 0,
-                "authenticated": True,
-            }
-        # picker_hints sets `authenticated` from the row state, but the
-        # synthetic fallback above doesn't go through that path.
-        provider_data["authenticated"] = True
-        return _ok(rid, {"provider": provider_data})
-    except Exception as e:
-        return _err(rid, 5034, str(e))
+    """Save an API key for ``slug``; return its refreshed provider row (model.options shape + ``authenticated``)."""
+    skew = _model_skew_err(rid)
+    if skew is not None:
+        return skew
+    from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.config import is_managed
+    slug, api_key = (params.get("slug") or "").strip(), (params.get("api_key") or "").strip()
+    if not slug or not api_key:
+        return _err(rid, 4001, "slug and api_key are required")
+    if is_managed():
+        return _err(rid, 4006, "managed install — credentials are read-only")
+    if not (pconfig := PROVIDER_REGISTRY.get(slug)):
+        return _err(rid, 4002, f"unknown provider: {slug}")
+    if pconfig.auth_type != "api_key":
+        return _err(rid, 4003, f"{pconfig.name} uses {pconfig.auth_type} auth — run `hermes model` to configure")
+    if not pconfig.api_key_env_vars:
+        return _err(rid, 4004, f"no env var defined for {pconfig.name}")
+    # Save the key to ~/.hermes/.env via the unified credential lifecycle so any stale config.yaml mirror of
+    # the previous key (model.api_key, custom_providers[*].api_key) is rotated in the same action (#62269).
+    env_var = pconfig.api_key_env_vars[0]
+    from hermes_cli.config import load_env
+    from hermes_cli.credential_lifecycle import save_provider_env_credential  # also rotates stale config.yaml mirrors
+    previous = load_env().get(env_var)
+    # Under the profile scope the save publishes into the addressed profile's secret scope (and the
+    # shared os.environ only for the launch profile), so the refreshed inventory below sees it.
+    save_provider_env_credential(env_var, api_key)
+    if api_key != previous:  # a same-key re-save connects nothing new
+        from hermes_cli.observability.shared_metrics_setup import record_provider_setup_done
+        record_provider_setup_done(_resolve_session_platform(), slug, background=True)
+    # The launch profile's boot record may still say "nothing configured"; the gated picker's own chat
+    # waits on setup.status, so the fresh key must move the record (+ setup.ready). reconcile_record
+    # leaves it alone when the bound home is another profile's.
+    from hermes_cli.free_tier_bootstrap import reconcile_record
+    reconcile_record()
+    # Shared inventory builder (lock-step with model.options / dashboard); picker_hints carries `authenticated`.
+    from hermes_cli.inventory import build_models_payload
+    # Uncapped, as model.options: the refreshed row replaces the full one in the picker (#129260).
+    payload = build_models_payload(_model_picker_context(_session_agent(params)), picker_hints=True)
+    provider_data = next((p for p in payload["providers"] if p["slug"] == slug), None)
+    if provider_data is None:  # key saved but provider didn't appear — still success
+        provider_data = {"slug": slug, "name": pconfig.name, "is_current": False, "models": [], "total_models": 0}
+    provider_data["authenticated"] = True  # synthetic fallback bypasses picker_hints
+    return _ok(rid, {"provider": provider_data})
 
 
 @method("model.disconnect")
+@_profile_scoped
+@_catch(5035)
 def _(rid, params: dict) -> dict:
-    """Remove credentials for a provider.
+    """Remove all credentials (env keys AND OAuth/pool state) for provider ``slug``."""
+    from hermes_cli import managed_scope
+    from hermes_cli.auth import PROVIDER_REGISTRY, clear_provider_auth
+    from hermes_cli.config import env_write_refusal, load_env
+    from hermes_cli.credential_lifecycle import remove_provider_env_credential
+    if not (slug := (params.get("slug") or "").strip()):
+        return _err(rid, 4001, "slug is required")
+    pconfig = PROVIDER_REGISTRY.get(slug)
+    # Remove EVERY env var plus its mirrors or the provider resurrects in the picker after restart.
+    env_vars = (pconfig.api_key_env_vars if pconfig else None) or ()
+    # Ask the .env lock about every var before removing any: a refusal part-way through left the earlier stores
+    # stripped. A locked var that holds nothing is no refusal (a package-managed install keeps keys in auth.json).
+    removable = []
+    for ev in env_vars:
+        if (refusal := env_write_refusal(ev, "remove")) is None:
+            removable.append(ev)
+        elif managed_scope.is_env_managed(ev) or os.environ.get(ev) or load_env().get(ev):
+            return _err(rid, 5035, refusal)
+    cleared_env = any([remove_provider_env_credential(ev).get("found") for ev in removable])
+    cleared_auth = clear_provider_auth(slug)  # full disconnect: OAuth grants go too
+    if not cleared_env and not cleared_auth:
+        return _err(rid, 4005, f"no credentials found for {slug}")
+    return _ok(rid, {"slug": slug, "name": pconfig.name if pconfig else slug, "disconnected": True})
+
+
+# ── CN fork P-036/P-086: provider.probe / provider.models (settings "测试连接" + refresh picker) ──
+
+
+def _build_probe_url_candidates(base_url: str) -> list[str]:
+    """List candidate /models URLs to try for a provider's base_url.
+
+    Provider base URLs are inconsistent: deepseek is bare-host, alibaba
+    embeds /compatible-mode/v1, minimax-cn uses /anthropic for inference but
+    /v1/models on the host root. Try several patterns and return the first
+    that responds, so a single probe handler covers OpenAI-compat,
+    Anthropic-compat, and the awkward middle ground.
+    """
+    from urllib.parse import urlparse
+
+    s = base_url.rstrip("/")
+    candidates: list[str] = []
+
+    # Already /v1-style — append /models directly.
+    if s.endswith("/v1") or s.endswith("/compatible-mode/v1"):
+        candidates.append(f"{s}/models")
+
+    # Anthropic-protocol — strip suffix, probe the OpenAI-style /v1/models
+    # at the same host (most providers expose both — minimaxi.com is a
+    # prime example: /anthropic for inference, /v1/models for discovery).
+    if s.endswith("/anthropic"):
+        candidates.append(f"{s[: -len('/anthropic')]}/v1/models")
+
+    # Generic /v1/models fallback when the base_url has no recognizable suffix.
+    if not s.endswith("/v1") and not s.endswith("/compatible-mode/v1"):
+        candidates.append(f"{s}/v1/models")
+
+    # Host-root /v1/models as last resort (handles odd nested paths).
+    parsed = urlparse(s)
+    host_root = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    if host_root not in candidates:
+        candidates.append(host_root)
+
+    return candidates
+
+
+def _build_anthropic_probe_url_candidates(base_url: str) -> list[str]:
+    """Candidate /models URLs for an Anthropic-protocol (Claude Code relay) base_url.
+
+    Anthropic base URLs mirror what the SDK expects — it appends
+    ``/v1/messages`` itself, so bases are usually bare (``https://relay.example``)
+    or end in a vendor path (``…/api/claudecode``). The models listing lives at
+    ``{base}/v1/models`` (Anthropic's native models endpoint, same
+    ``data[].id`` shape as OpenAI). Some relays only expose it at the host
+    root, so that stays as a fallback.
+    """
+    from urllib.parse import urlparse
+
+    s = base_url.rstrip("/")
+    candidates: list[str] = []
+
+    if s.endswith("/v1"):
+        candidates.append(f"{s}/models")
+    else:
+        candidates.append(f"{s}/v1/models")
+
+    parsed = urlparse(s)
+    host_root = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    if host_root not in candidates:
+        candidates.append(host_root)
+
+    return candidates
+
+
+def _parse_probe_api_mode(value: object) -> str | None:
+    """Whitelist the probe-relevant api_mode; anything else means default OpenAI."""
+    return "anthropic_messages" if value == "anthropic_messages" else None
+
+
+def _fetch_provider_model_ids(
+    base_url: str, api_key: str, timeout_s: float, api_mode: str | None = None,
+    *, exact_models_root: bool = False,
+) -> dict:
+    """GET the first responding /models candidate and parse its model ids.
+
+    Shared by ``provider.probe`` (connectivity test, samples 5) and
+    ``provider.models`` (refresh picker, full list). Returns a normalized dict::
+
+        {ok, model_ids, status_code, latency_ms, error, error_kind}
+
+    ``api_key`` may be empty — local servers (Ollama, LM Studio) need none, so
+    the Authorization header is only attached when a key is present. Failures
+    are returned as data (never raised) so callers wrap them in an ``_ok``
+    envelope and the UI can branch on ``error_kind``.
+
+    ``api_mode="anthropic_messages"`` switches both the URL candidates and the
+    auth headers to the Anthropic protocol (``x-api-key`` +
+    ``anthropic-version``, mirroring ``hermes_cli.models.probe_api_models``) —
+    Claude Code relays reject ``Authorization: Bearer``-only requests, so the
+    OpenAI-style probe misreported valid keys as auth failures.
+    """
+    import time
+    import httpx
+
+    if api_mode == "anthropic_messages":
+        candidates = _build_anthropic_probe_url_candidates(base_url)
+        headers = (
+            {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            if api_key
+            else {}
+        )
+    else:
+        candidates = _build_probe_url_candidates(base_url)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if exact_models_root:
+        candidates = [f"{base_url.rstrip('/')}/models"]
+    timeout_ms = int(timeout_s * 1000)
+    last_status: int | None = None
+    last_error: str | None = None
+
+    for url in candidates:
+        try:
+            start = time.monotonic()
+            resp = httpx.get(url, headers=headers, timeout=timeout_s)
+            latency_ms = int((time.monotonic() - start) * 1000)
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {}
+                raw_models = data.get("data", []) if isinstance(data, dict) else []
+                model_ids = [
+                    str(m.get("id", "")).strip()
+                    for m in raw_models
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                return {
+                    "ok": True,
+                    "model_ids": model_ids,
+                    "status_code": 200,
+                    "latency_ms": latency_ms,
+                    "error": None,
+                    "error_kind": None,
+                }
+
+            last_status = resp.status_code
+            # Auth failures are terminal — no point trying other URL patterns
+            # since they'd return the same 401/403.
+            if resp.status_code in (401, 403):
+                return {
+                    "ok": False,
+                    "model_ids": [],
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "error": f"API key rejected (HTTP {resp.status_code})",
+                    "error_kind": "auth",
+                }
+            # 404 / 405 → try next candidate URL
+            last_error = f"HTTP {resp.status_code}"
+        except httpx.TimeoutException:
+            return {
+                "ok": False,
+                "model_ids": [],
+                "status_code": None,
+                "latency_ms": timeout_ms,
+                "error": f"timed out after {timeout_ms}ms",
+                "error_kind": "timeout",
+            }
+        except httpx.HTTPError as e:
+            last_error = str(e) or "network error"
+
+    return {
+        "ok": False,
+        "model_ids": [],
+        "status_code": last_status,
+        "latency_ms": 0,
+        "error": last_error or "no /models endpoint responded",
+        "error_kind": "http" if last_status else "network",
+    }
+
+
+# These desktop presets have credentials for listing, but must keep their
+# existing custom-provider routing for inference.
+_LISTING_PRESETS = {
+    "zai-coding-cn": ("https://open.bigmodel.cn/api/coding/paas/v4", "GLM_CODING_API_KEY"),
+    "zai-coding-global": ("https://api.z.ai/api/coding/paas/v4", "ZAI_CODING_API_KEY"),
+}
+
+
+def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str]:
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    api_key = str(params.get("api_key") or "").strip()
+    base_url = str(params.get("base_url") or "").strip().rstrip("/")
+    if provider in _LISTING_PRESETS:
+        from hermes_cli.config import get_env_value, load_config_readonly
+
+        default_url, env_var = _LISTING_PRESETS[provider]
+        saved = (load_config_readonly().get("providers") or {}).get(provider) or {}
+        saved_url = str(saved.get("base_url") or saved.get("api") or default_url).strip().rstrip("/")
+        target_url = base_url or saved_url
+        if not target_url.lower().startswith("https://"):
+            return target_url, ""
+        if api_key or target_url != saved_url:
+            return target_url, api_key
+        saved_key = str(saved.get("api_key") or "").strip()
+        key_env = str(saved.get("key_env") or saved.get("api_key_env") or env_var).strip()
+        return target_url, saved_key or (get_env_value(key_env) or "").strip()
+
+    preset = PROVIDER_REGISTRY.get(provider)
+    if preset:
+        base_url = base_url or (preset.inference_base_url or "").rstrip("/")
+        if not api_key:
+            for env_var in preset.api_key_env_vars or ():
+                api_key = os.getenv(env_var, "").strip()
+                if api_key:
+                    break
+    return base_url, api_key
+
+
+@method("provider.probe")
+def _(rid, params: dict) -> dict:
+    """Lightweight connectivity check against a provider's /models endpoint.
+
+    Lets the settings UI offer a "测试连接" button so users can verify their
+    API key + network + endpoint resolves to something live, without firing
+    a real chat request. Cheap and safe — GET, no body, short timeout.
 
     Params:
-        slug: provider slug (e.g. "deepseek", "xai")
+        provider: provider slug (e.g. "deepseek")
+        api_key: optional override; falls back to PROVIDER_REGISTRY env var
+        base_url: optional override; falls back to PROVIDER_REGISTRY default
+        api_mode: optional; "anthropic_messages" probes with the Anthropic
+            protocol (x-api-key auth), anything else uses OpenAI-style
+        timeout_ms: optional, default 5000, clamped 1000-30000
 
-    Returns success status and the provider's slug.
+    Returns ProbeResult dict (always _ok envelope — auth/network failures
+    are *data*, not RPC errors, so the UI can branch on error_kind without
+    JSON-RPC plumbing).
     """
     try:
-        from hermes_cli.auth import PROVIDER_REGISTRY, clear_provider_auth
-        from hermes_cli.credential_lifecycle import remove_provider_env_credential
+        provider = str(params.get("provider", "")).strip()
+        if not provider:
+            return _err(rid, 5040, "provider parameter is required")
 
-        slug = (params.get("slug") or "").strip()
-        if not slug:
-            return _err(rid, 4001, "slug is required")
+        base_url, api_key = _provider_listing_connection(params, provider)
+        if not base_url:
+            return _err(rid, 5041, f"unknown provider: {provider}")
 
-        pconfig = PROVIDER_REGISTRY.get(slug)
-        cleared_env = False
-        cleared_auth = False
+        try:
+            timeout_ms = int(params.get("timeout_ms", 5000))
+        except (TypeError, ValueError):
+            timeout_ms = 5000
+        timeout_ms = max(1000, min(timeout_ms, 30000))
 
-        # Remove API key env vars from .env and process, plus every mirror
-        # (env-seeded credential_pool entries, provider model cache rows,
-        # value-matched config.yaml api_key copies) via the unified helper —
-        # otherwise the provider resurrects in the picker after restart
-        # (#51071 / #59761).
-        if pconfig and pconfig.api_key_env_vars:
-            for ev in pconfig.api_key_env_vars:
-                if remove_provider_env_credential(ev).get("found"):
-                    cleared_env = True
-
-        # Clear OAuth / credential pool state. This is a full provider
-        # disconnect (TUI "disconnect" action), so removing OAuth grants
-        # here is the documented intent — unlike the key-only delete paths.
-        cleared_auth = clear_provider_auth(slug)
-
-        if not cleared_env and not cleared_auth:
-            return _err(rid, 4005, f"no credentials found for {slug}")
-
-        provider_name = pconfig.name if pconfig else slug
-        return _ok(
-            rid,
-            {
-                "slug": slug,
-                "name": provider_name,
-                "disconnected": True,
-            },
+        result = _fetch_provider_model_ids(
+            base_url,
+            api_key,
+            timeout_ms / 1000.0,
+            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            exact_models_root=provider in _LISTING_PRESETS,
         )
+        model_ids = result["model_ids"]
+        return _ok(rid, {
+            "ok": result["ok"],
+            "latency_ms": result["latency_ms"],
+            "model_count": len(model_ids),
+            "sample_models": model_ids[:5],
+            "status_code": result["status_code"],
+            "error": result["error"],
+            "error_kind": result["error_kind"],
+        })
     except Exception as e:
-        return _err(rid, 5035, str(e))
+        return _err(rid, 5042, str(e))
+
+
+@method("provider.models")
+def _(rid, params: dict) -> dict:
+    """Full model-id list for a provider's /models endpoint (refresh picker).
+
+    Like ``provider.probe`` but returns the *complete* list (probe only samples
+    5) and tolerates an empty api_key — local servers (Ollama, LM Studio,
+    vLLM) need none. The desktop's model picker calls this through the gateway
+    instead of fetching the LAN endpoint directly, so a self-hosted provider on
+    a private IP (e.g. http://192.168.x.x:11434/v1) is reachable from the
+    backend rather than being blocked by the desktop's external-request SSRF
+    guard.
+
+    Params:
+        provider: provider slug (e.g. "deepseek"); only used for env-var/base
+            fallback, so custom providers may pass any non-empty placeholder.
+        api_key: optional override; falls back to PROVIDER_REGISTRY env var.
+        base_url: optional override; falls back to PROVIDER_REGISTRY default.
+        api_mode: optional; "anthropic_messages" lists with the Anthropic
+            protocol (x-api-key auth), anything else uses OpenAI-style.
+        timeout_ms: optional, default 8000, clamped 1000-30000.
+
+    Returns (always _ok envelope; failures are data, not RPC errors)::
+
+        {ok, models, model_count, status_code, error, error_kind}
+    """
+    try:
+        provider = str(params.get("provider", "")).strip()
+        if not provider:
+            return _err(rid, 5043, "provider parameter is required")
+
+        base_url, api_key = _provider_listing_connection(params, provider)
+        if not base_url:
+            return _err(rid, 5044, f"unknown provider: {provider}")
+
+        try:
+            timeout_ms = int(params.get("timeout_ms", 8000))
+        except (TypeError, ValueError):
+            timeout_ms = 8000
+        timeout_ms = max(1000, min(timeout_ms, 30000))
+
+        result = _fetch_provider_model_ids(
+            base_url,
+            api_key,
+            timeout_ms / 1000.0,
+            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            exact_models_root=provider in _LISTING_PRESETS,
+        )
+        return _ok(rid, {
+            "ok": result["ok"],
+            "models": result["model_ids"],
+            "model_count": len(result["model_ids"]),
+            "status_code": result["status_code"],
+            "error": result["error"],
+            "error_kind": result["error_kind"],
+        })
+    except Exception as e:
+        return _err(rid, 5045, str(e))
 
 
 def register(server) -> None:
-    """Bind this module's handlers onto ``server``'s globals and registry."""
-    _registry.install(server)
+    """Rebind this module's helpers + handlers onto ``server`` and register the handlers."""
+    bind_module(globals(), server, skip=("_",))

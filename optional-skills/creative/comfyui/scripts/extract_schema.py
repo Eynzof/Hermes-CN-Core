@@ -25,13 +25,13 @@ Stdlib-only. Python 3.10+.
 from __future__ import annotations
 
 import argparse
-import orjson
+import json
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (  # noqa: E402
+from _common import (
     OUTPUT_NODES, PARAM_PATTERNS, PROMPT_FIELDS,
     is_link, iter_embedding_refs, iter_model_deps, iter_nodes, unwrap_workflow,
 )
@@ -286,21 +286,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with wf_path.open(encoding="utf-8-sig") as f:
-            payload = orjson.loads(f.read())
+            payload = json.load(f)
         workflow = unwrap_workflow(payload)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    except orjson.JSONDecodeError as e:
+    except json.JSONDecodeError as e:
         print(f"Error: invalid JSON — {e}", file=sys.stderr)
         return 1
 
     schema = extract_schema(workflow)
 
     if args.summary_only:
-        out = orjson.dumps(schema["summary"], option=orjson.OPT_INDENT_2).decode('utf-8')
+        out = json.dumps(schema["summary"], indent=2)
     else:
-        out = orjson.dumps(schema, default=str, option=orjson.OPT_INDENT_2).decode('utf-8')
+        out = json.dumps(schema, indent=2, default=str)
 
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")

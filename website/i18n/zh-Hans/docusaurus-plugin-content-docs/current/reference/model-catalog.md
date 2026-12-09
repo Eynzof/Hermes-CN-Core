@@ -13,10 +13,10 @@ Hermes 从托管于文档站点旁的 JSON 清单中获取 **OpenRouter** 和 **
 ## 线上清单 URL
 
 ```
-https://desktop.hermesagent.org.cn/api/model-catalog.json
+https://hermes-agent.nousresearch.com/docs/api/model-catalog.json
 ```
 
-通过 Hermes CN Desktop 官网镜像发布。真实来源位于本仓库的 `website/static/api/model-catalog.json`，然后由 landing 仓库镜像到 `public/api/model-catalog.json`。
+每次合并到 `main` 时，通过现有的 `deploy-site.yml` GitHub Pages 流水线发布。真实来源位于仓库的 `website/static/api/model-catalog.json`。
 
 ## Schema（模式）
 
@@ -48,7 +48,7 @@ https://desktop.hermesagent.org.cn/api/model-catalog.json
 
 - **`version`** — 整数类型的 schema 版本号。未来的 schema 会递增此值；Hermes 拒绝处理版本号未知的清单，并回退到硬编码快照。
 - **`metadata`** — 清单、provider 及模型级别的自由格式字典，支持任意键。Hermes 会忽略未知字段，因此你可以为条目添加注解（如 `"tier": "paid"`、`"tags": [...]` 等），无需协调 schema 变更。
-- **`description`** — 仅限 OpenRouter。驱动选择器徽章文本（`"recommended"`、`"free"` 或空字符串）。Nous Portal 不使用此字段——免费层级的限制由 Portal 的定价端点实时决定。
+- **`description`** — 仅限 OpenRouter。驱动选择器徽章文本（`"recommended"`、`"free"` 或空字符串）。Nous Portal 不使用此字段。
 - **定价和上下文长度**不在清单中。这些数据在获取时来自各 provider 的实时 API（`/v1/models` 端点、models.dev）。
 
 ## 获取行为
@@ -68,8 +68,8 @@ https://desktop.hermesagent.org.cn/api/model-catalog.json
 ```yaml
 model_catalog:
   enabled: true
-  url: https://desktop.hermesagent.org.cn/api/model-catalog.json
-  ttl_hours: 24
+  url: https://hermes-agent.nousresearch.com/docs/api/model-catalog.json
+  ttl_hours: 1
   providers: {}
 ```
 
@@ -98,6 +98,6 @@ model_catalog:
 python scripts/build_model_catalog.py
 ```
 
-然后将 `website/static/api/model-catalog.json` 的变更提交 PR 到 `main`，并把同一份 JSON 镜像到 `hermes-agent-cn-desktop-landing/public/api/model-catalog.json`。
+然后将 `website/static/api/model-catalog.json` 的变更提交 PR 到 `main`。文档站点在合并后自动部署，新清单将在几分钟内生效。
 
 你也可以直接手动编辑 JSON，用于不适合放入仓库内置快照的细粒度元数据变更——生成脚本只是便捷工具，并非唯一的真实来源。

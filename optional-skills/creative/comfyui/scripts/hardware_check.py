@@ -23,16 +23,14 @@ Usage:
 
 from __future__ import annotations
 
-import orjson
+import json
 import os
 import platform
-from agent.re_compat import re
+import re
 import shutil
 import subprocess
 import sys
 from typing import Any
-
-from tools.environments.windows_env import refresh_env_from_registry
 
 
 # Thresholds (GiB).
@@ -56,7 +54,7 @@ _COMFY_CLI_FLAG = {
 def _run(cmd: list[str], timeout: int = 8) -> str:
     try:
         out = subprocess.run(
-            cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, check=False
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, check=False
         )
         return (out.stdout or "") + (out.stderr or "")
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -133,7 +131,7 @@ def detect_rocm() -> dict | None:
     out = _run(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"])
     if out.strip().startswith("{"):
         try:
-            data = orjson.loads(out)
+            data = json.loads(out)
             cards = []
             for card_id, info in data.items():
                 if not card_id.startswith("card"):
@@ -156,7 +154,7 @@ def detect_rocm() -> dict | None:
                 if len(cards) > 1:
                     best["all_gpus"] = cards
                 return best
-        except orjson.JSONDecodeError:
+        except json.JSONDecodeError:
             pass
     # Fall back to text parsing
     out = _run(["rocm-smi", "--showproductname", "--showmeminfo", "vram"])
@@ -213,7 +211,6 @@ def detect_intel_arc() -> dict | None:
             return {"vendor": "intel", "name": "Intel Arc/Xe", "vram_gb": 0.0}
     # Windows: try Get-CimInstance
     if platform.system() == "Windows" and shutil.which("powershell"):
-        refresh_env_from_registry()
         out = _run(["powershell", "-NoProfile",
                     "Get-CimInstance Win32_VideoController | Select-Object Name | Format-List"])
         if "Intel" in out and ("Arc" in out or "Iris Xe" in out):
@@ -239,7 +236,6 @@ def total_system_ram_gb() -> float:
             return 0.0
     if sysname == "Windows":
         if shutil.which("powershell"):
-            refresh_env_from_registry()
             out = _run([
                 "powershell", "-NoProfile",
                 "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
@@ -454,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     report = build_report(check_pytorch=args.check_pytorch)
 
     if args.json:
-        print(orjson.dumps(report, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(report, indent=2))
     else:
         print(f"OS:        {report['os']} ({report['arch']})")
         if report.get("wsl"):

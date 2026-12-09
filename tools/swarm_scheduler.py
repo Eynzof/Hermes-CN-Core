@@ -25,7 +25,10 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+if TYPE_CHECKING:
+    from tools.agent_swarm import AgentSwarmSpec
 
 # ── Constants ─────────────────────────────────────────────────────────────
 
@@ -102,7 +105,7 @@ class SwarmBatchScheduler:
 
     def __init__(
         self,
-        specs: list["AgentSwarmSpec"],  # noqa: F821
+        specs: list["AgentSwarmSpec"],
         spawn_runner: Callable,
         resume_runner: Callable,
         on_result: Optional[Callable[[int, dict], None]] = None,

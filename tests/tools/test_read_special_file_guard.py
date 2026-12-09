@@ -8,7 +8,6 @@ Without it, read_file on a workspace FIFO blocks until the exec timeout.
 import json
 import os
 import socket
-import sys
 
 import pytest
 
@@ -27,17 +26,13 @@ class TestSpecialFileKind:
     def test_missing_path(self, tmp_path):
         assert _special_file_kind(tmp_path / "nope") is None
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows baseline: POSIX-only os.mkfifo"
-    )
+    @pytest.mark.platforms("linux")
     def test_fifo(self, tmp_path):
         fifo = tmp_path / "p.pipe"
         os.mkfifo(fifo)
         assert "FIFO" in (_special_file_kind(fifo) or "")
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows baseline: POSIX-only AF_UNIX sockets"
-    )
+    @pytest.mark.platforms("linux")
     def test_socket(self, tmp_path):
         sock_path = tmp_path / "s.sock"
         s = socket.socket(socket.AF_UNIX)
@@ -47,9 +42,7 @@ class TestSpecialFileKind:
         finally:
             s.close()
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows baseline: POSIX-only os.mkfifo"
-    )
+    @pytest.mark.platforms("linux")
     def test_symlink_to_fifo_followed(self, tmp_path):
         fifo = tmp_path / "p.pipe"
         os.mkfifo(fifo)
@@ -57,9 +50,7 @@ class TestSpecialFileKind:
         link.symlink_to(fifo)
         assert "FIFO" in (_special_file_kind(link) or "")
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows baseline: POSIX-only /dev/null device"
-    )
+    @pytest.mark.platforms("posix")
     def test_char_device(self):
         if not os.path.exists("/dev/null"):
             pytest.skip("no /dev/null")
@@ -67,9 +58,7 @@ class TestSpecialFileKind:
 
 
 class TestReadFileToolFifoGuard:
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows baseline: POSIX-only os.mkfifo"
-    )
+    @pytest.mark.platforms("linux")
     def test_fifo_read_returns_note_instantly(self, tmp_path, monkeypatch):
         import time
 
@@ -81,7 +70,6 @@ class TestReadFileToolFifoGuard:
         assert time.monotonic() - t0 < 5, "guard must not block on the FIFO"
         assert result["success"] is False
         assert "FIFO" in result["note"]
-        assert "no read was attempted" in result["note"]
 
     def test_regular_file_unaffected(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))

@@ -1,11 +1,11 @@
 """Tests for the PowerShell-aware quoting validator/repairer (pwsh_fix).
 
-``tools.environments.pwsh_fix.fix_pwsh_command`` validates a command under
+``terminal_backends.pwsh_fix.fix_pwsh_command`` validates a command under
 real PowerShell quoting rules and repairs it where possible (unclosed
 strings / here-strings / comments get their closing token appended, a
 trailing line comment / ``--%`` marker / dangling continuation gets a
 newline so the ``try{...}catch{...}`` wrapper in
-``tools.environments.local._wrap_command_powershell`` is not swallowed).
+``terminal_backends.local._wrap_command_powershell`` is not swallowed).
 
 Sections:
 
@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.environments.pwsh_fix import PwshFix, fix_pwsh_command
+from terminal_backends.pwsh_fix import PwshFix, fix_pwsh_command
 
 PWSH = shutil.which("pwsh")
 NEEDS_PWSH = pytest.mark.skipif(PWSH is None, reason="pwsh is not installed")
@@ -41,7 +41,7 @@ def _run_pwsh(cmd: str, timeout: int = 30) -> tuple[int, str]:
         [PWSH, "-NoP", "-NonI", "-C", cmd],
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=timeout, check=False,
     )
     return r.returncode, (r.stdout + r.stderr).strip()
 
@@ -411,7 +411,7 @@ class TestLocalPwshWrapperIntegration:
     """fix_pwsh_command runs inside LocalEnvironment's PowerShell wrappers."""
 
     def _env(self):
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "powershell"
@@ -428,7 +428,7 @@ class TestLocalPwshWrapperIntegration:
         assert "appended a closing `\"`" in env._pwsh_warnings[0]
 
     def test_unclosed_single_quote_repaired_for_pwsh_too(self) -> None:
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "pwsh"  # transform is skipped, fix still applies
@@ -471,7 +471,7 @@ class TestLocalPwshWrapperIntegration:
         assert env._pwsh_warnings
 
     def test_background_script_applies_fix(self) -> None:
-        from tools.environments.local import _build_powershell_background_script
+        from terminal_backends.local import _build_powershell_background_script
 
         script = _build_powershell_background_script(
             command='Write-Output "hello',
@@ -482,8 +482,8 @@ class TestLocalPwshWrapperIntegration:
 
     def test_fix_runs_before_transform(self) -> None:
         """fix_pwsh_command must run on the RAW command BEFORE pwsh_transform."""
-        from tools.environments import local as local_mod
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends import local as local_mod
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "powershell"
@@ -504,8 +504,8 @@ class TestLocalPwshWrapperIntegration:
         assert calls == ["fix", "transform"]
 
     def test_fix_and_transform_warnings_both_recorded(self) -> None:
-        from tools.environments import local as local_mod
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends import local as local_mod
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "powershell"
@@ -524,8 +524,8 @@ class TestLocalPwshWrapperIntegration:
         assert env._pwsh_warnings == ["fix warning", "transform warning"]
 
     def test_session_wrapper_fix_runs_before_transform(self) -> None:
-        from tools.environments import local as local_mod
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends import local as local_mod
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "powershell"
@@ -546,7 +546,7 @@ class TestLocalPwshWrapperIntegration:
         assert calls == ["fix", "transform"]
 
     def test_background_script_fix_runs_before_transform(self) -> None:
-        from tools.environments import local as local_mod
+        from terminal_backends import local as local_mod
 
         calls: list[str] = []
 

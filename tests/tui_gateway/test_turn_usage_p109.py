@@ -13,7 +13,7 @@ from tui_gateway import server
 
 
 class _ImmediateThread:
-    def __init__(self, target=None, daemon=None):
+    def __init__(self, target=None, daemon=None, **_kw):
         self._target = target
 
     def start(self):

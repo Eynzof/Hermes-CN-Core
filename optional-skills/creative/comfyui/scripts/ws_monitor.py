@@ -28,14 +28,14 @@ Falls back to a clear error message when not installed.
 from __future__ import annotations
 
 import argparse
-import orjson
+import json
 import struct
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (  # noqa: E402
+from _common import (
     DEFAULT_LOCAL_HOST, ENV_API_KEY, log, new_client_id, resolve_api_key, is_cloud_host,
 )
 
@@ -84,7 +84,7 @@ def parse_binary_frame(data: bytes) -> dict | None:
         if len(data) < meta_end:
             return None
         try:
-            meta = orjson.loads(data[8:meta_end].decode("utf-8"))
+            meta = json.loads(data[8:meta_end].decode("utf-8"))
         except Exception:
             meta = {"raw": data[8:meta_end][:200].decode("utf-8", "replace")}
         return {
@@ -125,10 +125,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import websocket  # type: ignore[import-not-found]
     except ImportError:
-        print(orjson.dumps({
+        print(json.dumps({
             "error": "websocket-client not installed",
             "install": "pip install websocket-client",
-        }).decode('utf-8'))
+        }))
         return 1
 
     api_key = resolve_api_key(args.api_key)
@@ -151,7 +151,10 @@ def main(argv: list[str] | None = None) -> int:
         preview_dir.mkdir(parents=True, exist_ok=True)
         log(f"Saving previews to {preview_dir}")
 
-    log(f"Connecting to {ws_url} (client_id={client_id})")
+    # The real URL can carry the Cloud token and --host userinfo; stderr lands in
+    # the agent transcript, so the diagnostic names only scheme, host and path.
+    host_part = netloc.rpartition("@")[2]
+    log(f"Connecting to {scheme}://{host_part}{base_path}/ws (client_id={client_id})")
     if args.prompt_id:
         log(f"Filtering messages to prompt_id={args.prompt_id}")
 
@@ -181,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
 
             try:
-                payload = orjson.loads(msg)
+                payload = json.loads(msg)
             except Exception:
                 continue
             mtype = payload.get("type", "")
@@ -251,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(fmt_color(f"[notification] {v}", DIM, color_on=color_on))
             else:
                 # Unknown / lightly-used types: print compactly
-                print(fmt_color(f"[{mtype}] {orjson.dumps(mdata, default=str).decode('utf-8')[:200]}", DIM, color_on=color_on))
+                print(fmt_color(f"[{mtype}] {json.dumps(mdata, default=str)[:200]}", DIM, color_on=color_on))
 
     except KeyboardInterrupt:
         log("Interrupted")

@@ -1,6 +1,6 @@
 """Invariant: the relay path sheds platform crypto — it re-validates nothing.
 
-Under the A2 trust model (see docs/relay-connector-contract.md §6), the
+Under the A2 trust model (see website/docs/developer-guide/relay-connector-contract.md §6), the
 *connector* is the sole crypto/identity boundary: it verifies/decrypts every
 inbound platform payload at the edge (it holds the tenant secrets), normalizes
 it to a tenant-scoped ``MessageEvent``, and forwards only the sanitized event.
@@ -21,12 +21,14 @@ from __future__ import annotations
 
 
 import ast
-from agent.re_compat import re
+import re
 from pathlib import Path
+
+from hermes_agent.compat.paths import current_path
 
 # gateway/relay package directory: tests/gateway/relay/ -> repo root parents[3].
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_RELAY_PKG = _REPO_ROOT / "gateway" / "relay"
+_RELAY_PKG = _REPO_ROOT / current_path("gateway/relay")
 
 # Modules / symbols that mean "platform crypto re-validation". If the relay path
 # imports any of these it has re-coupled the gateway to a platform secret.
@@ -72,7 +74,7 @@ def test_relay_package_calls_no_signature_verification():
     for path in _relay_py_files():
         if path.name in _CHANNEL_AUTH_FILES:
             continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             # Skip comments / docstrings-as-prose: only flag code-like usage.
             stripped = line.strip()
             if stripped.startswith("#"):

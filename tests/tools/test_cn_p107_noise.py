@@ -1,34 +1,13 @@
-"""[CN-fork] P-107: log / tool-error noise found by the desktop self-audit."""
+"""[CN-fork] P-107: log noise found by the desktop self-audit (v0.23.6 port).
 
-import json
+The memory "Missing action" message, the skill_manage description limit and the
+Copilot degraded-token warning are upstream-equivalent or gone in v0.23.6 (#64291,
+``_skill_manage_description``; the Copilot warning no longer exists), so only the
+image-routing and ws parts are carried.
+"""
+
 import logging
 from unittest.mock import patch
-
-import pytest
-
-
-def test_memory_missing_action_says_so():
-    from tools.memory_tool import memory_tool, MemoryStore
-
-    store = MemoryStore()
-    out = json.loads(memory_tool(action=None, target="memory", content="x", store=store))
-    assert out["success"] is False
-    assert "Missing 'action'" in out["error"]
-    assert "None" not in out["error"]
-
-
-def test_memory_unknown_action_message_unchanged():
-    from tools.memory_tool import memory_tool, MemoryStore
-
-    out = json.loads(memory_tool(action="frobnicate", target="memory", content="x", store=MemoryStore()))
-    assert "Unknown action 'frobnicate'" in out["error"]
-
-
-def test_skill_manage_schema_states_create_description_limit():
-    from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA, SKILL_PROMPT_DESC_LIMIT
-
-    content = SKILL_MANAGE_SCHEMA["parameters"]["properties"]["operations"]["items"]["properties"]["content"]
-    assert f"<= {SKILL_PROMPT_DESC_LIMIT}" in content["description"]
 
 
 def _caps_patches():
@@ -43,7 +22,6 @@ def _caps_patches():
 
 
 def test_first_party_fallback_listed_model_is_info_not_unlisted(caplog):
-    # Real config: providers.custom:www-micuapi-ai.models.claude-opus-5-5 = {supports_tools: true}
     from agent import image_routing
 
     cfg = {"providers": {"custom:www-micuapi-ai": {"models": {"claude-opus-5-5": {"supports_tools": True}}}}}
@@ -69,19 +47,18 @@ def test_first_party_fallback_unlisted_model_still_warns(caplog):
     assert "not listed" in recs[0].getMessage()
 
 
-def test_copilot_degraded_warning_once_per_source(caplog, monkeypatch):
-    from agent import credential_pool as cp
+def test_probe_passes_cfg_through():
+    from agent import image_routing
 
-    monkeypatch.setattr(cp, "_COPILOT_DEGRADED_WARNED", set())
-    import hermes_cli.auth as auth
-    monkeypatch.setattr(auth, "is_source_suppressed", lambda *a, **k: False)
-    monkeypatch.setattr(auth, "is_provider_explicitly_configured", lambda p: True)  # P-113 gate
-    monkeypatch.setattr(cp, "_upsert_entry", lambda *a, **k: False, raising=False)
-    import hermes_cli.copilot_auth as ca
-    monkeypatch.setattr(ca, "resolve_copilot_token", lambda: ("ghu_raw", "gh auth token"), raising=False)
-    monkeypatch.setattr(ca, "get_copilot_api_token", lambda t: (t, None), raising=False)
-    with caplog.at_level(logging.WARNING, logger="agent.credential_pool"):
-        for _ in range(3):
-            cp._seed_from_singletons("copilot", [])
-    hits = [r for r in caplog.records if "token exchange degraded" in r.getMessage()]
-    assert len(hits) == 1
+    with patch.object(image_routing, "_first_party_capabilities", return_value=None) as fp:
+        image_routing._probe_first_party("micu", "m", {"x": 1})
+    fp.assert_called_once_with("micu", "m", {"x": 1})
+
+
+def test_ws_ready_send_failure_is_not_error_level():
+    import inspect
+    from tui_gateway import ws
+
+    src = inspect.getsource(ws)
+    assert 'ws ready frame send failed' not in src
+    assert "ws ready frame not delivered" in src

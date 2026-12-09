@@ -7,9 +7,10 @@ RESTART = "渠道配置已可读取。请重启网关以启用之前暂停的渠
 
 
 def _read_user(home: Path):
-    import yaml
-    with (home / "config.yaml").open(encoding="utf-8", errors="replace") as stream:
-        return yaml.safe_load(stream)
+    # [CN-fork] 9085490d66: the raw user layer for the channel policy (no defaults, no adapters),
+    # through the config backend's raw reader so a non-file backend is honoured too.
+    from hermes_cli.config_backend import read_config_doc
+    return read_config_doc(home / "config.yaml")
 
 
 def read_channel_layers(home: Path):
@@ -39,8 +40,8 @@ def partial_notice(names: set[str]) -> str:
     return f"{PARTIAL} 涉及渠道：{'、'.join(known)}。" if known else PARTIAL
 
 
-def _valid_block(block) -> bool:
-    from gateway.config import PlatformConfig
+def _valid_block(block, name=None) -> bool:
+    from gateway.config import _BUILTIN_PLATFORM_VALUES, PlatformConfig
     if not isinstance(block, dict) or not isinstance(block.get("extra", {}), dict):
         return False
     if "enabled" in block and str(block["enabled"]).strip().lower() not in {
@@ -49,6 +50,12 @@ def _valid_block(block) -> bool:
         return False
     if any(block.get(key) is not None and not isinstance(block[key], str) for key in ("token", "api_key")):
         return False
+    if name not in _BUILTIN_PLATFORM_VALUES:
+        # v0.23.6: channels that left core (dingtalk, yuanbao, ...) are plugin platforms. Their nested
+        # fields (a bare ``home_channel: {chat_id}``, what the plugin's home lookup reads) do not parse
+        # as a core PlatformConfig, so a full parse would flag a healthy block. Decide by the built-in
+        # set, not ``Platform(name)``: a plugin that registered once leaves a dynamic member behind.
+        return True
     try:
         PlatformConfig.from_dict(block)
     except (KeyError, ValueError, TypeError, AttributeError):
@@ -79,7 +86,7 @@ def invalid_channel_blocks(doc: dict) -> set[str]:
                 continue
             blocks.append((name, block))
         for name, block in blocks:
-            if not _valid_block(block):
+            if not _valid_block(block, name):
                 bad.add(name)
     return bad
 

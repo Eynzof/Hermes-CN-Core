@@ -43,7 +43,7 @@ class PortLock:
         except Exception:
             pass
 
-    def __enter__(self) -> "PortLock":
+    def __enter__(self) -> PortLock:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -75,7 +75,7 @@ def _read_lock_owner(path: Path) -> Optional[int]:
     backward compatibility.
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
         if not text:
             return None
         first = text.splitlines()[0].strip()
@@ -93,7 +93,7 @@ def _read_lock_owner_with_start_time(path: Path) -> Optional[tuple[int, int]]:
     Old-format files (no ``:`` separator) return ``(pid, 0)``.
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
         if not text:
             return None
         first = text.splitlines()[0].strip()
@@ -320,7 +320,7 @@ else:
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
-        except (OSError, IOError):
+        except OSError:
             return False
 
     def _release_lock(handle) -> None:
@@ -328,7 +328,7 @@ else:
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except (OSError, IOError):
+        except OSError:
             pass
 
 

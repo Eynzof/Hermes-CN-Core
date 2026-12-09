@@ -33,7 +33,7 @@ def _read(path: Path) -> dict:
     # or the desktop's update gate (#187): treat it as empty and let the next
     # write replace it. Live entries it held are lost; their owners clean up on exit.
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return _empty_state()
     except (OSError, ValueError) as exc:

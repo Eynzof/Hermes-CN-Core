@@ -91,6 +91,7 @@ def _find_rtk() -> str | None:
             subprocess.run(
                 [str(managed), "--version"],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 check=True,
                 timeout=5,
             )
@@ -104,6 +105,7 @@ def _find_rtk() -> str | None:
             subprocess.run(
                 [str(legacy), "--version"],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 check=True,
                 timeout=5,
             )
@@ -117,6 +119,7 @@ def _find_rtk() -> str | None:
             subprocess.run(
                 [path_rtk, "--version"],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 check=True,
                 timeout=5,
             )

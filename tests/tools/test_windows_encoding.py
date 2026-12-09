@@ -11,14 +11,14 @@ class TestPsWithUtf8:
     """Verify ps_with_utf8() prepends encoding directives correctly."""
 
     def test_prepends_preamble_on_windows(self):
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         result = ps_with_utf8("Get-ChildItem")
         assert "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8" in result
         assert "$OutputEncoding=[System.Text.Encoding]::UTF8" in result
         assert result.endswith("Get-ChildItem")
 
     def test_idempotent_no_double_prepend(self):
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         once = ps_with_utf8("dir")
         twice = ps_with_utf8(once)
         # Should NOT double-prepend — the helper is idempotent
@@ -28,7 +28,7 @@ class TestPsWithUtf8:
         monkeypatch.setattr(sys, "platform", "linux")
         # Re-import to pick up patched platform
         import importlib
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
         importlib.reload(we)
         result = we.ps_with_utf8("ls -la")
         assert "[Console]::OutputEncoding" not in result
@@ -46,7 +46,7 @@ class TestPowerShellUtf8Output:
             ["powershell", "-NoProfile", "-Command",
              f"Write-Output '{self.UTF8_CHARS}'"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         # On a cp1252 system, stdout will likely NOT contain the full UTF-8 string.
         # This test documents the baseline problem — it may pass or fail depending
@@ -57,50 +57,50 @@ class TestPowerShellUtf8Output:
 
     def test_with_preamble_preserves_unicode(self):
         """With preamble, PowerShell emits correct UTF-8 and Python decodes it."""
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         cmd = ps_with_utf8(f"Write-Output '{self.UTF8_CHARS}'")
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", cmd],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         assert r.returncode == 0
         assert self.UTF8_CHARS in r.stdout
 
     def test_with_preamble_cjk_characters(self):
         """Chinese/Japanese/Korean characters survive the round-trip."""
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         cjk = "\u4f60\u597d\u4e16\u754c \u65e5\u672c\u8a9e \ud55c\uad6d\uc5b4"
         cmd = ps_with_utf8(f"Write-Output '{cjk}'")
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", cmd],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         assert r.returncode == 0
         assert cjk in r.stdout
 
     def test_with_preamble_emoji(self):
         """Emoji survives the round-trip."""
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         emoji = "\U0001f600 \U0001f4a5 \u2728"  # \ud83d\ude00 \ud83d\udca5 \u2728
         cmd = ps_with_utf8(f"Write-Output '{emoji}'")
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", cmd],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         assert r.returncode == 0
         assert emoji in r.stdout
 
     def test_stderr_also_utf8_with_preamble(self):
         """PowerShell error output is also UTF-8 encoded."""
-        from tools.environments.windows_env import ps_with_utf8
+        from terminal_backends.windows_env import ps_with_utf8
         cmd = ps_with_utf8("Write-Error '\u9519\u8bef\u6d88\u606f'")
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", cmd],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         # Write-Error goes to stderr
         assert "\u9519\u8bef\u6d88\u606f" in (r.stderr or "")
@@ -118,7 +118,7 @@ class TestSubprocessEncodingHardening:
              "$OutputEncoding=[System.Text.Encoding]::UTF8;"
              "Write-Output '\u00e9'"],
             capture_output=True, text=True,  # NO encoding= — uses system default
-            timeout=10,
+            timeout=10, check=False,
         )
         # May fail or produce garbled output depending on system code page
         assert r.returncode == 0
@@ -131,7 +131,7 @@ class TestSubprocessEncodingHardening:
              "$OutputEncoding=[System.Text.Encoding]::UTF8;"
              "Write-Output '\u00e9'"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10,
+            timeout=10, check=False,
         )
         assert r.returncode == 0
         assert "\u00e9" in r.stdout

@@ -29,7 +29,7 @@ def should_use_color() -> bool:
         return True
     if not sys.stdout.isatty():
         return False
-    return True
+    return bool(sys.stdout.isatty())
 
 
 class Colors:

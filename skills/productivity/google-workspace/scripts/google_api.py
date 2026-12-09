@@ -21,13 +21,13 @@ Usage:
 """
 
 import argparse
-import pybase64 as base64
-import orjson
+import base64
+import json
 import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from email.mime.text import MIMEText
 from pathlib import Path
 
@@ -37,6 +37,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from _hermes_home import get_hermes_home
+from _secure_storage import write_private_json
 
 HERMES_HOME = get_hermes_home()
 TOKEN_PATH = HERMES_HOME / "google_token.json"
@@ -70,7 +71,7 @@ def _ensure_authenticated():
 
 def _stored_token_scopes() -> list[str]:
     try:
-        data = orjson.loads(TOKEN_PATH.read_text(encoding="utf-8"))
+        data = json.loads(TOKEN_PATH.read_text(encoding="utf-8"))
     except Exception:
         return list(SCOPES)
     scopes = data.get("scopes")
@@ -101,15 +102,16 @@ def _run_gws(parts: list[str], *, params: dict | None = None, body: dict | None 
 
     cmd = [binary, *parts]
     if params is not None:
-        cmd.extend(["--params", orjson.dumps(params).decode('utf-8')])
+        cmd.extend(["--params", json.dumps(params)])
     if body is not None:
-        cmd.extend(["--json", orjson.dumps(body).decode('utf-8')])
+        cmd.extend(["--json", json.dumps(body)])
 
     result = subprocess.run(
         cmd,
         capture_output=True,
         text=True, encoding='utf-8', errors='replace',
         env=_gws_env(),
+        check=False,
     )
     if result.returncode != 0:
         err = result.stderr.strip() or result.stdout.strip() or "Unknown gws error"
@@ -121,8 +123,8 @@ def _run_gws(parts: list[str], *, params: dict | None = None, body: dict | None 
         return {}
 
     try:
-        return orjson.loads(stdout)
-    except orjson.JSONDecodeError:
+        return json.loads(stdout)
+    except json.JSONDecodeError:
         print("ERROR: Unexpected non-JSON output from gws:", file=sys.stderr)
         print(stdout, file=sys.stderr)
         sys.exit(1)
@@ -154,15 +156,79 @@ def _extract_message_body(msg: dict) -> str:
     return body
 
 
-def _extract_doc_text(doc: dict) -> str:
+def _extract_body_text(body: dict) -> str:
     text_parts = []
-    for element in doc.get("body", {}).get("content", []):
+    for element in body.get("content", []):
         paragraph = element.get("paragraph", {})
         for pe in paragraph.get("elements", []):
             text_run = pe.get("textRun", {})
             if text_run.get("content"):
                 text_parts.append(text_run["content"])
     return "".join(text_parts)
+
+
+def _extract_doc_text(doc: dict) -> str:
+    return _extract_body_text(doc.get("body", {}))
+
+
+def _flatten_doc_tabs(doc: dict) -> list[dict]:
+    """Flatten Google's recursive ``tabs``/``childTabs`` tree (preorder).
+
+    A tabbed Doc keeps each tab's content in its own body with an independent
+    index space; the legacy top-level ``body`` only carries the first tab, so
+    reads and writes that ignore ``tabs`` silently drop or mistarget content.
+    Returns [] for the legacy single-body response shape (no ``tabs`` field).
+    """
+    flat: list[dict] = []
+
+    def visit(tabs, level):
+        for tab in tabs or []:
+            props = tab.get("tabProperties") or {}
+            doc_tab = tab.get("documentTab") or {}
+            flat.append({
+                "tabId": props.get("tabId", ""),
+                "title": props.get("title", ""),
+                "level": level,
+                "body": doc_tab.get("body") or {},
+            })
+            visit(tab.get("childTabs"), level + 1)
+
+    visit(doc.get("tabs"), 0)
+    return flat
+
+
+def _resolve_write_tab(doc: dict, tab_arg: str | None) -> tuple[str | None, dict]:
+    """Pick exactly one tab body for a write; never merge index spaces.
+
+    Legacy docs (no ``tabs``) return (None, body) — the write carries no tabId.
+    A multi-tab doc requires an explicit --tab; an unknown ID errors instead of
+    quietly falling back to the first tab.
+    """
+    tabs = _flatten_doc_tabs(doc)
+    if not tabs:
+        return None, doc.get("body", {})
+    if tab_arg:
+        for tab in tabs:
+            if tab["tabId"] == tab_arg:
+                return tab["tabId"], tab["body"]
+        print(
+            json.dumps({
+                "error": f"unknown tab ID {tab_arg!r}",
+                "tabs": [{"tabId": t["tabId"], "title": t["title"]} for t in tabs],
+            }, indent=2, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if len(tabs) == 1:
+        return tabs[0]["tabId"], tabs[0]["body"]
+    print(
+        json.dumps({
+            "error": f"document has {len(tabs)} tabs; pass --tab <tabId> to pick one",
+            "tabs": [{"tabId": t["tabId"], "title": t["title"]} for t in tabs],
+        }, indent=2, ensure_ascii=False),
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def _datetime_with_timezone(value: str) -> str:
@@ -188,8 +254,9 @@ def get_credentials():
     creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), _stored_token_scopes())
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        TOKEN_PATH.write_text(
-            orjson.dumps(_normalize_authorized_user_payload(orjson.loads(creds.to_json())), option=orjson.OPT_INDENT_2).decode('utf-8'), encoding="utf-8"
+        write_private_json(
+            TOKEN_PATH,
+            _normalize_authorized_user_payload(json.loads(creds.to_json())),
         )
     if not creds.valid:
         print("Token is invalid. Re-run setup.", file=sys.stderr)
@@ -203,10 +270,12 @@ def build_service(api, version):
     return build(api, version, credentials=get_credentials())
 
 
-# ==================================================================# Gmail
-# ==================================================================
+# =========================================================================
+# Gmail
+# =========================================================================
 
-def gmail_search(args):
+
+def gmail_search(args: argparse.Namespace) -> None:
     if _gws_binary():
         results = _run_gws(
             ["gmail", "users", "messages", "list"],
@@ -237,7 +306,7 @@ def gmail_search(args):
                     "labels": msg.get("labelIds", []),
                 }
             )
-        print(orjson.dumps(output, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(output, indent=2, ensure_ascii=False))
         return
 
     service = build_service("gmail", "v1")
@@ -245,9 +314,6 @@ def gmail_search(args):
         userId="me", q=args.query, maxResults=args.max
     ).execute()
     messages = results.get("messages", [])
-    if not messages:
-        print("No messages found.")
-        return
 
     output = []
     for msg_meta in messages:
@@ -266,7 +332,7 @@ def gmail_search(args):
             "snippet": msg.get("snippet", ""),
             "labels": msg.get("labelIds", []),
         })
-    print(orjson.dumps(output, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(output, indent=2, ensure_ascii=False))
 
 
 
@@ -287,7 +353,7 @@ def gmail_get(args):
             "labels": msg.get("labelIds", []),
             "body": _extract_message_body(msg),
         }
-        print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return
 
     service = build_service("gmail", "v1")
@@ -306,7 +372,7 @@ def gmail_get(args):
         "labels": msg.get("labelIds", []),
         "body": _extract_message_body(msg),
     }
-    print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 
@@ -330,7 +396,7 @@ def gmail_send(args):
             params={"userId": "me"},
             body=body,
         )
-        print(orjson.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, indent=2))
         return
 
     service = build_service("gmail", "v1")
@@ -349,7 +415,7 @@ def gmail_send(args):
         body["threadId"] = args.thread_id
 
     result = service.users().messages().send(userId="me", body=body).execute()
-    print(orjson.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, indent=2))
 
 
 
@@ -385,7 +451,7 @@ def gmail_reply(args):
             params={"userId": "me"},
             body={"raw": raw, "threadId": original["threadId"]},
         )
-        print(orjson.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, indent=2))
         return
 
     service = build_service("gmail", "v1")
@@ -412,7 +478,7 @@ def gmail_reply(args):
     body = {"raw": raw, "threadId": original["threadId"]}
 
     result = service.users().messages().send(userId="me", body=body).execute()
-    print(orjson.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps({"status": "sent", "id": result["id"], "threadId": result.get("threadId", "")}, indent=2))
 
 
 
@@ -420,13 +486,13 @@ def gmail_labels(args):
     if _gws_binary():
         results = _run_gws(["gmail", "users", "labels", "list"], params={"userId": "me"})
         labels = [{"id": l["id"], "name": l["name"], "type": l.get("type", "")} for l in results.get("labels", [])]
-        print(orjson.dumps(labels, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(labels, indent=2))
         return
 
     service = build_service("gmail", "v1")
     results = service.users().labels().list(userId="me").execute()
     labels = [{"id": l["id"], "name": l["name"], "type": l.get("type", "")} for l in results.get("labels", [])]
-    print(orjson.dumps(labels, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(labels, indent=2))
 
 
 
@@ -443,19 +509,21 @@ def gmail_modify(args):
             params={"userId": "me", "id": args.message_id},
             body=body,
         )
-        print(orjson.dumps({"id": result["id"], "labels": result.get("labelIds", [])}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps({"id": result["id"], "labels": result.get("labelIds", [])}, indent=2))
         return
 
     service = build_service("gmail", "v1")
     result = service.users().messages().modify(userId="me", id=args.message_id, body=body).execute()
-    print(orjson.dumps({"id": result["id"], "labels": result.get("labelIds", [])}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps({"id": result["id"], "labels": result.get("labelIds", [])}, indent=2))
 
 
-# ==================================================================# Calendar
-# ==================================================================
+# =========================================================================
+# Calendar
+# =========================================================================
+
 
 def calendar_list(args):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     time_min = _datetime_with_timezone(args.start or now.isoformat())
     time_max = _datetime_with_timezone(args.end or (now + timedelta(days=7)).isoformat())
 
@@ -483,7 +551,7 @@ def calendar_list(args):
                 "status": e.get("status", ""),
                 "htmlLink": e.get("htmlLink", ""),
             })
-        print(orjson.dumps(events, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(events, indent=2, ensure_ascii=False))
         return
 
     service = build_service("calendar", "v3")
@@ -504,7 +572,7 @@ def calendar_list(args):
             "status": e.get("status", ""),
             "htmlLink": e.get("htmlLink", ""),
         })
-    print(orjson.dumps(events, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(events, indent=2, ensure_ascii=False))
 
 
 
@@ -527,38 +595,40 @@ def calendar_create(args):
             params={"calendarId": args.calendar},
             body=event,
         )
-        print(orjson.dumps({
+        print(json.dumps({
             "status": "created",
             "id": result["id"],
             "summary": result.get("summary", ""),
             "htmlLink": result.get("htmlLink", ""),
-        }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        }, indent=2))
         return
 
     service = build_service("calendar", "v3")
     result = service.events().insert(calendarId=args.calendar, body=event).execute()
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "created",
         "id": result["id"],
         "summary": result.get("summary", ""),
         "htmlLink": result.get("htmlLink", ""),
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2))
 
 
 
 def calendar_delete(args):
     if _gws_binary():
         _run_gws(["calendar", "events", "delete"], params={"calendarId": args.calendar, "eventId": args.event_id})
-        print(orjson.dumps({"status": "deleted", "eventId": args.event_id}).decode('utf-8'))
+        print(json.dumps({"status": "deleted", "eventId": args.event_id}))
         return
 
     service = build_service("calendar", "v3")
     service.events().delete(calendarId=args.calendar, eventId=args.event_id).execute()
-    print(orjson.dumps({"status": "deleted", "eventId": args.event_id}).decode('utf-8'))
+    print(json.dumps({"status": "deleted", "eventId": args.event_id}))
 
 
-# ==================================================================# Drive
-# ==================================================================
+# =========================================================================
+# Drive
+# =========================================================================
+
 
 def drive_search(args):
     query = args.query if args.raw_query else f"fullText contains '{args.query}'"
@@ -571,7 +641,7 @@ def drive_search(args):
                 "fields": "files(id, name, mimeType, modifiedTime, webViewLink)",
             },
         )
-        print(orjson.dumps(results.get("files", []), option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(results.get("files", []), indent=2, ensure_ascii=False))
         return
 
     service = build_service("drive", "v3")
@@ -579,7 +649,7 @@ def drive_search(args):
         q=query, pageSize=args.max, fields="files(id, name, mimeType, modifiedTime, webViewLink)",
     ).execute()
     files = results.get("files", [])
-    print(orjson.dumps(files, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(files, indent=2, ensure_ascii=False))
 
 
 def drive_get(args):
@@ -590,12 +660,12 @@ def drive_get(args):
             ["drive", "files", "get"],
             params={"fileId": args.file_id, "fields": fields},
         )
-        print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return
 
     service = build_service("drive", "v3")
     result = service.files().get(fileId=args.file_id, fields=fields).execute()
-    print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 def drive_upload(args):
@@ -621,13 +691,13 @@ def drive_upload(args):
         media_body=media,
         fields="id, name, mimeType, webViewLink",
     ).execute()
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "uploaded",
         "id": result["id"],
         "name": result.get("name", ""),
         "mimeType": result.get("mimeType", ""),
         "webViewLink": result.get("webViewLink", ""),
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
 def drive_download(args):
@@ -670,13 +740,13 @@ def drive_download(args):
         _, done = downloader.next_chunk()
     fh.close()
 
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "downloaded",
         "id": args.file_id,
         "name": name,
         "path": str(out_path),
         "mimeType": mime,
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
 def drive_create_folder(args):
@@ -693,22 +763,22 @@ def drive_create_folder(args):
             params={"fields": "id, name, webViewLink"},
             body=body,
         )
-        print(orjson.dumps({
+        print(json.dumps({
             "status": "created",
             "id": result["id"],
             "name": result.get("name", ""),
             "webViewLink": result.get("webViewLink", ""),
-        }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        }, indent=2, ensure_ascii=False))
         return
 
     service = build_service("drive", "v3")
     result = service.files().create(body=body, fields="id, name, webViewLink").execute()
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "created",
         "id": result["id"],
         "name": result.get("name", ""),
         "webViewLink": result.get("webViewLink", ""),
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
 def drive_share(args):
@@ -736,13 +806,13 @@ def drive_share(args):
             },
             body=permission,
         )
-        print(orjson.dumps({
+        print(json.dumps({
             "status": "shared",
             "permissionId": result.get("id", ""),
             "fileId": args.file_id,
             "role": permission["role"],
             "type": permission["type"],
-        }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        }, indent=2, ensure_ascii=False))
         return
 
     service = build_service("drive", "v3")
@@ -752,13 +822,13 @@ def drive_share(args):
         sendNotificationEmail=args.notify,
         fields="id",
     ).execute()
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "shared",
         "permissionId": result.get("id", ""),
         "fileId": args.file_id,
         "role": permission["role"],
         "type": permission["type"],
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
 def drive_delete(args):
@@ -766,11 +836,11 @@ def drive_delete(args):
     if args.permanent:
         if _gws_binary():
             _run_gws(["drive", "files", "delete"], params={"fileId": args.file_id})
-            print(orjson.dumps({"status": "deleted", "fileId": args.file_id, "permanent": True}).decode('utf-8'))
+            print(json.dumps({"status": "deleted", "fileId": args.file_id, "permanent": True}))
             return
         service = build_service("drive", "v3")
         service.files().delete(fileId=args.file_id).execute()
-        print(orjson.dumps({"status": "deleted", "fileId": args.file_id, "permanent": True}).decode('utf-8'))
+        print(json.dumps({"status": "deleted", "fileId": args.file_id, "permanent": True}))
         return
 
     # Trash (reversible). Use files.update with trashed=True.
@@ -781,16 +851,18 @@ def drive_delete(args):
             params={"fileId": args.file_id},
             body=body,
         )
-        print(orjson.dumps({"status": "trashed", "fileId": args.file_id, "permanent": False}).decode('utf-8'))
+        print(json.dumps({"status": "trashed", "fileId": args.file_id, "permanent": False}))
         return
 
     service = build_service("drive", "v3")
     service.files().update(fileId=args.file_id, body=body).execute()
-    print(orjson.dumps({"status": "trashed", "fileId": args.file_id, "permanent": False}).decode('utf-8'))
+    print(json.dumps({"status": "trashed", "fileId": args.file_id, "permanent": False}))
 
 
-# ==================================================================# Contacts
-# ==================================================================
+# =========================================================================
+# Contacts
+# =========================================================================
+
 
 def contacts_list(args):
     if _gws_binary():
@@ -812,7 +884,7 @@ def contacts_list(args):
                 "emails": [e.get("value", "") for e in emails],
                 "phones": [p.get("value", "") for p in phones],
             })
-        print(orjson.dumps(contacts, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(contacts, indent=2, ensure_ascii=False))
         return
 
     service = build_service("people", "v1")
@@ -831,11 +903,13 @@ def contacts_list(args):
             "emails": [e.get("value", "") for e in emails],
             "phones": [p.get("value", "") for p in phones],
         })
-    print(orjson.dumps(contacts, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(contacts, indent=2, ensure_ascii=False))
 
 
-# ==================================================================# Sheets
-# ==================================================================
+# =========================================================================
+# Sheets
+# =========================================================================
+
 
 def sheets_get(args):
     if _gws_binary():
@@ -843,19 +917,19 @@ def sheets_get(args):
             ["sheets", "spreadsheets", "values", "get"],
             params={"spreadsheetId": args.sheet_id, "range": args.range},
         )
-        print(orjson.dumps(result.get("values", []), option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps(result.get("values", []), indent=2, ensure_ascii=False))
         return
 
     service = build_service("sheets", "v4")
     result = service.spreadsheets().values().get(
         spreadsheetId=args.sheet_id, range=args.range,
     ).execute()
-    print(orjson.dumps(result.get("values", []), option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(result.get("values", []), indent=2, ensure_ascii=False))
 
 
 
 def sheets_update(args):
-    values = orjson.loads(args.values)
+    values = json.loads(args.values)
     body = {"values": values}
 
     if _gws_binary():
@@ -868,7 +942,7 @@ def sheets_update(args):
             },
             body=body,
         )
-        print(orjson.dumps({"updatedCells": result.get("updatedCells", 0), "updatedRange": result.get("updatedRange", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps({"updatedCells": result.get("updatedCells", 0), "updatedRange": result.get("updatedRange", "")}, indent=2))
         return
 
     service = build_service("sheets", "v4")
@@ -876,12 +950,12 @@ def sheets_update(args):
         spreadsheetId=args.sheet_id, range=args.range,
         valueInputOption="USER_ENTERED", body=body,
     ).execute()
-    print(orjson.dumps({"updatedCells": result.get("updatedCells", 0), "updatedRange": result.get("updatedRange", "")}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps({"updatedCells": result.get("updatedCells", 0), "updatedRange": result.get("updatedRange", "")}, indent=2))
 
 
 
 def sheets_append(args):
-    values = orjson.loads(args.values)
+    values = json.loads(args.values)
     body = {"values": values}
 
     if _gws_binary():
@@ -895,7 +969,7 @@ def sheets_append(args):
             },
             body=body,
         )
-        print(orjson.dumps({"updatedCells": result.get("updates", {}).get("updatedCells", 0)}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        print(json.dumps({"updatedCells": result.get("updates", {}).get("updatedCells", 0)}, indent=2))
         return
 
     service = build_service("sheets", "v4")
@@ -903,7 +977,7 @@ def sheets_append(args):
         spreadsheetId=args.sheet_id, range=args.range,
         valueInputOption="USER_ENTERED", insertDataOption="INSERT_ROWS", body=body,
     ).execute()
-    print(orjson.dumps({"updatedCells": result.get("updates", {}).get("updatedCells", 0)}, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps({"updatedCells": result.get("updates", {}).get("updatedCells", 0)}, indent=2))
 
 
 def sheets_create(args):
@@ -914,48 +988,68 @@ def sheets_create(args):
 
     if _gws_binary():
         result = _run_gws(["sheets", "spreadsheets", "create"], body=body)
-        print(orjson.dumps({
+        print(json.dumps({
             "status": "created",
             "spreadsheetId": result.get("spreadsheetId", ""),
             "title": result.get("properties", {}).get("title", ""),
             "spreadsheetUrl": result.get("spreadsheetUrl", ""),
-        }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+        }, indent=2, ensure_ascii=False))
         return
 
     service = build_service("sheets", "v4")
     result = service.spreadsheets().create(
         body=body, fields="spreadsheetId,properties,spreadsheetUrl",
     ).execute()
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "created",
         "spreadsheetId": result.get("spreadsheetId", ""),
         "title": result.get("properties", {}).get("title", ""),
         "spreadsheetUrl": result.get("spreadsheetUrl", ""),
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
-# ==================================================================# Docs
-# ==================================================================
+# =========================================================================
+# Docs
+# =========================================================================
+
 
 def docs_get(args):
+    tab_arg = getattr(args, "tab", None)
+    params = {"documentId": args.doc_id, "includeTabsContent": True}
     if _gws_binary():
-        doc = _run_gws(["docs", "documents", "get"], params={"documentId": args.doc_id})
-        result = {
-            "title": doc.get("title", ""),
-            "documentId": doc.get("documentId", ""),
-            "body": _extract_doc_text(doc),
-        }
-        print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
-        return
+        doc = _run_gws(["docs", "documents", "get"], params=params)
+    else:
+        service = build_service("docs", "v1")
+        doc = service.documents().get(
+            documentId=args.doc_id, includeTabsContent=True,
+        ).execute()
 
-    service = build_service("docs", "v1")
-    doc = service.documents().get(documentId=args.doc_id).execute()
     result = {
         "title": doc.get("title", ""),
         "documentId": doc.get("documentId", ""),
-        "body": _extract_doc_text(doc),
     }
-    print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    tabs = _flatten_doc_tabs(doc)
+    if not tabs:
+        # Legacy single-body response shape.
+        result["body"] = _extract_doc_text(doc)
+    elif tab_arg:
+        _, body = _resolve_write_tab(doc, tab_arg)
+        result["tab"] = tab_arg
+        result["body"] = _extract_body_text(body)
+    else:
+        result["tabs"] = [
+            {
+                "tabId": t["tabId"],
+                "title": t["title"],
+                "level": t["level"],
+                "body": _extract_body_text(t["body"]),
+            }
+            for t in tabs
+        ]
+        # Keep "body" populated for single-tab docs so existing callers work.
+        if len(tabs) == 1:
+            result["body"] = result["tabs"][0]["body"]
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 def docs_create(args):
@@ -973,26 +1067,34 @@ def docs_create(args):
     if args.body and doc_id:
         _docs_insert_text(doc_id, args.body, index=1)
 
-    print(orjson.dumps({
+    print(json.dumps({
         "status": "created",
         "documentId": doc_id,
         "title": doc.get("title", ""),
         "url": f"https://docs.google.com/document/d/{doc_id}/edit" if doc_id else "",
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }, indent=2, ensure_ascii=False))
 
 
 def docs_append(args):
-    """Append text to the end of an existing Doc."""
+    """Append text to the end of an existing Doc (one tab of it, if tabbed)."""
     if _gws_binary():
-        doc = _run_gws(["docs", "documents", "get"], params={"documentId": args.doc_id})
+        doc = _run_gws(
+            ["docs", "documents", "get"],
+            params={"documentId": args.doc_id, "includeTabsContent": True},
+        )
     else:
         service = build_service("docs", "v1")
-        doc = service.documents().get(documentId=args.doc_id).execute()
+        doc = service.documents().get(
+            documentId=args.doc_id, includeTabsContent=True,
+        ).execute()
+
+    tab_id, body = _resolve_write_tab(doc, getattr(args, "tab", None))
 
     # The end-of-body index is one less than the segment endIndex of the body
     # (trailing newline is always at length-1). Docs indexes are 1-based; use
-    # endIndex - 1 to insert before the final newline.
-    content = doc.get("body", {}).get("content", [])
+    # endIndex - 1 to insert before the final newline. Each tab has its own
+    # index space, so the write location must carry the tab ID.
+    content = body.get("content", [])
     end_index = 1
     for element in content:
         ei = element.get("endIndex")
@@ -1001,21 +1103,27 @@ def docs_append(args):
     insert_index = max(end_index - 1, 1)
 
     text = args.text if args.text.endswith("\n") else args.text + "\n"
-    _docs_insert_text(args.doc_id, text, index=insert_index)
+    _docs_insert_text(args.doc_id, text, index=insert_index, tab_id=tab_id)
 
-    print(orjson.dumps({
+    result = {
         "status": "appended",
         "documentId": args.doc_id,
         "inserted_at": insert_index,
         "characters": len(text),
-    }, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    }
+    if tab_id:
+        result["tab"] = tab_id
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def _docs_insert_text(doc_id: str, text: str, index: int) -> None:
+def _docs_insert_text(doc_id: str, text: str, index: int, tab_id: str | None = None) -> None:
     """Send a batchUpdate with a single insertText request."""
+    location: dict = {"index": index}
+    if tab_id:
+        location["tabId"] = tab_id
     requests = [{
         "insertText": {
-            "location": {"index": index},
+            "location": location,
             "text": text,
         }
     }]
@@ -1031,8 +1139,10 @@ def _docs_insert_text(doc_id: str, text: str, index: int) -> None:
     service.documents().batchUpdate(documentId=doc_id, body={"requests": requests}).execute()
 
 
-# ==================================================================# CLI parser
-# ==================================================================
+# =========================================================================
+# CLI parser
+# =========================================================================
+
 
 def main():
     parser = argparse.ArgumentParser(description="Google Workspace API for Hermes Agent")
@@ -1188,6 +1298,7 @@ def main():
 
     p = docs_sub.add_parser("get")
     p.add_argument("doc_id")
+    p.add_argument("--tab", default=None, help="Tab ID to read (tabbed Docs)")
     p.set_defaults(func=docs_get)
 
     p = docs_sub.add_parser("create")
@@ -1198,6 +1309,7 @@ def main():
     p = docs_sub.add_parser("append")
     p.add_argument("doc_id")
     p.add_argument("--text", required=True, help="Text to append to the end of the document")
+    p.add_argument("--tab", default=None, help="Tab ID to append to (required for multi-tab Docs)")
     p.set_defaults(func=docs_append)
 
     args = parser.parse_args()

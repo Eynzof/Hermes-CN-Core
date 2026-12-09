@@ -1,0 +1,14 @@
+# [CN-fork] Upstream-verbatim lines exempt from scripts/ci/scan_supply_chain.py `patterns`.
+# Format: <repo path><TAB><sha256 of the exact added line>. Add a line only after checking it is
+# byte-identical to the same path in the upstream release being merged; note that release.
+
+# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 hermes_cli/_launchers.py
+hermes_cli/_launchers.py	33903bd22832849ef1a6c8423924b3154606bf160e3f1be35cbe3b0f90cb1b58
+# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tests-js/scripts/desktop-smoke.test.ts
+tests-js/scripts/desktop-smoke.test.ts	0041409a246e0f1d6c7f652442c66b161b22c0c65c94af588affe07ba1fbc52d
+# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tests-js/scripts/desktop-smoke.test.ts
+tests-js/scripts/desktop-smoke.test.ts	6558400a5c395363ab4ff583644b73895271ae64d19717248cc345af24021f56
+# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tests/gateway/test_gateway_inline_bootstrap_identity.py
+tests/gateway/test_gateway_inline_bootstrap_identity.py	3016e331359da8e9d0f3c26745fbd02a1e08e53783be27e8238decf721f43eb0
+# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tools/file_operations.py
+tools/file_operations.py	2a28afa0d0bfe984bfb1e0df3ed077ffcde92bce84081a9eca07a1ca41c7de72

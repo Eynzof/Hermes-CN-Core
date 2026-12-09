@@ -5,7 +5,7 @@ end-to-end evolution with whatever model the user already has paid access to.
 
 Run with:
     uv --project darwinian_evolver run python parrot_openrouter.py \
-        --num_iterations 3 --output_dir /tmp/parrot_out
+        --num_iterations 3 --output_dir ~/.hermes/cache/scratch/parrot_out
 
 Reads `OPENROUTER_API_KEY` from the environment.
 """
@@ -193,7 +193,7 @@ def main() -> int:
         should_verify_mutations=hp.verify_mutations,
     )
 
-    import orjson
+    import json
     log_path = out / "results.jsonl"
     snap_dir = out / "snapshots"
     snap_dir.mkdir(exist_ok=True)
@@ -204,12 +204,12 @@ def main() -> int:
         print(f"iter={snap.iteration} pop={snap.population_size} "
               f"best_score={best_eval.score:.3f}")
         with log_path.open("a") as f:
-            f.write(orjson.dumps({
+            f.write(json.dumps({
                 "iteration": snap.iteration,
                 "best_score": best_eval.score,
                 "pop_size": snap.population_size,
                 "score_percentiles": {str(k): v for k, v in snap.score_percentiles.items()},
-            }).decode('utf-8') + "\n")
+            }) + "\n")
     print(f"\nDone. Results in: {out}")
     return 0
 

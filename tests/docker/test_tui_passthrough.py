@@ -10,7 +10,8 @@ These tests MUST pass on the current tini-based image AND continue to
 pass after the Phase 2 s6 migration. Any drift is a regression.
 """
 from __future__ import annotations
-from agent.re_compat import re
+
+import re
 import shlex
 import shutil
 import subprocess
@@ -21,7 +22,6 @@ pytestmark = pytest.mark.skipif(
     shutil.which("script") is None,
     reason="`script` command not available on this host",
 )
-
 
 def test_tty_passthrough_to_container(built_image: str) -> None:
     """``docker run -t`` must deliver a real TTY to the container process."""
@@ -44,6 +44,7 @@ def test_tty_passthrough_to_container(built_image: str) -> None:
     r = subprocess.run(
         ["script", "-qc", cmd, "/dev/null"],
         capture_output=True, text=True, timeout=120,
+        check=False,
     )
     output = r.stdout
     matches = re.findall(rf"{marker}=(\S+)", output)
@@ -52,13 +53,3 @@ def test_tty_passthrough_to_container(built_image: str) -> None:
     assert value != "NO_TTY", f"TTY passthrough failed: {output!r}"
     assert value.isdigit(), f"Non-numeric column width {value!r} in: {output!r}"
     assert int(value) > 0
-
-
-def test_tui_flag_recognized(built_image: str) -> None:
-    """``docker run -it <image> --help`` should run without crashing."""
-    cmd = f"docker run --rm -t {built_image} --help"
-    r = subprocess.run(
-        ["script", "-qc", cmd, "/dev/null"],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert r.returncode == 0

@@ -27,12 +27,9 @@ import sys
 
 import pytest
 
-from tools.file_operations import (
-    ShellFileOperations,
-    _pattern_has_regex_newline,
-    _split_tool_diagnostics,
-)
-from tools.environments.local import LocalEnvironment
+from tools.file_operations import ShellFileOperations
+from tools.file_operations_search import _pattern_has_regex_newline, _split_tool_diagnostics
+from terminal_backends.local import LocalEnvironment
 
 
 def _ops(root):
@@ -62,12 +59,10 @@ def partial_error_tree(tmp_path):
 
 
 # Run every test once per available backend method.
-# P-049: prefer the managed ripgrep copy via dep_ensure; on Windows the grep
-# shell backend is unavailable (PowerShell-only), so only rg is exercised there.
-from hermes_cli.dep_ensure import _find_rg
-
+# [CN-fork] P-030: on Windows the grep shell backend is unavailable (PowerShell-only), so only rg
+# is exercised there (rg comes from the official `hermes pm` store; dep_ensure is gone, D-0038).
 _METHODS = ["_search_with_grep"] if sys.platform != "win32" else []
-if _find_rg():
+if shutil.which("rg"):
     _METHODS.append("_search_with_rg")
 
 

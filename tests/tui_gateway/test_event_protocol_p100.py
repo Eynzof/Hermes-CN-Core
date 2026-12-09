@@ -34,6 +34,14 @@ from tui_gateway import event_envelope, event_replay
 from tui_gateway.transport import bind_transport, reset_transport
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_payloads(monkeypatch):
+    """[CN-fork] P-100: these frames carry minimal synthetic payloads to exercise the envelope
+    (seq / session_seq / turn_id / message_id / client_message_id); upstream v0.23.6 validates
+    payloads strictly under HERMES_TEST_ISOLATION, which is not what this module tests."""
+    monkeypatch.setattr("tui_gateway.contracts.registry.STRICT", False)
+
+
 class _Socket:
     """A client transport. ``connected=False`` models a dead WS: writes fail."""
 
@@ -50,6 +58,9 @@ class _Socket:
 
     def close(self) -> None:
         self.connected = False
+        # [CN-fork] P-100: upstream v0.23.6 fans a session out to every live peer and reads a peer
+        # as dead from _closed (tui_gateway.session_reaper._transport_is_dead), as a real WS sets.
+        self._closed = True
 
 
 @pytest.fixture(autouse=True)

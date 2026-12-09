@@ -41,16 +41,16 @@ def _stub_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_session_info", lambda agent, session=None: {})
     monkeypatch.setattr(server, "_sync_session_key_after_compress", lambda *a, **k: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: "")
-    monkeypatch.setattr(server, "_start_turn_watchdog", lambda sid, session: lambda: None)
+    monkeypatch.setattr(server, "_start_turn_watchdog", lambda sid, session: lambda: None, raising=False)  # [CN-fork] gone in v0.23.6
 
     events: list = []
     monkeypatch.setattr(
         server, "_emit", lambda etype, sid, payload=None: events.append((etype, sid, payload))
     )
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
-    monkeypatch.setattr(process_registry, "drain_notifications", lambda: [])
+    monkeypatch.setattr(process_registry, "drain_notifications", list)
     return events
 
 

@@ -21,7 +21,7 @@ def _find_files_with_aliased_orjson():
         parts = fp.relative_to(REPO_ROOT).parts
         if any(p.startswith('.') or p in ('__pycache__', '.venv', 'venv', 'env', '.git', 'node_modules', 'build', 'dist') for p in parts):
             continue
-        content = fp.read_text(encoding='utf-8')
+        content = fp.read_text(encoding='utf-8-sig')
         if re.search(r'\borjson\s+as\s+(\w+)', content):
             results.append((fp, content))
     return results
@@ -67,9 +67,7 @@ def _transform_dumps_args(args_str: str) -> tuple[str, str]:
             has_indent = True
         elif re.match(r'^sort_keys\s*=', arg):
             has_sort_keys = True
-        elif re.match(r'^ensure_ascii\s*=', arg):
-            pass
-        elif re.match(r'^separators\s*=', arg):
+        elif re.match(r'^ensure_ascii\s*=', arg) or re.match(r'^separators\s*=', arg):
             pass
         else:
             preserved.append(arg)

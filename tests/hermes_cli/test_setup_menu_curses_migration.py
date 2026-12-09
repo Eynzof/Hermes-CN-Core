@@ -23,6 +23,7 @@ def test_prompt_model_selection_uses_curses_radiolist():
         description=None,
         searchable=False,
         search_labels=None,
+        **_extra,  # v0.23.6 adds ``headings`` and friends
     ):
         seen["title"] = title
         seen["items"] = items
@@ -56,7 +57,8 @@ def test_prompt_model_selection_esc_cancels():
 
 
 def test_reasoning_effort_uses_curses_radiolist():
-    from hermes_cli.main import _prompt_reasoning_effort_selection
+    # v0.23.6 moved the picker out of hermes_cli.main.
+    from hermes_cli.main_provider_setup import _prompt_reasoning_effort_selection
 
     with patch("hermes_cli.curses_ui.curses_radiolist", return_value=2), \
          patch("builtins.print"):

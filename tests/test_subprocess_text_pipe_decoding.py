@@ -21,7 +21,9 @@ is decoded correctly rather than as locale mojibake.  Windows-native tools
 that emit the OEM/ANSI codepage (tasklist, taskkill, netstat, where) keep
 locale decoding (no ``encoding=``) plus ``errors="replace"``.
 
-The behavioral test proves ``coding_context._git`` survives hostile bytes.
+The behavioral test proves upstream's shared probe runner (which ``coding_context._git``
+uses since v0.23) survives hostile bytes; the static test keeps the ``errors=`` pin
+on every text-mode call in shipped code.
 """
 from __future__ import annotations
 
@@ -40,24 +42,58 @@ _CHILD_SCRIPT = (
 )
 
 
-def test_coding_context_git_decodes_utf8_and_survives_hostile_bytes(monkeypatch):
-    from agent import coding_context
+def test_bounded_probe_decodes_utf8_and_survives_hostile_bytes():
+    """``coding_context._git`` now goes through upstream's ``bounded_git_probe`` →
+    ``bounded_probe_run`` (v0.23). That shared runner pins ``encoding="utf-8"`` +
+    ``errors="replace"``; prove a child emitting hostile bytes + UTF-8 CJK survives it."""
     from hermes_cli import _subprocess_compat
 
-    captured: dict = {}
-    real_popen = _subprocess_compat.subprocess.Popen
+    result = _subprocess_compat.bounded_probe_run([sys.executable, "-c", _CHILD_SCRIPT], timeout=30)
 
-    def fake_popen(argv, **kwargs):
-        captured.update(kwargs)
-        # Swap git for a child that emits hostile bytes on stdout.
-        return real_popen([sys.executable, "-c", _CHILD_SCRIPT], **kwargs)
+    assert result is not None and result.returncode == 0
+    assert "实现" in result.stdout  # CJK survived; the illegal bytes were replaced, not raised
 
-    monkeypatch.setattr(_subprocess_compat.subprocess, "Popen", fake_popen)
 
-    result = coding_context._git(Path("C:/repo"), "log", "-3")
+_SHIPPED_EXCLUDES = ("tests/", "website/", "apps/", "optional-skills/", "skills/", "cn_plugin_mirror/",
+                     "evals/", "scripts/", "docker/", "nix/")
+_SUBPROCESS_FUNCS = {"run", "Popen", "call", "check_call", "check_output"}
 
-    # Contract: git's UTF-8 stdout is decoded as UTF-8, and a byte that is
-    # illegal in any codec is replaced — never raised inside _readerthread.
-    assert captured.get("encoding") == "utf-8"
-    assert captured.get("errors") == "replace"
-    assert "实现" in result  # CJK survived the round-trip
+
+def test_text_mode_subprocess_calls_pin_errors():
+    """[CN-fork] P-051 invariant: every text-mode ``subprocess`` call in shipped code passes
+    ``errors=`` so one undecodable byte can never kill CPython's ``_readerthread``.
+    Upstream's footgun gate only requires ``encoding=``; this keeps the stricter fork rule
+    across upstream syncs."""
+    import ast
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    listed = subprocess.run(["git", "ls-files", "*.py"], cwd=root, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", check=False).stdout.split()
+    offenders = []
+    for rel in listed:
+        if rel.startswith(_SHIPPED_EXCLUDES):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr not in _SUBPROCESS_FUNCS or not isinstance(node.func.value, ast.Name):
+                continue
+            if node.func.value.id not in ("subprocess", "_subprocess", "sp"):
+                continue
+            names = {kw.arg for kw in node.keywords}
+            if None in names:  # **kwargs splat: the dict carries the pins
+                continue
+            text_mode = "encoding" in names or any(
+                kw.arg in ("text", "universal_newlines") and isinstance(kw.value, ast.Constant) and kw.value.value
+                for kw in node.keywords)
+            if text_mode and "errors" not in names:
+                offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, "text-mode subprocess calls without errors=: " + ", ".join(offenders)

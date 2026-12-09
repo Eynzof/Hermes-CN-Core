@@ -30,8 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from tools.ansi_strip import strip_ansi
-from tools.tool_output_limits import get_max_bytes
+from utils.text import strip_ansi
+from tools.results import get_max_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +87,7 @@ class TerminalOutputResult:
 def filter_output(text: str) -> str:
     """Filter raw output: strip ANSI escapes and normalize line endings.
 
-    - Uses ``strip_ansi()`` from ``tools.ansi_strip``
+    - Uses ``strip_ansi()`` from ``utils.text``
     - Normalizes ``\\r\\n`` → ``\\n``, then lone ``\\r`` → ``\\n``
     """
     text = strip_ansi(text)
@@ -252,8 +252,7 @@ def _truncate_lines(output: str, max_lines: int | None) -> str:
     n = len(lines)
     head_count = max_lines // 2
     tail_count = max_lines - head_count - 1  # -1 for the fold marker line
-    if tail_count < 0:
-        tail_count = 0
+    tail_count = max(tail_count, 0)
 
     omitted = n - head_count - tail_count
     fold_marker = f"\n[... {omitted} lines omitted ...]\n"
@@ -357,7 +356,7 @@ def _has_residual_ansi(text: str) -> bool:
 
     Uses the same fast-path check as ``strip_ansi``.
     """
-    from tools.ansi_strip import _HAS_ESCAPE
+    from utils.text import _HAS_ESCAPE
     return bool(_HAS_ESCAPE.search(text))
 
 

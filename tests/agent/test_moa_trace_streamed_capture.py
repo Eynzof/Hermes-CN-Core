@@ -14,8 +14,7 @@ with real file I/O against a temp HERMES_HOME — no mocks on the write path.
 """
 from __future__ import annotations
 
-
-import orjson
+import json
 
 import pytest
 
@@ -30,7 +29,7 @@ def _enable_traces(tmp_path, monkeypatch):
 
     # save_moa_turn reads config via hermes_cli.config.load_config; stub it to
     # return traces-on so the test doesn't depend on a real config file.
-    import agent.moa_trace as moa_trace
+    from agent import moa_trace
 
     monkeypatch.setattr(
         moa_trace,
@@ -75,7 +74,7 @@ def _read_single_trace(trace_dir, session_id):
     assert path.exists(), f"trace file not written: {path}"
     lines = path.read_text().strip().split("\n")
     assert len(lines) == 1
-    return orjson.loads(lines[0])
+    return json.loads(lines[0])
 
 
 

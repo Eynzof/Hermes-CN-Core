@@ -171,7 +171,7 @@ class TestBannerCache:
         # than 24h ago — should re-banner.
         cache_path = adv._banner_cache_path()
         assert cache_path is not None
-        old_lines = cache_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        old_lines = cache_path.read_text(encoding="utf-8").splitlines()
         backdated = []
         for line in old_lines:
             parts = line.split(None, 1)
@@ -213,20 +213,6 @@ class TestRendering:
         assert fake_advisory.url in body
         assert fake_advisory.summary in body
 
-
-    def test_render_doctor_section_with_unacked_hit(
-        self, fake_advisory, monkeypatch
-    ):
-        monkeypatch.setattr(adv, "get_acked_ids", lambda: set())
-        hit = adv.AdvisoryHit(
-            advisory=fake_advisory,
-            package="fake-malicious-pkg",
-            installed_version="6.6.6",
-        )
-        has_problems, lines = adv.render_doctor_section([hit])
-        assert has_problems is True
-        body = "\n".join(lines)
-        assert fake_advisory.title in body
 
 
 

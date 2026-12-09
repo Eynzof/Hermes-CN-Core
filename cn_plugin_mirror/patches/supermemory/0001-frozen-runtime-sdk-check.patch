@@ -1,0 +1,70 @@
+diff --git a/__init__.py b/__init__.py
+index 270700c..4e4c040 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -4,9 +4,11 @@ per-turn capture into one document per conversation."""
+ from __future__ import annotations
+ 
+ import hashlib
++import importlib.util
+ import json
+ import logging
+ import re
++import sys
+ import threading
+ import urllib.parse
+ from collections import Counter
+@@ -539,6 +541,7 @@ class SupermemoryMemoryProvider(MemoryProvider):
+         self._profile_jobs: Dict[str, threading.Thread] = {}
+         self._profile_shown: set = set()
+         self._last_recall: Optional[RecallStatus] = None
++        self._init_error: Optional[str] = None  # [CN-fork] P-040: why the client could not be built
+         self._write_thread = None
+         self._turn_count = 0
+         self._reset_capture("")
+@@ -563,7 +566,13 @@ class SupermemoryMemoryProvider(MemoryProvider):
+     def is_available(self) -> bool:
+         # Key presence only, no SDK import check: the SDK is lazy-installed in initialize(), so gating on
+         # importability here is a chicken-and-egg trap on sealed venvs. Mirrors honcho/mem0.
+-        return bool(get_secret("SUPERMEMORY_API_KEY", ""))
++        if not get_secret("SUPERMEMORY_API_KEY", ""):
++            return False
++        # [CN-fork] P-040: the PyInstaller-frozen CN Desktop runtime cannot install packages, so the SDK
++        # must be pre-baked; report its real importability there instead of a key-only green light.
++        if getattr(sys, "frozen", False):
++            return importlib.util.find_spec("supermemory") is not None
++        return True
+ 
+     # A new setup scopes gateway memory per person; a config without memory_scope keeps the shared namespace.
+     def get_config_schema(self):
+@@ -620,8 +629,16 @@ class SupermemoryMemoryProvider(MemoryProvider):
+         self._per_speaker = config["memory_scope"] == "user" and bool(self._user_id) and str(kwargs.get("chat_type") or "dm") != "dm"
+         self._apply_config(config)
+         self._write_enabled = kwargs.get("agent_context", "") not in {"cron", "flush", "subagent"}
+-        self._client = _quietly(lambda: _build_client(self._api_key, config, self._namespace),
+-                                "Supermemory initialization failed", level=logging.WARNING) if self._api_key else None
++        self._init_error = None
++
++        def _build() -> _SupermemoryClient:
++            try:
++                return _build_client(self._api_key, config, self._namespace)
++            except Exception as exc:  # [CN-fork] P-040: keep the reason for handle_tool_call
++                self._init_error = f"{type(exc).__name__}: {exc}"
++                raise
++
++        self._client = _quietly(_build, "Supermemory initialization failed", level=logging.WARNING) if self._api_key else None
+         self._active = self._client is not None
+         self._profiles, self._profile_jobs, self._profile_shown, self._last_recall = {}, {}, set(), None
+         if self._active and self._auto_recall:
+@@ -1026,6 +1043,11 @@ class SupermemoryMemoryProvider(MemoryProvider):
+     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+         """Handlers return a tool_error() string for bad args or a dict to JSON-encode; client failures get ``fail_prefix``."""
+         if not self._active or not self._client:
++            err = self._init_error or ""
++            if err.startswith(("ImportError", "ModuleNotFoundError")) or "No module" in err:
++                # [CN-fork] P-040: in the frozen CN Desktop runtime a missing SDK is a packaging problem.
++                return tool_error(f"Supermemory SDK not available in this runtime ({err}). The SDK must be bundled "
++                                  "in the desktop installer; installed Python packages are not visible to the frozen runtime.")
+             return tool_error("Supermemory is not configured")
+         tool_name = _ALIAS_TO_TOOL.get(tool_name, tool_name)
+         if tool_name not in self._TOOL_HANDLERS:

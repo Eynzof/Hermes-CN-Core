@@ -27,20 +27,20 @@ from __future__ import annotations
 
 import argparse
 import itertools
-import orjson
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (  # noqa: E402
+from _common import (
     DEFAULT_LOCAL_HOST, ENV_API_KEY, coerce_seed, emit_json, log,
     looks_like_video_workflow, resolve_api_key, unwrap_workflow,
 )
-from run_workflow import (  # noqa: E402
+from run_workflow import (
     ComfyRunner, download_outputs, inject_params,
 )
-from extract_schema import extract_schema  # noqa: E402
+from extract_schema import extract_schema
 
 
 def expand_sweep(sweep: dict, base_args: dict, count: int, randomize_seed: bool) -> list[dict]:
@@ -136,8 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         emit_json({"error": "Specify --count N or --sweep '{...}'"})
         return 1
 
-    base_args = orjson.loads(args.args) if args.args.strip() else {}
-    sweep = orjson.loads(args.sweep) if args.sweep.strip() else {}
+    base_args = json.loads(args.args) if args.args.strip() else {}
+    sweep = json.loads(args.sweep) if args.sweep.strip() else {}
 
     # Validate sweep shape
     if sweep:
@@ -158,8 +158,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         with wf_path.open(encoding="utf-8-sig") as f:
-            workflow = unwrap_workflow(orjson.loads(f.read()))
-    except (ValueError, orjson.JSONDecodeError) as e:
+            workflow = unwrap_workflow(json.load(f))
+    except (ValueError, json.JSONDecodeError) as e:
         emit_json({"error": str(e)})
         return 1
 

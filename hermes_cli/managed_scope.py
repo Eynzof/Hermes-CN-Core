@@ -1,19 +1,10 @@
 """Managed scope — IT-pushed, user-immutable config & env layer.
 
-A system-level directory (default ``/etc/hermes``, root-owned and not
-user-writable) supplies ``config.yaml`` and ``.env`` values that WIN over the
-user's ``~/.hermes/config.yaml`` and ``~/.hermes/.env`` on a per-leaf-key basis.
-
-This is DISTINCT from ``hermes_cli.config.is_managed()`` / ``HERMES_MANAGED``,
-which is a coarse package-manager write-lock (declarative-distro / formula
-installs). That lock blocks all mutation; this layer injects specific immutable
-values. The two are independent and may coexist.
-
-v1 enforcement is filesystem permissions only — see
-``docs/design/managed-scope.md`` §7. v1 is Linux/POSIX-first; ``get_managed_dir()``
-is the single seam for adding macOS / Windows native locations later.
-
-Attribution: do not reference any third-party product by name in this file.
+DISTINCT from ``hermes_cli.config.is_managed()`` / ``HERMES_MANAGED`` (a coarse package-manager
+write-lock that blocks all mutation); this layer injects specific immutable values. The two are
+independent and may coexist. v1 enforcement is filesystem permissions only (see
+``docs/design/managed-scope.md`` §7); ``get_managed_dir()`` is the single seam for adding
+macOS / Windows native locations later.
 """
 from __future__ import annotations
 
@@ -24,43 +15,40 @@ import threading
 from pathlib import Path
 from typing import Dict, Optional
 
-import yaml
+
+# Stale-module bridge: this module binds ``utils`` names at import time, so a fresh
+# import in a post-pull updater process (pre-handoff purge keeps root modules cached) dies
+# unless the stale ``utils`` is dropped first. See hermes_cli.stale_modules.
+from hermes_cli.stale_modules import drop_stale_root_modules
+
+drop_stale_root_modules()
+
+from utils import fast_safe_load, file_cache_version, file_signature
+from utils.files import read_legacy_text as _read_legacy_text  # file_signature: bound for the bridge above
 
 logger = logging.getLogger(__name__)
 
-# POSIX default. Other-platform locations are a deliberate v2 item; when added,
-# they belong ONLY inside get_managed_dir().
+# POSIX default. Other-platform locations belong ONLY inside get_managed_dir().
 _DEFAULT_MANAGED_DIR = Path("/etc/hermes")
 
 _CACHE_LOCK = threading.Lock()
-# path_key -> (mtime_ns, size, ctime_ns, inode, parsed)
-_CONFIG_CACHE: Dict[str, tuple] = {}
-_ENV_CACHE: Dict[str, tuple] = {}
+# path_key -> (*file_cache_version, parsed)
+_CONFIG_CACHE: dict[str, tuple] = {}
+_ENV_CACHE: dict[str, tuple] = {}
 
 
 def _under_pytest() -> bool:
-    """True when running inside the test suite.
-
-    Used to ignore the system default ``/etc/hermes`` during tests so a real
-    managed scope on a developer/CI box can't leak policy into the suite. Tests
-    that exercise managed scope set ``HERMES_MANAGED_DIR`` explicitly, which is
-    still honored (the override path below runs before this guard takes effect).
-    """
+    """True inside the test suite: ignore the system ``/etc/hermes`` so a real managed scope on a
+    dev/CI box can't leak policy into the suite. An explicit ``HERMES_MANAGED_DIR`` still wins."""
     return "PYTEST_CURRENT_TEST" in os.environ
 
 
 def get_managed_dir() -> Optional[Path]:
     """Resolve the managed-scope directory, or None when no scope is present.
 
-    Resolution (highest priority first):
-      1. ``$HERMES_MANAGED_DIR`` — deployment/bootstrap path override (IT-only;
-         never persisted to any .env). Honored only when set to a non-empty value
-         AND the directory exists.
-      2. ``/etc/hermes`` — POSIX default, when it exists. Ignored under pytest so
-         a real system managed scope can't leak into the test suite.
-
-    A non-existent directory at either tier resolves to None (no managed scope),
-    which is the common case and must be cheap + side-effect-free.
+    Priority: ``$HERMES_MANAGED_DIR`` (IT-only bootstrap override; never persisted to any .env;
+    honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists.
+    A missing directory resolves to None — the common case, so it must be cheap + side-effect-free.
     """
     directory = _managed_location()
     return directory if directory is not None and directory.is_dir() else None
@@ -69,8 +57,12 @@ def get_managed_dir() -> Optional[Path]:
 def _managed_location() -> Optional[Path]:
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
-        return Path(override)
-    return None if _under_pytest() else _DEFAULT_MANAGED_DIR
+        p = Path(override)
+    elif _under_pytest():
+        return None
+    else:
+        p = _DEFAULT_MANAGED_DIR
+    return p if p.is_dir() else None
 
 
 def invalidate_managed_cache() -> None:
@@ -80,93 +72,87 @@ def invalidate_managed_cache() -> None:
         _ENV_CACHE.clear()
 
 
-def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = False):
-    """Shared (mtime_ns, size)-keyed read. Returns a deepcopy of the parsed value.
+def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = False):
+    """Shared stat-signature-keyed read; returns a deepcopy of the parsed value.
 
-    Returns ``None`` when the file is absent or fails to parse (fail-open). A
-    parse failure is logged LOUDLY — the admin needs to know their policy isn't
-    being applied — but never raises, so a malformed managed file can't brick
-    startup.
+    ``None`` when the file is absent or fails to parse (fail-open). A parse failure is logged
+    LOUDLY — the admin needs to know their policy isn't applied — but never raises, so a malformed
+    managed file can't brick startup. *strict* re-raises read/parse failures (only a missing file is
+    absent) for a security gate that must fail closed instead.
     """
     try:
         st = path.stat()
     except FileNotFoundError:
-        if strict and path.is_symlink():
-            raise
-        return None
+        return None  # absent
     except OSError:
         if strict:
             raise
         return None
-    key = (st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
+    key = file_cache_version(path, st)
     path_key = str(path)
     with _CACHE_LOCK:
         hit = cache.get(path_key)
-        if hit is not None and hit[:-1] == key:
-            return copy.deepcopy(hit[-1])
+        if hit is not None and hit[:len(key)] == key:
+            return copy.deepcopy(hit[len(key)])
     try:
-        # Stable accepts legacy Windows comments. Strict controls I/O and YAML errors.
-        with open(path, encoding="utf-8", errors="replace") as f:
-            parsed = parse(f)
+        parsed = parse(path)
     except Exception as exc:
         if strict:
             raise
         logger.warning(
             "managed scope: failed to parse %s: %s — IGNORING this managed file. "
             "Admin policy from this file is NOT being applied. Fix and restart.",
-            path,
-            exc,
-        )
+            path, exc)
         return None
     with _CACHE_LOCK:
         cache[path_key] = (*key, copy.deepcopy(parsed))
     return parsed
 
 
-def load_managed_config(*, strict: bool = False) -> dict:
-    """Parsed managed config.yaml, or {} when absent/malformed (fail-open)."""
-    managed_dir = _managed_location() if strict else get_managed_dir()
-    if managed_dir is None:
-        return {}
-    parsed = _cached_read(
-        managed_dir / "config.yaml",
-        _CONFIG_CACHE,
-        yaml.safe_load,
-        strict=strict,
-    )
-    if strict and parsed is not None and not isinstance(parsed, dict):
-        raise ValueError("Managed config.yaml must contain a mapping")
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def load_managed_env() -> Dict[str, str]:
-    """Parsed managed .env (KEY=VALUE), or {} when absent (fail-open)."""
+def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: bool = False) -> dict:
     managed_dir = get_managed_dir()
     if managed_dir is None:
         return {}
-    parsed = _cached_read(managed_dir / ".env", _ENV_CACHE, _parse_env)
+    parsed = _cached_read(managed_dir / name, cache, parse, strict=strict)
+    if strict and parsed is not None and not isinstance(parsed, dict):
+        # CN fork: gateway/channel_config.py reads with strict=True and must
+        # fail closed on a non-mapping managed file.
+        raise ValueError(f"Managed {name} must contain a mapping")
     return parsed if isinstance(parsed, dict) else {}
+
+
+def load_managed_config(*, strict: bool = False) -> dict:
+    """Parsed managed config.yaml, or {} when absent/malformed (fail-open). Always {} under a config
+    backend that takes config and locks from elsewhere (remote mode, D18; boot warns about the file).
+    *strict* raises on an unreadable or malformed file instead of returning {}."""
+    from hermes_cli.config_backend import get_config_backend
+
+    if not get_config_backend().honors_managed_config():
+        return {}
+    return _load_managed_file("config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(_read_legacy_text(p)) or {},  # [CN-fork] P-051: BOM / legacy GBK
+                              strict=strict)
+
+
+def load_managed_env() -> dict[str, str]:
+    """Parsed managed .env (KEY=VALUE), or {} when absent (fail-open)."""
+    return _load_managed_file(".env", _ENV_CACHE, _parse_managed_env)
+
+
+def _parse_managed_env(path: Path) -> dict[str, str]:
+    from agent.secret_scope import load_env_file
+
+    path.read_text(encoding="utf-8-sig")  # load_env_file swallows decode errors; an admin file must fail LOUD
+    return load_env_file(path)
 
 
 def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
     """Overlay administrator-pinned config values on top of an already-built dict.
 
-    The single, shared way for any config loader that builds its own dict
-    (rather than going through hermes_cli.config.load_config) to honor managed
-    scope. Mirrors hermes_cli.config._load_config_impl's managed merge exactly:
-
-      * expand the managed config's ``${VAR}`` refs against the PROCESS env only
-        (never user-config-defined refs), so a user cannot shadow a managed
-        literal via a ${VAR} they control;
-      * normalize the managed config's root ``model`` key (a bare ``model: x/y``
-        string is promoted to ``model.default``) so it can't clobber the dict
-        shape callers expect;
-      * leaf-level deep-merge managed ON TOP, so managed wins per-leaf while
-        sibling keys stay user-controlled.
-
-    Fail-open: returns ``config`` unchanged if no managed scope is present or on
-    any error — managed scope must never break a caller's startup. Mutates and
-    returns ``config`` (callers pass a dict they own).
+    ``${VAR}`` refs in the managed config expand against the PROCESS env only, so a user cannot
+    shadow a managed literal via a ref they control; a bare root ``model: x/y`` string is promoted
+    to ``model.default`` so it can't clobber the dict shape callers expect; managed values
+    deep-merge ON TOP per leaf while sibling keys stay user-controlled. Fail-open: returns
+    ``config`` unchanged when no scope is present or on any error. Mutates and returns ``config``.
     """
     try:
         managed = load_managed_config(strict=True) if strict else load_managed_config()
@@ -174,34 +160,21 @@ def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
             return config
         # Imported lazily to avoid an import cycle (config imports managed_scope).
         from hermes_cli.config import _deep_merge, _expand_env_vars, _normalize_root_model_keys
-
         managed_expanded = _normalize_root_model_keys(_expand_env_vars(managed))
-        # A bare ``model: x/y`` string in the managed file must merge as
-        # ``model.default`` — otherwise _deep_merge would replace the caller's
-        # ``model`` dict with a string and break every ``cfg["model"]["..."]``
-        # read. _normalize_root_model_keys only promotes the string when there
-        # are root provider/base_url keys to migrate, so handle the bare case
-        # here (matches cli.py's own string-model handling).
+        # _normalize_root_model_keys only promotes the string when root provider/base_url
+        # keys exist to migrate; handle the bare case here (matches cli.py) so _deep_merge
+        # never replaces the caller's ``model`` dict with a string.
         if isinstance(managed_expanded.get("model"), str):
             managed_expanded = dict(managed_expanded)
             managed_expanded["model"] = {"default": managed_expanded["model"]}
         return _deep_merge(config, managed_expanded)
     except Exception:
         if strict:
+            # CN fork: strict callers (gateway/channel_config.py) pause new
+            # connections instead of silently running without admin policy.
             raise
         logger.warning("managed scope: failed to apply config overlay", exc_info=True)
         return config
-
-
-def _parse_env(f) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for line in f:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        out[key.strip()] = value.strip().strip("\"'")
-    return out
 
 
 def _flatten_keys(d: dict, prefix: str = "") -> set:
@@ -228,3 +201,11 @@ def is_key_managed(dotted_key: str) -> bool:
 def is_env_managed(name: str) -> bool:
     """True if the env var name is pinned by the managed .env layer."""
     return name in load_managed_env()
+
+
+def pinned_terminal_backend() -> Optional[str]:
+    """The non-empty ``terminal.backend`` the managed config pins, or None. An empty or null value
+    names no backend to run, so it pins nothing."""
+    terminal = apply_managed_overlay({}).get("terminal")
+    backend = terminal.get("backend") if isinstance(terminal, dict) else None
+    return (backend.strip() or None) if isinstance(backend, str) else None

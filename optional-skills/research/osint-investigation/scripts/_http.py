@@ -4,7 +4,7 @@ Provides polite retry + JSON convenience + User-Agent enforcement.
 """
 from __future__ import annotations
 
-import orjson
+import json
 import os
 import time
 import urllib.error
@@ -54,7 +54,7 @@ def get(
                 # provider's actual message ("OVER_RATE_LIMIT" etc.).
                 try:
                     body = e.read(2048).decode("utf-8", errors="replace")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     body = ""
                 raise RuntimeError(
                     f"HTTP 429 rate-limited by {urllib.parse.urlsplit(url).netloc}. "
@@ -79,4 +79,4 @@ def get(
 
 
 def get_json(url: str, **kwargs) -> dict | list:
-    return orjson.loads(get(url, **kwargs).decode("utf-8"))
+    return json.loads(get(url, **kwargs).decode("utf-8"))

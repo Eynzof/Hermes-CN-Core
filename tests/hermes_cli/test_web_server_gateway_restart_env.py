@@ -11,7 +11,7 @@ the detached child is the "external shell" the guard expects.
 
 import subprocess
 
-from hermes_cli import web_server
+from hermes_cli import web_server_gateway as web_server  # v0.23.6: action spawning moved here
 
 
 class _FakePopen:

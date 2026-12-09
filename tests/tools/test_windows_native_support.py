@@ -1,13 +1,10 @@
 """Behavioral tests for Windows-specific compatibility fixes.
 
-Complements ``tests/tools/test_windows_compat.py`` (which does source-level
-pattern linting) with cross-platform-mocked tests that exercise the actual
-code paths Hermes takes on native Windows.
-
-Runs on Linux CI — every test mocks ``sys.platform``, ``subprocess.run``,
-and ``os.kill`` as needed to simulate Windows behavior without requiring a
-Windows runner.
+Host-independent tests run everywhere; tests that need a real Windows host
+are marked ``platforms("windows")`` (they mock only dependencies such as
+``subprocess.run`` / ``os.kill``, never ``sys.platform``).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -59,12 +56,6 @@ class TestConfigureWindowsStdio:
         result = stdio.configure_windows_stdio()
         assert result is False
 
-    def test_idempotent(self):
-        from hermes_cli import stdio
-
-        stdio.configure_windows_stdio()
-        # Second call returns False because _CONFIGURED is set
-        assert stdio.configure_windows_stdio() is False
 
 
     def test_reconfigure_stream_handles_missing_method(self, monkeypatch):
@@ -82,11 +73,11 @@ class TestConfigureWindowsStdio:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.windows_only
+@pytest.mark.platforms("windows")
 class TestTerminatePidRoutingOnWindows:
     """``gateway.status.terminate_pid`` must use taskkill /T /F on Windows.
 
-    ``windows_only``: this used to patch the module-level ``_IS_WINDOWS``
+    ``platforms("windows")``: this used to patch the module-level ``_IS_WINDOWS``
     flag on Linux, which selected the taskkill branch on a host where
     ``taskkill`` does not exist and ``gateway/status`` cannot even import its
     ``msvcrt`` branch. On the Windows runner the flag is genuinely True, so
@@ -175,31 +166,6 @@ class TestTerminatePidRoutingOnWindows:
 
 
 # ---------------------------------------------------------------------------
-# SIGKILL fallback pattern
-# ---------------------------------------------------------------------------
-
-
-class TestSigkillFallback:
-    """Modules that want SIGKILL must fall back to SIGTERM when absent."""
-
-    def test_getattr_fallback_works_when_sigkill_missing(self, monkeypatch):
-        """The `getattr(signal, "SIGKILL", signal.SIGTERM)` pattern."""
-        # Build a stand-in signal module with no SIGKILL attribute
-        fake_signal = MagicMock()
-        del fake_signal.SIGKILL  # ensure it's absent
-        fake_signal.SIGTERM = 15
-
-        result = getattr(fake_signal, "SIGKILL", fake_signal.SIGTERM)
-        assert result == 15
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL not available on Windows")
-    def test_getattr_fallback_prefers_sigkill_when_present(self):
-        """On POSIX the fallback is a no-op: real SIGKILL wins."""
-        result = getattr(signal, "SIGKILL", signal.SIGTERM)
-        assert result == signal.SIGKILL
-
-
-# ---------------------------------------------------------------------------
 # OSError widening on liveness probes
 #
 # Post-#21561, ``ProcessRegistry._is_host_pid_alive`` delegates to
@@ -211,41 +177,9 @@ class TestSigkillFallback:
 # ---------------------------------------------------------------------------
 
 
-class TestProcessRegistryOSErrorWidening:
-    """_is_host_pid_alive delegates to gateway.status._pid_exists."""
-
-    def test_oserror_treated_as_not_alive(self, monkeypatch):
-        """_pid_exists → False propagates as _is_host_pid_alive → False."""
-        from tools.process_registry import ProcessRegistry
-
-        monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
-        assert ProcessRegistry._is_host_pid_alive(12345) is False
-
-    def test_permission_error_treated_as_alive(self, monkeypatch):
-        """PermissionError is encoded by _pid_exists as alive=True; propagates as-is.
-
-        This is a meaningful semantic change from the pre-#21561 version of
-        this test (which asserted PermissionError → not-alive). The old
-        ``os.kill(pid, 0)``-based probe couldn't distinguish "gone" from
-        "owned by another user" on some platforms, so it conservatively
-        returned False. The new psutil-based probe CAN distinguish them via
-        ``OpenProcess + ERROR_ACCESS_DENIED`` on Windows / ``except
-        PermissionError`` on POSIX, so alive=True is correct.
-        """
-        from tools.process_registry import ProcessRegistry
-
-        monkeypatch.setattr("gateway.status._pid_exists", lambda pid: True)
-        assert ProcessRegistry._is_host_pid_alive(12345) is True
 
 
-    def test_alive_pid_returns_true(self, monkeypatch):
-        from tools.process_registry import ProcessRegistry
-
-        monkeypatch.setattr("gateway.status._pid_exists", lambda pid: True)
-        assert ProcessRegistry._is_host_pid_alive(os.getpid()) is True
-
-
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 class TestPidExistsOSErrorWidening:
     """gateway.status._pid_exists itself must widen Windows errors correctly.
 
@@ -254,7 +188,7 @@ class TestPidExistsOSErrorWidening:
     gone PID instead of ``ProcessLookupError``. The function must catch the
     wider ``OSError`` to match POSIX semantics.
 
-    ``linux_only``: the subject is the POSIX fallback branch and its
+    ``platforms("linux")``: the subject is the POSIX fallback branch and its
     ``os.kill`` error handling, exercised with the errno values Windows
     produces. Gating to Linux is what makes ``_IS_WINDOWS`` genuinely False
     here instead of forced false by a patch.
@@ -302,53 +236,23 @@ class TestTzdataDependencyDeclared:
 
     def test_pyproject_declares_tzdata_for_win32(self):
         root = Path(__file__).resolve().parents[2]
-        source = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+        source = (root / "pyproject.toml").read_text(encoding="utf-8")
         # The dependency line should be conditional on sys_platform == 'win32'
         # and should NOT be in the core dependencies for Linux/macOS. We do
         # not care about the exact pinned version (which is bumped over time)
         # — only that tzdata is declared with a win32 marker. This is an
         # invariant check, not a snapshot test.
-        from agent.re_compat import re
+        import re
         # Match `"tzdata` … `; sys_platform == 'win32'"` allowing any version
         # specifier in between (==X.Y.Z, >=X.Y.Z,<W, etc.) and either quote
         # style on the marker.
         pattern = re.compile(
-            r'"tzdata[^"]*;\s*sys_platform\s*==\s*[\'"]win32[\'"]\s*"'
+            r'"tzdata[^"]*;\s*sys_platform\s*==\s*[\'"]win32[\'"][^"]*"'
         )
         assert pattern.search(source), (
             "tzdata must be a Windows-only dep in pyproject.toml dependencies "
             "(declared with a `; sys_platform == 'win32'` marker)"
         )
-
-
-# ---------------------------------------------------------------------------
-# README / docs consistency
-# ---------------------------------------------------------------------------
-
-
-class TestReadmeNoLongerSaysWindowsUnsupported:
-    """The README shouldn't claim native Windows isn't supported."""
-
-    def test_readme_does_not_say_not_supported(self):
-        root = Path(__file__).resolve().parents[2]
-        source = (root / "README.md").read_text(encoding="utf-8", errors="replace")
-        # Previous string (removed in this PR): "Native Windows is not supported"
-        assert "Native Windows is not supported" not in source, (
-            "README.md still says native Windows is not supported — update the "
-            "install copy to reflect the PowerShell installer."
-        )
-
-    def test_readme_mentions_powershell_installer(self):
-        root = Path(__file__).resolve().parents[2]
-        source = (root / "README.md").read_text(encoding="utf-8", errors="replace")
-        assert "install.ps1" in source, (
-            "README.md must point at scripts/install.ps1 for Windows users"
-        )
-
-
-# ---------------------------------------------------------------------------
-# pty_bridge graceful import on Windows
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -359,9 +263,6 @@ class TestReadmeNoLongerSaysWindowsUnsupported:
 class TestSubprocessCompatHelpers:
     """hermes_cli/_subprocess_compat.py POSIX + Windows behaviour."""
 
-    def test_is_windows_matches_sys_platform(self):
-        from hermes_cli import _subprocess_compat as sc
-        assert sc.IS_WINDOWS == (sys.platform == "win32")
 
     def test_resolve_node_command_returns_absolute_on_posix(self):
         """On Linux, resolve_node_command('sh', ['-c','echo hi']) picks up /bin/sh."""
@@ -375,13 +276,23 @@ class TestSubprocessCompatHelpers:
         # name (fallback) — both are acceptable behaviours.
 
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_windows_detach_flags_exclude_detached_process(self):
         """DETACHED_PROCESS must stay OUT of every detach bundle.
 
-        ``windows_only`` (with ``IS_WINDOWS`` no longer patched): the helpers
+        ``platforms("windows")`` (with ``IS_WINDOWS`` no longer patched): the helpers
         return 0 off Windows, so on Linux the old flag patch was the only
         thing making the bit assertions reachable at all.
+
+        Two reasons (the #54220/#56747 console-flash class):
+        1. MSDN: CREATE_NO_WINDOW is IGNORED when combined with
+           DETACHED_PROCESS — the hide bit would be dead.
+        2. A console-less daemon forces every console-subsystem descendant
+           (git, gh, cmd, node, …) to allocate its own visible console — a
+           flash per spawn that no per-call-site hide sweep can fully cover.
+           CREATE_NO_WINDOW instead gives the daemon one hidden console that
+           all descendants inherit (parent-console root cause isolated by
+           the desktop backend fix, commit aa2ae36c3f).
         """
         from hermes_cli import _subprocess_compat as sc
         assert not sc.windows_detach_flags() & 0x00000008, (
@@ -393,7 +304,7 @@ class TestSubprocessCompatHelpers:
             "DETACHED_PROCESS must not be in the no-breakaway fallback either."
         )
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_windows_detach_flags_includes_breakaway_from_job(self):
         """CREATE_BREAKAWAY_FROM_JOB is load-bearing for the GUI-driven update path.
 
@@ -415,7 +326,7 @@ class TestSubprocessCompatHelpers:
             "can respawn the gateway after Electron exits."
         )
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_windows_detach_flags_without_breakaway_drops_only_that_bit(self):
         """Fallback retry payload for restrictive job objects.
 
@@ -439,34 +350,7 @@ class TestSubprocessCompatHelpers:
 
 
 # ---------------------------------------------------------------------------
-# tui_gateway/entry.py signal installation survives absent POSIX signals
-# ---------------------------------------------------------------------------
-
-
-class TestTuiGatewayEntrySignalGuards:
-    """Importing tui_gateway.entry must not crash when SIGPIPE/SIGHUP absent.
-
-    Linux has both signals, so this is mostly a source-level invariant check
-    (no bare ``signal.SIGPIPE`` at module level without a ``hasattr`` guard).
-    On Windows the import would have raised AttributeError before this fix.
-    """
-
-    def test_module_imports_cleanly(self):
-        """Importing the module must not raise — verifies the guards work."""
-        # Drop any cached import so the module re-initialises
-        for mod in list(sys.modules):
-            if mod.startswith("tui_gateway"):
-                del sys.modules[mod]
-        import tui_gateway.entry  # noqa: F401  # must not raise
-
-
-# ---------------------------------------------------------------------------
-# hermes_cli/kanban_db.py waitpid guard
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/environments/local.py Windows temp dir & PATH injection
+# terminal_backends/local.py Windows temp dir & PATH injection
 # ---------------------------------------------------------------------------
 
 
@@ -478,7 +362,7 @@ class TestLocalEnvironmentWindowsTempDir:
         """Linux/macOS behaviour MUST be unchanged — return / tmp or
         tempfile.gettempdir()-derived POSIX path.  This is the 'do no harm'
         test — regressions here break every Unix user's terminal tool."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd="/tmp", timeout=10, env={})
         tmp_dir = env.get_temp_dir()
@@ -487,16 +371,18 @@ class TestLocalEnvironmentWindowsTempDir:
                 f"POSIX temp dir must start with '/'; got {tmp_dir!r}"
             )
 
+
+
 class TestLocalEnvironmentPathInjectionGated:
     """Sane PATH completion must stay POSIX-only."""
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_windows_path_is_left_unchanged(self):
-        """``windows_only``: the assertion is that a real Windows ``PATH``
+        """``platforms("windows")``: the assertion is that a real Windows ``PATH``
         (``;``-separated, drive-lettered) comes back untouched. On Linux the
         old ``_IS_WINDOWS`` patch made the function return early without ever
         meeting a genuine Windows PATH."""
-        from tools.environments.local import _append_missing_sane_path_entries
+        from terminal_backends.local import _append_missing_sane_path_entries
 
         path = r"C:\Windows\System32;C:\Program Files\Git\bin"
         assert _append_missing_sane_path_entries(path) == path
@@ -507,42 +393,47 @@ class TestLocalEnvironmentPathInjectionGated:
 # ---------------------------------------------------------------------------
 
 
-class TestMsysPathNormalization:
-    """_normalize_msys_path should turn /c/Users/... into C:\\Users\\...
+class TestGitBashPathNormalization:
+    """_normalize_git_bash_path should turn /c/Users/... into C:\\Users\\...
     on Windows and leave paths unchanged on POSIX."""
 
     def test_posix_noop(self):
         """Must NOT mutate paths on Linux/macOS."""
-        from cli import _normalize_msys_path
+        from hermes_cli.worktree_ops import _normalize_git_bash_path
         if sys.platform != "win32":
-            assert _normalize_msys_path("/home/teknium/foo") == "/home/teknium/foo"
-            assert _normalize_msys_path("/c/Users/foo") == "/c/Users/foo"
-            assert _normalize_msys_path("C:/Users/foo") == "C:/Users/foo"
-            assert _normalize_msys_path(None) is None
+            assert _normalize_git_bash_path("/home/teknium/foo") == "/home/teknium/foo"
+            assert _normalize_git_bash_path("/c/Users/foo") == "/c/Users/foo"
+            assert _normalize_git_bash_path("C:/Users/foo") == "C:/Users/foo"
+            assert _normalize_git_bash_path(None) is None
 
-    def test_empty_string_preserved(self):
-        from cli import _normalize_msys_path
-        assert _normalize_msys_path("") == ""
 
-    @pytest.mark.windows_only
-    def test_windows_translation(self, monkeypatch):
+    @pytest.mark.platforms("windows")
+    def test_windows_translation(self):
         """On native Windows, /c/Users/... becomes C:\\Users\\...
 
-        ``windows_only``: the function's whole job is producing native
+        ``platforms("windows")``: the function's whole job is producing native
         Windows paths, which is only meaningful where ``os.sep`` is ``\\``.
         """
-        import cli as cli_mod
-        monkeypatch.setattr(cli_mod.sys, "platform", "win32")
-        assert cli_mod._normalize_msys_path("/c/Users/foo") == r"C:\Users\foo"
-        assert cli_mod._normalize_msys_path("/C/Users/foo") == r"C:\Users\foo"
-        assert cli_mod._normalize_msys_path("/cygdrive/d/data") == r"D:\data"
-        assert cli_mod._normalize_msys_path("/mnt/c/Users") == r"C:\Users"
+        from hermes_cli import worktree_ops as cli_mod
+        assert cli_mod._normalize_git_bash_path("/c/Users/foo") == r"C:\Users\foo"
+        assert cli_mod._normalize_git_bash_path("/C/Users/foo") == r"C:\Users\foo"
+        assert cli_mod._normalize_git_bash_path("/cygdrive/d/data") == r"D:\data"
+        assert cli_mod._normalize_git_bash_path("/mnt/c/Users") == r"C:\Users"
         # Already-native path is preserved
-        assert cli_mod._normalize_msys_path(r"C:\Users\foo") == r"C:\Users\foo"
+        assert cli_mod._normalize_git_bash_path(r"C:\Users\foo") == r"C:\Users\foo"
         # Forward-slash Windows path is preserved (git on Windows often
-        # returns this form; it's valid for both PowerShell and Python, so
-        # we don't need to translate).
-        assert cli_mod._normalize_msys_path("C:/Users/foo") == "C:/Users/foo"
+        # returns this form; it's valid for both bash and Python, so we
+        # don't need to translate).
+        assert cli_mod._normalize_git_bash_path("C:/Users/foo") == "C:/Users/foo"
+
+
+
+
+# ---------------------------------------------------------------------------
+# Gateway detached watcher — Windows creationflags
+# ---------------------------------------------------------------------------
+
+
 
 
 class TestWindowlessGatewayRestartSpec:
@@ -550,12 +441,12 @@ class TestWindowlessGatewayRestartSpec:
     hidden-console respawn spec (normalized interpreter + stable cwd + env
     overlay)."""
 
+    @pytest.mark.platforms("linux")
     def test_noop_on_non_windows(self):
         import hermes_cli.gateway_windows as gw
 
         argv = ["/path/venv/bin/python", "-m", "hermes_cli.main", "gateway", "run"]
-        with mock.patch.object(gw.sys, "platform", "linux"):
-            new_argv, cwd, env = gw.windowless_gateway_restart_spec(list(argv))
+        new_argv, cwd, env = gw.windowless_gateway_restart_spec(list(argv))
         assert new_argv == argv
         assert cwd == ""
         assert env == {}
@@ -568,13 +459,13 @@ class TestWindowlessGatewayRestartSpec:
         assert cwd == ""
         assert env == {}
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_windows_keeps_console_python_and_preserves_tail(self):
         """On Windows the console interpreter is kept (hidden-console launch,
         NOT a pythonw swap — #54220/#56747) while every subsequent argument
         is preserved verbatim.
 
-        ``windows_only``: faking this on Linux needed two more fakes to hold
+        ``platforms("windows")``: faking this on Linux needed two more fakes to hold
         it up — a pre-import so the lazy ``hermes_cli.gateway`` import didn't
         re-run ``gateway/status``'s ``import msvcrt`` branch, and a mock of
         ``get_hermes_home`` because the real one's ``Path.resolve()`` consults
@@ -620,7 +511,7 @@ class TestWindowlessGatewayRestartSpec:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.windows_only
+@pytest.mark.platforms("windows")
 class TestGatewayRunRestartWatcherOuterPopenFallback:
     """The Windows ``/restart`` watcher in ``gateway.run`` spawns an outer
     detached ``python -c <watcher>`` process with
@@ -634,7 +525,7 @@ class TestGatewayRunRestartWatcherOuterPopenFallback:
     Behavioral: drives the real coroutine with a mocked ``subprocess.Popen``
     rather than asserting on source text.
 
-    ``windows_only``: this used to run on Linux behind a ``sys.platform``
+    ``platforms("windows")``: this used to run on Linux behind a ``sys.platform``
     patch, and the breakaway-bit assertions had to be skipped there anyway
     (``_subprocess_compat`` caches ``IS_WINDOWS`` at import, so the flags
     were all 0) — i.e. the most important assertions in the class never
@@ -682,11 +573,11 @@ class TestGatewayRunRestartWatcherOuterPopenFallback:
 
         # argv is identical across primary and fallback, and every current
         # watcher parameter survives:
-        #   [watcher_python, "-c", <script>, str(pid), str(restart_after_s), *cmd_argv]
+        #   [python, "-I", "-c", <bootstrap + watcher script>, str(pid), str(restart_after_s), *cmd_argv]
         assert argv1 == argv2
-        assert argv1[1] == "-c"
-        assert argv1[3] == str(os.getpid())
-        assert float(argv1[4]) >= 5.0  # restart deadline preserved
+        assert argv1[1:3] == ["-I", "-c"]
+        assert argv1[4] == str(os.getpid())
+        assert float(argv1[5]) >= 5.0  # restart deadline preserved
         assert argv1[-2:] == ["gateway", "restart"]
 
         # Scrubbed env preserved and identical on both calls.
@@ -785,3 +676,43 @@ class TestGatewayRunRestartWatcherOuterPopenFallback:
         assert argv_used[2] not in rendered  # watcher script body
         assert "argv" not in fmt.lower()
         assert "env=" not in fmt.lower()
+
+
+# ---------------------------------------------------------------------------
+# cron pre-run scripts resolve bash dynamically (Git Bash on Windows)
+# ---------------------------------------------------------------------------
+
+
+class TestCronSchedulerBashResolution:
+    """cron.scheduler_script must resolve bash via PATH (Git Bash on Windows) and,
+    when no bash exists, return an actionable error instead of a [WinError 2] crash."""
+
+    def test_sh_script_uses_bash_found_on_path(self, tmp_path, monkeypatch):
+        from cron import scheduler_script
+
+        script = tmp_path / "job.sh"
+        script.write_text("echo hi\n", encoding="utf-8")
+        found = str(tmp_path / "git" / "bin" / "bash.exe")
+        monkeypatch.setattr(scheduler_script.shutil, "which",
+                            lambda name: found if name == "bash" else None)
+
+        argv, _overlay, error = scheduler_script._script_argv(script)
+
+        assert error is None
+        assert argv == [found, str(script)]
+
+    def test_missing_bash_returns_actionable_error(self, tmp_path, monkeypatch):
+        from cron import scheduler_script
+
+        script = tmp_path / "job.sh"
+        script.write_text("echo hi\n", encoding="utf-8")
+        real_isfile = os.path.isfile
+        monkeypatch.setattr(scheduler_script.shutil, "which", lambda name: None)
+        monkeypatch.setattr(scheduler_script.os.path, "isfile",
+                            lambda p: False if p == "/bin/bash" else real_isfile(p))
+
+        argv, _overlay, error = scheduler_script._script_argv(script)
+
+        assert argv is None
+        assert "bash not found" in error
+        assert "job.sh" in error

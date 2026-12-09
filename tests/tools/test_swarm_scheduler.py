@@ -177,7 +177,6 @@ class TestSwarmBatchScheduler:
 
     def test_resume_spec(self):
         """Resume specs should call resume_runner."""
-        resume_called = [False]
 
         specs = [
             AgentSwarmSpec(

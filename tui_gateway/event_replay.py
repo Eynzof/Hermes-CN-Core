@@ -14,7 +14,6 @@ teardown (``forget_session``) and never rebuilt by late frames.
 
 CN fork (P-100): the same number is also written as ``session_seq`` (the name
 the Hermes CN Desktop event contract uses); ``seq`` stays the canonical field.
-This file is otherwise upstream's tui_gateway/event_replay.py verbatim.
 """
 
 from __future__ import annotations

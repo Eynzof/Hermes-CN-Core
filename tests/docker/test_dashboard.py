@@ -12,7 +12,8 @@ the realistic runtime context. See the conftest module docstring.
 """
 from __future__ import annotations
 
-import orjson
+import json
+import subprocess
 import time
 
 from tests.docker.conftest import docker_exec, docker_exec_sh, start_container, poll_container
@@ -96,8 +97,12 @@ except urllib.error.HTTPError as h:
     )
     end = time.monotonic() + deadline_s
     last_err = ""
-    while time.monotonic() < end:
-        r = docker_exec_sh(container, probe, timeout=10)
+    while (remaining := end - time.monotonic()) > 0:
+        try:
+            r = docker_exec_sh(container, probe, timeout=min(10.0, remaining))
+        except subprocess.TimeoutExpired as exc:
+            last_err = f"docker exec stalled: {exc}"  # a busy daemon: retry until the deadline
+            continue
         if r.returncode == 0 and r.stdout.strip():
             lines = r.stdout.split("\n", 1)
             try:
@@ -108,7 +113,7 @@ except urllib.error.HTTPError as h:
                 last_err = f"parse: {exc!r} / stdout={r.stdout!r}"
         else:
             last_err = f"rc={r.returncode} stderr={r.stderr!r}"
-        time.sleep(0.5)
+        time.sleep(min(0.5, max(0.0, end - time.monotonic())))
     raise AssertionError(
         f"Probe of {path} never returned HTTP within {deadline_s}s; "
         f"last error: {last_err}"
@@ -160,7 +165,7 @@ def test_dashboard_oauth_gate_engages_on_non_loopback_bind(
         f"/api/auth/providers should return 200 when a provider is "
         f"registered; got {status_code} body={body!r}"
     )
-    payload = orjson.loads(body)
+    payload = json.loads(body)
     provider_names = [p.get("name") for p in payload.get("providers", [])]
     assert "nous" in provider_names, (
         "Bundled dashboard_auth/nous provider should register when "
@@ -188,7 +193,7 @@ def test_dashboard_oauth_gate_engages_on_non_loopback_bind(
         "— the portal uses it as the wildcard-subdomain liveness probe. "
         f"Got: status={status_code} body={body!r}"
     )
-    status = orjson.loads(body)
+    status = json.loads(body)
     assert status.get("auth_required") is True, (
         "/api/status must report auth_required=True when the OAuth gate "
         f"is engaged so the SPA/portal can distinguish modes. Got: {status!r}"
@@ -214,14 +219,20 @@ def test_dashboard_insecure_env_var_no_longer_bypasses_gate(
     )
     # Fail-closed: the dashboard process must NOT successfully serve. Probe
     # for a few seconds; /api/status should never become reachable because
-    # start_server raised SystemExit before binding.
-    ok, _ = poll_container(
+    # start_server raised SystemExit before binding. The probe prints curl's
+    # own exit code so a probe that never reached the port (container gone,
+    # curl missing) is not read as "closed": the last attempt must be refused.
+    ok, last = poll_container(
         container_name,
-        "curl -fsS -m 2 http://127.0.0.1:9119/api/status >/dev/null 2>&1",
+        'curl -sS -m 2 -o /dev/null http://127.0.0.1:9119/api/status 2>/dev/null; rc=$?; echo "rc=$rc"; exit $rc',
         deadline_s=12.0,
     )
     assert not ok, (
         "Dashboard must NOT serve on a public bind with --insecure and no "
         "auth provider — the gate fails closed. /api/status became reachable, "
         "meaning the unauthenticated escape hatch is still open."
+    )
+    assert last.strip() == "rc=7", (
+        "Expected the dashboard port to refuse connections (curl rc=7); the "
+        f"probe never observed a refusal, so it proves nothing. Last: {last!r}"
     )

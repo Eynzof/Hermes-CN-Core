@@ -1,14 +1,15 @@
 """Tests for BasePlatformAdapter topic-aware session handling."""
 
 import asyncio
-import orjson
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, ProcessingOutcome, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.session import SessionSource, build_session_key
 
 
@@ -39,7 +40,6 @@ class DummyTelegramAdapter(BasePlatformAdapter):
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         self.typing.append({"chat_id": chat_id, "metadata": metadata})
-        return None
 
     async def stop_typing(self, chat_id: str, metadata=None) -> None:
         self.typing.append({"chat_id": chat_id, "stopped": True, "metadata": metadata})
@@ -184,7 +184,7 @@ class TestTelegramAutoTtsCaptionDelivery:
 
         with patch("tools.tts_tool.check_tts_requirements", return_value=True), patch(
             "tools.tts_tool.text_to_speech_tool",
-            return_value=orjson.dumps({"file_path": str(tts_path)}).decode('utf-8'),
+            return_value=json.dumps({"file_path": str(tts_path)}),
         ):
             await adapter._process_message_background(event, build_session_key(event.source))
 

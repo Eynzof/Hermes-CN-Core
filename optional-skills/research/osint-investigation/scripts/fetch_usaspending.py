@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import orjson
+import json
 import sys
 import time
 import urllib.request
@@ -58,12 +58,12 @@ _FIELDS = [
 def _post(body: dict) -> dict:
     req = urllib.request.Request(
         ENDPOINT,
-        data=orjson.dumps(body),
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "hermes-agent osint-investigation"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return orjson.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def fetch(
@@ -98,7 +98,7 @@ def fetch(
         }
         try:
             payload = _post(body)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             print(f"USAspending error on page {page}: {e}", file=sys.stderr)
             break
         results = payload.get("results", [])
@@ -136,7 +136,7 @@ def fetch(
         time.sleep(0.5)
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", newline="", encoding="utf-8", errors="replace") as fh:
+    with open(out_path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=COLUMNS)
         w.writeheader()
         w.writerows(rows)

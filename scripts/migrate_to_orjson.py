@@ -129,7 +129,7 @@ def _find_json_import_name(source: str) -> str | None:
 def _transform_dumps_args(match: re.Match) -> str:
     """Transform keyword arguments inside a json.dumps() call to orjson equivalents."""
     full = match.group(0)
-    prefix = match.group(1) if match.lastgroup else ''
+    match.group(1) if match.lastgroup else ''
     
     # We'll use a multi-step approach:
     # 1. Extract the arguments inside dumps()
@@ -511,7 +511,7 @@ def migrate_file(filepath: Path, dry_run: bool = False) -> tuple[bool, str]:
     Returns (changed, new_content).
     """
     try:
-        source = filepath.read_text(encoding='utf-8')
+        source = filepath.read_text(encoding='utf-8-sig')
     except Exception as e:
         print(f"  ERROR reading {filepath}: {e}")
         return False, ""
@@ -617,7 +617,7 @@ def main():
             continue
         
         try:
-            was_changed, new_content = migrate_file(filepath, dry_run=dry_run)
+            was_changed, _new_content = migrate_file(filepath, dry_run=dry_run)
         except Exception as e:
             print(f"  ERROR processing {filepath}: {e}")
             continue

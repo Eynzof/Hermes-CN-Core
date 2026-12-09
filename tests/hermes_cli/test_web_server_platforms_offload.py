@@ -33,7 +33,9 @@ async def test_platforms_endpoint_does_not_block_concurrent_requests(
         time.sleep(0.8)
         return ()
 
-    monkeypatch.setattr(ws, "_messaging_platform_catalog", slow_catalog)
+    # v0.23.6: the route lives in web_routers/messaging.py (offloaded with asyncio.to_thread).
+    import hermes_cli.web_routers.messaging as messaging_router
+    monkeypatch.setattr(messaging_router, "_messaging_platform_catalog", slow_catalog)
 
     import httpx
 
@@ -71,7 +73,7 @@ async def test_platforms_endpoint_does_not_block_concurrent_requests(
 
 
 def test_warm_platform_registry_resolves_plugins_and_swallows_errors(monkeypatch):
-    import hermes_cli.web_server as ws
+    import hermes_cli.web_server_app as ws  # v0.23.6: lifespan helpers live here
 
     calls = {"n": 0}
 

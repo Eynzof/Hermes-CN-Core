@@ -1,15 +1,16 @@
 """Windows-specific performance optimizations (P-042, plan 10).
 
-Covers the four deliverables from the "Windows-Specific Optimizations" plan,
-plus the ``FILE_ATTRIBUTE_TEMPORARY`` helper:
+Covers the deliverables from the "Windows-Specific Optimizations" plan that survive
+v0.23.6, plus the ``FILE_ATTRIBUTE_TEMPORARY`` helper. [CN-fork] The CRC-32 post-write check (#4)
+is upstream's sha256 ``_verify_written_hash`` now, and writes go through upstream's native
+atomic write, so the opt-in temp-attribute wiring of the old ``_local_atomic_write`` is gone (D-0038).
 
 * ``test_registry_cache_ttl``          — registry PATH-refresh caching (#1)
 * ``test_persistent_powershell_session`` — PowerShell session reuse (#2)
 * ``test_cmd_fallback``                — cmd.exe fast-path classifier/routing (#3)
-* ``test_crc_verification``            — CRC-32 post-write integrity (#4)
 * ``TestMarkAsTemporary``              — FILE_ATTRIBUTE_TEMPORARY helper (#5)
 
-The registry-cache, classifier, resolver-gating and CRC tests are behaviour
+The registry-cache, classifier and resolver-gating tests are behaviour
 contracts that mock the platform / force the in-process path, so they run on
 any host (including the Linux CI slices).  The live PowerShell / cmd.exe /
 Win32-attribute tests ``skipif`` when PowerShell or Windows is unavailable.
@@ -37,7 +38,7 @@ def test_registry_cache_ttl(monkeypatch):
     Cross-platform: the platform, clock, signature and real read are all mocked,
     so this asserts the caching *contract* without touching a real registry.
     """
-    import tools.environments.windows_env as we
+    import terminal_backends.windows_env as we
 
     we._reset_registry_env_cache()
     reads = {"n": 0}
@@ -106,7 +107,7 @@ def test_persistent_powershell_session(tmp_path, monkeypatch):
     # P-058 made git-bash the Windows auto default; pin PowerShell so this
     # PowerShell-feature test exercises the session path.
     monkeypatch.setenv("HERMES_SHELL_TYPE", "pwsh")
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
     try:
@@ -140,7 +141,7 @@ def test_persistent_powershell_session_pure():
 
     Guards the reuse building blocks on every host (the live test above only
     runs on Windows)."""
-    from tools.environments.powershell_session import (
+    from terminal_backends.powershell_session import (
         PSResult,
         combine_commands,
     )
@@ -165,7 +166,7 @@ def test_cmd_fallback():
     cwd/env mutation) is rejected so only cmd-identical commands ever route.
 
     Cross-platform: pure classifier + strict-gate contract."""
-    from tools.environments.local import is_simple_command, _cmd_fast_path_eligible
+    from terminal_backends.local import is_simple_command, _cmd_fast_path_eligible
 
     # Coarse classifier — recognises bare builtins by their leading verb.
     for ok in ("dir", "echo hello", "  TYPE a.txt", "copy a b", "whoami", "ver"):
@@ -197,7 +198,7 @@ def test_cmd_fallback():
 def test_cmd_fallback_resolver_gating(monkeypatch):
     """The opt-in resolver is Windows+PowerShell only, env overrides config, and
     it defaults OFF.  Cross-platform via a mocked ``_IS_WINDOWS``."""
-    import tools.environments.local as local
+    from terminal_backends import local
     import hermes_cli.config as cfg
 
     # Off when not Windows, or for a non-PowerShell shell.
@@ -238,7 +239,7 @@ def test_cmd_fallback_routes_live(tmp_path, monkeypatch):
     # P-058 made git-bash the Windows auto default; pin PowerShell so the
     # cmd.exe fast path (Windows + PowerShell only) is actually reachable.
     monkeypatch.setenv("HERMES_SHELL_TYPE", "pwsh")
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
     try:
@@ -282,104 +283,10 @@ def test_cmd_fallback_routes_live(tmp_path, monkeypatch):
 # ==========================================================================
 
 
-@pytest.fixture()
-def win_local_ops(monkeypatch):
-    """A ShellFileOperations forced onto the in-process Windows disk path,
-    regardless of host OS (so CRC verification is exercised on Linux CI too)."""
-    import tools.file_operations as fops_mod
-    from tools.file_operations import ShellFileOperations
-    from tools.environments.local import LocalEnvironment
-
-    monkeypatch.setattr(fops_mod, "_IS_WINDOWS", True)
-    ops = ShellFileOperations(LocalEnvironment())
-    assert ops._use_inproc_io() is True
-    return ops
-
-
-def test_crc_verification(win_local_ops, tmp_path, monkeypatch):
-    """A CRC/size mismatch on the just-written temp aborts the atomic write
-    BEFORE the rename, so a corrupt write can never clobber the good original;
-    a clean write still succeeds and the disabled toggle skips the check."""
-    import tools.file_operations as fops_mod
-
-    # ---- happy path: real content verifies and lands ----
-    good = tmp_path / "good.txt"
-    res = win_local_ops.write_file(str(good), "integrity ok")
-    assert res.error is None
-    assert good.read_bytes() == b"integrity ok"
-
-    # ---- corrupt CRC: mismatch aborts, original file untouched ----
-    target = tmp_path / "keep.txt"
-    target.write_text("ORIGINAL", encoding="utf-8")
-
-    monkeypatch.setattr(fops_mod, "_WRITE_VERIFY_CRC", True)
-    monkeypatch.setattr(
-        fops_mod, "_crc32_of_file", lambda path, chunk_size=1 << 20: (0xDEADBEEF, 4)
-    )
-    r = win_local_ops._local_atomic_write(str(target), "NEWDATA!")
-    assert r.exit_code == 1
-    assert "verification failed" in r.stdout.lower()
-    # Corrupt swap was refused → the original bytes survive intact.
-    assert target.read_text(encoding="utf-8", errors="replace") == "ORIGINAL"
-    # No leftover temp files beside the target.
-    assert not any(p.name.startswith(".hermes-tmp.") for p in tmp_path.iterdir())
-
-    # ---- size mismatch is also caught ----
-    def _wrong_size(path, chunk_size=1 << 20):
-        import zlib
-
-        data = b"NEWDATA!"
-        return zlib.crc32(data) & 0xFFFFFFFF, len(data) + 1  # correct crc, wrong size
-
-    monkeypatch.setattr(fops_mod, "_crc32_of_file", _wrong_size)
-    r = win_local_ops._local_atomic_write(str(target), "NEWDATA!")
-    assert r.exit_code == 1
-    assert "verification failed" in r.stdout.lower()
-    assert target.read_text(encoding="utf-8", errors="replace") == "ORIGINAL"
-
-    # ---- toggle OFF: the (still-lying) CRC helper is never consulted ----
-    monkeypatch.setattr(fops_mod, "_WRITE_VERIFY_CRC", False)
-    r = win_local_ops._local_atomic_write(str(target), "NEWDATA!")
-    assert r.exit_code == 0
-    assert target.read_text(encoding="utf-8", errors="replace") == "NEWDATA!"
-
-
-def test_crc_verification_resolver(monkeypatch):
-    """``HERMES_WRITE_VERIFY_CRC`` toggles the default; unset defaults ON."""
-    import tools.file_operations as fops_mod
-
-    monkeypatch.delenv("HERMES_WRITE_VERIFY_CRC", raising=False)
-    assert fops_mod._resolve_write_verify_crc() is True
-    for off in ("0", "false", "no", "off", ""):
-        monkeypatch.setenv("HERMES_WRITE_VERIFY_CRC", off)
-        assert fops_mod._resolve_write_verify_crc() is False
-    for on in ("1", "true", "yes", "on"):
-        monkeypatch.setenv("HERMES_WRITE_VERIFY_CRC", on)
-        assert fops_mod._resolve_write_verify_crc() is True
-
-
-def test_crc32_helper_matches_zlib(tmp_path):
-    """``_crc32_of_file`` streams the same digest as an in-memory ``zlib.crc32``."""
-    import zlib
-    from tools.file_operations import _crc32_of_file
-
-    data = ("héllo 世界\n".encode("utf-8")) * 500  # multi-chunk-ish, non-ASCII
-    p = tmp_path / "blob.bin"
-    p.write_bytes(data)
-    crc, size = _crc32_of_file(str(p), chunk_size=64)
-    assert crc == (zlib.crc32(data) & 0xFFFFFFFF)
-    assert size == len(data)
-
-
-# ==========================================================================
-# #5 — FILE_ATTRIBUTE_TEMPORARY helper
-# ==========================================================================
-
-
 class TestMarkAsTemporary:
     def test_noop_off_windows(self, monkeypatch, tmp_path):
         """Off Windows the helpers are inert no-ops returning False."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         monkeypatch.setattr(we.sys, "platform", "linux")
         p = tmp_path / "f.txt"
@@ -392,7 +299,7 @@ class TestMarkAsTemporary:
         """On Windows the temporary bit can be set and cleared, preserving the
         file's other attributes and its contents."""
         import ctypes
-        from tools.environments.windows_env import (
+        from terminal_backends.windows_env import (
             _FILE_ATTRIBUTE_TEMPORARY,
             mark_as_temporary,
             set_file_temporary,
@@ -413,40 +320,8 @@ class TestMarkAsTemporary:
 
     def test_missing_file_when_clearing_returns_false(self, monkeypatch, tmp_path):
         """Clearing the bit on a non-existent path is a graceful False."""
-        import tools.environments.windows_env as we
+        import terminal_backends.windows_env as we
 
         if sys.platform != "win32":
             monkeypatch.setattr(we.sys, "platform", "linux")
         assert we.set_file_temporary(str(tmp_path / "nope.txt"), False) is False
-
-
-def test_mark_temp_files_write_path(tmp_path, monkeypatch):
-    """The opt-in ``_MARK_TEMP_FILES`` wiring in ``_local_atomic_write`` still
-    writes correctly, and on Windows the final (permanent) file is NOT left
-    marked temporary — the bit is cleared before the rename.  Cross-platform:
-    forces the in-process path; off Windows the attribute calls are inert."""
-    import tools.file_operations as fops_mod
-    from tools.file_operations import ShellFileOperations
-    from tools.environments.local import LocalEnvironment
-
-    monkeypatch.setattr(fops_mod, "_IS_WINDOWS", True)
-    monkeypatch.setattr(fops_mod, "_MARK_TEMP_FILES", True)
-    ops = ShellFileOperations(LocalEnvironment())
-    assert ops._use_inproc_io() is True
-
-    p = tmp_path / "marked.txt"
-    res = ops.write_file(str(p), "temp-hint content")
-    assert res.error is None
-    assert p.read_text(encoding="utf-8", errors="replace") == "temp-hint content"
-    # No leftover staging temp files.
-    assert not any(x.name.startswith(".hermes-tmp.") for x in tmp_path.iterdir())
-
-    if sys.platform == "win32":
-        import ctypes
-        from tools.environments.windows_env import _FILE_ATTRIBUTE_TEMPORARY
-
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(p))
-        assert attrs != 0xFFFFFFFF
-        assert not (attrs & _FILE_ATTRIBUTE_TEMPORARY), (
-            "the permanent file must not keep the temporary hint"
-        )

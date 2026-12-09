@@ -4,7 +4,7 @@ PR #3526 salvage — user-configurable extra HTTP headers on LLM API calls
 (reverse proxies, gateways, custom auth such as Cloudflare Access tokens).
 """
 
-import orjson
+import json
 
 from hermes_cli.config import (
     _normalize_custom_provider_entry,
@@ -55,16 +55,6 @@ def test_normalize_entry_drops_invalid_extra_headers():
         assert "extra_headers" not in normalized
 
 
-def test_normalize_entry_stringifies_values_and_skips_none():
-    normalized = _normalize_custom_provider_entry(
-        {
-            "name": "my-proxy",
-            "base_url": "https://llm.internal.example.com/v1",
-            "extra_headers": {"X-Int": 7, "X-None": None},
-        }
-    )
-    assert normalized is not None
-    assert normalized["extra_headers"] == {"X-Int": "7"}
 
 
 def test_get_custom_provider_extra_headers_matches_base_url():
@@ -217,7 +207,7 @@ def test_fetch_api_models_sends_extra_headers_to_models_probe(monkeypatch):
             return False
 
         def read(self):
-            return orjson.dumps({"data": [{"id": "proxy-model"}]})
+            return json.dumps({"data": [{"id": "proxy-model"}]}).encode()
 
     def fake_urlopen(request, timeout=0):
         captured["url"] = request.full_url

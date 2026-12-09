@@ -6,39 +6,32 @@ without requiring the ``piper-tts`` package to actually be installed
 (the synthesis step is monkey-patched to avoid needing the ONNX wheel).
 """
 
-import orjson
+import json
 import sys
 import types
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
+from speech.synthesis import local as tts_tool_local
 from tools import tts_tool
 from tools.tts_tool import (
-    BUILTIN_TTS_PROVIDERS,
-    DEFAULT_PIPER_VOICE,
-    PROVIDER_MAX_TEXT_LENGTH,
-    _check_piper_available,
-    _resolve_piper_voice_path,
     check_tts_requirements,
     text_to_speech_tool,
 )
+from speech.synthesis.local import DEFAULT_PIPER_VOICE, _resolve_piper_voice_path
 
 # ---------------------------------------------------------------------------
 # Registry / constants
 # ---------------------------------------------------------------------------
 
-class TestPiperRegistration:
-    def test_piper_is_a_builtin_provider(self):
-        assert "piper" in BUILTIN_TTS_PROVIDERS
-
-    def test_piper_has_a_text_length_cap(self):
-        assert PROVIDER_MAX_TEXT_LENGTH.get("piper", 0) > 0
 
 # ---------------------------------------------------------------------------
 # _check_piper_available
 # ---------------------------------------------------------------------------
+
+
 
 # ---------------------------------------------------------------------------
 # _resolve_piper_voice_path
@@ -89,11 +82,11 @@ class _StubPiperVoice:
 @pytest.fixture(autouse=True)
 def _reset_piper_cache():
     """Clear the module-level voice cache between tests."""
-    tts_tool._piper_voice_cache.clear()
+    tts_tool_local._piper_voice_cache.clear()
     _StubPiperVoice.loaded = []
     _StubPiperVoice.calls = []
     yield
-    tts_tool._piper_voice_cache.clear()
+    tts_tool_local._piper_voice_cache.clear()
 
 class TestGeneratePiperTts:
     def _prepare_voice_files(self, tmp_path, voice=DEFAULT_PIPER_VOICE):
@@ -183,7 +176,7 @@ class TestTextToSpeechToolWithPiper:
         monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: cfg)
 
         result = text_to_speech_tool(text="hi", output_path=str(tmp_path / "clip.wav"))
-        data = orjson.loads(result)
+        data = json.loads(result)
 
         assert data["success"] is True, data
         assert data["provider"] == "piper"
@@ -199,7 +192,7 @@ class TestTextToSpeechToolWithPiper:
         monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: cfg)
 
         result = text_to_speech_tool(text="hi", output_path=str(tmp_path / "clip.wav"))
-        data = orjson.loads(result)
+        data = json.loads(result)
 
         assert data["success"] is False
         assert "piper-tts" in data["error"]
@@ -218,7 +211,6 @@ class TestCheckTtsRequirementsPiper:
         monkeypatch.setattr(tts_tool, "_import_mistral_client", lambda: (_ for _ in ()).throw(ImportError()))
         monkeypatch.setattr(tts_tool, "_check_neutts_available", lambda: False)
         monkeypatch.setattr(tts_tool, "_check_kittentts_available", lambda: False)
-        monkeypatch.setattr(tts_tool, "_has_any_command_tts_provider", lambda: False)
         monkeypatch.setattr(tts_tool, "_has_openai_audio_backend", lambda: False)
         for env in ("MINIMAX_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
                     "GOOGLE_API_KEY", "MISTRAL_API_KEY", "ELEVENLABS_API_KEY"):

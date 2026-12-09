@@ -55,12 +55,12 @@ class TestWrapCommandCapturesWarnings:
 
     def test_refresh_env_from_registry_called(self):
         """refresh_env_from_registry is still called by _run_powershell."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         with patch(
-            "tools.environments.local.refresh_env_from_registry",
+            "terminal_backends.local.refresh_env_from_registry",
         ) as mock_refresh, patch(
-            "tools.environments.local.subprocess.Popen",
+            "terminal_backends.local.subprocess.Popen",
             _fake_popen_for_powershell(),
         ):
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
@@ -71,13 +71,13 @@ class TestWrapCommandCapturesWarnings:
 
     def test_warnings_stored_on_instance(self):
         """When pwsh_transform returns warnings, the wrapper stores them on self._pwsh_warnings."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         # Mock to return tuple with warnings
         mock_transform_result = ("transformed code", ["Line 1: ternary operator `$a ? $b : $c` rewritten"])
 
         with patch(
-            "tools.environments.local.pwsh_transform",
+            "terminal_backends.local.pwsh_transform",
             return_value=mock_transform_result,
         ):
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
@@ -89,10 +89,10 @@ class TestWrapCommandCapturesWarnings:
 
     def test_pwsh_transform_applied_to_raw_command(self):
         """pwsh_transform is run on the RAW command (not the assembled wrapper)."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         with patch(
-            "tools.environments.local.pwsh_transform",
+            "terminal_backends.local.pwsh_transform",
             return_value=("code", []),
         ) as mock_transform:
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
@@ -105,7 +105,7 @@ class TestWrapCommandCapturesWarnings:
     def test_real_transform_downlevels_command_inside_wrapper(self):
         """Regression for P-037: the down-leveled command actually lands inside
         the Invoke-Expression literal (the bug left `&&` un-leveled there)."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "powershell"
@@ -127,10 +127,10 @@ class TestWrapCommandCapturesWarnings:
 
     def test_pwsh_skips_transform(self):
         """When shell_type is 'pwsh', pwsh_transform is NOT called."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         with patch(
-            "tools.environments.local.pwsh_transform",
+            "terminal_backends.local.pwsh_transform",
         ) as mock_transform:
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
             env._shell_type = "pwsh"
@@ -142,7 +142,7 @@ class TestWrapCommandCapturesWarnings:
 
     def test_pwsh_no_warnings(self):
         """When shell_type is 'pwsh', _pwsh_warnings is empty list."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = "pwsh"
@@ -160,18 +160,18 @@ class TestExecuteAttachesWarnings:
     """Test that execute() propagates _pwsh_warnings to the result dict."""
 
     def test_execute_attaches_pwsh_warnings_to_result(self):
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         mock_transform_result = ("transformed code", ["Line 2: null-coalescing `??` rewritten"])
 
         with patch(
-            "tools.environments.local.pwsh_transform",
+            "terminal_backends.local.pwsh_transform",
             return_value=mock_transform_result,
         ), patch(
-            "tools.environments.local.subprocess.Popen",
+            "terminal_backends.local.subprocess.Popen",
             _fake_popen_for_powershell("foo"),
         ), patch(
-            "tools.environments.local.os.path.isdir", return_value=True
+            "terminal_backends.local.os.path.isdir", return_value=True
         ):
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
             env._shell_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -186,13 +186,13 @@ class TestExecuteAttachesWarnings:
 
     def test_execute_pwsh_no_warnings_in_result(self):
         """When shell_type is 'pwsh', execute() result does NOT contain pwsh_warnings."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         with patch(
-            "tools.environments.local.subprocess.Popen",
+            "terminal_backends.local.subprocess.Popen",
             _fake_popen_for_powershell("foo"),
         ), patch(
-            "tools.environments.local.os.path.isdir", return_value=True
+            "terminal_backends.local.os.path.isdir", return_value=True
         ):
             env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
             env._shell_path = r"C:\Program Files\PowerShell\7\pwsh.exe"
@@ -224,7 +224,7 @@ class TestTerminalToolSurfacesWarnings:
         fake_env.env = {}
         fake_env.execute.return_value = exec_result
 
-        with patch.object(tt, "_create_environment", return_value=fake_env), \
+        with patch("terminal_backends.backends._create_environment", return_value=fake_env), \
              patch.dict(tt._active_environments, {}, clear=True):
             raw = tt.terminal_tool("echo hi", task_id=task_id)
         return orjson.loads(raw)
@@ -264,7 +264,7 @@ class TestRunPowershellUtf8Encoding:
 
     def test_unicode_output_roundtrips(self, tmp_path):
         """Non-ASCII output from PowerShell is preserved."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
         env = LocalEnvironment(cwd=str(tmp_path))
         # Write a command that outputs UTF-8 characters
         result = env.execute("Write-Output 'caf\u00e9 \u4f60\u597d'")
@@ -274,7 +274,7 @@ class TestRunPowershellUtf8Encoding:
 
     def test_cjk_filenames_in_output(self, tmp_path):
         """Filenames with CJK characters are preserved."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
         env = LocalEnvironment(cwd=str(tmp_path))
         result = env.execute("Get-ChildItem -Name")
         assert result["returncode"] == 0
@@ -282,7 +282,7 @@ class TestRunPowershellUtf8Encoding:
 
     def test_stderr_unicode(self, tmp_path):
         """Non-ASCII in stderr is preserved."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
         env = LocalEnvironment(cwd=str(tmp_path))
         result = env.execute(
             "Write-Error '\u9519\u8bef\u4fe1\u606f'"
@@ -300,7 +300,7 @@ class TestPwshTransformAndUtf8Compose:
 
     def test_transform_applied_before_preamble(self):
         """Encoding preamble must NOT be transformed by pwsh_transform."""
-        from tools.environments.process_pwsh import pwsh_transform
+        from terminal_backends.process_pwsh import pwsh_transform
         preamble = (
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
             "$OutputEncoding=[System.Text.Encoding]::UTF8;"
@@ -318,7 +318,7 @@ class TestPwshTransformAndUtf8Compose:
     )
     def test_command_with_ternary_and_unicode_output(self, tmp_path):
         """Full pipeline: transform → preamble → execute → UTF-8 output."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
         env = LocalEnvironment(cwd=str(tmp_path))
         # Use PS7 ternary syntax that pwsh_transform will down-level
         result = env.execute("$x = $true; if ($x) { '\u4f60\u597d' } else { 'world' }")

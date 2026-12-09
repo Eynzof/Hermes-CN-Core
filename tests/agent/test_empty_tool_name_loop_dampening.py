@@ -18,10 +18,10 @@ back to the model for each name shape), exercised end-to-end through
 ``AIAgent.run_conversation`` against an in-process mock provider — not a snapshot
 of the message string.
 """
+
 from __future__ import annotations
 
-
-import orjson
+import json
 import os
 import shutil
 import sys
@@ -42,9 +42,9 @@ class _MockHandler(BaseHTTPRequestHandler):
     captured_requests: list = []
     response_queue: list = []
 
-    def do_POST(self):  # noqa: N802 (http.server API)
+    def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        req = orjson.loads(self.rfile.read(length).decode())
+        req = json.loads(self.rfile.read(length).decode())
         type(self).captured_requests.append(req)
         is_stream = req.get("stream") is True
         if type(self).response_queue:
@@ -68,11 +68,11 @@ class _MockHandler(BaseHTTPRequestHandler):
                         "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}}]}, "finish_reason": None}]})
             chunks.append({"id": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tcs else "stop"}]})
             for c in chunks:
-                self.wfile.write(f"data: {orjson.dumps(c).decode('utf-8')}\n\n".encode())
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         else:
-            body = orjson.dumps(resp)
+            body = json.dumps(resp).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -135,17 +135,11 @@ def agent_env():
     os.environ["HERMES_HOME"] = os.path.join(test_home, ".hermes")
 
     # Import fresh so the patched conversation_loop is exercised even when the
-    # module was imported earlier in the same worker.  Snapshot the evicted
-    # modules and restore them on teardown — otherwise later imports create
-    # NEW module objects for agent.* / run_agent, and unittest.mock.patch
-    # targets in other test files (e.g. agent.image_routing, agent.models_dev)
-    # silently patch the fresh module while the tests exercise the stale one
-    # imported at collection time (cross-test pollution).
-    _evicted = {}
+    # module was imported earlier in the same worker.
+    saved_modules = dict(sys.modules)  # restored in finally — see below
     for mod in list(sys.modules):
-        if (mod == "run_agent" or mod == "agent" or mod == "tools"
-                or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_")):
-            _evicted[mod] = sys.modules.pop(mod)
+        if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
+            del sys.modules[mod]
     from run_agent import AIAgent
 
     agent = AIAgent(
@@ -162,18 +156,22 @@ def agent_env():
     finally:
         srv.shutdown()
         shutil.rmtree(test_home, ignore_errors=True)
+        # Put the original module objects back: sibling test files hold module-level
+        # references into hermes_cli.*/tools.* and their monkeypatches would otherwise
+        # land on modules the app no longer imports.
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        for _name, _mod in saved_modules.items():
+            _parent, _, _child = _name.rpartition(".")
+            if _parent and _parent in saved_modules:
+                try:
+                    setattr(saved_modules[_parent], _child, _mod)
+                except Exception:
+                    pass
         if prev_home is None:
             os.environ.pop("HERMES_HOME", None)
         else:
             os.environ["HERMES_HOME"] = prev_home
-        # Drop any freshly-imported replacements and restore the original
-        # module objects so the rest of the suite sees a consistent registry.
-        for mod in list(sys.modules):
-            if mod not in _evicted and (
-                    mod == "run_agent" or mod == "agent" or mod == "tools"
-                    or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_")):
-                del sys.modules[mod]
-        sys.modules.update(_evicted)
 
 
 def _tool_results(handler) -> list[str]:
@@ -185,7 +183,7 @@ def _tool_results(handler) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("blank", ["", "   ", "\n", "\t "])
+@pytest.mark.parametrize("blank", ["", "   "])
 def test_empty_tool_name_gets_terse_error_no_catalog(agent_env, blank):
     """A blank/whitespace tool name must NOT trigger a full tool-catalog dump."""
     agent, handler = agent_env

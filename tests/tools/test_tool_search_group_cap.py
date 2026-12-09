@@ -2,12 +2,9 @@
 
 import pytest
 
-import tools.tool_search as tool_search
-from tools.tool_search import (
-    ToolSearchConfig,
-    _group_topics,
-    build_catalog_listing_with_form,
-)
+from tools import tool_search_catalog as tool_search
+from tools.deferral import ToolSearchConfig
+from tools.tool_search_catalog import _group_topics, build_catalog_listing_with_form
 
 
 @pytest.fixture(autouse=True)

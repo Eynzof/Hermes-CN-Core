@@ -1,6 +1,6 @@
 """Tests for optional-skills/web-development/cloudflare-temporary-deploy/scripts/parse_deploy_output.py"""
 
-import orjson
+import json
 import sys
 from pathlib import Path
 from unittest import mock
@@ -140,7 +140,7 @@ class TestCli:
     def test_main_prints_json_and_exit_zero_on_live(self, capsys):
         with mock.patch.object(sys.stdin, "read", return_value=CREATED):
             rc = pdo.main([])
-        out = orjson.loads(capsys.readouterr().out)
+        out = json.loads(capsys.readouterr().out)
         assert rc == 0
         assert out["live_url"] == "https://my-worker.swift-otter.workers.dev"
 

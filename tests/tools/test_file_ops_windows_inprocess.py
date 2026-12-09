@@ -9,22 +9,25 @@ monkeypatched True + a real ``LocalEnvironment``) so the Linux/macOS CI runner
 exercises exactly the code that runs on a Windows desktop, and assert the two
 behaviours that were broken: reads work, and writes actually land on disk with
 a truthful byte count.
+
+[CN-fork] P-033 rewrite (v0.23.6): the in-process path is the official native read/write path
+(``_native_read_enabled``: a backend on the host filesystem), which the fork extends to the local
+Windows backend; the fork's own ``_IS_WINDOWS``/``_use_inproc_io`` gate is gone.
 """
 
 import pytest
 
-import tools.file_operations as fops_mod
 from tools.file_operations import ExecuteResult, ShellFileOperations
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 @pytest.fixture()
 def win_local_ops(monkeypatch):
     """A ShellFileOperations wired to a local backend, forced onto the
     in-process Windows disk path regardless of the host OS."""
-    monkeypatch.setattr(fops_mod, "_IS_WINDOWS", True)
+    monkeypatch.delenv("HERMES_NATIVE_FILE_READ", raising=False)
     ops = ShellFileOperations(LocalEnvironment())
-    assert ops._use_inproc_io() is True
+    assert ops._native_read_enabled() is True
     return ops
 
 
@@ -58,26 +61,30 @@ class TestWindowsInProcessWrite:
         def boom(path, content):
             return ExecuteResult(stdout="atomic write failed: boom", exit_code=1)
 
-        monkeypatch.setattr(win_local_ops, "_local_atomic_write", boom)
+        monkeypatch.setattr(win_local_ops, "_atomic_write", boom)
         res = win_local_ops.write_file(str(tmp_path / "x.txt"), "data")
         assert res.error is not None
         assert res.bytes_written == 0
         assert not (tmp_path / "x.txt").exists()
 
-    def test_verification_catches_silent_noop(self, win_local_ops, tmp_path, monkeypatch):
-        """If _atomic_write reports success but never persisted the bytes,
-        write_file must surface an error instead of a fabricated success."""
+    def test_verification_catches_wrong_bytes(self, win_local_ops, tmp_path, monkeypatch):
+        """If _atomic_write reports success but the bytes on disk are not the intended ones,
+        write_file must surface an error instead of a fabricated success.
+
+        [CN-fork] P-033b is upstream's ``_verify_written_hash`` now: it compares hashes of an
+        existing file; a target that is still missing after a "successful" write comes back
+        unverified (``verified=None``) rather than as an error."""
         target = tmp_path / "silent.txt"
 
-        def noop(path, content):
+        def wrong(path, content):
+            target.write_bytes(b"stale")
             return ExecuteResult(stdout="5", exit_code=0)
 
-        monkeypatch.setattr(win_local_ops, "_atomic_write", noop)
+        monkeypatch.setattr(win_local_ops, "_atomic_write", wrong)
         res = win_local_ops.write_file(str(target), "hello")
         assert res.error is not None
         assert "verification failed" in res.error.lower()
         assert res.bytes_written == 0
-        assert not target.exists()
 
     def test_unicode_roundtrip(self, win_local_ops, tmp_path):
         p = tmp_path / "u.txt"
@@ -132,19 +139,18 @@ class TestWindowsInProcessRead:
 
 
 class TestInProcessGate:
-    def test_non_windows_local_uses_shell_path(self, monkeypatch):
-        """With _IS_WINDOWS False (Linux/macOS default) the proven shell path is
-        preserved — the in-process branch is Windows-only by design."""
-        monkeypatch.setattr(fops_mod, "_IS_WINDOWS", False)
+    def test_native_path_can_be_turned_off(self, monkeypatch):
+        """``HERMES_NATIVE_FILE_READ=0`` keeps the shell path on a local backend."""
+        monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
         ops = ShellFileOperations(LocalEnvironment())
-        assert ops._use_inproc_io() is False
+        assert ops._native_read_enabled() is False
 
     def test_remote_backend_never_uses_inprocess(self, monkeypatch):
-        """Even on Windows, a non-local (remote/sandbox) backend keeps the shell
-        path — the POSIX tools exist inside those environments."""
-        monkeypatch.setattr(fops_mod, "_IS_WINDOWS", True)
+        """A non-local (remote/sandbox) backend keeps the shell path — the POSIX tools
+        exist inside those environments."""
         from unittest.mock import MagicMock
         env = MagicMock()
         env.cwd = "/work"
+        env.uses_host_filesystem = False
         ops = ShellFileOperations(env)
-        assert ops._use_inproc_io() is False
+        assert ops._native_read_enabled() is False

@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
-import orjson
+import json
 import random
 import statistics
 from collections import defaultdict
@@ -40,7 +40,7 @@ def parse_date(raw: str) -> dt.date | None:
 
 
 def _read(path: str) -> list[dict[str, str]]:
-    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+    with open(path, newline="", encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
 
 
@@ -198,7 +198,7 @@ def analyze(
         "results": results,
     }
 
-    Path(out_path).write_text(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode('utf-8'), encoding="utf-8")
+    Path(out_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
 
 

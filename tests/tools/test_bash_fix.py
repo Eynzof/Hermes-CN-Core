@@ -1,6 +1,6 @@
 """Tests for the Windows Git Bash compatibility fixer (bash_fix).
 
-``tools.environments.bash_fix.fix_bash_command`` rewrites verified native
+``terminal_backends.bash_fix.fix_bash_command`` rewrites verified native
 POSIX command words (``open``, ``pbcopy``, ``rev``, ``gtimeout``, ...) to
 fallbacks that work under Git Bash on Windows, and normalizes Windows
 backslash paths for the shell.  On non-Windows hosts it is a byte-for-byte
@@ -13,11 +13,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools.environments.bash_fix import BashFix, bash_compatibility_prelude, fix_bash_command
+from terminal_backends.bash_fix import BashFix, bash_compatibility_prelude, fix_bash_command
 
 
 def _fix_for_platform(command: str, platform: str) -> BashFix:
-    import tools.environments.bash_fix as bf
+    import terminal_backends.bash_fix as bf
 
     with patch.object(bf.sys, "platform", platform):
         return fix_bash_command(command)
@@ -421,7 +421,7 @@ class TestBashFixWindowsPaths:
 
 class TestBashCompatibilityPrelude:
     def test_win32_returns_definitions(self) -> None:
-        import tools.environments.bash_fix as bf
+        import terminal_backends.bash_fix as bf
 
         with patch.object(bf.sys, "platform", "win32"):
             prelude = bash_compatibility_prelude()
@@ -429,7 +429,7 @@ class TestBashCompatibilityPrelude:
         assert "export -f" in prelude
 
     def test_non_windows_returns_empty(self) -> None:
-        import tools.environments.bash_fix as bf
+        import terminal_backends.bash_fix as bf
 
         with patch.object(bf.sys, "platform", "linux"):
             assert bash_compatibility_prelude() == ""
@@ -460,10 +460,10 @@ class TestWrapCommandBashFix:
     """
 
     def _wrap(self, command: str, shell_type: str = "bash"):
-        import tools.environments.bash_fix as bf
+        import terminal_backends.bash_fix as bf
 
-        from tools.environments import local as local_mod
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends import local as local_mod
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         env._shell_type = shell_type
@@ -513,17 +513,17 @@ class TestRunBashPassthrough:
     covered by _wrap_command before it is embedded in the wrapper."""
 
     def _run(self, command: str, *, login: bool = False):
-        import tools.environments.bash_fix as bf
+        import terminal_backends.bash_fix as bf
 
-        from tools.environments import local as local_mod
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends import local as local_mod
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=r"C:\tmp", timeout=30)
         # Force the bash path: on Windows the default shell type resolves to
         # pwsh, and _run_bash would dispatch to _run_powershell instead.
         env._shell_type = "bash"
         with patch.object(bf.sys, "platform", "win32"), \
-             patch.object(local_mod, "_find_bash_posix", return_value="/usr/bin/bash"), \
+             patch.object(local_mod, "_find_bash", return_value="/usr/bin/bash"), \
              patch.object(local_mod, "_prepare_bash_cmd", side_effect=lambda c: c), \
              patch.object(local_mod, "_resolve_shell_init_files", return_value=[]), \
              patch.object(local_mod, "_resolve_safe_cwd", side_effect=lambda c: c), \
@@ -573,7 +573,7 @@ class TestTerminalToolSurfacesBashFixWarnings:
         fake_env.env = {}
         fake_env.execute.return_value = exec_result
 
-        with patch.object(tt, "_create_environment", return_value=fake_env), \
+        with patch("terminal_backends.backends._create_environment", return_value=fake_env), \
              patch.dict(tt._active_environments, {}, clear=True):
             raw = tt.terminal_tool("echo hi", task_id=task_id)
         return orjson.loads(raw)

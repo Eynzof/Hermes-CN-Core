@@ -19,13 +19,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import orjson
+import json
 import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (  # noqa: E402
+from _common import (
     DEFAULT_LOCAL_HOST, ENV_API_KEY, emit_json, http_get, parse_model_list,
     resolve_api_key, resolve_url, unwrap_workflow,
 )
@@ -108,7 +108,7 @@ def smoke_test(host: str, headers: dict, ckpt_name: str | None) -> dict:
     """
     if not ckpt_name:
         return {"ran": False, "reason": "no checkpoint available"}
-    wf = orjson.loads(orjson.dumps(SMOKE_WORKFLOW).decode('utf-8'))
+    wf = json.loads(json.dumps(SMOKE_WORKFLOW))
     wf["4"]["inputs"]["ckpt_name"] = ckpt_name
 
     # Lazy import to avoid circular issues
@@ -164,10 +164,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 with wf_path.open(encoding="utf-8-sig") as f:
-                    workflow = unwrap_workflow(orjson.loads(f.read()))
+                    workflow = unwrap_workflow(json.load(f))
                 from check_deps import check_deps
                 workflow_check = check_deps(workflow, host=args.host, api_key=api_key)
-            except (ValueError, orjson.JSONDecodeError) as e:
+            except (ValueError, json.JSONDecodeError) as e:
                 workflow_check = {"error": str(e)}
 
     smoke = None

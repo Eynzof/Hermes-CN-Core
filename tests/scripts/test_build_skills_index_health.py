@@ -39,7 +39,7 @@ class _FakeSource:
     def search(self, query, limit=10):
         return [_meta(f"{self._src}-{i}", self._src) for i in range(self._n)]
 
-    def enrich_owners(self, skills, max_workers=30):
+    def enrich_owners(self, skills, max_workers=30, budget_seconds=None):
         # No-op: fake source doesn't need owner enrichment.
         return 0
 
@@ -91,8 +91,8 @@ def test_healthy_crawl_writes_index_with_all_sources(tmp_path, monkeypatch):
     build_mod.main()  # exit 0 (no SystemExit)
 
     assert out.exists()
-    import orjson
-    data = orjson.loads(out.read_text())
+    import json
+    data = json.loads(out.read_text())
     sources = {s["source"] for s in data["skills"]}
     # Every GitHub-API-backed source that vanished in the regression is present.
     assert {"github", "well-known"} <= sources

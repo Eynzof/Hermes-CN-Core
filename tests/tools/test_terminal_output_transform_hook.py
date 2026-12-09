@@ -1,14 +1,14 @@
 import json
-import orjson
 import os
 import sys
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+
 import hermes_cli.plugins as plugins_mod
 import tools.terminal_tool as terminal_tool_module
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 _UNSET = object()
@@ -22,7 +22,6 @@ def _make_env_config(tmp_path, **overrides):
         "host_cwd": None,
         "modal_mode": "auto",
         "docker_image": "",
-        "singularity_image": "",
         "modal_image": "",
         "daytona_image": "",
     }
@@ -58,7 +57,7 @@ def _run_terminal(
     if invoke_hook is not _UNSET:
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", invoke_hook)
 
-    result = orjson.loads(terminal_tool_module.terminal_tool(command=command))
+    result = json.loads(terminal_tool_module.terminal_tool(command=command))
     return result, mock_env
 
 
@@ -94,12 +93,12 @@ def test_terminal_output_transform_still_runs_strip_and_redact(monkeypatch, tmp_
     assert "abc123def456" not in result["output"]  # secret body is gone
 
 
-@pytest.mark.skipif(sys.platform == 'win32', reason="Windows baseline: Windows Python app alias")
+@pytest.mark.platforms("linux")
 def test_large_process_output_is_bounded_before_sudo_and_plugin_hooks(
     monkeypatch, tmp_path
 ):
     limit = 10_000
-    monkeypatch.setattr("tools.tool_output_limits.get_max_bytes", lambda: limit)
+    monkeypatch.setattr("tools.results.get_max_bytes", lambda: limit)
     monkeypatch.setattr(
         terminal_tool_module, "_get_env_config", lambda: _make_env_config(tmp_path)
     )
@@ -123,7 +122,7 @@ def test_large_process_output_is_bounded_before_sudo_and_plugin_hooks(
         return []
 
     monkeypatch.setattr(
-        terminal_tool_module, "_sudo_wrong_password_failure", _sudo_spy
+        "terminal_backends.sudo._sudo_wrong_password_failure", _sudo_spy
     )
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _hook_spy)
 
@@ -174,7 +173,7 @@ def test_terminal_output_transform_does_not_change_approval_or_exit_code_meaning
 
 
 def test_terminal_output_transform_integration_with_real_plugin(monkeypatch, tmp_path):
-    import yaml
+    import hermes_yaml as yaml
 
     hermes_home = Path(os.environ["HERMES_HOME"])
     plugins_dir = hermes_home / "plugins"

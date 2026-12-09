@@ -15,12 +15,12 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.environments.local import LocalEnvironment, _build_powershell_background_script
-from tools.environments import powershell_session
+from terminal_backends.local import LocalEnvironment, _build_powershell_background_script
+from terminal_backends import powershell_session
 
 
 def _foreground_script(command: str = "Write-Output hello") -> str:
-    with patch("tools.environments.local.refresh_env_from_registry"):
+    with patch("terminal_backends.local.refresh_env_from_registry"):
         env = LocalEnvironment(cwd=".", timeout=30)
     env._shell_type = "powershell"
     return env._wrap_command_powershell(command, ".")
@@ -60,7 +60,7 @@ def test_cmdlet_only_command_exits_zero_end_to_end(tmp_path):
     script = script.replace("Get-Command -Name pwsh", "Get-Command -Name hermes-no-such-pwsh")
     proc = subprocess.run(
         [exe, "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     assert "hello" in proc.stdout
     assert proc.returncode == 0, proc.stdout + proc.stderr

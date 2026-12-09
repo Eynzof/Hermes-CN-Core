@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.computer_use.cua_backend import _CuaDriverSession, _extract_tool_result
+from tools.computer_use.cua_backend_parse import _extract_tool_result
+from tools.computer_use.cua_backend_session import _CuaDriverSession
 
 
 def result(text, *, error=False):

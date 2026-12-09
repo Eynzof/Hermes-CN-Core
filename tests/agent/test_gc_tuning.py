@@ -189,7 +189,7 @@ def test_gc_disabled_during_init(monkeypatch):
     after the forwarded call, so a no-op init is enough to observe that the
     ``gc_init_freeze()`` wrapper is in effect for the construction window.
     """
-    import agent.agent_init as agent_init
+    from agent import agent_init
     from run_agent import AIAgent
 
     observed = {}
@@ -203,17 +203,16 @@ def test_gc_disabled_during_init(monkeypatch):
     before = gct.post_init_collect_count()
     assert gc.isenabled()
 
-    with patch("run_agent.OpenAI") as mock_cls:
-        mock_cls.return_value = MagicMock()
-        AIAgent(
-            base_url="http://localhost:9/v1",
-            api_key="sk-test-mock-key",
-            model="test/mock-model",
-            quiet_mode=True,
-            skip_context_files=True,
-            skip_memory=True,
-            enabled_toolsets=[],
-        )
+    # init_agent is the spy above, so no client is ever built (v0.23.6 run_agent has no OpenAI).
+    AIAgent(
+        base_url="http://localhost:9/v1",
+        api_key="sk-test-mock-key",
+        model="test/mock-model",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=True,
+        enabled_toolsets=[],
+    )
 
     assert observed.get("enabled_during_init") is False, "GC was not disabled during init"
     assert observed.get("frozen_during_init") is True

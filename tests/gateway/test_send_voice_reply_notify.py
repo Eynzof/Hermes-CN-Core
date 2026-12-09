@@ -7,7 +7,7 @@ it as a normal push instead of a silent message — mirroring the existing
 final-text path in ``gateway/platforms/base.py``.
 """
 
-import orjson
+import json
 import os
 import tempfile
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.config import Platform
-from gateway.platforms.base import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 
@@ -54,14 +54,14 @@ def _fake_tts_call(monkeypatch, audio_bytes=b"\x00" * 32):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "wb") as fh:
             fh.write(audio_bytes)
-        return orjson.dumps({"success": True, "file_path": output_path}).decode('utf-8')
+        return json.dumps({"success": True, "file_path": output_path})
 
     monkeypatch.setattr(
         "tools.tts_tool.text_to_speech_tool",
         _fake_text_to_speech_tool,
     )
     monkeypatch.setattr(
-        "tools.tts_tool._strip_markdown_for_tts",
+        "speech.synthesis.text_normalize._strip_markdown_for_tts",
         lambda text: text,
     )
 

@@ -40,7 +40,7 @@ def build_and_run_subagent(
     Returns the structured result dict from ``_run_single_child``.
     """
     # Lazy import to avoid circular dependencies and keep startup fast
-    from tools.delegate_tool import (
+    from agent.subagents.spawn import (
         _build_child_agent,
         _load_config,
         _resolve_delegation_credentials,
@@ -138,9 +138,9 @@ def resume_subagent(
             }
 
         # Reconstruct conversation history from persisted messages
-        history = state.get_session_messages(session_id)
+        state.get_session_messages(session_id)
 
-        from tools.delegate_tool import _build_child_agent, _run_child_turn
+        from agent.subagents.spawn import _build_child_agent, _run_child_turn
 
         # Note: session_id and existing_history are resume-specific params
         # not supported by the current _build_child_agent signature.

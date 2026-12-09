@@ -42,7 +42,8 @@ def test_dispatch_receives_unwrapped_args():
         seen["args"] = args
         return '{"ok":true}'
 
-    with patch("model_tools.registry.dispatch", side_effect=fake_dispatch):
+    # [CN-fork] P-104: v0.23.6 dispatches through tools.calls.
+    with patch("tools.calls.registry.dispatch", side_effect=fake_dispatch):
         result = handle_function_call(
             "web_search",
             {"arguments": {"arguments": {"query": "hermes"}}},

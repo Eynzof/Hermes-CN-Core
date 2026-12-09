@@ -5,8 +5,8 @@ Usage:
     python generate_meme.py <template_id_or_name> <output_path> <text1> [text2] [text3] [text4]
 
 Example:
-    python generate_meme.py drake /tmp/meme.png "Writing tests" "Shipping to prod and hoping"
-    python generate_meme.py "Disaster Girl" /tmp/meme.png "Top text" "Bottom text"
+    python generate_meme.py drake ~/.hermes/cache/scratch/meme.png "Writing tests" "Shipping to prod and hoping"
+    python generate_meme.py "Disaster Girl" ~/.hermes/cache/scratch/meme.png "Top text" "Bottom text"
     python generate_meme.py --list                    # show curated templates
     python generate_meme.py --search "distracted"     # search all imgflip templates
 
@@ -15,7 +15,7 @@ Any of the ~100 popular imgflip templates can also be used by name or ID —
 unknown templates get smart default text positioning based on their box_count.
 """
 
-import orjson
+import json
 import os
 import sys
 from io import BytesIO
@@ -49,7 +49,7 @@ def _fetch_url(url: str, timeout: int = 15) -> bytes:
 def load_curated_templates() -> dict:
     """Load templates with hand-tuned text field positions."""
     with open(TEMPLATES_FILE) as f:
-        return orjson.loads(f.read())
+        return json.load(f)
 
 
 def _default_fields(box_count: int) -> list:
@@ -87,19 +87,19 @@ def fetch_imgflip_templates() -> list:
         age = time.time() - IMGFLIP_CACHE_FILE.stat().st_mtime
         if age < IMGFLIP_CACHE_MAX_AGE:
             with open(IMGFLIP_CACHE_FILE) as f:
-                return orjson.loads(f.read())
+                return json.load(f)
 
     try:
-        data = orjson.loads(_fetch_url(IMGFLIP_API))
+        data = json.loads(_fetch_url(IMGFLIP_API))
         memes = data.get("data", {}).get("memes", [])
         with open(IMGFLIP_CACHE_FILE, "w") as f:
-            f.write(orjson.dumps(memes).decode('utf-8'))
+            json.dump(memes, f)
         return memes
     except Exception as e:
         # If fetch fails and we have stale cache, use it
         if IMGFLIP_CACHE_FILE.exists():
             with open(IMGFLIP_CACHE_FILE) as f:
-                return orjson.loads(f.read())
+                return json.load(f)
         print(f"Warning: could not fetch imgflip templates: {e}", file=sys.stderr)
         return []
 
@@ -185,12 +185,12 @@ def find_font(size: int) -> ImageFont.FreeTypeFont:
         if os.path.exists(path):
             try:
                 return ImageFont.truetype(path, size)
-            except (OSError, IOError):
+            except OSError:
                 continue
     # Last resort: Pillow default
     try:
         return ImageFont.truetype("DejaVuSans-Bold", size)
-    except (OSError, IOError):
+    except OSError:
         return ImageFont.load_default()
 
 

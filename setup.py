@@ -95,13 +95,30 @@ def _data_file_tree(root_name: str) -> list[tuple[str, list[str]]]:
     return sorted(grouped.items())
 
 
+# Root single-file modules (``run_agent``, ``hermes_state``, ``toolsets``...) are invisible
+# to ``packages.find`` (only directories with ``__init__.py``). Upstream v0.23.6 derives the
+# wheel's ``py_modules`` from the source tree instead of a static ``pyproject.toml`` list that
+# drifted each time the layout changed (missing modules broke installed wheels).
+def _root_py_modules() -> list[str]:
+    try:
+        names = [p.name for p in REPO_ROOT.iterdir()]
+    except OSError:
+        return []
+    return sorted(
+        name[:-3]
+        for name in names
+        if name.endswith(".py") and name != "setup.py"
+    )
+
+
 setup(
     cmdclass={
         "build": ReadOnlySourceBuild,
         "egg_info": ReadOnlySourceEggInfo,
     },
+    py_modules=_root_py_modules(),
     data_files=[
         *_data_file_tree("skills"),
         *_data_file_tree("optional-skills"),
-    ]
+    ],
 )

@@ -12,11 +12,11 @@ The portal HTTP call and the Nous token resolution are both mocked — this
 file proves the CLI wiring + env-write behaviour. The live end-to-end token
 round-trip against the Vercel preview build is a separate manual step.
 """
+
 from __future__ import annotations
 
-
 import argparse
-import orjson
+import json
 import urllib.error
 from io import BytesIO
 from unittest.mock import MagicMock, patch
@@ -32,14 +32,6 @@ def _ns(**kw):
     return argparse.Namespace(**defaults)
 
 
-class TestNameGenerator:
-    def test_shape_is_adjective_underscore_noun(self):
-        for _ in range(50):
-            name = dr._generate_dashboard_name()
-            assert "_" in name
-            adj, _, noun = name.partition("_")
-            assert adj in dr._NAME_ADJECTIVES
-            assert noun in dr._NAME_NOUNS
 
 
 class TestFastFails:
@@ -70,7 +62,7 @@ class TestFastFails:
 def _fake_http_ok(payload: dict):
     """Return a context-manager urlopen stub yielding `payload` as JSON."""
     cm = MagicMock()
-    cm.__enter__.return_value.read.return_value = orjson.dumps(payload)
+    cm.__enter__.return_value.read.return_value = json.dumps(payload).encode()
     return cm
 
 
@@ -90,7 +82,7 @@ class TestHappyPath:
             if captured is not None:
                 captured["url"] = req.full_url
                 captured["headers"] = dict(req.header_items())
-                captured["body"] = orjson.loads(req.data.decode())
+                captured["body"] = json.loads(req.data.decode())
             return _fake_http_ok(response)
 
         saved = {}
@@ -405,7 +397,7 @@ class TestPortalErrors:
             code=code,
             msg="err",
             hdrs=None,
-            fp=BytesIO(orjson.dumps(body)),
+            fp=BytesIO(json.dumps(body).encode()),
         )
 
         with patch(

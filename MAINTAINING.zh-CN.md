@@ -69,8 +69,8 @@ cd ~/Documents/GithubProjects/hermes/hermes-agent-cn
 每次同步上游后、每次打 `runtime-v*` tag 前都要跑：
 
 ```bash
-python -m venv /tmp/hermes-cn-test
-source /tmp/hermes-cn-test/bin/activate
+python -m venv ~/.cache/hermes-cn-test
+source ~/.cache/hermes-cn-test/bin/activate
 pip install -e .
 
 hermes dashboard --no-open &
@@ -89,7 +89,7 @@ curl -sS http://127.0.0.1:9119/openapi.json | jq '.paths | has("/api/v2/events")
 
 kill %1
 deactivate
-rm -rf /tmp/hermes-cn-test
+rm -rf ~/.cache/hermes-cn-test
 ```
 
 如果 smoke test 失败，不要合并同步 PR，也不要发布 runtime。
@@ -104,6 +104,14 @@ rm -rf /tmp/hermes-cn-test
 4. 如果有运行时行为，补充 smoke test 覆盖点。
 
 如果某个补丁适合贡献给官方上游，从 `upstream/main` 新建 `upstream-pr/*` 分支，只 cherry-pick 该补丁的最小必要改动。不要直接从 `origin/main` 给官方开 PR，因为 `origin/main` 携带 CN 专属和 runtime 发布相关改动。
+
+## 维护范围：只跟进官方内核（Enzo 决定 D-0035）
+
+本仓库只用官方仓库的**内核**。官方仓库里的以下内容不维护：文档与网站（`website/`、官方 `docs/`、各语种 README/CONTRIBUTING/SECURITY）、官方桌面版（`apps/`）等。同步官方时：
+
+- 这些路径一律直接取官方版本（冲突取 theirs，官方删除就跟着删），不加 fork 补丁，不为它们解冲突、跑测试或修 CI。
+- 例外：fork 自己的文档（`FORK_NOTES*.md`、`MAINTAINING*.md`、`docs/RUNTIME_*.md` 等 fork 新增文件）和仓库首页 `README.md` / `README.zh-CN.md` 保留 fork 版本。
+- 官方把功能移出内核、改成插件目录安装时（left core），中文 Desktop 需要的插件按 `plugin-catalog/` 的固定 sha 内置到 `cn_plugin_mirror/`（P-110，D-0036），不依赖运行时访问 GitHub。
 
 ## 冲突处理
 

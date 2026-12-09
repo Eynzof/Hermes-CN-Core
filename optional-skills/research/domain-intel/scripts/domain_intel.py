@@ -14,15 +14,15 @@ All output is structured JSON. No dependencies beyond Python stdlib.
 Works on Linux, macOS, and Windows.
 """
 
-import orjson
-from agent.re_compat import re
+import json
+import re
 import socket
 import ssl
 import sys
 import urllib.request
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 
 
 # ─── Subdomain Discovery (crt.sh) ──────────────────────────────────────────
@@ -34,15 +34,15 @@ def subdomains(domain, include_expired=False, limit=200):
         "User-Agent": "domain-intel-skill/1.0", "Accept": "application/json",
     })
     with urllib.request.urlopen(req, timeout=15) as r:
-        entries = orjson.loads(r.read().decode())
+        entries = json.loads(r.read().decode())
 
     seen, results = set(), []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for e in entries:
         not_after = e.get("not_after", "")
         if not include_expired and not_after:
             try:
-                dt = datetime.strptime(not_after[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                dt = datetime.strptime(not_after[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
                 if dt <= now:
                     continue
             except ValueError:
@@ -76,7 +76,7 @@ def check_ssl(host, port=443, timeout=10):
     def parse_date(s):
         for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
             try:
-                return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+                return datetime.strptime(s, fmt).replace(tzinfo=UTC)
             except ValueError:
                 pass
         return None
@@ -97,7 +97,7 @@ def check_ssl(host, port=443, timeout=10):
                 cert, cipher, proto = s.getpeercert(), s.cipher(), s.version()
 
     not_after = parse_date(cert.get("notAfter", ""))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     days = (not_after - now).days if not_after else None
     is_expired = days is not None and days < 0
 
@@ -194,10 +194,10 @@ def whois_lookup(domain):
         if field in result:
             for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
                 try:
-                    dt = datetime.strptime(result[field][:19], fmt).replace(tzinfo=timezone.utc)
+                    dt = datetime.strptime(result[field][:19], fmt).replace(tzinfo=UTC)
                     result[field] = dt.isoformat()
                     if field == "expiration_date":
-                        days = (dt - datetime.now(timezone.utc)).days
+                        days = (dt - datetime.now(UTC)).days
                         result["expiration_days_remaining"] = days
                         result["is_expired"] = days < 0
                     break
@@ -234,7 +234,7 @@ def dns_records(domain, types=None):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "domain-intel-skill/1.0"})
                 with urllib.request.urlopen(req, timeout=10) as r:
-                    data = orjson.loads(r.read())
+                    data = json.loads(r.read())
                 records[qtype] = [
                     a.get("data", "").strip().rstrip(".")
                     for a in data.get("Answer", []) if a.get("data")
@@ -261,7 +261,7 @@ def check_available(domain):
         ns_url = f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type=NS"
         req = urllib.request.Request(ns_url, headers={"User-Agent": "domain-intel-skill/1.0"})
         with urllib.request.urlopen(req, timeout=10) as r:
-            ns = [x.get("data", "") for x in orjson.loads(r.read()).get("Answer", [])]
+            ns = [x.get("data", "") for x in json.loads(r.read()).get("Answer", [])]
     except Exception:
         ns = []
 
@@ -390,7 +390,7 @@ def main():
         print(f"Available: {', '.join(COMMAND_MAP.keys())}, bulk")
         sys.exit(1)
 
-    print(orjson.dumps(result, option=orjson.OPT_INDENT_2).decode('utf-8'))
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

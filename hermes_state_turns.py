@@ -51,7 +51,32 @@ ROW_IDENTITY_KEYS = (
 _SEQ_KEYS = ("session_seq", "seq_epoch", "seq_session_id")
 
 
-def _seq_fields(seq: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _holder(db: Any) -> Any:
+    """[CN-fork] P-100: the object that runs raw SQL for ``db``.
+
+    Upstream v0.23 split the old ``SessionDB`` into a ``Persistence`` handle that
+    forwards only the storage interface; the SQLite ``StoreHolder`` (which owns
+    ``_read_ctx`` / ``_execute_write``) sits behind ``_bound_store().holder()``.
+    Accept either the holder itself, an ``SQLiteStore`` or a ``Persistence``
+    handle so callers can keep passing whatever store they hold.
+    """
+    if hasattr(db, "_read_ctx") and hasattr(db, "_execute_write"):
+        return db
+    # ``hermes_state.SessionDB`` (the compat facade) keeps its store handle in ``_store``.
+    inner = getattr(db, "_store", None)
+    if inner is not None and inner is not db and type(db).__name__ == "_SessionDB":
+        return _holder(inner)
+    store = db
+    bound = getattr(db, "_bound_store", None)
+    if callable(bound):
+        store = bound()
+    holder = getattr(store, "holder", None)
+    if callable(holder):
+        return holder()
+    raise TypeError(f"hermes_state_turns: no SQLite holder behind {type(db).__name__}")
+
+
+def _seq_fields(seq: Optional[dict[str, Any]]) -> dict[str, Any]:
     """``{session_seq, seq_epoch, seq_session_id}`` with empty values dropped."""
     if not isinstance(seq, dict):
         return {}
@@ -93,7 +118,7 @@ _TEXT_ERROR_TYPES = (
 )
 
 
-def _decode_meta(raw: Any) -> Optional[Dict[str, Any]]:
+def _decode_meta(raw: Any) -> Optional[dict[str, Any]]:
     if raw in (None, ""):
         return {}
     if isinstance(raw, dict):
@@ -115,7 +140,7 @@ def _decode_text(db: Any, raw: Any) -> Any:
     return raw
 
 
-def _is_user_ask(role: str, content: Any, display_kind: Any, meta: Dict[str, Any]) -> bool:
+def _is_user_ask(role: str, content: Any, display_kind: Any, meta: dict[str, Any]) -> bool:
     """True for a human-authored prompt row (not a marker or scaffolding)."""
     if role != "user":
         return False
@@ -139,7 +164,7 @@ def _is_user_ask(role: str, content: Any, display_kind: Any, meta: Dict[str, Any
 
 def max_message_id(db: Any, session_id: str) -> int:
     """Newest message row id of ``session_id`` (0 when it has none)."""
-    with db._read_ctx() as conn:
+    with _holder(db)._read_ctx() as conn:
         row = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
             (session_id,),
@@ -155,7 +180,7 @@ def tag_turn_messages(
     after_id: int,
     min_timestamp: Optional[float] = None,
     client_message_id: Optional[str] = None,
-    seq: Optional[Dict[str, Any]] = None,
+    seq: Optional[dict[str, Any]] = None,
 ) -> int:
     """Label rows newer than ``after_id`` with ``turn_id`` / ``message_id``.
 
@@ -216,7 +241,7 @@ def tag_turn_messages(
             labelled += 1
         return labelled
 
-    return int(db._execute_write(_do) or 0)
+    return int(_holder(db)._execute_write(_do) or 0)
 
 
 def http_status_from_error(error: str) -> Optional[int]:
@@ -250,7 +275,7 @@ def record_turn_failure(
     user_text: str = "",
     display_text: str = "",
     client_message_id: Optional[str] = None,
-    seq: Optional[Dict[str, Any]] = None,
+    seq: Optional[dict[str, Any]] = None,
     timestamp: Optional[float] = None,
 ) -> Optional[int]:
     """Store one failed turn (idempotent per session+turn).
@@ -309,7 +334,7 @@ def record_turn_failure(
         )
         return int(cursor.lastrowid) if cursor.rowcount else None
 
-    return db._execute_write(_do)
+    return _holder(db)._execute_write(_do)
 
 
 def _col(row: Any, key: str) -> Any:
@@ -320,11 +345,11 @@ def _col(row: Any, key: str) -> Any:
         return None
 
 
-def _failure_row_to_message(row: Any) -> Dict[str, Any]:
+def _failure_row_to_message(row: Any) -> dict[str, Any]:
     surface = _decode_meta(row["error_surface"]) or {}
     retryable = row["retryable"]
     error = row["error"] or ""
-    message: Dict[str, Any] = {
+    message: dict[str, Any] = {
         # Negative so it can never collide with (or be mistaken for) a
         # messages row id; clients that require a numeric id still parse it.
         "id": -int(row["id"]),
@@ -359,14 +384,14 @@ def _failure_row_to_message(row: Any) -> Dict[str, Any]:
     return message
 
 
-def get_turn_failures(db: Any, session_ids: Iterable[str]) -> List[Dict[str, Any]]:
+def get_turn_failures(db: Any, session_ids: Iterable[str]) -> list[dict[str, Any]]:
     """Failed-turn records of ``session_ids`` as history messages, oldest first."""
     ids = [sid for sid in dict.fromkeys(session_ids) if sid]
     if not ids:
         return []
     placeholders = ",".join("?" for _ in ids)
     try:
-        with db._read_ctx() as conn:
+        with _holder(db)._read_ctx() as conn:
             rows = conn.execute(
                 f"SELECT * FROM turn_failures WHERE session_id IN ({placeholders}) "
                 "ORDER BY after_message_id, id",
@@ -377,12 +402,12 @@ def get_turn_failures(db: Any, session_ids: Iterable[str]) -> List[Dict[str, Any
         # (read-only handles skip schema init): no table, no failures yet.
         logger.debug("turn_failures unavailable: %s", exc)
         return []
-    except AttributeError:
+    except (AttributeError, TypeError):  # TypeError: no SQLite holder (non-SQLite backend)
         return []
     return [_failure_row_to_message(row) for row in rows]
 
 
-def promote_turn_identity(message: Dict[str, Any]) -> Dict[str, Any]:
+def promote_turn_identity(message: dict[str, Any]) -> dict[str, Any]:
     """Give a history row every :data:`ROW_IDENTITY_KEYS` key at the top level.
 
     Values come from ``display_metadata`` (written by :func:`tag_turn_messages`);
@@ -400,16 +425,16 @@ def promote_turn_identity(message: Dict[str, Any]) -> Dict[str, Any]:
     return message
 
 
-def identity_by_row_id(db: Any, row_ids: Iterable[Any]) -> Dict[int, Dict[str, Any]]:
+def identity_by_row_id(db: Any, row_ids: Iterable[Any]) -> dict[int, dict[str, Any]]:
     """Persisted turn identity of ``row_ids``: ``{row_id: {key: value}}``.
 
     For readers whose rows come from memory rather than the store (RPC
     ``session.history``); rows without a label are left out.
     """
     ids = sorted({int(r) for r in row_ids if isinstance(r, int) and r > 0})
-    found: Dict[int, Dict[str, Any]] = {}
+    found: dict[int, dict[str, Any]] = {}
     try:
-        with db._read_ctx() as conn:
+        with _holder(db)._read_ctx() as conn:
             for start in range(0, len(ids), 500):
                 chunk = ids[start:start + 500]
                 placeholders = ",".join("?" for _ in chunk)
@@ -421,20 +446,20 @@ def identity_by_row_id(db: Any, row_ids: Iterable[Any]) -> Dict[int, Dict[str, A
                     picked = {k: meta[k] for k in ROW_IDENTITY_KEYS if meta.get(k) not in (None, "")}
                     if picked:
                         found[int(row["id"])] = picked
-    except (sqlite3.Error, AttributeError):
+    except (sqlite3.Error, AttributeError, TypeError):  # TypeError: no SQLite holder
         logger.debug("turn identity lookup skipped", exc_info=True)
     return found
 
 
 def merge_turn_failures(
-    messages: List[Dict[str, Any]],
-    failures: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
+    failures: list[dict[str, Any]],
     *,
     id_key: str = "id",
     text_key: Optional[str] = None,
     include_before_first: bool = True,
     include_after_last: bool = True,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Insert failure messages after the row each one is anchored to.
 
     For a page of history, failures anchored inside the page's id range are
@@ -473,7 +498,7 @@ def merge_turn_failures(
         return messages
     picked.sort(key=lambda entry: (entry[0], entry[1]))
 
-    merged: List[Dict[str, Any]] = []
+    merged: list[dict[str, Any]] = []
     pending = 0
     for message in messages:
         row_id = message.get(id_key)

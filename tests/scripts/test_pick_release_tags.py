@@ -17,6 +17,9 @@ def release_repo(tmp_path):
          "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture"],
         check=True,
     )
+    # [CN-fork] v0.23.6: the picker reads origin's tags (ls-remote), not the local checkout's; the
+    # fixture's origin is the repo itself so the tags created below are what origin lists.
+    subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", str(tmp_path)], check=True)
     return tmp_path
 
 
@@ -25,7 +28,7 @@ def pick(repo, *tags, count=5):
         subprocess.run(["git", "-C", str(repo), "tag", tag], check=True)
     return subprocess.run(
         ["bash", str(SCRIPT), "--repo", str(repo), "--count", str(count)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
 
 

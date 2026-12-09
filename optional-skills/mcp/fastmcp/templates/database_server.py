@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from agent.re_compat import re
+import re
 import sqlite3
 from typing import Any
 

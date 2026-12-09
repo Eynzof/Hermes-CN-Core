@@ -110,7 +110,10 @@ def test_deferred_switch_emits_user_copy_unprefixed(monkeypatch):
 
     server._apply_pending_model_switch("sid", session)
 
-    assert emitted == [("error", {"message": "有多个渠道都提供模型 m"})]
+    # [CN-fork] P-101 on v0.23.6: upstream reports a dropped queued switch as a warning notice (not an
+    # ``error``, which Desktop paints as a failed turn); the user copy still rides it unprefixed.
+    notices = [payload for event, payload in emitted if event == "notification.show"]
+    assert [n["text"] for n in notices] == ["有多个渠道都提供模型 m"]
     assert "pending_model_switch" not in session
 
 
@@ -125,4 +128,5 @@ def test_deferred_switch_keeps_prefix_for_other_errors(monkeypatch):
 
     server._apply_pending_model_switch("sid", _session(pending_model_switch={"raw": "m"}))
 
-    assert emitted == [("error", {"message": "Could not switch model: model switch failed"})]
+    notices = [payload for event, payload in emitted if event == "notification.show"]
+    assert [n["text"] for n in notices] == ["Could not switch model: model switch failed"]

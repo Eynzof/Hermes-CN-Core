@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import agent.image_routing as image_routing
-import agent.models_dev as models_dev
+from agent import image_routing
+from agent import models_dev
 
 
 @pytest.fixture(autouse=True)

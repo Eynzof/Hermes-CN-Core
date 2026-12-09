@@ -7,8 +7,8 @@ import time
 import psutil
 import pytest
 
-from tools.environments.local import LocalEnvironment
-from tools.interrupt import set_interrupt
+from terminal_backends.local import LocalEnvironment
+from tools.context import set_interrupt
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="native Windows process tree")
 

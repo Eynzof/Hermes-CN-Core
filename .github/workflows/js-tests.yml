@@ -20,7 +20,9 @@ jobs:
     # One larger runner installs one time. vitest, tsc and eslint each size
     # their own worker pool from the core count.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # [CN-fork] GitHub free 4-vCPU runners (no Blacksmith/larger runners on this repo, Enzo 2026-12-08):
+    # the 16-core job's payload needs well over 30 min on 4 cores.
+    timeout-minutes: 90
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:

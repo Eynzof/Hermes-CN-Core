@@ -262,6 +262,21 @@ def test_supply_chain_scan_flags_the_second_copy_of_a_moved_file(repo, step):
     assert _scan_pr(repo, step, base, twice) == "true"
 
 
+def test_supply_chain_scan_skips_only_allowlisted_upstream_lines(repo, step):
+    # [CN-fork] .github/supply-chain-allowlist.txt exempts an exact line at an exact path.
+    import hashlib
+
+    module, new_payload = _module_with_payload()
+    payload = module.splitlines()[-1]
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    allow = {".github/supply-chain-allowlist.txt": f"# upstream\npkg/mod.py\t{digest}\n"}
+    base = commit(repo, {"x.py": "x = 1\n"})
+    assert _scan_pr(repo, step, base, {**allow, "pkg/mod.py": module}) == "false"
+    # The same line at another path, or a different payload line, is still judged.
+    assert _scan_pr(repo, step, base, {**allow, "other/mod.py": module}) == "true"
+    assert _scan_pr(repo, step, base, {**allow, "pkg/mod.py": module + new_payload}) == "true"
+
+
 def test_supply_chain_scan_flags_a_payload_line_taken_from_a_file_of_another_name(repo, step):
     module, _ = _module_with_payload()
     payload = module.splitlines(keepends=True)[-1]

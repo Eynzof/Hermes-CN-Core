@@ -15,3 +15,6 @@ apps/desktop/packaging/nous-dmg-2b.tiff
 apps/shared/src/gateway-contract.openrpc.json
 # [CN-fork] P-028: bundled models.dev snapshot, served when the live fetch fails or times out.
 agent/models_dev_snapshot.json
+# [CN-fork] 上游原样代码 + fork 测试调整: upstream v0.23.6 tests/tui_gateway/test_tui_gateway_server.py is
+# already 823 KiB upstream; the fork only adapts a few assertions in place (P-039/P-079/P-088/P-100/P-109).
+tests/tui_gateway/test_tui_gateway_server.py

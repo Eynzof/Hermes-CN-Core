@@ -20,6 +20,7 @@ removes from a file of the same name is a moved line and is not judged; see ``nu
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -99,8 +100,48 @@ def numbered_added_lines(diff: str) -> list[str]:
     return added
 
 
+# [CN-fork] Exact upstream lines the fork carries unchanged (an upstream merge PR re-adds every
+# upstream line). Each entry is ``<repo path>\t<sha256 of the full added line text>``: hashed so
+# the allowlist's own added lines never match an indicator. Only that exact text at that exact path
+# is exempt; any edit to the line, or the same text elsewhere, is judged again.
+ALLOWLIST = Path(".github/supply-chain-allowlist.txt")
+
+
+def _allowlisted() -> set[tuple[str, str]]:
+    try:
+        text = ALLOWLIST.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return set()
+    entries = set()
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            path, _, digest = line.partition("\t")
+            entries.add((path.strip(), digest.strip()))
+    return entries
+
+
+def _paths_by_line(diff: str) -> dict[int, str]:
+    paths, path = {}, ""
+    for number, line in enumerate(diff.split("\n"), 1):
+        if line.startswith("+++ "):
+            path = line[4:].removeprefix("b/")
+        paths[number] = path
+    return paths
+
+
 def critical_findings(diff: str) -> str:
     added = numbered_added_lines(diff)
+    allowed = _allowlisted()
+    if allowed:
+        paths = _paths_by_line(diff)
+
+        def exempt(entry: str) -> bool:
+            number, _, line = entry.partition(":")
+            digest = hashlib.sha256(line[1:].encode("utf-8", "surrogateescape")).hexdigest()
+            return (paths.get(int(number), ""), digest) in allowed
+
+        added = [entry for entry in added if not exempt(entry)]
     findings = ""
     for indicator in INDICATORS:
         hits = [line for line in added if all(p.search(line) for p in indicator.patterns)]

@@ -42,13 +42,16 @@ jobs:
     # 3x the price because files contend for the shared machine. Separate machines
     # scale linearly. run_tests_parallel.py partitions from the checkout alone, so
     # every slice agrees on the split without a planning job.
-    name: Run tests (${{ matrix.slice }}/3)
+    # [CN-fork] GitHub free 4-vCPU runners (no Blacksmith/larger runners on this repo, Enzo 2026-12-08):
+    # 12 slices of ~15 min instead of 3 slices that need ~60 min each; fewer workers per slice
+    # keep timing-sensitive tests from being starved by 32 processes on 4 cores.
+    name: Run tests (${{ matrix.slice }}/12)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -114,9 +117,9 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/3
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
           HERMES_TEST_FORKSERVER: "1"
-          HERMES_TEST_WORKERS: 32
+          HERMES_TEST_WORKERS: 6  # [CN-fork] 4-vCPU runner
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""

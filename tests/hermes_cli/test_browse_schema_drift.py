@@ -606,8 +606,14 @@ def test_slow_browse_reconcile_gives_up_inside_its_budget_and_boot_waits_it_out(
     assert browse.stdout.readline().strip() == "started"
     assert browse.stdout.readline().strip() == "slowed", "the slow phase never ran under the lock"
     booting = ProfileOwnership()
+    waited = time.monotonic()
     try:
-        bootstrap._reserve_waiting_out_browse_reconcile(booting, [home])  # default wait: must not raise
+        try:
+            bootstrap._reserve_waiting_out_browse_reconcile(booting, [home])  # default wait: must not raise
+        except Exception as exc:  # [CN-fork] diagnostic for the free macOS runner: how long the browse held it
+            waited = time.monotonic() - waited
+            raise AssertionError(f"boot gave up after {waited:.2f}s (wait {wait_s}s, budget {budget_s}s); "
+                                 f"browse: {browse.communicate(timeout=60)[0]!r}") from exc
         assert booting.owns(home)
     finally:
         booting.close()

@@ -230,7 +230,7 @@ dependencies = [
   # [CN-fork] Fork-only modules still import these (agent/tool_result_store, agent/fast_deepcopy,
   # agent/re_compat, tools/todo_tool fuzzy match, hermes_compress). Upstream-owned files were
   # reverted to upstream's stdlib calls (D-0038); only fork code uses these.
-  "orjson>=3.11.9",
+  "orjson>=3.11.9,<4",
   "regex>=2026.3.32,<2027",
   "rapidfuzz>=3.14.5,<4",
   "pybase64>=1.4.3,<2",

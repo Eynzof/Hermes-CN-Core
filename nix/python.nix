@@ -83,6 +83,8 @@ let
       # [CN-fork] P-048: the fork runs Python 3.15 (upstream v0.23.6 stops at <3.15). These locked
       # packages publish no cp315 wheel for Linux yet, so nix builds their sdists, and uv.lock records
       # no build backend for an sdist. Supply what each sdist's pyproject [build-system] requires.
+      # The list is every sdist-only package in `uv pip compile --all-extras --group dev` for
+      # Python 3.15 on x86_64/aarch64 manylinux (2026-12-09), not only the ones a CI run hit first.
       httptools = prev.httptools.overrideAttrs (old: {
         nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
           setuptools = [ ];
@@ -93,6 +95,18 @@ let
           setuptools = [ ];
           setuptools-scm = [ ];
           wheel = [ ];
+        };
+      });
+      pilk = prev.pilk.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          wheel = [ ];
+        };
+      });
+      pyyaml = prev.pyyaml.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem {
+          setuptools = [ ];
+          cython = [ ];
         };
       });
       ruamel-yaml-clib = prev.ruamel-yaml-clib.overrideAttrs (old: {

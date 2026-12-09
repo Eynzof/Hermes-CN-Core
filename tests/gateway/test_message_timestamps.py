@@ -17,6 +17,25 @@ from hermes_time import safe_strftime
 BERLIN = ZoneInfo("Europe/Berlin")
 
 
+def _windows_pre_epoch_limited() -> bool:
+    """[CN-fork] P-048: Windows CPython before 3.15 rejects pre-1970 local times (OSError).
+
+    Python 3.15 lifts that limit, so the "unsupported" tests below assert the platform's real
+    behavior: None/"" where the limit exists, and the same values Linux/macOS give where it does not.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        datetime(1969, 6, 1, 12).astimezone()
+        datetime.fromtimestamp(-1.0, tz=UTC).astimezone()
+    except OSError:
+        return True
+    return False
+
+
+_PRE_EPOCH_LIMITED = _windows_pre_epoch_limited()
+
+
 def _epoch(year, month, day, hour, minute, second):
     return datetime(year, month, day, hour, minute, second, tzinfo=BERLIN).timestamp()
 
@@ -111,6 +130,9 @@ def test_explicit_timezone_parsing_preserves_wall_time(text):
 @pytest.mark.platforms("windows")
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unsupported_local_iso_is_uninterpretable_instead_of_raising():
+    if not _PRE_EPOCH_LIMITED:  # [CN-fork] P-048: Python 3.15 on Windows converts it like Linux.
+        assert coerce_message_timestamp("1969-06-01T12:00:00") == datetime(1969, 6, 1, 12).astimezone().timestamp()
+        return
     assert coerce_message_timestamp("1969-06-01T12:00:00") is None
 
 
@@ -118,6 +140,12 @@ def test_unsupported_local_iso_is_uninterpretable_instead_of_raising():
 @pytest.mark.parametrize("epoch", [float("nan"), float("inf"), -1.0])
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unrenderable_epoch_preserves_the_message_body(epoch):
+    if epoch == -1.0 and not _PRE_EPOCH_LIMITED:  # [CN-fork] P-048: renderable on Python 3.15.
+        rendered = format_message_timestamp(epoch)
+        local = datetime.fromtimestamp(epoch, tz=UTC).astimezone()
+        assert rendered == f"[{safe_strftime(local, '%a %Y-%m-%d %H:%M:%S %Z')}]"
+        assert render_user_content_with_timestamp("hello", epoch) == f"{rendered} hello"
+        return
     assert format_message_timestamp(epoch) == ""
     assert render_user_content_with_timestamp("hello", epoch) == "hello"
 
@@ -127,6 +155,12 @@ def test_unrenderable_epoch_preserves_the_message_body(epoch):
 def test_unsupported_embedded_time_keeps_metadata_fallback():
     content = "[Sun 1969-06-01 12:00:00] hello"
 
+    if not _PRE_EPOCH_LIMITED:  # [CN-fork] P-048: the embedded 1969 time parses on Python 3.15.
+        embedded = datetime(1969, 6, 1, 12).astimezone()
+        assert render_user_content_with_timestamp(content, 1_000_000_000.0) == (
+            f"[{safe_strftime(embedded, '%a %Y-%m-%d %H:%M:%S %Z')}] hello"
+        )
+        return
     assert render_user_content_with_timestamp(content, 1_000_000_000.0) == (
         render_user_content_with_timestamp("hello", 1_000_000_000.0)
     )
@@ -143,6 +177,10 @@ def test_unsupported_embedded_time_does_not_abort_history(enabled):
         [{"role": "user", "content": content}], inject_timestamps=enabled
     )
 
+    if enabled and not _PRE_EPOCH_LIMITED:  # [CN-fork] P-048: Python 3.15 keeps the 1969 time.
+        embedded = datetime(1969, 6, 1, 12).astimezone()
+        assert history[0]["content"] == f"[{safe_strftime(embedded, '%a %Y-%m-%d %H:%M:%S %Z')}] hello"
+        return
     assert history[0]["content"] == ("hello" if enabled else content)
 
 

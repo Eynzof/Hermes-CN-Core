@@ -3,9 +3,11 @@
 CN fork: ``DEFAULT_EDGE_VOICE`` — the Chinese desktop runtime (frozen) defaults
 Edge TTS to a Chinese voice; the source CLI keeps the upstream English voice.
 """
-from tools.runtime_compat import is_frozen_runtime
+import sys
 
-DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural" if is_frozen_runtime() else "en-US-AriaNeural"
+# The frozen test stays inline (same as tools.runtime_compat.is_frozen_runtime): the installer's
+# products stage imports hermes_cli.config from a source subset without ``tools``.
+DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural" if getattr(sys, "frozen", False) else "en-US-AriaNeural"
 
 VOICE_DEFAULTS = {
     # How the Desktop voice conversation is wired:

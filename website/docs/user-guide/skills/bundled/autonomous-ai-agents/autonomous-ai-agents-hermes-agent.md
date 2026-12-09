@@ -38,10 +38,20 @@ What makes Hermes different:
 - **Self-improving through skills** — Hermes learns from experience by saving reusable procedures as skills that load into future sessions.
 - **Persistent memory across sessions** — remembers who you are, your preferences, environment details, and lessons learned. Pluggable memory backends.
 - **Multi-platform gateway** — the same agent runs on Telegram, Discord, Slack, WhatsApp, iMessage, Signal, Matrix, Teams, Email, and a dozen more platforms with full tool access, not just chat.
-- **Many surfaces** — the same agent core drives the CLI, the Ink TUI, a native Electron desktop app, a web dashboard, and an ACP server for IDEs (VS Code / Zed / JetBrains).
+- **Many surfaces** — the same agent core drives the CLI, the Ink TUI, a native desktop app (official: Electron; Hermes CN Desktop: Tauri — see the section below), a web dashboard, and an ACP server for IDEs (VS Code / Zed / JetBrains).
 - **Provider-agnostic** — swap models and providers mid-workflow; credential pools rotate across multiple API keys automatically.
 - **Profiles** — run multiple independent Hermes instances with isolated configs, sessions, skills, and memory.
 - **Extensible & themeable** — plugins, MCP servers, custom tools, webhook triggers, cron scheduling, skins that theme every surface, desktop UI plugins, TUI widgets, and pet mascots.
+
+## 在 Hermes 中文社区桌面版里运行时（先读这一节）
+
+如果环境变量 `HERMES_HOME` 的路径里有 `cn.org.hermesagent.desktop`，你运行在**Hermes 中文社区桌面版**里。下面这些和本技能其余部分（按官方 CLI 安装写的）不同，以这里为准：
+
+- **外壳是 Tauri，不是 Electron**。没有 `hermes desktop` / `hermes gui`，没有 Chrome DevTools 远程调试端口（9222），也没有 `desktop-plugins/`。界面状态存在 `$HERMES_HOME/desktop-ui.sqlite`（会话列表、每轮耗时统计 `turn_stats` 等），只读查看即可，不要改它。
+- **数据目录是 `$HERMES_HOME`，不是 `~/.hermes`**。macOS 上是 `~/Library/Application Support/cn.org.hermesagent.desktop/runtime/hermes-home`。下文所有 `~/.hermes/...` 都换成 `$HERMES_HOME/...`。用户机器上如果另有 `~/.hermes`，那是另一套独立安装，不要去改它。
+- **CLI**：桌面版在 `…/runtime/desktop-bin/` 放了指向当前内置运行时的 `hermes` 启动器（Windows 是 `hermes.cmd`），并把它排在终端工具 PATH 的最前面。用 `command -v hermes`（Windows 用 `where hermes`）确认指到 `desktop-bin` 后再执行 `hermes config set ...` 等命令；如果指到了别处（例如 `~/.local/bin/hermes`），改用 `desktop-bin` 里的完整路径，否则改的是另一份配置。
+- **运行时版本**：`…/runtime/current.json` 的 `runtimeVersion`（如 `0.21.0-cn.27`）。内核由桌面版管理，不要用 `hermes update`、`pip install` 或 `git pull` 升级它。
+- **改配置后**：多数设置在桌面版「设置」里也能改；改了 `config.yaml` 的模型或提供商后，新会话才生效。
 
 **This skill is a hub.** The body covers identity, quick start, spawning/orchestration, and hard invariants. Everything else lives in reference files — **load the matching reference (below) before answering**; do not answer detail questions from the body alone.
 

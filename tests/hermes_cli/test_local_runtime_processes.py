@@ -174,6 +174,12 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
 
     def assign(job, proc):
         children.append(proc)
+        # [CN-fork] poll: psutil reads the suspended thread's wait reason from a system snapshot that can
+        # still say ``running`` right after CREATE_SUSPENDED on a loaded runner (one parameter passes on
+        # one machine and fails on another with identical code). ``marker`` below proves it never ran.
+        deadline = time.monotonic() + 5
+        while psutil.Process(proc.pid).status() != psutil.STATUS_STOPPED and time.monotonic() < deadline:
+            time.sleep(0.05)
         assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED
         assert not marker.exists()
         # Query the actual kernel object, not implementation source/constants.

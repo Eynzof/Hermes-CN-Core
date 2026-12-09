@@ -79,7 +79,9 @@ def test_never_logged_in_nous_resolve_logs_no_nous_warning(caplog, monkeypatch, 
 
     assert "not logged into Nous Portal" in (unavailable.nous_credential_failure_detail() or "")
     warned = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING and "Nous" in rec.getMessage()]
-    assert warned == []
+    # [CN-fork] P-039: Nous is never an implicit auxiliary/vision rung in the fork, so this call only
+    # happens when the user picked Nous; it warns once (with the remediation) instead of staying quiet.
+    assert warned == ["Auxiliary Nous client unavailable: no Nous authentication found (run: hermes auth)."]
 
 
 def _unreadable_auth_store(provider):

@@ -64,6 +64,12 @@ def test_runtime_dispatch_requires_signing_and_pins_artifact_tag(tmp_path):
 
     env["RUNTIME_SIGN_PRIVATE_KEY_PEM"] = "preflight-presence-only"
     (tmp_path / "pyproject.toml").write_text('version = "0.21.0"\n', encoding="utf-8")
+    # [CN-fork] P-067: the step records ``git rev-parse HEAD`` as the source commit (recovery builds
+    # compare it), so the stand-in checkout must be a repository with a commit.
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "stand-in"], cwd=tmp_path, check=True)
+    env["RECOVERY_SHA"] = ""
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "artifact_tag=runtime-v0.21.0-cn.14\n" in output.read_text(encoding="utf-8")
@@ -102,7 +108,10 @@ def test_runtime_release_rejects_incomplete_or_changed_archives(tmp_path, damage
     # Reuse this test's interpreter instead of whichever python3 happens to be
     # first on the host PATH (the CI image has Python >= 3.11).
     script = script.replace("python3 -", f"{shlex.quote(sys.executable)} -", 1)
-    result = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+    # [CN-fork] P-067: the step reads the recovery inputs (empty for a normal release).
+    env = {**os.environ, "RECOVERY_SHA": "", "RECOVERY_VERSION": ""}
+    result = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True,
+                            check=False)
     assert (result.returncode == 0) == (damage is None), result.stdout + result.stderr
 
 

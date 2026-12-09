@@ -11,6 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
+import sys
 import json
 from unittest.mock import MagicMock, patch
 
@@ -209,7 +210,9 @@ class TestCheckWebApiKey:
         monkeypatch.setattr(web_tools, "_is_tool_gateway_ready", lambda: False)
         monkeypatch.setattr(web_tools, "check_firecrawl_api_key", lambda: False)
         monkeypatch.setattr(web_tools, "_ddgs_package_importable", lambda: False)
-        monkeypatch.setattr("tools.xai_http.has_xai_credentials", lambda: False)
+        monkeypatch.setattr("hermes_cli.auth_xai.has_xai_credentials", lambda: False)
+        # [CN-fork] the fork's extras install ddgs, so its plugin provider would report ready; hide the package.
+        monkeypatch.setitem(sys.modules, "ddgs", None)
         # Disable the keyless free tier — with it on, zero credentials still
         # resolves (Parallel/Exa anonymous MCP; see test_web_keyless_fallback.py).
         monkeypatch.setattr(web_search_registry, "_keyless_tier_enabled", lambda: False)

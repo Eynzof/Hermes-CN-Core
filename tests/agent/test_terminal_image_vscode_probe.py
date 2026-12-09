@@ -97,4 +97,12 @@ def _run(reply: bytes, delay: float) -> str:
     ],
 )
 def test_vscode_probe_reads_its_reply_and_leaves_nothing_for_the_prompt(reply, delay, expected):
-    assert _run(reply, delay) == expected
+    # [CN-fork] the 80 ms reply lands 20 ms before the drain closes (50 ms deadline + 50 ms drain); a
+    # loaded 3-core free macOS runner can lose that margin, so that one boundary case gets three tries.
+    # The cases past every wait still run once: a stray reply must never be read there.
+    attempts = 3 if 0 < delay < 0.3 else 1
+    for _ in range(attempts):
+        result = _run(reply, delay)
+        if result == expected:
+            break
+    assert result == expected

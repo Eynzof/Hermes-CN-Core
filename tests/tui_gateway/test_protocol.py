@@ -1527,6 +1527,11 @@ def test_sessionless_slash_palette_follows_profile_param(server, tmp_path, monke
             f"quick_commands:\n  {name}-qc:\n    type: exec\n    command: echo {name}\n")
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(server, "_hermes_home", str(root))
+    # [CN-fork] the ``server`` fixture imports server.py under a mocked ``hermes_constants``, so its
+    # ``get_hermes_home_override`` is a MagicMock and the profile scope never reaches ``_load_cfg``
+    # (this test fails on upstream v0.23.6 too, on 3.14 and 3.15). Bind the real one.
+    import hermes_constants
+    monkeypatch.setattr(server, "get_hermes_home_override", hermes_constants.get_hermes_home_override)
 
     def palette(profile):
         catalog = server.handle_request({"id": "r1", "method": "commands.catalog", "params": {"profile": profile}})

@@ -213,7 +213,10 @@ jobs:
         env:
           # These files spawn nested PowerShell trees. CPU-count parallelism
           # starves cold child startup before the fixture's idle deadline.
-          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '8' || '8') || '' }}
+          # [CN-fork] one worker per vCPU on the free 4-vCPU Windows runners: oversubscribed workers starve the
+          # process-timing tests (suspended-child and job-object checks). macOS (3-core free runner): 2, so
+          # the wait-out-a-slow-browse and pty-probe timing tests keep their margins.
+          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '4' || '4') || '2' }}
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.

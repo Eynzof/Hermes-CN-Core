@@ -28,7 +28,6 @@ After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
   autonomous-ai-agents:
     - claude-code: Delegate coding to Claude Code CLI (features, PRs).
     - codex: Delegate coding to OpenAI Codex CLI (features, PRs).
-    - computer-use: Drive the desktop background-first; escalate on signal.
     - hermes-agent: Use, configure, theme, extend, and orchestrate Hermes Agent.
   creative:
     - architecture-diagram: Dark-themed SVG architecture/cloud/infra diagrams as HTML.
@@ -62,7 +61,6 @@ After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
   - xurl: X/Twitter via xurl CLI: raw post search, posting, DM, media.
   software-development:
     - codebase-inspection: Inspect codebases w/ pygount: LOC, languages, ratios.
-    - dogfood: Exploratory QA of web apps: find bugs, evidence, reports.
     - github: GitHub via gh CLI: PRs, issues, reviews, repos, auth.
     - requesting-code-review: Pre-commit review: security scan, quality gates, auto-fix.
     - simplify-code: Parallel 4-agent cleanup of recent code changes.

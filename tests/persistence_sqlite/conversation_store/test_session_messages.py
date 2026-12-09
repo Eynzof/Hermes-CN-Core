@@ -486,7 +486,9 @@ class TestTimestampPreservation:
         raw = self._raw_timestamps(db, "s1")
         assert len(raw) == 3
         assert raw[1:] == timestamps[-2:]
-        assert raw[0] > timestamps[-1]  # summary stamped with a current time
+        # [CN-fork] P-088: a leading row without a timestamp sits just before the next timestamped
+        # row instead of taking the rewrite's wall-clock time, so ids and timestamps stay in order.
+        assert timestamps[0] < raw[0] < timestamps[1]
 
 
 # =========================================================================

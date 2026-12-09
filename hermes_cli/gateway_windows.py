@@ -263,10 +263,10 @@ def _launch_elevated_gateway_command(command: str, extra_args: list[str] | None 
     All operator decisions are already collected in the parent shell before this point. See #54220, #56747.
     """
     _assert_windows()
-    from tools.runtime_compat import is_frozen_runtime
-
     # CN fork: the frozen runtime binary takes the subcommand directly (no ``-m hermes_cli.main``).
-    module_prefix = [] if is_frozen_runtime() else ["-m", "hermes_cli.main"]
+    # [CN-fork] inline ``sys.frozen`` (== tools.runtime_compat.is_frozen_runtime): this runs after an update
+    # moved the checkout, where importing ``tools`` would load code from the moved tree.
+    module_prefix = [] if getattr(sys, "frozen", False) else ["-m", "hermes_cli.main"]
     args = [*module_prefix, *_current_profile_cli_args(), "gateway", command, *(extra_args or [])]
     params = subprocess.list2cmdline(args)
     cwd = project_root_str()
@@ -378,9 +378,9 @@ def _gateway_run_argv(python_exe: str, profile_arg: str) -> list[str]:
     CN fork: in the PyInstaller-frozen portable runtime ``sys.executable`` IS the Hermes CLI binary
     (GUI-subsystem, no python.exe sibling); ``[exe, "-m", "hermes_cli.main"]`` would fail with
     argparse's "invalid choice", so the frozen binary takes the gateway subcommand directly."""
-    from tools.runtime_compat import is_frozen_runtime
-
-    argv = [sys.executable] if is_frozen_runtime() else [python_exe, "-m", "hermes_cli.main"]
+    # [CN-fork] inline ``sys.frozen`` (== tools.runtime_compat.is_frozen_runtime): this runs after an update
+    # moved the checkout, where importing ``tools`` would load code from the moved tree.
+    argv = [sys.executable] if getattr(sys, "frozen", False) else [python_exe, "-m", "hermes_cli.main"]
     if profile_arg:
         argv.extend(profile_arg.split())
     argv.extend(["gateway", "run"])

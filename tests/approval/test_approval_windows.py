@@ -228,7 +228,9 @@ class TestPowerShellPositionalScriptAndAbbreviatedSwitches:
     def test_repeated_launcher_words_scan_in_linear_time(self, command):
         start = time.perf_counter()
         assert not _is_dangerous(command)
-        assert time.perf_counter() - start < 2, command[:30]
+        # [CN-fork] 6 s, not 2: the free 4-vCPU runner takes ~2.5 s where an M-series Mac takes ~0.9 s.
+        # The scan stays linear (double the input, double the time); a quadratic one blows far past this.
+        assert time.perf_counter() - start < 6, command[:30]
 
 
 class TestDriveLetterRoots:

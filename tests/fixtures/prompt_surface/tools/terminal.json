@@ -17,6 +17,32 @@
         "minimum": 0,
         "type": "integer"
       },
+      "inactivity_timeout": {
+        "description": "With process_id: return early after this many seconds of output silence (default 120 with wait_for_pattern).",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "interactive": {
+        "default": false,
+        "description": "Start a persistent interactive shell/REPL (local backend, PTY); same as mode='interactive'. command may be empty.",
+        "type": "boolean"
+      },
+      "max_lines": {
+        "description": "Keep only the first and last lines up to this many (omitted-lines marker in between); unset = all lines (byte cap still applies).",
+        "minimum": 10,
+        "type": "integer"
+      },
+      "mode": {
+        "description": "'run' (default, foreground), 'background' (== background=true), 'interactive' (persistent shell/REPL; continue it with process_id). Overrides background.",
+        "enum": [
+          "run",
+          "execute",
+          "foreground",
+          "background",
+          "interactive"
+        ],
+        "type": "string"
+      },
       "notify": {
         "anyOf": [
           {
@@ -36,6 +62,15 @@
         "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation.",
         "type": "boolean"
       },
+      "process_id": {
+        "description": "Continue a background process (its session_id): send command to its stdin and wait for its NEW output.",
+        "type": "string"
+      },
+      "promote_on_timeout": {
+        "default": false,
+        "description": "Foreground, local backend: on timeout do NOT kill — keep it running and return a background session_id.",
+        "type": "boolean"
+      },
       "pty": {
         "default": false,
         "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
@@ -45,6 +80,15 @@
         "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
         "minimum": 1,
         "type": "integer"
+      },
+      "token_kill": {
+        "default": true,
+        "description": "true (default): known commands run through rtk and repeated lines are collapsed to save tokens; false keeps raw output.",
+        "type": "boolean"
+      },
+      "wait_for_pattern": {
+        "description": "Regex. Foreground (local): return as soon as it appears; the process keeps running in the background. With process_id: wait for new output matching it.",
+        "type": "string"
       },
       "workdir": {
         "description": "Absolute working directory for this command only.",

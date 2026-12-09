@@ -35,6 +35,31 @@ from pathlib import Path
 
 import pytest
 
+
+def _guard_py315_extension_hint() -> None:
+    """[CN-fork] P-048: Python 3.15's ImportError traceback hint looks up the parent package with
+    ``importlib.resources.files``; a test's ``SimpleNamespace`` stand-in for a package (no
+    ``__spec__``) makes formatting the traceback raise AttributeError. That turns a logged or
+    reported ImportError into a different failure (seen in the telegram/cron send tests). Keep the
+    hint, drop it only when the lookup itself fails."""
+    import traceback
+
+    find = getattr(traceback, "_find_incompatible_extension_module", None)
+    if find is None or getattr(find, "_cn_guarded", False):
+        return
+
+    def guarded(module_name):
+        try:
+            return find(module_name)
+        except Exception:
+            return None
+
+    guarded._cn_guarded = True
+    traceback._find_incompatible_extension_module = guarded
+
+
+_guard_py315_extension_hint()
+
 # Make pytest-asyncio plugin available to all test files
 pytest_plugins = ("pytest_asyncio",)
 

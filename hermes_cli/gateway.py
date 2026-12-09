@@ -46,7 +46,6 @@ from gateway.restart import (
     resolve_restart_exit_wait_budget,
     resolve_systemd_timeout_stop_sec,
 )
-from terminal_backends.windows_env import refresh_env_from_registry
 
 from hermes_cli.config import (
     get_env_value,
@@ -724,7 +723,10 @@ def _windows_process_listing() -> str | None:
     if result is None or result.returncode != 0 or not (result.stdout or ""):
         powershell = shutil.which("powershell") or shutil.which("pwsh")
         if powershell is None:
-            # CN fork: refresh PATH so a newly installed PowerShell is discoverable.
+            # CN fork: refresh PATH so a newly installed PowerShell is discoverable. Imported here, not at
+            # module top: ``terminal_backends`` pulls in model metadata and provider discovery, which
+            # create HERMES_HOME's subdirectories (the update notice must change nothing).
+            from terminal_backends.windows_env import refresh_env_from_registry
             refresh_env_from_registry()
             powershell = shutil.which("powershell") or shutil.which("pwsh")
             if powershell is None:
@@ -1099,9 +1101,10 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str], *, host: b
     # CN fork: under the PyInstaller-frozen portable runtime sys.executable IS the CLI binary, so
     # ``[sys.executable, "-c", watcher, ...]`` would run ``hermes -c ...`` and die in argparse. The
     # hidden ``__gateway-restart-watch`` subcommand (hermes_cli/main.py) plays the watcher role.
-    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
-    if is_frozen_runtime():
-        watcher_argv = hermes_cli_argv("__gateway-restart-watch", str(old_pid), "--", *run_argv)
+    # [CN-fork] inline ``sys.frozen`` (== tools.runtime_compat.is_frozen_runtime): this runs after an update
+    # moved the checkout, where importing ``tools`` would load code from the moved tree.
+    if getattr(sys, "frozen", False):
+        watcher_argv = [sys.executable, "__gateway-restart-watch", str(old_pid), "--", *run_argv]
         frozen_env = dict(popen_env["env"] or os.environ)
         if respawn_cwd:
             frozen_env["HERMES_RESTART_WATCH_CWD"] = respawn_cwd

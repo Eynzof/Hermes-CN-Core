@@ -88,6 +88,9 @@ def test_a_guarded_deferred_pick_is_asked_again_after_an_owner_restart(tmp_path)
     cfg = {'gateway': {'multiplex_profiles': False},
            'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'switch_context_confirm_tokens': 1},
            'compression': {'enabled': False},
+           # [CN-fork] the fork's compact reminder appends a context-full note to the user turn, so the
+           # stub model would never see the exact BLOCK_STARTED text; it is not what this test is about.
+           'compact_reminder': {'enabled': False},
            'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {

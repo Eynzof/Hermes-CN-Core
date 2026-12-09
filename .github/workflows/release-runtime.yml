@@ -505,7 +505,7 @@ jobs:
             --collect-submodules exa_py \
             --collect-submodules firecrawl \
             --collect-submodules parallel \
-            --collect-submodules lark_oapi \
+            --hidden-import lark_oapi \
             --collect-submodules dingtalk_stream \
             --collect-submodules alibabacloud_dingtalk \
             --collect-submodules alibabacloud_tea_openapi \
@@ -558,7 +558,6 @@ jobs:
             --copy-metadata typer \
             --copy-metadata supermemory \
             --copy-metadata mem0ai \
-            --copy-metadata lark_oapi \
             --copy-metadata dingtalk_stream \
             --copy-metadata alibabacloud_dingtalk \
             --copy-metadata alibabacloud_tea_openapi \

@@ -18,11 +18,13 @@ print(f"Frozen built-in discovery OK: {len(names)} tools from {len(modules)} mod
 # offline while still exercising the real spawn path.
 import plugins.web.ddgs.provider as ddgs_provider
 
-ddgs_provider._test_hook = "success"
+# [CN-fork] v0.23's worker keeps only the "sleep" / "gil" / "empty" hooks; "empty" returns an ok envelope
+# with no results, which still proves the frozen child started through ``__run-script`` and answered.
+ddgs_provider._test_hook = "empty"
 try:
     hits = ddgs_provider._run_ddgs_search_bounded("hermes", 1)
 finally:
     ddgs_provider._test_hook = None
-assert hits and hits[0].get("url") == "https://example.com", f"DDGS worker smoke failed: {hits!r}"
+assert hits == [], f"DDGS worker smoke failed: {hits!r}"
 print("Frozen DDGS worker spawn OK")
 

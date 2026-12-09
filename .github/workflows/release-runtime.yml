@@ -172,10 +172,18 @@ jobs:
 
       # [CN-fork] D-0039: build with the interpreter pm/lock.json pins (CPython 3.15.2 python-build-standalone,
       # which carries SQLite 3.53.1 with FTS5/RTREE), the same one upstream CI and the fork main line use.
+      # [CN-fork] v0.23: setup-pm bootstraps with the image's python3 and PM needs >= 3.11 (datetime.UTC,
+      # tomllib); ubuntu-22.04 ships 3.10. Pin the bootstrap interpreter like upstream pm-bundle.yml does.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
       - name: Set up locked PM Python
         uses: ./.github/actions/setup-pm
         with:
           toolchain: python
+          # [CN-fork] v0.23 moved the JS workspace to pnpm (no package-lock.json); pnpm comes from pm/lock.json.
+          packages: pnpm
 
       - name: Set macOS 14 deployment target
         if: matrix.platform == 'darwin'
@@ -332,7 +340,8 @@ jobs:
 
       - name: Install Node.js workspace deps
         shell: bash
-        run: npm ci
+        # [CN-fork] v0.23: pnpm workspace (pnpm-lock.yaml); install only what the web and TUI builds need.
+        run: pnpm install --frozen-lockfile --filter "{./web}..." --filter "{./ui-tui}..."
 
       - name: Build web dashboard
         shell: bash
@@ -341,7 +350,7 @@ jobs:
           # hermes_cli/web_dist. Build it before PyInstaller so collect-data
           # includes the actual SPA instead of shipping an empty backend-only
           # runtime (issue #116).
-          npm --workspace web run build
+          pnpm --filter web run build
           test -f hermes_cli/web_dist/index.html || { echo "::error::hermes_cli/web_dist/index.html not built" >&2; exit 1; }
 
       - name: Build embedded TUI bundle
@@ -353,7 +362,7 @@ jobs:
           # runtime payload below so the frozen runtime launches it without a
           # ui-tui/ source checkout. Mirrors the PyPI wheel pipeline
           # (upload_to_pypi.yml). See FORK_NOTES P-032.
-          npm --workspace ui-tui run build
+          pnpm --filter hermes-tui run build
           test -f ui-tui/dist/entry.js || { echo "::error::ui-tui/dist/entry.js not built" >&2; exit 1; }
 
       - name: Verify platform backends importable (build env)

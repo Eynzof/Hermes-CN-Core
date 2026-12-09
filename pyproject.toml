@@ -4,7 +4,9 @@
 
 [project]
 name = "hermes-agent"
-version = "0.0.0"
+# [CN-fork] upstream main carries 0.0.0 and stamps the real version at build time; the CN runtime release
+# (release-runtime.yml) requires this to equal the tag's kernel version (runtime-v<this>-cn.N).
+version = "0.23.6"
 description = "The self-improving AI agent — creates skills from experience, improves them during use, and runs anywhere"
 readme = "README.md"
 # [CN-fork] D-0039: the CN runtime targets Python 3.15, as the fork main line does (upstream v0.23.6 is 3.14);

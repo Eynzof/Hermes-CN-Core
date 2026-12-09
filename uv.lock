@@ -2390,7 +2390,7 @@ wheels = [
 
 [[package]]
 name = "hermes-agent"
-version = "0.0.0"
+version = "0.23.6"
 source = { editable = "." }
 default-groups = []
 dependencies = [

@@ -2512,6 +2512,7 @@ cn-desktop = [
     { name = "sounddevice" },
     { name = "starlette" },
     { name = "supermemory" },
+    { name = "typer" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
@@ -2913,6 +2914,7 @@ requires-dist = [
     { name = "supermemory", marker = "extra == 'cn-desktop'", specifier = ">=5.0.0,<6" },
     { name = "tomli-w", marker = "python_full_version >= '3.14'", specifier = "==1.2.0" },
     { name = "truststore", marker = "python_full_version >= '3.14'", specifier = "==0.10.5" },
+    { name = "typer", marker = "extra == 'cn-desktop'", specifier = "==0.24.1" },
     { name = "tzdata", marker = "python_full_version >= '3.14' and sys_platform == 'win32'", specifier = "==2025.3" },
     { name = "urllib3", marker = "python_full_version >= '3.14'", specifier = ">=2.8.0,<3" },
     { name = "uvicorn", marker = "python_full_version >= '3.14'", specifier = ">=0.31.0,<1" },

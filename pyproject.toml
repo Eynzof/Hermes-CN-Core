@@ -562,6 +562,9 @@ cn-desktop = [
   "hermes-agent[web]",
   "hermes-agent[anthropic]",
   "hermes-agent[mcp]",
+  # [CN-fork] PyInstaller's --collect-submodules mcp imports mcp.cli during analysis; mcp keeps its CLI deps
+  # behind mcp[cli], so the frozen runtime build must install typer explicitly (restored after the v0.23.6 rebase).
+  "typer==0.24.1",
   "hermes-agent[acp]",
   "hermes-agent[computer-use]",
   "hermes-agent[exa]",

@@ -862,8 +862,13 @@ jobs:
 
           HERMES_HOME="$smoke_home" "$binary" __run-script scripts/verify_optional_desktop_components.py
 
-          for provider in openviking hindsight; do
+          # [CN-fork] v0.23: memory providers are catalog plugins installed on first use (from the bundled
+          # cn_plugin_mirror), so install before asking for status. Hindsight is hidden on 0.23+ (D-0061: its
+          # plugin needs hindsight-client >= 0.10.1, which the frozen runtime cannot install), so only OpenViking.
+          for provider in openviking; do
             printf 'memory:\n  provider: %s\n' "$provider" > "$smoke_home/config.yaml"
+            HERMES_HOME="$smoke_home" HERMES_SMOKE_MEMORY_PROVIDER="$provider" \
+              "$binary" __run-script scripts/smoke_runtime_memory_provider.py
             output="$(HERMES_HOME="$smoke_home" "$binary" memory status)"
             printf '%s\n' "$output"
             grep -F "Provider:  $provider" <<< "$output"

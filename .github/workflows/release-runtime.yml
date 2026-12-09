@@ -432,6 +432,13 @@ jobs:
           # so collect both the direct backend packages and the cross-platform
           # transitive SDK packages those backends load dynamically.
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          # [CN-fork] since v0.23 the version comes only from install-stamp.json (no git in the frozen
+          # bundle). Stamp it at the bundle root, where pm.paths.repo_root() points when frozen, so
+          # /api/status reports the kernel version instead of "unknown".
+          python scripts/write_install_stamp.py --output install-stamp.json \
+            --base-version "${{ steps.meta.outputs.kernel_version }}" \
+            --display-version "${{ steps.meta.outputs.runtime_version }}" \
+            --commit "$(git rev-parse HEAD)" --source ci --update-mechanism external
           pyinstaller --noconfirm \
             --name "$NAME" \
             --onedir \
@@ -441,6 +448,7 @@ jobs:
             --collect-all edge_tts \
             --additional-hooks-dir scripts/pyinstaller_hooks \
             --runtime-hook scripts/pyinstaller_hooks/runtime-components.py \
+            --add-data "install-stamp.json:." \
             --add-data "tools/hindsight-wheels.json:tools" \
             --add-data "packaging/edge-tts:legal/edge-tts" \
             --collect-all faster_whisper \

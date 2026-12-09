@@ -87,7 +87,10 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000,
+        # [CN-fork] 13800, not 12000: with the fork's prompt the estimate before PRESSURE_3 is ~11.9k, only
+        # ~140 tokens under 12000, so CI's longer temp paths compacted one turn early (PRESSURE_1 kept);
+        # PRESSURE_4 lands at ~15.6k. Midway keeps ~1.8k of margin on both sides.
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 13800,
                         'threshold': 0.5, 'in_place': False},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
@@ -198,10 +201,7 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
             wire = next(r['wire'] for r in peer.requests if r['text'] == name)
             # protect_first_n keeps PRESSURE_0 verbatim; the compacted middle is only inside the summary.
             turns = [str(m.get('content', '')) for m in json.loads(wire)]
-            # [CN-fork] diagnostic: the free CI runner fails here while every local run passes; show the cut.
-            shape = [(m.get('role'), str(m.get('content', ''))[:24]) for m in json.loads(wire)]
-            assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns), (
-                name, shape, [(r['model'], r['text'][:12]) for r in peer.requests])
+            assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns), name
         settled = admissions()
         assert {r['target_session_id'] for r in settled} == {sid}
         assert [r['request_id'] for r in settled][-3:] == list(FOLLOWERS)

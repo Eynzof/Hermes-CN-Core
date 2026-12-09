@@ -181,9 +181,9 @@ jobs:
       - name: Set up locked PM Python
         uses: ./.github/actions/setup-pm
         with:
-          toolchain: python
-          # [CN-fork] v0.23 moved the JS workspace to pnpm (no package-lock.json); pnpm comes from pm/lock.json.
-          packages: pnpm
+          # [CN-fork] v0.23 moved the JS workspace to pnpm (no package-lock.json) and requires Node >= 26; take
+          # Node and pnpm from pm/lock.json for the build. The Node bundled INTO the runtime stays NODE_RUNTIME_VERSION.
+          toolchain: all
 
       - name: Set macOS 14 deployment target
         if: matrix.platform == 'darwin'
@@ -332,11 +332,6 @@ jobs:
           name: dependency-onnxruntime-darwin-x64
           path: ${{ runner.temp }}/onnxruntime-intel-wheel/
           if-no-files-found: error
-
-      - name: Set up Node.js (build web dashboard + TUI bundle)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
 
       - name: Install Node.js workspace deps
         shell: bash

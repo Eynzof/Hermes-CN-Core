@@ -296,6 +296,8 @@ def fetch_policy(home: Path) -> str:
     profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up."""
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"
+    if getattr(sys, "frozen", False):  # [CN-fork] P-119: PM cannot install here, and the defaults users need ship bundled
+        return "denied"
     from gateway.config_loader import read_yaml_layers
     try:
         security = read_yaml_layers(home).get("security")
@@ -637,7 +639,7 @@ def spawn_install(home: Optional[Path] = None) -> bool:
     from hermes_cli.memory_provider_migration import _failed_recently
     from pm.environments import dependency_home_root
     root = Path(dependency_home_root())
-    if home is not None and fetch_policy(home) == "denied":
+    if getattr(sys, "frozen", False) or (home is not None and fetch_policy(home) == "denied"):
         return False
     _state(root, "settled").unlink(missing_ok=True)  # unsettled until a pass installs it, so every boot re-checks
     if _failed_recently(root, _BACKOFF):
@@ -713,6 +715,8 @@ def step_install_default_plugins() -> dict:
     when local files cannot prove settled (e.g. cache missing/expired), spawns the detached child."""
     from pm.environments import dependency_home_root
     from pm.plugins_state import dependency_homes
+    if getattr(sys, "frozen", False):  # [CN-fork] P-119
+        return {"ok": True, "skipped": "frozen-runtime"}
     try:
         if _is_remote_config_backend():
             return {"ok": True, "skipped": "remote-config-backend"}

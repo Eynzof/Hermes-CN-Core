@@ -27,7 +27,8 @@ def probe_devices(engine_dir: Path, backend: str) -> list[dict]:
 
     try:
         out = subprocess.run(
-            [sys.executable, "-I", str(Path(__file__).resolve()), str(engine_dir), backend],
+            [sys.executable, *(("-m", "hermes_cli.local_runtime.devices") if getattr(sys, "frozen", False)  # P-119
+                               else ("-I", str(Path(__file__).resolve()))), str(engine_dir), backend],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=20, creationflags=windows_hide_flags(), check=False)
         devices = json.loads(out.stdout) if out.returncode == 0 else []

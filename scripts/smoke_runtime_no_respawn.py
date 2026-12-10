@@ -1,0 +1,108 @@
+"""[CN-fork] P-119: fail the runtime build if the frozen runtime leaves processes behind or keeps starting itself.
+
+Run by a separate Python, not by the runtime: ``python scripts/smoke_runtime_no_respawn.py <runtime binary>``.
+
+0.23.6-cn.1 was held back because every start left a detached helper that the CLI could not parse; the helper booted,
+started the next one and exited, without end. Each command here must exit on its own, and afterwards no process of this
+binary may exist for a full minute. A chain is cut by renaming the binary, which needs no process to be killed.
+"""
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+SETTLE, WATCH, LIMIT = 20, 60, 25
+
+
+def running(binary: Path) -> dict[int, str]:
+    """``{pid: command line}`` of the processes running *binary*."""
+    if os.name == "nt":
+        query = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
+                 "Where-Object { $_.ExecutablePath -eq $env:SMOKE_BINARY } | "
+                 "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, encoding="utf-8",
+                             errors="replace", check=True, env={**os.environ, "SMOKE_BINARY": str(binary)}).stdout
+        rows = [line.strip() for line in out.splitlines() if line.strip()]
+    else:
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, encoding="utf-8",
+                             errors="replace", check=True).stdout
+        rows = [line.strip() for line in out.splitlines() if line.split(None, 1)[1:2]
+                and line.split(None, 1)[1].startswith(str(binary))]
+    return {int(row.split(None, 1)[0]): row.split(None, 1)[1][:300] for row in rows}
+
+
+def main() -> int:
+    binary = Path(sys.argv[1]).resolve()
+    if before := running(binary):
+        print(f"already running before the check: {before}")
+        return 1
+    seen: dict[int, str] = {}
+
+    def watch(seconds: float) -> dict[int, str]:
+        """Everything seen during *seconds*; cuts the chain and fails once too many processes appeared."""
+        found: dict[int, str] = {}
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            now = running(binary)
+            found.update(now)
+            seen.update(now)
+            if len(seen) > LIMIT:
+                binary.rename(binary.with_name(binary.name + ".runaway"))
+                raise SystemExit(f"runaway: {len(seen)} processes, e.g. {list(seen.values())[-3:]}")
+            time.sleep(0.2)
+        return found
+
+    home = tempfile.mkdtemp(prefix="hermes-respawn-smoke-")
+    env = {**os.environ, "HERMES_HOME": os.path.join(home, ".hermes"), "PYTHONUTF8": "1"}
+    commands = [
+        (["sessions", "list"], 0),
+        (["plugins", "list"], 0),
+        (["-I", "-c", "import hermes_bootstrap; print(1)"], 2),
+        (["-m", "hermes_cli.default_plugins"], 2),
+        ([str(Path(__file__).resolve())], 2),
+    ]
+    for args, expected in commands:
+        done = subprocess.run([str(binary), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=180, check=False)
+        watch(1)
+        if done.returncode != expected:
+            print(f"{args}: exit {done.returncode}, expected {expected}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}")
+            return 1
+        print(f"{args[:2]}: exit {done.returncode}")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with open(os.path.join(home, "dashboard.log"), "wb") as log:
+        dashboard = subprocess.Popen([str(binary), "dashboard", "--no-open", "--port", str(port)], env=env,
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    try:
+        deadline = time.monotonic() + 120
+        while True:
+            watch(1)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as reply:
+                    reply.read()
+                break
+            except OSError as exc:
+                if dashboard.poll() is not None or time.monotonic() > deadline:
+                    print(f"the dashboard did not come up: {exc}\n{Path(log.name).read_text('utf-8', 'replace')[-3000:]}")
+                    return 1
+        watch(10)
+    finally:
+        dashboard.terminate()
+        dashboard.wait(60)
+    print("dashboard: started and stopped")
+    watch(SETTLE)
+    if left := watch(WATCH):
+        print(f"processes of the runtime were still appearing {SETTLE}s after the last command exited: {left}")
+        return 1
+    print(f"No leftover runtime process for {WATCH}s ({len(seen)} helpers seen before that)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

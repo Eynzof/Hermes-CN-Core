@@ -268,6 +268,8 @@ def spawn_commit_graph_refresh(repo_root: Path) -> bool:
     """
     from hermes_constants import get_hermes_home
 
+    if getattr(sys, "frozen", False):  # [CN-fork] P-119: no checkout and no interpreter
+        return False
     git_dir = common_git_dir(repo_root)
     if git_dir is None or not (git_dir / "objects").is_dir() or not claim_commit_graph_refresh(git_dir):
         return False

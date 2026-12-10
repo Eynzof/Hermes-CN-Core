@@ -52,6 +52,8 @@ def runtime_command(repo_root: Path, args=(), *, module: str = "hermes_cli.main"
     # only the stdlib importable, so ``tools`` must not be imported on that path.
     if code is None and module == "hermes_cli.main" and getattr(sys, "frozen", False):
         return [sys.executable, *(str(a) for a in args)]
+    if code is None and getattr(sys, "frozen", False):  # P-119: hermes_cli._frozen_entry runs or refuses it
+        return [sys.executable, "-m", module, *(str(a) for a in args)]
     root = Path(repo_root).resolve()
     python = python or resolve_store_python(root) or Path(sys.executable)
     entry = f"exec({_inline_string_literal(code)})" if code is not None else (

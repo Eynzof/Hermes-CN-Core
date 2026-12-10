@@ -557,6 +557,8 @@ def _check_web_dashboard_import(should_fix: bool, f: Finding) -> None:
     """
     from hermes_cli.doctor import PROJECT_ROOT
 
+    if getattr(sys, "frozen", False):  # [CN-fork] P-119: no interpreter for the probe; the bundle is verified at build
+        return
     env = dict(os.environ, HERMES_DISABLE_LAZY_INSTALLS="1")
     try:
         proc = subprocess.run(

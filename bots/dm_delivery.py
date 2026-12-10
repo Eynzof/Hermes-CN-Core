@@ -589,12 +589,20 @@ def runner_script() -> str:
     return str(Path(__file__).resolve())
 
 
+def runner_head() -> list[str]:
+    """[CN-fork] P-119: how a DM child is started. The frozen runtime has neither an interpreter nor this file on disk
+    (see hermes_cli._frozen_entry)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "-m", "bots.dm_delivery"]
+    return [sys.executable or "python3", runner_script()]
+
+
 def _delivery_command(argv: list[str], dm_file: str, *, stdin_file: bool,
                       profile_home: Path | None = None, author: Optional[dict] = None) -> str:
     """Build an argv-safe command for the cleanup-owning background runner:
     ``--run-delivery [--author <json>] <mode> <dm_file> [--profile-home <path>] <argv...>``."""
-    runner_argv = [sys.executable, runner_script(), "--run-delivery",
-                   "stdin" if stdin_file else "query-file", dm_file]
+    head = runner_head()
+    runner_argv = [*head, "--run-delivery", "stdin" if stdin_file else "query-file", dm_file]
     if profile_home is not None:
         runner_argv.extend(["--profile-home", str(Path(profile_home).resolve())])
     runner_argv.extend(argv)
@@ -604,7 +612,7 @@ def _delivery_command(argv: list[str], dm_file: str, *, stdin_file: bool,
         runner_argv = [part.replace("\\", "/") for part in runner_argv]
     if author:
         # Inserted after the slash rewrite: JSON escapes are backslashes too.
-        runner_argv[3:3] = ["--author", json.dumps(author, separators=(",", ":"))]
+        runner_argv[len(head) + 1:len(head) + 1] = ["--author", json.dumps(author, separators=(",", ":"))]
     return shlex.join(runner_argv)
 
 

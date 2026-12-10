@@ -174,7 +174,10 @@ jobs:
       # which carries SQLite 3.53.1 with FTS5/RTREE), the same one upstream CI and the fork main line use.
       # [CN-fork] v0.23: setup-pm bootstraps with the image's python3 and PM needs >= 3.11 (datetime.UTC,
       # tomllib); ubuntu-22.04 ships 3.10. Pin the bootstrap interpreter like upstream pm-bundle.yml does.
+      # On macOS the action installs into /Users/runner, which only hosted images have; the maintainer's single-use
+      # Mac (hermes-release-arm64) brings its own Python 3.13 on PATH.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: matrix.runner != 'hermes-release-arm64'
         with:
           python-version: "3.13"
 
@@ -607,7 +610,7 @@ jobs:
             --copy-metadata certifi \
             --paths . \
             -p . \
-            hermes_cli/main.py
+            hermes_cli/_frozen_main.py
           ls -la "dist/$NAME"
 
       - name: Stage bundled Node runtime + TUI into payload
@@ -652,6 +655,8 @@ jobs:
 
           mkdir -p "dist/$NAME/tui/dist"
           cp ui-tui/dist/entry.js "dist/$NAME/tui/dist/entry.js"
+          # [CN-fork] P-119: the TUI reaches its gateway through these Python helpers.
+          cp -R ui-tui/dist/scripts "dist/$NAME/tui/dist/scripts"
 
           echo "Staged node + TUI into dist/$NAME:"
           ls -la "$dest"
@@ -826,6 +831,14 @@ jobs:
               test -f "$internal/plugins/web/$p/$f" || { echo "::error::missing plugins/web/$p/$f" >&2; exit 1; }
             done
           done
+
+      - name: Verify the runtime leaves no processes behind
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          # [CN-fork] P-119: run by the build Python, so a runaway chain of runtime processes is seen and cut.
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          python scripts/smoke_runtime_no_respawn.py "./dist/$NAME/$NAME${{ matrix.ext }}"
 
       - name: Smoke-test the binary
         shell: bash

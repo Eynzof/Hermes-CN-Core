@@ -3132,12 +3132,13 @@ def _register_internal_worker_subcommands(subparsers) -> None:
     def _cmd_run_script(args):
         import runpy
         script_path = str(Path(args.script).resolve())
-        sys.argv = [script_path]
+        sys.argv = [script_path, *args.script_args]
         sys.path.insert(0, str(Path(script_path).parent))
         runpy.run_path(script_path, run_name="__main__")
 
     script_parser = subparsers.add_parser("__run-script", help=argparse.SUPPRESS)
     script_parser.add_argument("script")
+    script_parser.add_argument("script_args", nargs=argparse.REMAINDER)
     script_parser.set_defaults(func=_cmd_run_script)
 
     # tui_gateway.server / host_supervisor spawn slash-worker and compute-host

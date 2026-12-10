@@ -474,6 +474,8 @@ def _windows_script_argv(argv: list[str]) -> list[str]:
     if kind is None or not os.path.isfile(argv[0]):
         return argv
     if kind == "python":
+        if getattr(sys, "frozen", False):  # [CN-fork] P-119
+            return [sys.executable, "__run-script", *argv]
         return [sys.executable, *argv]
     # Resolved inside the caller's try: no Git for Windows raises RuntimeError carrying the
     # installer's own actionable guidance, which is a better diagnostic than any we could add.

@@ -41,6 +41,10 @@ def _bundle_package_names(target: str | None = None) -> list[str]:
     ]
     if "python" not in names:
         names.append("python")
+    # [spike] 方案 C 原型：只带指定的托管工具。不合入正式分支。
+    spike_tools = set(filter(None, os.environ.get("HERMES_SPIKE_TOOLS", "").split(",")))
+    if spike_tools:
+        names = [n for n in names if n in spike_tools]
     return names
 
 

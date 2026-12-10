@@ -123,6 +123,12 @@ def _bundled_rg() -> Optional[str]:
     """Hermes's pinned ripgrep, forward-slashed for the shell transports, or None."""
     import pm
 
+    # [CN-fork] P-117: the frozen runtime cannot install PM packages; it carries the pinned rg itself
+    # (scripts/cn_stage_ripgrep.py).
+    if frozen_root := getattr(sys, "_MEIPASS", ""):
+        shipped = Path(frozen_root) / "ripgrep" / ("rg.exe" if os.name == "nt" else "rg")
+        if shipped.is_file():
+            return str(shipped).replace("\\", "/")
     try:
         installed = pm.installed_package("ripgrep")
     except (OSError, RuntimeError, ValueError):

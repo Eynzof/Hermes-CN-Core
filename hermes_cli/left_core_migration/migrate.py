@@ -17,7 +17,7 @@ from hermes_cli.memory_provider_migration import (
 from hermes_cli.left_core_migration import rows as table
 from hermes_cli.left_core_migration.homes import (
     _auth_store, _installed_for_good, _installing, _placed, _placed_copy_removed, _plugin_lists, _read_config,
-    _tree_lists, plugin_present,
+    _tree_lists, plugin_present, ships_bundled,
 )
 from hermes_cli.left_core_migration.rows import LeftCoreFeature, feature_in_use
 from hermes_cli.left_core_migration.hints import _platform_feature, _provider_feature
@@ -200,7 +200,10 @@ def _record_migration(home: Path, feature: LeftCoreFeature) -> None:
     path = home / "config.yaml"
     created = not config_exists(path)
     config = read_user_config_raw(path)
-    installed = _installed_for_good(home, feature.plugin) and not _marked(config, _INSTALLED_KEY, feature)
+    # [CN-fork] P-117: a bundled copy is never recorded as this home's install, so a later runtime that stops
+    # bundling the plugin still installs it.
+    installed = (_installed_for_good(home, feature.plugin) and not ships_bundled(feature.plugin)
+                 and not _marked(config, _INSTALLED_KEY, feature))
     if _scope_kept(config, feature) and not installed:
         return
     if installed:
@@ -293,6 +296,8 @@ def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = Fals
                       "Check `hermes tools`" + (f"; {kept_off_sentence(feature.plugin, home)}" if kept_off else
                                                 "." if present else
                                                 f" and run `{_install_command(feature.plugin, home)}`."))
+            continue
+        if ships_bundled(feature.plugin):  # [CN-fork] P-117: nothing to install, nothing moved for the user
             continue
         if converting and (once := feature.converted_notice(home, process_env=process_env)):
             say(f"  ⚠ {once}")

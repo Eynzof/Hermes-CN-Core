@@ -579,6 +579,7 @@ cn-desktop = [
   "psutil>=5.9,<9",
   "packaging>=23,<27",
   "supermemory>=5.0.0,<6",
+  "honcho-ai>=2.2.0,<3",
   # [CN-fork] mem0ai -> qdrant-client -> grpcio, and grpcio has no win_arm64 wheel and its sdist
   # does not build with MSVC arm64 (D8016). Windows arm64 goes without the mem0 provider.
   "mem0ai>=2.0.10,<3; platform_machine != 'ARM64' or sys_platform != 'win32'",

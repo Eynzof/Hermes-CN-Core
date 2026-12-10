@@ -374,7 +374,7 @@ jobs:
                     "alibabacloud_tea_openapi", "alibabacloud_tea_util",
                     "aiohttp", "qrcode", "defusedxml", "certifi", "typer",
                     "edge_tts", "pydantic", "dateutil", "typing_extensions", "urllib3",
-                    "supermemory", "mem0", "ddgs", "exa_py", "firecrawl", "parallel", "acp"):
+                    "supermemory", "mem0", "honcho", "ddgs", "exa_py", "firecrawl", "parallel", "acp"):
               try:
                   importlib.import_module(m)
               except Exception as e:
@@ -410,6 +410,14 @@ jobs:
               sys.exit(1)
           print("\nAll CN desktop platform backends importable in the build env")
           PY
+
+      - name: Bundle CN plugins into the plugins tree
+        shell: bash
+        run: |
+          # [CN-fork] P-117: the frozen runtime cannot install plugins through PM, so the mirrored IM platforms
+          # and memory providers ship in the bundled plugins/ tree. Before PyInstaller, so their imports are
+          # analysed; the staging step below then carries the same files.
+          python scripts/cn_bundle_plugins.py
 
       - name: Generate Windows version-info resource
         if: matrix.platform == 'win32'
@@ -535,7 +543,14 @@ jobs:
             --hidden-import tools.lazy_deps \
             --collect-submodules supermemory \
             --collect-submodules mem0 \
+            --collect-submodules honcho \
             --collect-submodules plugins.memory \
+            --collect-submodules plugins.platforms.weixin \
+            --collect-submodules plugins.platforms.feishu \
+            --collect-submodules plugins.platforms.qqbot \
+            --collect-submodules plugins.platforms.dingtalk \
+            --collect-submodules plugins.platforms.wecom \
+            --collect-submodules plugins.platforms.yuanbao \
             --collect-data hermes_cli \
             --collect-data gateway \
             --collect-data plugins \
@@ -558,6 +573,7 @@ jobs:
             --copy-metadata typer \
             --copy-metadata supermemory \
             --copy-metadata mem0ai \
+            --copy-metadata honcho-ai \
             --copy-metadata dingtalk_stream \
             --copy-metadata alibabacloud_dingtalk \
             --copy-metadata alibabacloud_tea_openapi \
@@ -667,6 +683,9 @@ jobs:
                   shutil.copy2(source / name, internal / "winpty" / name)
           PY
 
+          # [CN-fork] P-117: staged before macOS signing, which signs every Mach-O in the payload.
+          python scripts/cn_stage_ripgrep.py "$internal" "${{ matrix.platform }}-${{ matrix.arch }}"
+
           test -f "$internal/tools/computer_use_tool.py" || { echo "::error::missing computer_use tool shim" >&2; exit 1; }
           test -f "$internal/tools/computer_use/tool.py" || { echo "::error::missing computer_use package" >&2; exit 1; }
           for p in brave_free ddgs exa firecrawl parallel searxng xai; do
@@ -757,7 +776,7 @@ jobs:
                      alibabacloud_tea darabonba_core requests_toolbelt \
                      aiohttp websockets apscheduler aiofiles qrcode pypng \
                      defusedxml cryptography pycryptodome certifi \
-                     supermemory mem0ai ddgs exa_py firecrawl_py \
+                     supermemory mem0ai honcho_ai ddgs exa_py firecrawl_py \
                      parallel_web agent_client_protocol; do
             if [[ -z "$(find "$internal" -maxdepth 1 -type d -name "${pkg}-*.dist-info" -print -quit)" ]]; then
               echo "::error::Frozen runtime is missing ${pkg} package metadata" >&2
@@ -852,7 +871,7 @@ jobs:
               "$binary" plugins doctor "$plugins/$provider" --ci
           done
 
-      - name: Verify frozen memory provider discovery
+      - name: Verify pre-bundled CN plugins
         shell: bash
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
@@ -862,13 +881,13 @@ jobs:
 
           HERMES_HOME="$smoke_home" "$binary" __run-script scripts/verify_optional_desktop_components.py
 
-          # [CN-fork] v0.23: memory providers are catalog plugins installed on first use (from the bundled
-          # cn_plugin_mirror), so install before asking for status. Hindsight is hidden on 0.23+ (D-0061: its
-          # plugin needs hindsight-client >= 0.10.1, which the frozen runtime cannot install), so only OpenViking.
+          # [CN-fork] P-117: the six IM platforms and seven memory providers are bundled, so each must load with
+          # no PM request. Hindsight loads but stays unavailable: its client is not frozen (D-0061).
+          HERMES_HOME="$RUNNER_TEMP/hermes-bundled-plugins-smoke" \
+            "$binary" __run-script scripts/smoke_runtime_bundled_plugins.py
+
           for provider in openviking; do
             printf 'memory:\n  provider: %s\n' "$provider" > "$smoke_home/config.yaml"
-            HERMES_HOME="$smoke_home" HERMES_SMOKE_MEMORY_PROVIDER="$provider" \
-              "$binary" __run-script scripts/smoke_runtime_memory_provider.py
             output="$(HERMES_HOME="$smoke_home" "$binary" memory status)"
             printf '%s\n' "$output"
             grep -F "Provider:  $provider" <<< "$output"

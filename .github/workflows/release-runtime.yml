@@ -545,6 +545,13 @@ jobs:
             --collect-submodules mem0 \
             --collect-submodules honcho \
             --collect-submodules plugins.memory \
+            --hidden-import plugins.memory.openviking \
+            --hidden-import plugins.memory.openviking._setup \
+            --hidden-import plugins.memory.openviking.cli \
+            --hidden-import plugins.memory.openviking.local_packages \
+            --hidden-import plugins.memory.openviking.local_server \
+            --hidden-import plugins.memory.openviking.native_memory_mirror \
+            --hidden-import plugins.memory.openviking.quick_local \
             --collect-submodules plugins.platforms.weixin \
             --collect-submodules plugins.platforms.feishu \
             --collect-submodules plugins.platforms.qqbot \

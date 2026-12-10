@@ -116,6 +116,15 @@ def test_frozen_search_uses_the_shipped_ripgrep(tmp_path, monkeypatch):
     assert search._bundled_rg() == str(binary).replace("\\", "/")
 
 
+def test_release_workflow_freezes_every_openviking_module(bundled):
+    # collect_submodules imports the plugin without hermes_bootstrap's module aliases and gives up on it, so its
+    # modules are named one by one.
+    workflow = (ROOT / ".github/workflows/release-runtime.yml").read_text(encoding="utf-8")
+    for module in (bundled / "memory" / "openviking").glob("*.py"):
+        name = "plugins.memory.openviking" + ("" if module.stem == "__init__" else f".{module.stem}")
+        assert f"--hidden-import {name} " in workflow
+
+
 def test_release_workflow_bundles_before_freezing_and_smokes_the_result():
     workflow = (ROOT / ".github/workflows/release-runtime.yml").read_text(encoding="utf-8")
     order = [workflow.index(step) for step in (

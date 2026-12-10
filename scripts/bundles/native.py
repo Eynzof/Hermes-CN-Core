@@ -404,8 +404,11 @@ def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
     from pm import build_environment
 
     # Cold native wheels need a larger budget than interactive installs.
+    # [spike] 方案 C 原型：只装指定 extras（CN 用 cn-desktop），不装全部 extras。不合入正式分支。
+    spike_extras = tuple(filter(None, os.environ.get("HERMES_SPIKE_EXTRAS", "").split(",")))
     build_environment(source=repo_dir, python=python_bin, out=venv_dir,
-                      env=env, cache=cache, all_extras=True, sealed=True, explicit=True,
+                      env=env, cache=cache, all_extras=not spike_extras, extras=spike_extras,
+                      sealed=True, explicit=True,
                       timeout=2 * 60 * 60)
     print("✓ venv (all extras, on the staged interpreter)")
 

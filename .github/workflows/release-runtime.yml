@@ -475,6 +475,7 @@ jobs:
             --hidden-import smtplib \
             --hidden-import filecmp \
             --add-data "optional-mcps:optional-mcps" \
+            --add-data "locales:locales" \
             --add-data "cn_plugin_mirror:cn_plugin_mirror" \
             --collect-submodules hermes_agent \
             --collect-submodules hermes_platform \
@@ -638,7 +639,8 @@ jobs:
           mkdir -p "$dest"
           if [[ "$ar" == "zip" ]]; then
             # Windows: node.exe + npm.cmd/npx.cmd + node_modules/npm at zip root.
-            unzip -q "node_dist.$ar"
+            # Not every windows-latest image has unzip in Git Bash.
+            python -m zipfile -e "node_dist.$ar" .
             cp -R "$pkg"/. "$dest"/
           else
             tar -xf "node_dist.$ar"

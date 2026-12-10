@@ -65,3 +65,9 @@ with open_persistence(profile_scope(), eager=True) as store:
     assert [row.content for row in rows] == [TEXT], rows
     assert store.search.search_messages("历史搜索"), "full-text search found nothing"
 print("Session store OK: write, reopen, read, search")
+
+from agent.i18n import t
+
+# Without the bundled catalogs every CLI and gateway message shows its key instead of its text.
+assert t("cli.session.exit_resume_hint", lang="zh") == "恢复此会话：", t("cli.session.exit_resume_hint", lang="zh")
+print("Translations OK")

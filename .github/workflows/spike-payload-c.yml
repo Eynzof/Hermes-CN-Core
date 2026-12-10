@@ -1,0 +1,78 @@
+name: spike-payload-c
+
+# [spike] 方案 C 原型：在 Windows x64 上用官方 native payload 流程出包并测量。
+# 只在 spike 分支上由 push 触发，不合入正式分支，不用任何 secret。
+
+on:
+  push:
+    branches: ['spike/payload-c-proto']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-payload-c-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - label: cn
+            tools: python,uv,node,npm,ripgrep,git
+          - label: full
+            tools: ''
+    env:
+      HERMES_SPIKE_EXTRAS: cn-desktop
+      HERMES_SPIKE_TOOLS: ${{ matrix.variant.tools }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Prepare native payload dependencies
+        shell: bash
+        run: |
+          python -S -B scripts/bundles/native_build.py --prepare-only \
+            --source "$GITHUB_WORKSPACE" --work "$RUNNER_TEMP/payload-job" --cache "$RUNNER_TEMP/payload-inputs" \
+            --out "$GITHUB_WORKSPACE/build/agent-payload" --ref HEAD
+
+      - name: Assemble the prepared payload
+        shell: bash
+        run: python -S -B scripts/bundles/native_build.py --prepared "$GITHUB_WORKSPACE/build/agent-payload.prepared.json"
+
+      - name: Measure
+        shell: bash
+        env:
+          SPIKE_SCRATCH: ${{ runner.temp }}
+        run: |
+          python -B scripts/spike/payload_measure.py build/agent-payload "$RUNNER_TEMP/report-${{ matrix.variant.label }}.json" \
+            "${{ matrix.variant.label == 'full' && 'blender,elevenlabs-music,langfuse' || 'blender,langfuse' }}"
+
+      - name: Zip the payload for download
+        if: ${{ !cancelled() && matrix.variant.label == 'cn' }}
+        shell: bash
+        run: cd build && 7z a -tzip -mx=5 -bso0 -bsp0 "$RUNNER_TEMP/agent-payload-win32-x64-cn.zip" agent-payload
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: report-${{ matrix.variant.label }}
+          path: ${{ runner.temp }}/report-${{ matrix.variant.label }}.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && matrix.variant.label == 'cn' }}
+        with:
+          name: agent-payload-win32-x64-cn
+          path: ${{ runner.temp }}/agent-payload-win32-x64-cn.zip
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn

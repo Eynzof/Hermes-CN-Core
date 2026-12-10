@@ -8,14 +8,6 @@ Usage:
     hermes <cmd> --help        # Per-command help
 """
 
-# [CN-fork] P-119: in the frozen runtime a helper started as ``sys.executable -m/-I/-c ...`` lands here. Run it or
-# refuse it before any boot step; read as CLI arguments it would boot again and start the same helper without end.
-import sys
-
-if getattr(sys, "frozen", False):
-    from hermes_cli import _frozen_entry
-    _frozen_entry.dispatch()
-
 # hermes_bootstrap must be the very first import — it sets up UTF-8 stdio on
 # Windows (no-op on POSIX). Guarded: after a ``git pull`` / interrupted
 # ``hermes update`` the editable install's ``.pth`` may not list it yet; crashing

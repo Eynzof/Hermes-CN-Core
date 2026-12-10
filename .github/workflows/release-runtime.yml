@@ -607,7 +607,7 @@ jobs:
             --copy-metadata certifi \
             --paths . \
             -p . \
-            hermes_cli/main.py
+            hermes_cli/_frozen_main.py
           ls -la "dist/$NAME"
 
       - name: Stage bundled Node runtime + TUI into payload

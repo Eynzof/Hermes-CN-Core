@@ -5,7 +5,7 @@ In the PyInstaller build ``sys.executable`` is the Hermes CLI. Upstream starts h
 those as CLI arguments is worse than failing: the CLI runs its boot steps before argparse rejects them, and a boot step
 that starts such a helper then repeats without end.
 
-``dispatch`` runs first in ``hermes_cli.main``, before ``hermes_bootstrap``. It runs the modules and scripts listed
+``hermes_cli._frozen_main`` calls ``dispatch`` before it imports the CLI. It runs the modules and scripts listed
 here, refuses every other interpreter command line with exit status 2, and leaves CLI arguments alone. Stdlib only.
 """
 
@@ -40,6 +40,10 @@ _FIRST_PARTY = frozenset({
     "acp_adapter", "agent", "approval", "bots", "browser", "cron", "gateway", "hermes_agent", "hermes_cli",
     "hermes_platform", "persistence", "pm", "providers", "session_rules", "speech", "terminal_backends", "tools",
     "tui_gateway", "utils",
+})
+# Other tools' modules started with a bare ``-m``; no model has such a name.
+_TOOL_MODULES = frozenset({
+    "browser_harness.run", "ensurepip", "pip", "piper.download_voices", "playwright", "uv", "venv", "zipfile",
 })
 _CODE = re.compile(r"(import|from) [^;]*;|import \w+\.\w|from [\w.]+ import ")
 _MULTIPROCESSING = ("from multiprocessing.", "import sys; from multiprocessing.")
@@ -87,7 +91,7 @@ def dispatch() -> None:
         sys.argv = [value, *rest[2:]]
         runpy.run_module(value, run_name="__main__", alter_sys=True)
         raise SystemExit(0)
-    elif head == "-m" and (as_interpreter or value.partition(".")[0] in _FIRST_PARTY and "." in value):
+    elif head == "-m" and (as_interpreter or value in _TOOL_MODULES or value.partition(".")[0] in _FIRST_PARTY and "." in value):
         _refuse(f"module {value!r}")
     elif head == "-c" and value.startswith(_MULTIPROCESSING):
         _multiprocessing_child()

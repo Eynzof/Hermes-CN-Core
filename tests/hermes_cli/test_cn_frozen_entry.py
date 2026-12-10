@@ -37,10 +37,12 @@ def run(monkeypatch):
     ("-I", "-c", "import os, sys, runpy; runpy.run_module('hermes_cli.default_plugins')"),
     ("-I", "-B", "-X", "pycache_prefix=/x", "-c", "print(1)", "arg"),
     ("-c", "import hermes_cli.web_server"),
-    ("-c", "import base64; exec(base64.b64decode('eA==').decode())"),
+    ("-c", "import base64; print(base64.b64encode(b'x'))"),
     ("-c", "from tools.skills_sync import sync_skills\nsync_skills()"),
     ("-m", "hermes_cli.default_plugins"),
     ("-P", "-m", "pip", "install", "x"),
+    ("-m", "pip", "install", "x"),
+    ("-m", "playwright", "install-deps", "chromium"),
     ("-I", "/somewhere/script.py"),
     ("/somewhere/gateway_bootstrap.py", "--start"),
     ("-I",),
@@ -79,7 +81,7 @@ def test_refusal_happens_before_any_boot_step(tmp_path):
         "sys.frozen = True\n"
         "sys.argv = ['hermes', '-I', '-c', 'import hermes_bootstrap; print(1)']\n"
         "try:\n"
-        "    runpy.run_module('hermes_cli.main', run_name='__main__')\n"
+        "    runpy.run_module('hermes_cli._frozen_main', run_name='__main__')\n"
         "finally:\n"
         "    print('booted' if 'hermes_bootstrap' in sys.modules else 'not booted')\n"
     )
@@ -87,6 +89,12 @@ def test_refusal_happens_before_any_boot_step(tmp_path):
                           env={**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(ROOT)}, check=False)
     assert (done.returncode, done.stdout.strip()) == (2, "not booted"), done.stderr
     assert "no Python interpreter" in done.stderr
+
+
+def test_the_release_build_freezes_the_guarded_entry():
+    workflow = (ROOT / ".github/workflows/release-runtime.yml").read_text(encoding="utf-8")
+    assert "\n            hermes_cli/_frozen_main.py\n" in workflow
+    assert "\n            hermes_cli/main.py\n" not in workflow
 
 
 def test_frozen_default_plugins_never_start_an_installer(monkeypatch, tmp_path):

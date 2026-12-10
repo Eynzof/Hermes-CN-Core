@@ -49,6 +49,7 @@ MODULE_PREFIX = {
     "model-providers": "plugins.model_providers",
     "memory": "plugins.memory",
     "context_engine": "plugins.context_engine",
+    "config_backends": "plugins.config_backends",
 }
 
 

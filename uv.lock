@@ -2498,6 +2498,7 @@ cn-desktop = [
     { name = "fastapi" },
     { name = "faster-whisper", marker = "(python_full_version < '3.15' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.15' and platform_machine != 'ARM64' and sys_platform == 'win32') or (python_full_version < '3.15' and sys_platform != 'android' and sys_platform != 'darwin' and sys_platform != 'win32')" },
     { name = "firecrawl-py" },
+    { name = "honcho-ai" },
     { name = "httpx2" },
     { name = "lark-oapi" },
     { name = "mcp" },
@@ -2512,6 +2513,7 @@ cn-desktop = [
     { name = "sounddevice" },
     { name = "starlette" },
     { name = "supermemory" },
+    { name = "typer" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
@@ -2813,6 +2815,7 @@ requires-dist = [
     { name = "hermes-agent", extras = ["web"], marker = "extra == 'cn-desktop'" },
     { name = "hermes-agent", extras = ["web"], marker = "extra == 'termux-all'" },
     { name = "hermes-agent", extras = ["youtube"], marker = "extra == 'all'" },
+    { name = "honcho-ai", marker = "extra == 'cn-desktop'", specifier = ">=2.2.0,<3" },
     { name = "httplib2", marker = "extra == 'google'", specifier = "==0.32.0" },
     { name = "httptools", marker = "python_full_version >= '3.14'", specifier = ">=0.6.3,<0.9" },
     { name = "httpx", extras = ["socks"], marker = "python_full_version >= '3.14'", specifier = "==0.28.1" },
@@ -2913,6 +2916,7 @@ requires-dist = [
     { name = "supermemory", marker = "extra == 'cn-desktop'", specifier = ">=5.0.0,<6" },
     { name = "tomli-w", marker = "python_full_version >= '3.14'", specifier = "==1.2.0" },
     { name = "truststore", marker = "python_full_version >= '3.14'", specifier = "==0.10.5" },
+    { name = "typer", marker = "extra == 'cn-desktop'", specifier = "==0.24.1" },
     { name = "tzdata", marker = "python_full_version >= '3.14' and sys_platform == 'win32'", specifier = "==2025.3" },
     { name = "urllib3", marker = "python_full_version >= '3.14'", specifier = ">=2.8.0,<3" },
     { name = "uvicorn", marker = "python_full_version >= '3.14'", specifier = ">=0.31.0,<1" },
@@ -2971,6 +2975,20 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6c/dc/03a21b89f118664a0926ff25b0f8e44a519bf22724a6a8fc7a9abbc188b6/hf_xet-1.7.0-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:0a9e802f33bf50c851abe45fc5380e61f959e2d369647d6742b79ad9d6c27cab", size = 4418814, upload-time = "2026-10-06T20:18:37.888Z" },
     { url = "https://files.pythonhosted.org/packages/4d/59/b35106dfa71b6eef605dc88bd038fe99c7f86fb132a15b60d0bf2f235b2c/hf_xet-1.7.0-cp38-abi3-win_amd64.whl", hash = "sha256:2b7bb5727889b0f2436dbaaad8fc4c3e66b8240d992716989e0c086b4278b1bc", size = 3822644, upload-time = "2026-10-06T20:18:40.052Z" },
     { url = "https://files.pythonhosted.org/packages/48/cd/072313585f74fe9d441e2eb5e0a4703c30586cd709810ea369675f61b74e/hf_xet-1.7.0-cp38-abi3-win_arm64.whl", hash = "sha256:acc3851cf2576a8fb2ae926da863f4efabe21303cf292e9a44332802ab0dcc6a", size = 3662436, upload-time = "2026-10-06T20:18:42.205Z" },
+]
+
+[[package]]
+name = "honcho-ai"
+version = "2.11.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "httpx" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/45/fa/01425b56b348ba03a3627e2413e8beb873ad3c7feeeb0e8868b7a2c50a47/honcho_ai-2.11.0.tar.gz", hash = "sha256:cae627333d5abe3d38ca45530f0427cc1074ed0b20e5cb6c1997a4b02d8f1a2e", size = 91373, upload-time = "2026-12-04T16:43:44.347Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/16/c88f61502e5b8478606976592911e2e87ef16688519dc4be1d3d2ad05081/honcho_ai-2.11.0-py3-none-any.whl", hash = "sha256:4f28c1cf3f1e8f9119e60ba29b561b8f41f58e48c96a956d25d26fb9d0199f0e", size = 103055, upload-time = "2026-12-04T16:43:45.383Z" },
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ from audit_macos_deployment_targets import parse_minimums, version_key
 
 def verify() -> dict:
     assert platform.system() == "Darwin" and platform.machine() == "x86_64"
-    assert cryptography.__version__ == "50.0.0"
+    assert cryptography.__version__ == "50.0.2"  # [CN-fork] uv.lock pin since v0.23.6
     assert backend.openssl_version_text().startswith("OpenSSL 3.5.8 ")
     message = b"hermes-runtime-crypto-smoke"
     aes = AESGCM(b"\x01" * 32)

@@ -173,9 +173,16 @@ def _home_env(home: Path, name: str, *, process_env: bool) -> str:
     return value
 
 
+def ships_bundled(plugin: str) -> bool:
+    """[CN-fork] P-117: this runtime carries platform *plugin* in its own ``plugins/platforms`` tree
+    (``scripts/cn_bundle_plugins.py``), the test ``default_plugins._core_still_ships`` makes."""
+    from hermes_cli.plugin_identity import bundled_plugins_dir
+    return (bundled_plugins_dir() / "platforms" / plugin / "__init__.py").is_file()
+
+
 def plugin_present(plugin: str, home: Path) -> bool:
-    """Installed in *home* (enabled or not: a user who disabled it chose to). Read-only."""
-    return (home / "plugins" / plugin).is_dir()
+    """Installed in *home* (enabled or not: a user who disabled it chose to), or bundled. Read-only."""
+    return (home / "plugins" / plugin).is_dir() or ships_bundled(plugin)
 
 
 def _placed(home: Path, plugin: str) -> Path:
@@ -208,6 +215,8 @@ def _installed_for_good(home: Path, plugin: str) -> bool:
     (this migrator's or ``default_plugins``') left that nobody enabled or disabled since (that one is owed, and
     the next attempt enables it in place)."""
     from hermes_cli.default_plugins import left_unfinished
+    if ships_bundled(plugin):  # [CN-fork] P-117
+        return True
     if not plugin_present(plugin, home):
         return False
     owed = left_core_unfinished(home, plugin) or left_unfinished(home, plugin)

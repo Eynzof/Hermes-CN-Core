@@ -289,7 +289,7 @@ def test_runtime_workflow_python_satisfies_project_requirement():
     """The release builder must run a Python accepted by pyproject.toml.
 
     [CN-fork] D-0039: the builder uses the interpreter pm/lock.json pins (``setup-pm`` with
-    ``toolchain: python``) instead of actions/setup-python."""
+    ``toolchain: all``, which adds the pinned Node and pnpm) instead of actions/setup-python."""
     if tomllib is None:  # pragma: no cover
         pytest.skip("tomllib unavailable")
 
@@ -297,7 +297,7 @@ def test_runtime_workflow_python_satisfies_project_requirement():
         (_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
     )["project"]
     workflow = _workflow_text()
-    assert "uses: ./.github/actions/setup-pm" in workflow and "toolchain: python" in workflow, (
+    assert "uses: ./.github/actions/setup-pm" in workflow and "toolchain: all" in workflow, (
         "release-runtime.yml must set up the locked PM Python"
     )
     lock = json.loads((_repo_root() / "pm" / "lock.json").read_text(encoding="utf-8"))
@@ -414,8 +414,11 @@ def test_runtime_workflow_freezes_im_platform_backends():
     """飞书/钉钉/企微/微信 adapters must ship — they can't lazy-install frozen."""
     workflow = _workflow_text()
     # Feishu / DingTalk SDKs collected by PyInstaller
-    for mod in ("lark_oapi", "dingtalk_stream", "alibabacloud_dingtalk"):
+    for mod in ("dingtalk_stream", "alibabacloud_dingtalk"):
         assert f"--collect-submodules {mod}" in workflow, f"missing --collect-submodules {mod}"
+    # lark_oapi 1.7.5 carries a broken subpackage, so its own hook collects the rest.
+    assert "--hidden-import lark_oapi" in workflow
+    assert (_repo_root() / "scripts/pyinstaller_hooks/hook-lark_oapi.py").is_file()
     # Shared adapter deps (Feishu webhook / WeCom / 微信)
     assert "--collect-submodules aiohttp" in workflow
     assert "--collect-submodules qrcode" in workflow

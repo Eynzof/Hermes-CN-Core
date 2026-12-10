@@ -49,11 +49,12 @@ jobs:
       - name: Fetch the published frozen runtime as the baseline
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/frozen"
+          mkdir -p "$RUNNER_TEMP/frozen/hermes-agent-cn-runtime-win32-x64"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/frozen.zip" \
             https://github.com/Eynzof/Hermes-CN-Core/releases/download/runtime-v0.21.0-cn.27/hermes-agent-cn-runtime-win32-x64.zip
-          7z x -bso0 -bsp0 "-o$RUNNER_TEMP/frozen" "$RUNNER_TEMP/frozen.zip"
-          ls "$RUNNER_TEMP/frozen"
+          # Windows 的发布 zip 没有顶层目录
+          7z x -bso0 -bsp0 "-o$RUNNER_TEMP/frozen/hermes-agent-cn-runtime-win32-x64" "$RUNNER_TEMP/frozen.zip"
+          ls "$RUNNER_TEMP/frozen/hermes-agent-cn-runtime-win32-x64"
 
       # 同一台 runner：先在 Defender 原状下量冻结包，再量 payload（末尾清掉排除项并打开实时防护），
       # 最后在实时防护开着的状态下再量一次冻结包。

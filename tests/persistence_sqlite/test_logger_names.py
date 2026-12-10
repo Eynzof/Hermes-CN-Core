@@ -32,6 +32,8 @@ _MAIN_LOGGER_NAMES = frozenset({
     "hermes_state_reconcile",
     "hermes_state_registry",
     "agent.subagents.background",
+    # [CN-fork] P-118: persistence.sqlite.authority was not walked before it had an __init__.py.
+    "agent.subagents.spawn",
 })
 
 

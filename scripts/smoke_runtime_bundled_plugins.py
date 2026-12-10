@@ -89,7 +89,7 @@ from tools.file_operations_search import _bundled_rg
 rg = _bundled_rg()
 if getattr(sys, "frozen", False):
     assert rg and Path(rg).is_relative_to(Path(sys._MEIPASS).as_posix()), rg
-    print(subprocess.run([rg, "--version"], check=True, capture_output=True, text=True).stdout.splitlines()[0])
+    print(subprocess.run([rg, "--version"], check=True, capture_output=True, encoding="utf-8").stdout.splitlines()[0])
 
 assert pm_requests == [], pm_requests
 print("Bundled CN plugins OK, PM requests: 0")

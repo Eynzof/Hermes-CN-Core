@@ -23,7 +23,7 @@ LICENSES = {"COPYING", "LICENSE-MIT", "UNLICENSE"}
 
 
 def artifact(target: str) -> dict:
-    lock = json.loads((ROOT / "pm" / "lock.json").read_text(encoding="utf-8"))
+    lock = json.loads((ROOT / "pm" / "lock.json").read_text(encoding="utf-8-sig"))
     return lock.get("packages", lock)["ripgrep"]["artifacts"][target]
 
 

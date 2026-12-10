@@ -35,7 +35,7 @@ def _disable_core_guard(plugin: Path, name: str) -> None:
     guard = re.compile(rf"^    if core_ships_{re.escape(name)}\(\):$", re.MULTILINE)
     hits = []
     for module in sorted(plugin.glob("*.py")):
-        source = module.read_text(encoding="utf-8")
+        source = module.read_text(encoding="utf-8-sig")
         if found := len(guard.findall(source)):
             hits += [module] * found
             module.write_text(guard.sub("    if False:  # [CN-fork] P-117: this is the bundled copy", source),

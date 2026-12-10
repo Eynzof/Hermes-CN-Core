@@ -851,6 +851,9 @@ jobs:
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
           HERMES_HOME="$RUNNER_TEMP/hermes-sqlite-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_sqlite.py
 
+          # [CN-fork] P-118: every first-party module is frozen, and a session survives write, reopen and search.
+          HERMES_HOME="$RUNNER_TEMP/hermes-core-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_core.py
+
       # [CN-fork] D-0039: faster-whisper/onnxruntime/ctranslate2 have no CPython 3.15 wheels, so local speech
       # recognition is gated off on 3.15 (pyproject python_version < '3.15'); re-enable with those wheels.
       - name: Verify frozen local speech dependencies

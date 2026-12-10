@@ -70,5 +70,7 @@ def test_release_workflow_pins_sqlite_on_every_platform():
     # instead of ``uv python find --managed-python 3.14.7``.
     assert "uses: ./.github/actions/setup-pm" in workflow
     assert 'build_python="$HERMES_PYTHON"' in workflow
-    assert "setup-python" not in workflow.split("uses: ./.github/actions/setup-pm", 1)[0].split("steps:")[-1]
+    # setup-python only bootstraps setup-pm on runners whose python3 is older than 3.11.
+    assert workflow.count("uses: actions/setup-python@") == 1
+    assert workflow.index("uses: actions/setup-python@") < workflow.index("uses: ./.github/actions/setup-pm")
     assert "scripts/smoke_runtime_sqlite.py" in workflow

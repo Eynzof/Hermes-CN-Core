@@ -89,6 +89,23 @@ def kill_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
+def hermes_exe(payload: Path) -> Path:
+    manifest = payload / "manifest.json"
+    if manifest.is_file():
+        return payload / json.loads(manifest.read_text("utf-8"))["runtime"]["commands"]["hermes"]
+    found = [p for p in payload.glob("hermes-agent-cn-runtime-*") if p.is_file()]
+    if not found:
+        raise FileNotFoundError(f"no launcher in {payload}")
+    return found[0]
+
+
+def port_open(port: int) -> bool:
+    import socket
+    with socket.socket() as probe:
+        probe.settimeout(0.2)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
 def dashboard_ready(exe: Path, home: Path, port: int) -> dict:
     ready = home / "ready-file"
     ready.unlink(missing_ok=True)
@@ -99,10 +116,15 @@ def dashboard_ready(exe: Path, home: Path, port: int) -> dict:
     process = subprocess.Popen([str(exe), "dashboard", "--host", "127.0.0.1", "--port", str(port), "--no-open"],
                                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     ok = False
+    port_secs = None
     while time.perf_counter() - started < 120:
+        if port_secs is None and port_open(port):
+            port_secs = round(time.perf_counter() - started, 2)
         if ready.is_file() and ready.stat().st_size:
             ok = True
             break
+        if port_secs is not None and time.perf_counter() - started > port_secs + 5:
+            break  # 这个版本不写就绪文件，以端口为准
         if process.poll() is not None:
             break
         time.sleep(0.05)
@@ -111,12 +133,12 @@ def dashboard_ready(exe: Path, home: Path, port: int) -> dict:
     log.close()
     time.sleep(1.5)
     tail = (home / f"dashboard-{port}.log").read_text("utf-8", "replace")[-600:]
-    return {"secs": secs, "ready": ok, **({} if ok else {"tail": tail})}
+    return {"secs": secs if ok else port_secs, "port_secs": port_secs, "ready": ok,
+            **({} if ok or port_secs is not None else {"tail": tail})}
 
 
 def startup(payload: Path, scratch: Path, label: str, port: int) -> dict:
-    manifest = json.loads((payload / "manifest.json").read_text("utf-8"))
-    exe = payload / manifest["runtime"]["commands"]["hermes"]
+    exe = hermes_exe(payload)
     home = scratch / f"home-{label}"
     env = isolated_env(home, {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
     result = {"version": [], "tools_list": [], "dashboard": []}
@@ -142,7 +164,7 @@ def dist_names(site: Path) -> set[str]:
 
 def plugins(payload: Path, scratch: Path, names: list[str]) -> dict:
     manifest = json.loads((payload / "manifest.json").read_text("utf-8"))
-    exe = payload / manifest["runtime"]["commands"]["hermes"]
+    exe = hermes_exe(payload)
     home = scratch / "home-plugins"
     env = isolated_env(home)
     result: dict = {"installs": {}}
@@ -161,8 +183,11 @@ def plugins(payload: Path, scratch: Path, names: list[str]) -> dict:
         result["dists"] = {"payload": len(base), "generation": len(new),
                            "missing": sorted(base - new), "added": sorted(new - base)}
     result["home_top"] = tree_stats(home)["top"]
-    after = timed([str(exe), "tools", "list"], env, 300)
-    result["tools_list_after"] = [after["secs"], after["rc"]]
+    result["tools_list_after"] = []
+    for _ in range(3):
+        after = timed([str(exe), "tools", "list"], env, 300)
+        result["tools_list_after"].append([after["secs"], after["rc"]])
+    result["dashboard_after"] = [dashboard_ready(exe, home, 19471 + index) for index in range(2)]
     return result
 
 
@@ -198,22 +223,34 @@ def extract(scratch: Path, label: str) -> tuple[Path, float]:
     return out, round(time.perf_counter() - started, 1)
 
 
+def powershell(script: str) -> str:
+    done = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True)
+    return (done.stdout + done.stderr).strip()
+
+
 def defender(set_realtime: bool | None = None) -> dict:
     if not WIN:
         return {}
-    if set_realtime is not None:
-        flag = "$false" if set_realtime else "$true"
-        subprocess.run(["powershell", "-NoProfile", "-Command", f"Set-MpPreference -DisableRealtimeMonitoring {flag}"],
-                       capture_output=True)
-        time.sleep(8)
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AMServiceEnabled | ConvertTo-Json -Compress"],
-        capture_output=True, text=True)
+    result: dict = {}
+    if set_realtime:
+        # 托管 runner 的镜像给整个盘加了排除项；不清掉的话开了实时防护也不扫。
+        result["set"] = powershell(
+            "$p = Get-MpPreference; "
+            "foreach ($x in @($p.ExclusionPath)) { if ($x) { Remove-MpPreference -ExclusionPath $x } }; "
+            "foreach ($x in @($p.ExclusionProcess)) { if ($x) { Remove-MpPreference -ExclusionProcess $x } }; "
+            "foreach ($x in @($p.ExclusionExtension)) { if ($x) { Remove-MpPreference -ExclusionExtension $x } }; "
+            "Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false "
+            "-DisableIOAVProtection $false -DisableScriptScanning $false")[-300:]
+        time.sleep(10)
     try:
-        return json.loads(done.stdout)
-    except ValueError:
-        return {"error": (done.stdout + done.stderr)[-300:]}
+        result["status"] = json.loads(powershell(
+            "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,"
+            "BehaviorMonitorEnabled,IoavProtectionEnabled,OnAccessProtectionEnabled | ConvertTo-Json -Compress"))
+        result["exclusions"] = json.loads(powershell(
+            "Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,ExclusionExtension | ConvertTo-Json -Compress"))
+    except ValueError as exc:
+        result["error"] = str(exc)[:200]
+    return result
 
 
 def main() -> int:
@@ -241,10 +278,10 @@ def main() -> int:
         return {"extract_secs": secs, **startup(out / payload.name, scratch, label, port)}
 
     phase("extracted", lambda: extracted_startup("a", 19451))
-    if WIN:
+    if WIN and os.environ.get("SPIKE_DEFENDER_ON") != "0":
         phase("defender_on", lambda: defender(set_realtime=True))
         phase("extracted_defender_on", lambda: extracted_startup("b", 19461))
-    if names:
+    if names and (payload / "manifest.json").is_file():
         phase("plugins", lambda: plugins(payload, scratch, names))
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(report, indent=2, ensure_ascii=False))

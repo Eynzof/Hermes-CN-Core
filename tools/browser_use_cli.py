@@ -258,7 +258,7 @@ def _harness_site_dir() -> Optional[str]:
 def _find_cli() -> Optional[list[str]]:
     """The Browser Use CLI's engine (browser-harness) is a core dependency of Hermes's own venv,
     so every install, the Desktop bundle included, runs it on the current interpreter."""
-    if _harness_site_dir() is None:
+    if _harness_site_dir() is None or getattr(sys, "frozen", False):  # [CN-fork] P-119: its daemon needs an interpreter
         return None
     return [sys.executable, "-m", "browser_harness.run"]
 

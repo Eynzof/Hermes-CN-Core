@@ -812,14 +812,16 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         (``b'\\xfe\\xff'``) embedded in a ``-c`` program. ``exec`` decodes
         and runs it unchanged.
         """
-        if py is None and sys.platform == "win32" and self._native_read_enabled():
+        frozen = getattr(sys, "frozen", False) and self._lsp_local_only()  # [CN-fork] P-119
+        if py is None and (frozen or sys.platform == "win32" and self._native_read_enabled()):
             # [CN-fork P-033] PowerShell cannot run a quoted interpreter path without ``&``; the
             # host interpreter runs the snippet directly instead.
             import subprocess
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-c", snippet], capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", timeout=120, stdin=subprocess.DEVNULL,
+                    [sys.executable, *(("-m", "hermes_cli._frozen_snippet") if frozen else ("-c", snippet))],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=120, input=snippet if frozen else "",
                     cwd=self._native_path(".") if os.path.isdir(self._native_path(".")) else None,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
                 return ExecuteResult(stdout=(proc.stdout or "") + (proc.stderr or ""), exit_code=proc.returncode)

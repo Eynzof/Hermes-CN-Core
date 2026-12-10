@@ -8,6 +8,14 @@ Usage:
     hermes <cmd> --help        # Per-command help
 """
 
+# [CN-fork] P-119: in the frozen runtime a helper started as ``sys.executable -m/-I/-c ...`` lands here. Run it or
+# refuse it before any boot step; read as CLI arguments it would boot again and start the same helper without end.
+import sys
+
+if getattr(sys, "frozen", False):
+    from hermes_cli import _frozen_entry
+    _frozen_entry.dispatch()
+
 # hermes_bootstrap must be the very first import — it sets up UTF-8 stdio on
 # Windows (no-op on POSIX). Guarded: after a ``git pull`` / interrupted
 # ``hermes update`` the editable install's ``.pth`` may not list it yet; crashing
@@ -3132,12 +3140,13 @@ def _register_internal_worker_subcommands(subparsers) -> None:
     def _cmd_run_script(args):
         import runpy
         script_path = str(Path(args.script).resolve())
-        sys.argv = [script_path]
+        sys.argv = [script_path, *args.script_args]
         sys.path.insert(0, str(Path(script_path).parent))
         runpy.run_path(script_path, run_name="__main__")
 
     script_parser = subparsers.add_parser("__run-script", help=argparse.SUPPRESS)
     script_parser.add_argument("script")
+    script_parser.add_argument("script_args", nargs=argparse.REMAINDER)
     script_parser.set_defaults(func=_cmd_run_script)
 
     # tui_gateway.server / host_supervisor spawn slash-worker and compute-host

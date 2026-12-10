@@ -652,6 +652,8 @@ jobs:
 
           mkdir -p "dist/$NAME/tui/dist"
           cp ui-tui/dist/entry.js "dist/$NAME/tui/dist/entry.js"
+          # [CN-fork] P-119: the TUI reaches its gateway through these Python helpers.
+          cp -R ui-tui/dist/scripts "dist/$NAME/tui/dist/scripts"
 
           echo "Staged node + TUI into dist/$NAME:"
           ls -la "$dest"
@@ -826,6 +828,14 @@ jobs:
               test -f "$internal/plugins/web/$p/$f" || { echo "::error::missing plugins/web/$p/$f" >&2; exit 1; }
             done
           done
+
+      - name: Verify the runtime leaves no processes behind
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          # [CN-fork] P-119: run by the build Python, so a runaway chain of runtime processes is seen and cut.
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          python scripts/smoke_runtime_no_respawn.py "./dist/$NAME/$NAME${{ matrix.ext }}"
 
       - name: Smoke-test the binary
         shell: bash

@@ -37,6 +37,8 @@ def spawn_prune(scratch: Path) -> None:
     if sys.pycache_prefix:  # a sealed payload must never get __pycache__ writes
         argv += ["-X", f"pycache_prefix={sys.pycache_prefix}"]
     argv += ["-c", _CHILD, os.fspath(scratch), _encode_lineage(rules.lineage_with_start_times()), *sys.path]
+    if getattr(sys, "frozen", False):  # [CN-fork] P-119: no interpreter to run ``-c``; see hermes_cli._frozen_entry
+        argv = [sys.executable, "-m", __name__, os.fspath(scratch), _encode_lineage(rules.lineage_with_start_times())]
     from hermes_cli._subprocess_compat import popen_detached
 
     try:
@@ -67,3 +69,7 @@ def run(scratch: str, lineage: str) -> None:
         if audit is not rules.logger:
             for handler in audit.handlers:
                 handler.close()
+
+
+if __name__ == "__main__":  # [CN-fork] P-119: the frozen runtime's child
+    run(*sys.argv[1:3])

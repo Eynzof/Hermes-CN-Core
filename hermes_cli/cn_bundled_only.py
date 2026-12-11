@@ -36,6 +36,22 @@ def install_refusal(identifier: str = "") -> Optional[str]:
     return f"插件 {name} 已随当前版本预装，不需要安装。" if _ships(name) else INSTALL_REFUSED
 
 
+def save_selection(selection: dict) -> None:
+    """Write an enable or disable to the home's config.yaml without PM's worker, which only adds the packages the
+    selection needs: bundled plugins need none. Raises for a newly enabled plugin that does need some, and when
+    another writer changed the selection meanwhile; config.yaml is then unchanged."""
+    from pm.filesystem import durable_write_bytes
+    from pm.package import InstallError
+    from pm.publication import PluginSelection, SelectionChanged, candidate_members, read_bytes_or_none
+
+    chosen = PluginSelection(selection)
+    if set(chosen.members) - set(candidate_members()):
+        raise InstallError("pm", PACKAGES_REFUSED, PACKAGES_REMEDY)
+    if read_bytes_or_none(chosen.path) != chosen.previous:
+        raise SelectionChanged("plugin configuration changed while it was being saved; retry")
+    durable_write_bytes(chosen.path, chosen.proposed)
+
+
 def update_refusal() -> Optional[str]:
     """Why this runtime does not update plugins on their own, or ``None`` when it may."""
     return UPDATE_REFUSED if getattr(sys, "frozen", False) else None

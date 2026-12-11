@@ -1041,14 +1041,16 @@ async def get_messaging_platforms(profile: Optional[str] = None):
             # Taken before the list is built: a move while it builds shows up as a changed signature on
             # the page's next poll instead of being lost.
             signature = platform_list_signature(get_hermes_home())
-            return {
+            listing = {
                 "signature": signature,
                 "env_path": str(get_env_path()),
                 "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
                 "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
-                # Catalog platforms this profile can add: picking one installs it (POST below).
-                "available": [row.to_dict() for row in available_catalog_platforms()],
             }
+        # Catalog platforms this profile can add: picking one installs it (POST below). [CN-fork] P-121: this may
+        # download the catalog, so it runs after the process-wide lock is released.
+        with _config_profile_scope(profile):
+            return {**listing, "available": [row.to_dict() for row in available_catalog_platforms()]}
 
     return await asyncio.to_thread(_run)
 

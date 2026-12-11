@@ -127,6 +127,13 @@ if getattr(sys, "frozen", False):
         raise AssertionError("the install was not refused")
     assert sorted(home.rglob("*")) == before, set(home.rglob("*")) - set(before)
     print("Install of another plugin: refused")
+    from hermes_cli.plugins_cmd import _set_plugin_enabled
+    from pm.plugins_state import read_home_selection
+
+    for enable, where in ((False, "disabled"), (True, "enabled")):
+        _set_plugin_enabled("platforms/feishu", enable=enable)
+        assert "platforms/feishu" in read_home_selection(home)["plugins"][where], read_home_selection(home)
+    print("Disable and enable a bundled plugin: OK")
 
 assert pm_requests == [], pm_requests
 print("Bundled CN plugins OK, PM requests: 0")

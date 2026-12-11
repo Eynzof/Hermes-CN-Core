@@ -1,6 +1,7 @@
 """Submit proposed plugin selections to the independent PM publisher."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -73,13 +74,18 @@ def admit_plugin_set_change(
     from pm.plugin_inputs import Selection
 
     home = Path(active_plugins_dir).parent if active_plugins_dir is not None else get_hermes_home()
+    selection = {
+        "home": str(home.resolve()), "enabled": sorted(candidate_enabled),
+        "disabled": sorted(candidate_disabled), "extra_dirs": [str(Path(d).resolve()) for d in extra_dirs],
+        "settled": sorted(settled),
+        **({"expected_config": expected_config} if expected_config is not None else {}),
+    }
     try:
-        sync_venv(explicit=True, plugins=Selection({
-            "home": str(home.resolve()), "enabled": sorted(candidate_enabled),
-            "disabled": sorted(candidate_disabled), "extra_dirs": [str(Path(d).resolve()) for d in extra_dirs],
-            "settled": sorted(settled),
-            **({"expected_config": expected_config} if expected_config is not None else {}),
-        }))
+        if getattr(sys, "frozen", False):  # [CN-fork] P-122: PM's worker cannot run here
+            from hermes_cli.cn_bundled_only import save_selection
+            save_selection(selection)
+        else:
+            sync_venv(explicit=True, plugins=Selection(selection))
     except Exception as exc:
         from pm.publication import SelectionChanged
         from pm.workspace import ResolutionConflict

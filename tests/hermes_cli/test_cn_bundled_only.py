@@ -112,8 +112,40 @@ def test_package_manager_request_is_refused_in_chinese(frozen):
         pm.client._request("ensure", {"name": "node"})
 
 
-def test_platforms_load_outside_the_process_wide_lock(home, monkeypatch):
-    """P-121: loading adapters takes long on a first launch; settings requests must not queue behind it."""
+def test_bundled_plugin_is_enabled_and_disabled_without_the_worker(frozen):
+    """PM's worker wrote the selection, so no toggle worked in a frozen runtime."""
+    import hermes_yaml as yaml
+    from hermes_cli.plugins_cmd import _set_plugin_enabled
+    config = frozen / "config.yaml"
+    original = config.read_bytes()
+    config.write_text("# mine\nmodel: x\n", encoding="utf-8")
+    _set_plugin_enabled("platforms/feishu", enable=True)
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["plugins"]["enabled"] == ["platforms/feishu"]
+    _set_plugin_enabled("platforms/feishu", enable=False)
+    saved = config.read_text(encoding="utf-8")
+    assert yaml.safe_load(saved) == {"model": "x", "plugins": {"enabled": [], "disabled": ["platforms/feishu"]}}
+    assert saved.startswith("# mine\n")
+    config.write_bytes(original)
+
+
+def test_enabling_a_plugin_that_needs_packages_is_refused(frozen):
+    import shutil
+    from hermes_cli.plugins_admission import AdmissionRefused
+    from hermes_cli.plugins_cmd import _set_plugin_enabled
+    plugin = frozen / "plugins" / "needy"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: needy\nversion: '1'\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text("def register(ctx): pass\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        "[project]\nname = 'needy'\nversion = '1'\ndependencies = ['left-pad']\n", encoding="utf-8")
+    with pytest.raises(AdmissionRefused, match=cn_bundled_only.PACKAGES_REFUSED):
+        _set_plugin_enabled("needy", enable=True)
+    shutil.rmtree(plugin.parent)
+
+
+def test_platforms_and_catalog_load_outside_the_process_wide_lock(home, monkeypatch):
+    """P-121: loading adapters takes long on a first launch and the catalog may be downloaded; settings requests
+    must not queue behind either."""
     from gateway.platform_registry import platform_registry
     from hermes_cli import catalog_platform_listing
     from hermes_cli.web_routers import messaging
@@ -132,6 +164,7 @@ def test_platforms_load_outside_the_process_wide_lock(home, monkeypatch):
     real = platform_registry.plugin_entries
     monkeypatch.setattr(catalog_platform_listing, "refresh_platform_plugins", lambda: None)
     monkeypatch.setattr(platform_registry, "plugin_entries", lambda: (probe(), real())[1])
-    monkeypatch.setattr(messaging, "available_catalog_platforms", list)
-    asyncio.run(messaging.get_messaging_platforms())
+    monkeypatch.setattr(messaging, "available_catalog_platforms", lambda: (probe(), [])[1])
+    assert asyncio.run(messaging.get_messaging_platforms())["available"] == []
     assert free[0] is True
+    assert free[-1] is True

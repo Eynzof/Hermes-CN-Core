@@ -17,6 +17,7 @@ from hermes_cli import gateway_supervised_restart as supervised
 PLAIN_ARGV = ["/usr/bin/python", "-m", "hermes_cli.main", "gateway", "run"]
 SUPERVISED_ARGV = [*PLAIN_ARGV, "--external-supervisor"]
 MANUAL = {"pid": 4321, "supervisor": "none", "launch_supervisor": "manual"}
+DESKTOP = {**MANUAL, "launch_supervisor": "desktop"}
 
 
 @pytest.mark.parametrize("identity, expected", [
@@ -40,7 +41,8 @@ def test_identify_payload_carries_the_launch_supervisor(monkeypatch):
 
 @pytest.mark.parametrize("identity, argv, external", [
     (MANUAL, PLAIN_ARGV, False),
-    ({**MANUAL, "launch_supervisor": "desktop"}, PLAIN_ARGV, True),
+    (DESKTOP, PLAIN_ARGV, False),  # [CN-fork] P-124: the CN Desktop does not relaunch its gateway
+    (DESKTOP, SUPERVISED_ARGV, True),
     ({**MANUAL, "launch_supervisor": "external"}, PLAIN_ARGV, True),
     ({"pid": 4321, "supervisor": "none"}, PLAIN_ARGV, False),
     ({"pid": 4321, "supervisor": "none"}, SUPERVISED_ARGV, True),
@@ -52,7 +54,14 @@ def test_declares_external_supervisor(monkeypatch, tmp_path, identity, argv, ext
     assert supervised.gateway_declares_external_supervisor(4321, home=tmp_path) is external
 
 
-def test_restart_of_a_manual_gateway_stops_it_and_runs_a_new_one(monkeypatch):
+@pytest.mark.parametrize("identity", [MANUAL, DESKTOP], ids=["manual", "desktop"])
+def test_restart_of_an_unsupervised_gateway_stops_it_and_runs_a_new_one(monkeypatch, identity):
+    monkeypatch.delenv("HERMES_GATEWAY_FORCE_TAKEOVER", raising=False)
+    if identity is DESKTOP:
+        monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+        monkeypatch.setattr(gateway_status, "set_gateway_conflict", lambda conflict: None)
+    else:
+        monkeypatch.delenv("HERMES_DESKTOP_MANAGED", raising=False)
     calls = {"sigusr1": False, "stopped": False, "started": False}
     monkeypatch.setattr(gw, "_refuse_from_inside_gateway", lambda *a, **k: None)
     monkeypatch.setattr(gw, "_guard_named_profile_under_multiplexer", lambda **k: None)
@@ -60,7 +69,7 @@ def test_restart_of_a_manual_gateway_stops_it_and_runs_a_new_one(monkeypatch):
     monkeypatch.setattr(gw, "_installed_service_kind_for", lambda windows: None)
     monkeypatch.setattr(gateway_status, "get_running_pid", lambda *a, **k: 4321)
     monkeypatch.setattr(gw, "_capture_gateway_argv", lambda pid: PLAIN_ARGV)
-    monkeypatch.setattr(control_socket, "identify_gateway", lambda home, **k: MANUAL)
+    monkeypatch.setattr(control_socket, "identify_gateway", lambda home, **k: identity)
     monkeypatch.setattr(gw, "_graceful_restart_via_sigusr1", lambda *a, **k: calls.__setitem__("sigusr1", True))
     monkeypatch.setattr(gw, "stop_profile_gateway", lambda: calls.__setitem__("stopped", True) or True)
     monkeypatch.setattr(gw, "_wait_for_gateway_exit", lambda **k: None)
@@ -71,6 +80,44 @@ def test_restart_of_a_manual_gateway_stops_it_and_runs_a_new_one(monkeypatch):
     gw._cmd_restart(SimpleNamespace(system=False, all=False, force=False))
 
     assert calls == {"sigusr1": False, "stopped": True, "started": True}
+
+
+def test_restart_of_a_desktop_gateway_on_windows_asks_it_to_stop_before_killing_it(monkeypatch):
+    """Windows has no SIGUSR1: the marker drain, then a kill of that one PID, must take the old gateway down."""
+    from hermes_cli import gateway_windows
+
+    events, alive = [], {4321}
+    monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+    monkeypatch.delenv("HERMES_GATEWAY_FORCE_TAKEOVER", raising=False)
+    monkeypatch.setattr(gw, "is_windows", lambda: True)
+    monkeypatch.setattr(gw, "_gw_windows", lambda: SimpleNamespace(is_installed=lambda: False))
+    monkeypatch.setattr(gw, "_refuse_from_inside_gateway", lambda *a, **k: None)
+    monkeypatch.setattr(gw, "_guard_named_profile_under_multiplexer", lambda **k: None)
+    monkeypatch.setattr(gw, "_dispatch_via_service_manager_if_s6", lambda *a, **k: False)
+    monkeypatch.setattr(gw, "_installed_service_kind_for", lambda windows: "windows")
+    monkeypatch.setattr(gw, "_reap_unsupervised_gateway_orphans", lambda *a, **k: False)
+    monkeypatch.setattr(gw, "_owned_gateway_pid", lambda: 4321)
+    monkeypatch.setattr(gw, "_capture_gateway_argv", lambda pid: PLAIN_ARGV)
+    monkeypatch.setattr(gw, "_wait_for_api_server_port_free", lambda *a, **k: None)
+    monkeypatch.setattr(gw, "_graceful_restart_via_sigusr1", lambda *a, **k: events.append("sigusr1"))
+    monkeypatch.setattr(gw, "run_gateway", lambda **k: events.append(("start", sorted(alive))))
+    monkeypatch.setattr(control_socket, "identify_gateway", lambda home, **k: DESKTOP)
+    monkeypatch.setattr(gateway_status, "get_running_pid", lambda *a, **k: next(iter(alive), None))
+    monkeypatch.setattr(gateway_status, "_pid_exists", lambda pid: pid in alive)
+    monkeypatch.setattr(gateway_status, "get_process_start_time", lambda pid: 111)
+    monkeypatch.setattr(gateway_status, "remove_pid_file", lambda: None)
+    monkeypatch.setattr(gateway_status, "set_gateway_conflict", lambda conflict: None)
+    monkeypatch.setattr(gateway_windows, "_drain_gateway_pid", lambda pid, timeout: events.append(("drain", pid)))
+
+    def kill(pid, *, force=False, expected_start_time=None):
+        events.append(("kill", pid, force, expected_start_time))
+        alive.discard(pid)
+    monkeypatch.setattr(gateway_status, "terminate_pid", kill)
+    monkeypatch.setattr("hermes_cli.main_dashboard._get_systemd_service_for_pid", lambda pid: None)
+
+    gw._cmd_restart(SimpleNamespace(system=False, all=False, force=False))
+
+    assert events == [("drain", 4321), ("kill", 4321, True, 111), ("start", [])]
 
 
 class _PastOwnerCheck(Exception):

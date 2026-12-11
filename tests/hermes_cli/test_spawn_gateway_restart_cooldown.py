@@ -126,6 +126,25 @@ class TestRepeatRestartWithinCooldown:
 class TestCooldownReleases:
     """The window always expires; it never wedges the restart action."""
 
+    @pytest.mark.parametrize(("returncode", "retried"), [(1, True), (-9, True), (0, False)])
+    def test_only_a_failed_restart_can_be_retried_at_once(self, monkeypatch, returncode, retried):
+        """P-123: a second click 3 s after a failed restart returned the failed child again."""
+        from hermes_cli import web_server
+
+        children = [_exited_proc(1), _exited_proc(2)]
+        children[0].poll.return_value = returncode
+        spawn = MagicMock(side_effect=children)
+        monkeypatch.setattr(_web_server_gateway, "_ACTION_PROCS", {})
+        monkeypatch.setattr(_web_server_gateway, "_spawn_hermes_action", spawn)
+        clock = iter([100.0, 103.0, 103.0])
+        monkeypatch.setattr(web_server.time, "monotonic", lambda: next(clock))
+
+        web_server._spawn_gateway_restart()
+        proc, reused = web_server._spawn_gateway_restart()
+
+        assert (proc.pid, reused) == ((2, False) if retried else (1, True))
+        assert spawn.call_count == (2 if retried else 1)
+
     @patch(
         "hermes_cli.web_server_gateway._gateway_subcommand",
         return_value=["gateway", "restart"],

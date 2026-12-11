@@ -43,7 +43,8 @@ _BARE_MODULE_SCOPE: dict[str, str] = {}  # bare module name -> owning scope_key
 # abandoned loaders one process may accumulate (#98382) — past it, further loads are refused, not run inline.
 _LOAD_TIMEOUT_SECS = 10.0
 # [CN-fork] P-121: for a bundled plugin, unless the user changed the setting. The first launch after an install reads
-# every native library from a cold disk while macOS or an antivirus checks it: Feishu took 10-15 s on a 4-core Mac.
+# every native library from a cold disk while macOS or an antivirus checks it: Feishu took 10-15 s on a 4-core Mac,
+# DingTalk up to 18 s under Windows Defender.
 _BUNDLED_LOAD_TIMEOUT_SECS = 60.0
 _MAX_LOAD_TIMEOUT_SECS = 600.0
 _MAX_ABANDONED_LOADERS = 8

@@ -130,6 +130,9 @@ def available_catalog_platforms(provided: Optional[Collection[str]] = None) -> l
     title. A removed (kill-listed) entry, one for another OS or one this Hermes is too old for is left
     out: its install would be refused, and so is an entry installed and enabled here that this process
     has not loaded (:func:`installed_catalog_names`). Never raises; an unreadable catalog lists nothing."""
+    from hermes_cli.cn_bundled_only import install_refusal
+    if install_refusal():  # [CN-fork] P-125: nothing here could be installed, so the catalog is not downloaded
+        return []
     from hermes_cli.default_plugins import fetch_allowed
     from hermes_cli.memory_provider_migration import _install_command
     from hermes_cli.plugin_catalog import load_catalog_live, match_removed, resolved_removed_entries

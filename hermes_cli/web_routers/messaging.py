@@ -1048,7 +1048,7 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                 "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
             }
         # Catalog platforms this profile can add: picking one installs it (POST below). [CN-fork] P-121: this may
-        # download the catalog, so it runs after the process-wide lock is released.
+        # download the catalog, so it runs after the process-wide lock is released. P-125: never when frozen.
         with _config_profile_scope(profile):
             return {**listing, "available": [row.to_dict() for row in available_catalog_platforms()]}
 

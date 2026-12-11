@@ -135,5 +135,24 @@ if getattr(sys, "frozen", False):
         assert "platforms/feishu" in read_home_selection(home)["plugins"][where], read_home_selection(home)
     print("Disable and enable a bundled plugin: OK")
 
+    # [CN-fork] P-125: the Channels page lists the bundled platforms without downloading the plugin catalog.
+    import asyncio
+
+    import httpx
+    from hermes_cli.web_routers.messaging import get_messaging_platforms
+
+    downloads = []
+
+    def no_network(*args, **_kwargs):
+        downloads.append(args)
+        raise RuntimeError("network request while listing platforms")
+
+    httpx.stream = no_network
+    listing = asyncio.run(get_messaging_platforms())
+    assert set(PLATFORMS) <= {row["id"] for row in listing["platforms"]}, [row["id"] for row in listing["platforms"]]
+    assert listing["available"] == [] and downloads == [], downloads
+    assert not (home / "cache" / "plugin-catalog.json").exists()
+    print("Platform list without the plugin catalog: OK")
+
 assert pm_requests == [], pm_requests
 print("Bundled CN plugins OK, PM requests: 0")

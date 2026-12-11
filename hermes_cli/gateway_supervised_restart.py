@@ -19,12 +19,17 @@ from agent.deadline import poll_until
 # per LAUNCHD_SUPERVISION_VERIFY_TIMEOUT); 15s matches _wait_for_launchd_service_pid's budget.
 SUPERVISED_REPLACEMENT_VERIFY_TIMEOUT = 15.0
 
+# [CN-fork] P-124: launchers whose gateway nobody relaunches after it exits. The CN Desktop sets
+# HERMES_DESKTOP_MANAGED on its dashboard, and the gateway is that dashboard's ``gateway restart`` child.
+_LAUNCHERS_WITHOUT_RELAUNCH = (None, "manual", "desktop")
+
 
 def gateway_declares_external_supervisor(pid: int, home: Path | None = None) -> bool:
     """True when the running gateway ``pid`` was launched for an external supervisor.
 
     The supervisor is SELF-declared by the gateway from its launch context: the control socket
-    ``identify`` answer (any launch supervisor other than ``"manual"`` — a custom systemd unit or
+    ``identify`` answer (any launch supervisor other than ``"manual"`` and ``"desktop"``, whose app does
+    not relaunch it — a custom systemd unit or
     launchd agent sets INVOCATION_ID / the XPC name, so the gateway answers ``systemd``/``launchd``
     even though ``_installed_service_kind_for`` saw no canonical unit, and the same supervisor owns
     the respawn), OR the ``--external-supervisor`` argv marker read live (same marker
@@ -40,7 +45,7 @@ def gateway_declares_external_supervisor(pid: int, home: Path | None = None) -> 
     home = home or _get_process_hermes_home()
     identity = identify_gateway(home) or {}
     # Not ``identity["supervisor"]``: the runtime protocol reports a manual gateway as "none".
-    if identity.get("pid") == pid and launch_supervisor(identity) not in (None, "manual"):
+    if identity.get("pid") == pid and launch_supervisor(identity) not in _LAUNCHERS_WITHOUT_RELAUNCH:
         return True
     argv = _capture_gateway_argv(pid)
     if argv is None:

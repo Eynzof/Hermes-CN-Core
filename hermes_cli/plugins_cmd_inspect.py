@@ -110,7 +110,10 @@ def inspect_plugin_source(identifier: str, *, catalog_name: Optional[str] = None
     stops waiting before a slow clone can finish (``plugins.clone_timeout_seconds`` reaches an hour per
     Git step); its Retry must collect that clone's answer, not start another under the same deadline.
     A failed read is never kept, so a Retry after one inspects afresh."""
+    from hermes_cli.cn_bundled_only import install_refusal
     from hermes_constants import get_hermes_home
+    if refused := install_refusal(catalog_name or identifier):  # [CN-fork] P-122: before the dialog's clone
+        return _failure(refused, [], False)
     key = (str(get_hermes_home()), catalog_name or "", identifier)
     now = time.monotonic()
     with _inspections_lock:

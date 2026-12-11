@@ -64,6 +64,8 @@ for name in (*PLATFORMS, "wecom_callback"):
     assert entry.check_fn(), f"platform {name}: requirements are not met"
     print(f"platform {name}: OK")
 
+qr_library_loaded = "PIL" in sys.modules
+
 from tools.registry import registry
 
 tools = {entry.name for entry in registry.get_all_entries()}
@@ -90,6 +92,41 @@ rg = _bundled_rg()
 if getattr(sys, "frozen", False):
     assert rg and Path(rg).is_relative_to(Path(sys._MEIPASS).as_posix()), rg
     print(subprocess.run([rg, "--version"], check=True, capture_output=True, encoding="utf-8").stdout.splitlines()[0])
+
+# [CN-fork] P-120: clearing the Desktop's conflict marker on a fresh home must not look like a running gateway.
+import gateway.status as gateway_status
+
+assert gateway_status.read_runtime_status() is None, gateway_status.read_runtime_status()
+argv, sys.argv = sys.argv, ["hermes", "gateway", "restart"]
+gateway_status.set_gateway_conflict(None)
+assert gateway_status.get_running_pid() is None, "the gateway would refuse to start: it sees itself"
+sys.argv = argv
+
+# [CN-fork] P-121: the first launch is slow. Bundled plugins get a longer deadline, and Feishu leaves PIL alone.
+from hermes_cli.plugins import get_plugin_manager
+from hermes_cli.plugins_loader import _plugin_load_timeout
+
+feishu = next(p for p in get_plugin_manager()._plugins.values() if p.manifest.name == "feishu")
+assert feishu.manifest.source == "bundled" and _plugin_load_timeout(feishu) == 60, feishu.manifest
+assert qr_library_loaded is False, "loading the platforms imported PIL"
+
+# [CN-fork] P-122: another plugin is refused at once, in Chinese, with nothing fetched or left behind.
+if getattr(sys, "frozen", False):
+    from hermes_cli.cn_bundled_only import INSTALL_REFUSED
+    from hermes_cli.plugins_cmd import cmd_install, dashboard_install_plugin
+
+    before = sorted(home.rglob("*"))
+    assert dashboard_install_plugin("", force=False, enable=True, catalog_name="obsidian") == {
+        "ok": False, "error": INSTALL_REFUSED}
+    assert "已随当前版本预装" in dashboard_install_plugin("", force=False, enable=True, catalog_name="feishu")["error"]
+    try:
+        cmd_install("owner/repo")
+    except SystemExit as exc:
+        assert exc.code == 1, exc.code
+    else:
+        raise AssertionError("the install was not refused")
+    assert sorted(home.rglob("*")) == before, set(home.rglob("*")) - set(before)
+    print("Install of another plugin: refused")
 
 assert pm_requests == [], pm_requests
 print("Bundled CN plugins OK, PM requests: 0")

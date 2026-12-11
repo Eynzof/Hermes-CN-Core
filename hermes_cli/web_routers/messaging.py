@@ -1015,10 +1015,24 @@ async def cancel_telegram_onboarding(pairing_id: str):
 # ── platform list / update / test ──────────────────────────────
 
 
+def _load_platforms_unlocked(profile: Optional[str]) -> None:
+    """[CN-fork] P-121: import the profile's platform adapters before ``_profile_scope`` takes its process-wide lock.
+    On the first launch after an install that takes 20 s and more, and ``/api/config`` waited behind it."""
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.catalog_platform_listing import refresh_platform_plugins
+    with _config_profile_scope(profile):
+        try:
+            refresh_platform_plugins()
+            platform_registry.plugin_entries()
+        except Exception:  # health: allow BLE001 -- _messaging_platform_catalog reports an unusable registry itself
+            _log.debug("platform preload failed", exc_info=True)
+
+
 @router.get("/api/messaging/platforms")
 async def get_messaging_platforms(profile: Optional[str] = None):
     # Profile-scoped so the global profile switcher shows the TARGET profile's channel state.
     def _run():
+        _load_platforms_unlocked(profile)
         # Profile-scoped so the dashboard's global profile switcher shows the TARGET profile's channel
         # credentials/state, not the root install's. load_env() honors the HERMES_HOME contextvar override;
         # the gateway status readers do NOT (they resolve process-level paths), so the profile directory is

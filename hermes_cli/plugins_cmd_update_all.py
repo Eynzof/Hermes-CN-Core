@@ -122,6 +122,9 @@ def cmd_update_all(*, yes: bool = False) -> None:
     from hermes_cli.plugins_updates import run_checks
 
     console = _pc()._console()
+    from hermes_cli.cn_bundled_only import update_refusal
+    if refused := update_refusal():  # [CN-fork] P-122
+        _pc()._fail(console, f"[red]错误：[/red]{refused}")
     console.print("[dim]Checking installed plugins for updates...[/dim]")
     from hermes_cli.plugins_cadence import snapshot_installs
     plugins_dir = _pc()._plugins_dir()

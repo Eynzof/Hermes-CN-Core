@@ -1,0 +1,33 @@
+diff --git a/feishu/adapter.py b/feishu/adapter.py
+index a483f966b9..9d6267d1bb 100644
+--- a/feishu/adapter.py
++++ b/feishu/adapter.py
+@@ -4086,22 +4086,20 @@ def _poll_registration(*, device_code: str, interval: int, expire_in: int, domai
+     return None
+ 
+ 
+-try:
+-    import qrcode as _qrcode_mod
+-except (ImportError, TypeError):
+-    _qrcode_mod = None  # type: ignore[assignment]
+-
+-
+ # qrcode is a plugin dependency (pyproject.toml); a home without it reinstalls the plugin.
+ _QR_INSTALL_HINT = "reinstall the plugin (hermes plugins install feishu --force)"
+ 
+ 
+ def _render_qr(url: str) -> bool:
+     """Try to render a QR code in the terminal. Returns True if successful."""
+-    if _qrcode_mod is None:
++    # [CN-fork] P-121: imported when a code is drawn, not when the plugin loads. It pulls in PIL, whose native
++    # libraries take macOS several seconds to check on the first launch after an install.
++    try:
++        import qrcode
++    except (ImportError, TypeError):
+         return False
+     try:
+-        qr = _qrcode_mod.QRCode()
++        qr = qrcode.QRCode()
+         qr.add_data(url)
+         qr.make(fit=True)
+         qr.print_ascii(invert=True)

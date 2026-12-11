@@ -42,6 +42,9 @@ _BARE_MODULE_SCOPE: dict[str, str] = {}  # bare module name -> owning scope_key
 # (#108139). Python cannot kill a thread, so the worker is abandoned as a daemon; the cap bounds how many
 # abandoned loaders one process may accumulate (#98382) — past it, further loads are refused, not run inline.
 _LOAD_TIMEOUT_SECS = 10.0
+# [CN-fork] P-121: for a bundled plugin, unless the user changed the setting. The first launch after an install reads
+# every native library from a cold disk while macOS or an antivirus checks it: Feishu took 10-15 s on a 4-core Mac.
+_BUNDLED_LOAD_TIMEOUT_SECS = 60.0
 _MAX_LOAD_TIMEOUT_SECS = 600.0
 _MAX_ABANDONED_LOADERS = 8
 _LOADER_THREAD_PREFIX = "plugin-load:"  # names each deadline-bounded load worker; the re-arm guard matches it
@@ -103,6 +106,14 @@ def _reserve_abandoned_loader_slot() -> None:
     )
 
 
+def _plugin_load_timeout(ctx: PluginContext) -> float:
+    """[CN-fork] P-121: the deadline for *ctx*'s plugin. A bundled one gets ``_BUNDLED_LOAD_TIMEOUT_SECS`` in place of
+    the default; a value the user set counts for every plugin."""
+    timeout = _resolve_plugin_load_timeout()
+    bundled = getattr(getattr(ctx, "manifest", None), "source", None) == "bundled"
+    return _BUNDLED_LOAD_TIMEOUT_SECS if bundled and timeout == _LOAD_TIMEOUT_SECS else timeout
+
+
 def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[], Any]) -> Any:
     """Run ``fn`` (a plugin's import + ``register()``) under the per-plugin deadline.
 
@@ -119,7 +130,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
             return fn()
         finally:
             outer_scope.remove(ctx)
-    timeout = _resolve_plugin_load_timeout()
+    timeout = _plugin_load_timeout(ctx)
     if timeout <= 0:
         return fn()
     _reserve_abandoned_loader_slot()

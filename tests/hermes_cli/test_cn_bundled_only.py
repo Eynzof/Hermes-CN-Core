@@ -99,6 +99,31 @@ def test_channels_page_install(frozen, monkeypatch):
         "ok": False, "error": INSTALL_REFUSED, "install_command": ""}
 
 
+def test_channels_page_lists_its_platforms_without_the_catalog(frozen, monkeypatch):
+    """P-125: the first list after an upgrade waited more than 30 s for a 6 MB catalog of plugins it cannot install."""
+    from hermes_cli import catalog_platform_listing, plugin_catalog
+    from hermes_cli.web_routers import messaging
+    fetches = []
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda **_kwargs: fetches.append("fetch"))
+    monkeypatch.setattr(catalog_platform_listing, "refresh_platform_plugins", lambda: None)
+    rows = [{"id": name} for name in ("feishu", "weixin", "qqbot", "dingtalk", "wecom", "yuanbao")]
+    monkeypatch.setattr(messaging, "_messaging_platform_catalog", lambda: rows)
+    monkeypatch.setattr(messaging, "_platform_payloads", lambda _home, entries: entries)
+    listing = asyncio.run(messaging.get_messaging_platforms())
+    assert listing["platforms"] == rows
+    assert listing["available"] == []
+    assert fetches == []
+
+
+def test_source_install_still_reads_the_catalog(home, monkeypatch):
+    from hermes_cli import plugin_catalog
+    from hermes_cli.catalog_platform_listing import available_catalog_platforms
+    reads = []
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: reads.append("read") or [])
+    assert available_catalog_platforms(provided=()) == []
+    assert reads == ["read"]
+
+
 def test_the_installer_every_surface_ends_in_refuses_too(frozen):
     from hermes_cli.plugins_cmd import PluginOperationError, _install_plugin_core
     with pytest.raises(PluginOperationError, match=INSTALL_REFUSED):

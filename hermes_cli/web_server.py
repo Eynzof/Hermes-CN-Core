@@ -768,6 +768,10 @@ def _spawn_gateway_restart(profile: Optional[str] = None, *, interrupt: bool = F
     if recent is not None:
         spawned_at, recent_proc, recent_command = recent
         age = time.monotonic() - spawned_at if recent_command == tuple(subcommand) else None
+        # [CN-fork] P-123: a restart that failed brings nothing back to wait for. Answering with it showed the user
+        # the old error again instead of trying.
+        if recent_proc.poll() not in (None, 0):
+            age = None
         if age is not None and age < GATEWAY_RESTART_COOLDOWN_SECONDS:
             _log.info(
                 "Coalescing gateway restart: one was started %.1fs ago "

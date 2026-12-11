@@ -536,6 +536,8 @@ def _admit_and_save_plugin_sets(
         if console is not None:
             from pm.nix_admission import nix_package
 
+            if getattr(sys, "frozen", False):  # [CN-fork] P-122: `hermes pm install` cannot help here
+                _fail(console, f"[red]✗[/red] {escape(str(exc))}")
             console.print(f"[red]✗[/red] {action} refused: {exc}")
             # A Nix refusal names its own remedy; `hermes pm install` cannot add to the package.
             retry = "" if nix_package() is not None else " Run `hermes pm install` to resolve dependencies, then retry."

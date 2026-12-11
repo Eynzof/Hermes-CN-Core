@@ -510,6 +510,36 @@ class TestLoadIsolation:
                 del sys._load_thread
 
 
+class TestBundledLoadDeadline:
+    """P-121: the first launch after an install is slow, so bundled plugins get a longer default deadline."""
+
+    @pytest.mark.parametrize(("configured", "source", "expected"), [
+        (None, "bundled", 60), (10, "bundled", 60), (None, "user", 10), (None, "project", 10), (None, "entrypoint", 10),
+        (25, "bundled", 25), (25, "user", 25), (0, "bundled", 0),
+    ])
+    def test_deadline(self, hermes_home, configured, source, expected):
+        from types import SimpleNamespace
+        from hermes_cli.plugins_loader import _plugin_load_timeout
+        plugins = {} if configured is None else {"load_timeout_seconds": configured}
+        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": plugins}))
+        assert _plugin_load_timeout(SimpleNamespace(manifest=SimpleNamespace(source=source))) == expected
+
+    def test_bundled_plugin_outlives_the_default_deadline(self, hermes_home, tmp_path, monkeypatch):
+        from hermes_cli import plugins_loader
+        monkeypatch.setattr(plugins_loader, "_LOAD_TIMEOUT_SECS", 0.2)
+        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["slow", "slow_user"],
+                                                                              "load_timeout_seconds": 0.2}}))
+        bundled = tmp_path / "bundled"
+        bundled.mkdir()
+        monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
+        _write_plugin(bundled, "slow", register_body="import time; time.sleep(0.6)")
+        _write_plugin(hermes_home / "plugins", "slow_user", register_body="import time; time.sleep(0.6)")
+        mgr = PluginManager()
+        mgr.discover_and_load()
+        assert mgr._plugins["slow"].enabled, mgr._plugins["slow"].error
+        assert "timed out" in mgr._plugins["slow_user"].error
+
+
 class TestBundledKeyShadowing:
     def test_impostor_dir_cannot_claim_a_bundled_key(self, tmp_path, monkeypatch, caplog):
         """``~/.hermes/plugins/impostor_dir/plugin.yaml`` with ``name: <bundled key>`` used to displace the

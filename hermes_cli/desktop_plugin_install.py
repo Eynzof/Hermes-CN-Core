@@ -99,8 +99,11 @@ def install_desktop_plugin(identifier: str, *, ref: Optional[str], catalog_name:
     name with the package marker Electron writes, so the Plugins page pairs the two rows; a desktop-only
     repository keeps its Git-derived folder name and carries no marker.
     """
+    from hermes_cli.cn_bundled_only import install_refusal
     from hermes_cli.plugins_cmd_inspect import _desktop_folder_name, detect_components
 
+    if refused := install_refusal(catalog_name or identifier):  # [CN-fork] P-122
+        return _failure(refused)
     pc = _pc()
     sha = (ref or "").strip().lower()
     try:

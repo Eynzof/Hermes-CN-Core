@@ -172,6 +172,9 @@ def install_catalog_platform(name: str) -> dict[str, Any]:
 
     if (present := _already_installed(name)) is not None:
         return present
+    from hermes_cli.cn_bundled_only import install_refusal
+    if refused := install_refusal(name):  # [CN-fork] P-122: before the catalog is fetched
+        return {"ok": False, "error": refused, "install_command": ""}
     row = next((r for r in available_catalog_platforms() if r.name == name), None)
     if row is None:
         return {"ok": False, "error": f"'{name}' is not a catalog platform this home can add.", "install_command": ""}

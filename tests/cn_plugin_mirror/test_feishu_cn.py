@@ -114,3 +114,19 @@ def test_sdk_stays_unimported_until_connect_and_builders_fall_back(monkeypatch):
     request = feishu.FeishuAdapter._build_create_message_request("chat_id", body)
     assert (body.receive_id, body.uuid) == ("oc_chat", "uuid-1")
     assert request.receive_id_type == "chat_id" and request.request_body is body
+
+
+def test_loading_the_plugin_does_not_import_the_qr_library():
+    """P-121: qrcode pulls in PIL, whose native libraries made the first launch after an install overrun the plugin
+    load deadline, so the channel was missing until the next launch."""
+    import subprocess
+    from tests.cn_plugin_mirror.conftest import ROOT
+
+    code = ("import sys; import hermes_bootstrap; from tests.cn_plugin_mirror.conftest import load_mirror_plugin as load\n"
+            "adapter = load('feishu', 'adapter'); load('feishu', 'register')\n"
+            "print(sorted(m for m in ('qrcode', 'PIL', 'lark_oapi') if m in sys.modules))\n"
+            "print(adapter._render_qr('https://example.com'))")
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, encoding="utf-8", check=False)
+    lines = done.stdout.splitlines()
+    assert lines and lines[0] == "[]", done.stdout + done.stderr
+    assert lines[-1] == "True", done.stdout + done.stderr

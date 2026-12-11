@@ -236,6 +236,9 @@ def _exchange(process, message, *, callbacks, pause_event):
 
 
 def _request(operation, arguments, *, callbacks=None, pause_event=None, project_root=None):
+    if getattr(sys, "frozen", False):  # [CN-fork] P-122: no interpreter here could run the worker
+        from hermes_cli.cn_bundled_only import PACKAGES_REFUSED, PACKAGES_REMEDY
+        raise InstallError("pm", PACKAGES_REFUSED, PACKAGES_REMEDY)
     from pm import receipt
     from pm.registry import package_definitions
 

@@ -531,7 +531,10 @@ def cmd_pack_install(source: str, *, force: bool = False) -> None:
     """``hermes plugins pack install <path-or-url>``: mandatory review screen -> one pack-level
     consent -> pinned fan-out installs -> per-plugin capability consent. Exit 1 if any failed."""
     from hermes_cli.plugins_cmd import _ask_yes, _console, _fail, _is_tty
+    from hermes_cli.cn_bundled_only import install_refusal
     console = _console()
+    if refused := install_refusal():  # [CN-fork] P-122
+        _fail(console, f"[red]错误：[/red]{refused}")
     pack, resolved = _load_and_review(console, source)
 
     # Mandatory review confirmation — no --yes in v1 (arbitrary third-party code × N).

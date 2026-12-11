@@ -188,7 +188,8 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
         "description": (
             "Deadline (seconds) for one plugin's import + register() at load. A plugin that "
             "overruns it is skipped with the reason 'load timed out' and the rest keep loading. "
-            "0 disables the deadline; values above 600 are clamped."
+            "0 disables the deadline; values above 600 are clamped. At the default of 10, "
+            "plugins bundled with Hermes get 60 seconds."
         ),
     },
     # --- CN fork: Desktop settings fields ---

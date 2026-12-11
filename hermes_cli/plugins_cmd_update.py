@@ -155,8 +155,11 @@ def _update_one_locked(name: str, target: Path, console, *, interactive: bool = 
 
 def cmd_update(name: str, *, interactive: bool = True, force: bool = False) -> None:
     """``hermes plugins update <name> [--force]``: :func:`update_one`, exit 1 on a refusal."""
+    from hermes_cli.cn_bundled_only import update_refusal
     from hermes_cli.plugins_cmd_catalog import RepinConsentRequired
     console = _pc()._console()
+    if refused := update_refusal():  # [CN-fork] P-122
+        _pc()._fail(console, f"[red]错误：[/red]{refused}")
     target = _pc()._require_installed_plugin(name, _pc()._plugins_dir(), console)
     try:
         if update_one(name, target, console, interactive=interactive, force=force):
@@ -347,7 +350,10 @@ def dashboard_update_user_plugin(name: str, *, accept_capabilities: bool = False
     (Update all) applies :func:`~hermes_cli.plugins_auto_update.unattended_gate` inside the lock: a hold
     recorded after the check returns ``{"ok": False, "held": True}``, a widening Git update
     ``consent_required``."""
+    from hermes_cli.cn_bundled_only import update_refusal
     from hermes_cli.plugins_auto_update import HeldWithRef, plugin_update_lock, unattended_gate
+    if refused := update_refusal():  # [CN-fork] P-122
+        return {"ok": False, "error": refused}
     target = _pc()._user_installed_plugin_dir(name)
     if target is None:
         return {"ok": False, "error": f"Plugin '{name}' was not found under {_pc()._plugins_dir()}."}

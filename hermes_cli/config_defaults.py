@@ -1683,7 +1683,8 @@ DEFAULT_CONFIG = {
         "hook_callback_timeout": 30,
         # Deadline (seconds) for one plugin's import + register() at load. A plugin that overruns it is
         # skipped with the reason "load timed out" and the rest keep loading; the stuck worker thread is
-        # abandoned. 0 = no deadline (load inline). Max 600.
+        # abandoned. 0 = no deadline (load inline). Max 600. [CN-fork] P-121: at this default, plugins bundled
+        # with Hermes get 60 s.
         "load_timeout_seconds": 10,
         # Read-only plugin update-check cadence, hours (gateway tick; 0 disables). Applying stays
         # explicit: `hermes plugins update <name>`, or auto_apply below (catalog and tracked git

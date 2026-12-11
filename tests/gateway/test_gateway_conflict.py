@@ -62,6 +62,17 @@ def test_set_gateway_conflict_set_and_clear(runtime_dir):
     assert "gateway_conflict" not in gs.read_runtime_status()
 
 
+def test_clearing_a_conflict_on_a_fresh_home_does_not_claim_a_running_gateway(runtime_dir, monkeypatch):
+    """P-120: ``hermes gateway restart`` clears the marker and then runs the gateway in the same process. On a home
+    that never ran one the clear wrote a status record with its own pid, and the start was refused."""
+    import gateway.status as gs
+
+    monkeypatch.setattr(sys, "argv", ["hermes", "gateway", "restart"])
+    gs.set_gateway_conflict(None)
+    assert gs.read_runtime_status() is None
+    assert gs.get_running_pid() is None
+
+
 def test_classify_port_conflict_no_psutil(runtime_dir, monkeypatch):
     import gateway.status as gs
 

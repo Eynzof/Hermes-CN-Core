@@ -503,6 +503,9 @@ def _install_plugin_core(
     caution scan verdict on its own when *force* only means "replace the existing tree" (an update's
     re-clone); None lets *force* decide both, as ``install --force`` does. *inspected_sha*: see
     :func:`_clone_at_reviewed_commit`."""
+    from hermes_cli.cn_bundled_only import install_refusal
+    if refused := install_refusal(catalog["name"] if catalog else identifier):  # [CN-fork] P-122
+        raise _pc().PluginOperationError(refused)
     requested_revision = _pc()._normalize_exact_revision(ref) if ref is not None else None
     try:
         git_url, subdir = _pc()._resolve_git_url(identifier)
@@ -737,7 +740,10 @@ def cmd_install(
     description, clone line and default "Installed" panel do not.
     """
     from hermes_cli import plugins_cmd_catalog as catalog
+    from hermes_cli.cn_bundled_only import install_refusal
     console = _pc()._console()
+    if refused := install_refusal(identifier):  # [CN-fork] P-122
+        _pc()._fail(console, f"[red]错误：[/red]{refused}")
     entry, identifier = _announce_source(identifier, console, brief=brief)
     if allow_removed:
         console.print(
@@ -1034,6 +1040,9 @@ def dashboard_install_plugin(
     re-pinned since, is refused. *unattended* (an automatic install nobody asked for) never lifts a
     ``plugins.disabled`` entry, one written while the download ran included: the plugin is placed but
     left off (``"enabled": False, "kept_disabled": True``)."""
+    from hermes_cli.cn_bundled_only import install_refusal
+    if refused := install_refusal(catalog_name or identifier):  # [CN-fork] P-122
+        return {"ok": False, "error": refused}
     if assume_deps_consent is None:
         assume_deps_consent = enable and not force
     step = on_step or (lambda _phase: None)

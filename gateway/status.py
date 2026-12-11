@@ -1300,7 +1300,13 @@ def set_gateway_conflict(detail: Optional[dict]) -> None:
     gateway starts in the foreign one's place.
     """
     path = _get_runtime_status_path()
-    payload = _read_json_file(path) or _build_runtime_status_record()
+    payload = _read_json_file(path)
+    if payload is None:
+        # P-120: nothing to clear. A record built here would carry this helper's own pid, and the gateway it goes on
+        # to run in this process would then refuse to start because "a gateway is already running" (itself).
+        if detail is None:
+            return
+        payload = _build_runtime_status_record()
     payload.setdefault("platforms", {})
     if detail is None:
         payload.pop("gateway_conflict", None)

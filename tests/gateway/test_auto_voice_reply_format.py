@@ -1,6 +1,7 @@
 """Tests for gateway auto-TTS voice reply audio format selection."""
 
 import orjson
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 

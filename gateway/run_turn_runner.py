@@ -863,7 +863,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # the destination the connector just refused.
                 raise
             except Exception as e:
-                logger.warning("Button-based approval failed, falling back to text: %s", e)
+                logger.warning("Button-based approval failed, falling back to text: %s", e, exc_info=True)
         # Plain-text prompt with the adapter's typed prefix (e.g. `!approve`): typed "/" is blocked
         # in Slack threads and reserved by Matrix clients.
         msg = approval_text_prompt(adapter, ctx._status_chat_id, ctx.session_key or "", approval_data.get("request_id"),
@@ -892,7 +892,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # Nobody else can still show a background child's prompt: undelivered fails it closed.
                 raise RuntimeError("Approval notification was not delivered")
         except Exception as e:
-            logger.error("Failed to send approval request: %s", e)
+            logger.error("Failed to send approval request: %s", e, exc_info=True)
             if background:
                 raise
 

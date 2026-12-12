@@ -1112,7 +1112,7 @@ def _brace_open_depths(line: str, mask: bytearray) -> list[int]:
     return depths
 
 
-def _transform_ternary_line(line: str) -> tuple[str, list[str]]:
+def _transform_ternary_line(line: str) -> tuple[str, list[str]]:  # health: allow CC -- faithful port of the vendored shell_compat scanner; keep the upstream state machine intact
     """Rewrite ternary ``$cond ? $true : $false`` into an ``if`` statement."""
     warnings: list[str] = []
     if "?" not in line:
@@ -1325,7 +1325,7 @@ def _interp_edge_or_literal(line: str, mask: bytearray, k: int) -> str:
     return "literal" if line[s] in "'\"" else "edge"
 
 
-def _transform_chain_line(line: str) -> tuple[str, list[str]]:
+def _transform_chain_line(line: str) -> tuple[str, list[str]]:  # health: allow CC -- faithful port of the vendored shell_compat scanner; keep the upstream state machine intact
     """Rewrite pipeline chain operators ``&&`` and ``||``.
 
     Chain operators are LEFT-associative in PowerShell 7

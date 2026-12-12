@@ -94,13 +94,10 @@ def _discussion_limits(root: Path) -> discussion.DiscussionLimits:
     """Read the room owner's config, never the current member's profile scope. A malformed value
     keeps today's defaults (logged) rather than taking every room on this store offline."""
     from hermes_cli.config_effective import load_user_config_effective
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tui_gateway.launch_profile_policy import profile_config_scope
 
-    token = set_hermes_home_override(str(root))
-    try:
+    with profile_config_scope(str(root)):
         config = load_user_config_effective(root / "config.yaml")
-    finally:
-        reset_hermes_home_override(token)
     try:
         rooms = config.get("hosted_rooms", {})
         if not isinstance(rooms, Mapping):

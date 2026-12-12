@@ -204,10 +204,7 @@ def in_owner_home(bound: Optional[dict[str, Any]], fn: Callable[[], Any]) -> Cal
         return fn
 
     def _run() -> Any:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        token = set_hermes_home_override(str(home))
-        try:
+        from tui_gateway.launch_profile_policy import profile_config_scope
+        with profile_config_scope(str(home)):
             return fn()
-        finally:
-            reset_hermes_home_override(token)
     return _run

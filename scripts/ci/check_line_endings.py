@@ -29,7 +29,7 @@ _BAD_INDEX = {"i/crlf", "i/mixed"}
 
 
 def offenders(root: Path) -> list[str]:
-    proc = subprocess.run(["git", "ls-files", "--eol", "-z"], cwd=root, capture_output=True,
+    proc = subprocess.run(["git", "ls-files", "--eol", "-z"], cwd=root, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                           stdin=subprocess.DEVNULL, timeout=120, check=False)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())

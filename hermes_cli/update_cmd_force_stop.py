@@ -67,7 +67,7 @@ def _kill_scope(unit: str) -> None:
     if not (found := locate_command("systemctl").command):
         return
     with suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([*found, "--user", "kill", "--signal=SIGKILL", unit], capture_output=True, timeout=15,
+        subprocess.run([*found, "--user", "kill", "--signal=SIGKILL", unit], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=15,
                        stdin=subprocess.DEVNULL, env=systemd_user_bus_env(), check=False)
 
 

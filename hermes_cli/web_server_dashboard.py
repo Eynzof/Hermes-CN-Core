@@ -889,14 +889,10 @@ def _launch_profile_scope():
     """Resolve config as the launch profile's, whichever profile the request is scoped to: home and
     secrets switch together, so the launch config's ``${VAR}`` refs (and its last-good copy) never
     expand through another profile's secrets."""
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_cli.web_server_profiles import _config_profile_scope
-    token = set_hermes_home_override(None)
-    try:
-        with _config_profile_scope(None):
-            yield
-    finally:
-        reset_hermes_home_override(token)
+    from hermes_constants import get_process_hermes_home
+    from tui_gateway.launch_profile_policy import profile_config_scope
+    with profile_config_scope(get_process_hermes_home()):
+        yield
 
 
 def _plugin_enable_sets_here() -> tuple[set, set]:

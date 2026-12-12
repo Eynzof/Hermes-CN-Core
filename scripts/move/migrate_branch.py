@@ -67,7 +67,7 @@ class Chunk:
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(["git", *args], check=False, capture_output=True, text=True, encoding="utf-8",
+    result = subprocess.run(["git", *args], check=False, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), text=True, encoding="utf-8",
                             errors="replace", timeout=GIT_TIMEOUT_S)
     if check and result.returncode != 0:
         raise Stop(f"git {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
@@ -384,7 +384,7 @@ def run_codemod(chunk: Chunk, paths: list[str], state: dict) -> None:
     tool = state_dir() / "codemod"
     env = {**os.environ, "PYTHONPATH": str(tool)}
     result = subprocess.run([sys.executable, str(tool / CODEMOD), "--from-commit", chunk.rename, "--paths", *paths],
-                            check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            check=False, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), text=True, encoding="utf-8", errors="replace",
                             env=env, timeout=CODEMOD_TIMEOUT_S)
     print(result.stdout + result.stderr, end="")
     summary = re.search(r"^rewritten=\d+ flagged=\d+ failed=(\d+)$", result.stdout, re.MULTILINE)
@@ -408,7 +408,7 @@ def extract_codemod(onto: str) -> None:
     tool = state_dir() / "codemod"
     shutil.rmtree(tool, ignore_errors=True)
     archive = subprocess.run(["git", "archive", "--format=tar", onto, "scripts/move"], check=False,
-                             capture_output=True, timeout=GIT_TIMEOUT_S)
+                             capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=GIT_TIMEOUT_S)
     if archive.returncode != 0:
         raise Stop(f"{onto} has no scripts/move/: {archive.stderr.decode()}")
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:

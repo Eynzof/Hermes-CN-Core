@@ -129,21 +129,16 @@ def delegated_profile_scope(home: Any) -> Iterator[None]:
         yield
         return
     from agent.secret_scope import (
-        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+        reset_multiplex_context, set_multiplex_context,
     )
     from gateway.hosted_room_execution_policy import bind_profile_routed, reset_profile_routed
-    from hermes_cli.env_loader import hydrate_profile_secret_sources
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from tools.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
-    from tui_gateway.launch_profile_policy import owner_secret_scope
+    from agent.runtime_scope import bind_profile_scope
 
     routed = hermes_home_key(home) != hermes_home_key(get_routing_process_hermes_home())
-    hydrate_profile_secret_sources(home)
     # Each step is entered inside the stack, so one that raises unwinds the ones already bound and the
     # parent never stays in the child's profile (same discipline as the gateway's routed-turn scope).
     with contextlib.ExitStack() as stack:
-        stack.callback(reset_hermes_home_override, set_hermes_home_override(str(home)))
-        stack.callback(reset_secret_scope, set_secret_scope(owner_secret_scope(home), profile_home=str(home)))
+        stack.enter_context(bind_profile_scope(home))
         # This route's own scope marks the child: a hosted room's execution
         # policy was signed for the delegating member's profile and must not
         # govern this differently-profiled child's approval decisions, and the
@@ -151,7 +146,6 @@ def delegated_profile_scope(home: Any) -> Iterator[None]:
         stack.callback(reset_profile_routed, bind_profile_routed())
         if routed:
             stack.callback(reset_multiplex_context, set_multiplex_context(True))
-        stack.callback(reset_terminal_scope, install_profile_terminal_scope(home))
         yield
 
 

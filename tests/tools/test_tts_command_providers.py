@@ -518,7 +518,7 @@ class TestTextToSpeechToolWithCommandProvider:
             "type": "command", "command": "sh -c 'cp {input_path} {output_path}'", "output_format": "mp3"}}}
         out = tmp_path / f"x$(touch {marker}).mp3"
         with patch("tools.tts_tool._load_tts_config", return_value=cfg):
-            data = json.loads(text_to_speech_tool(text="hi", output_path=str(out)))
+            data = orjson.loads(text_to_speech_tool(text="hi", output_path=str(out)))
         assert not marker.exists()
         assert data["success"] is True, data
         assert data["file_path"] == str(out) and out.exists()

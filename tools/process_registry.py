@@ -28,6 +28,7 @@ _IS_WINDOWS = is_windows()
 _IS_LINUX = is_linux()
 # [CN-fork] P-058: the Windows background spawn follows the resolved shell
 # (git-bash → pwsh → powershell), so the shell-aware wrapper builders are imported here.
+from tools.environments.local_background import _build_bash_background_script, _build_powershell_background_script
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
 from tools.environments.local import (
     _append_dropped_path_entries,
@@ -2124,7 +2125,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _status_head(session: ProcessSession) -> dict:
         return {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
 
-    def poll(self, session_id: str, offset: int = None, acknowledge: bool = False) -> dict:
+    def poll(self, session_id: str, offset: int | None = None, acknowledge: bool = False) -> dict:
         """Check status and get new output for a background process.
 
         [CN-fork] P-061: ``offset`` (optional line number) turns poll into a
@@ -2231,7 +2232,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return result
 
     def wait(
-        self, session_id: str, timeout: int = None, *,
+        self, session_id: str, timeout: int | None = None, *,
         pattern: str | None = None, inactivity_timeout: int | None = None, since_chars: int = 0,
     ) -> dict:
         """Block until the process exits, the timeout elapses, the user interrupts, or a

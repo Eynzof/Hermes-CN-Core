@@ -620,7 +620,7 @@ async def _handle_drive_comment_event(client: Any, data: Any, *, self_open_id: s
     # Access control. Wiki-hosted docs report their underlying obj token, so when no exact rule
     # matched and the config has wiki: keys, reverse-lookup the wiki node.
     from plugins.platforms.feishu.feishu_comment_rules import load_config, resolve_rule, is_user_allowed, has_wiki_keys
-    comments_cfg = load_config()
+    comments_cfg = await asyncio.to_thread(load_config)
     rule = resolve_rule(comments_cfg, file_type, file_token)
     if rule.match_source in {"wildcard", "top"} and has_wiki_keys(comments_cfg) and (wiki_token := await _reverse_lookup_wiki_token(client, file_type, file_token)):
         rule = resolve_rule(comments_cfg, file_type, file_token, wiki_token=wiki_token)
@@ -630,11 +630,12 @@ async def _handle_drive_comment_event(client: Any, data: Any, *, self_open_id: s
         return logger.info("[Feishu-Comment] User %s denied (policy=%s, rule=%s)", from_open_id, rule.policy, rule.match_source)
     logger.info("[Feishu-Comment] Access granted: user=%s policy=%s rule=%s", from_open_id, rule.policy, rule.match_source)
     reaction_kwargs = dict(file_token=file_token, file_type=file_type, reply_id=reply_id, reaction_type="OK")
+    pending = [query_document_meta(client, file_token, file_type),
+               batch_query_comment(client, file_token, file_type, comment_id)]
     if reply_id:
-        asyncio.ensure_future(update_comment_reaction(client, "add", **reaction_kwargs))
+        pending.append(update_comment_reaction(client, "add", **reaction_kwargs))
     logger.info("[Feishu-Comment] [Step 2/5] Parallel fetch: doc meta + comment batch_query")
-    doc_meta, comment_detail = await asyncio.gather(asyncio.ensure_future(query_document_meta(client, file_token, file_type)),
-                                                    asyncio.ensure_future(batch_query_comment(client, file_token, file_type, comment_id)))
+    doc_meta, comment_detail, *_ = await asyncio.gather(*pending)
     doc = dict(doc_title=doc_meta.get("title", "Untitled"), doc_url=doc_meta.get("url", ""), file_token=file_token, file_type=file_type, self_open_id=self_open_id)
     is_whole = bool(comment_detail.get("is_whole"))
     logger.info("[Feishu-Comment] Comment context: title=%s is_whole=%s", doc["doc_title"], is_whole)

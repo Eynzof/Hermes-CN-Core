@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -117,13 +118,14 @@ def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", *args], cwd=repo, capture_output=True, text=True, check=False,
         env={
-            "PATH": str(Path(sys.executable).parent) + ";" + str(Path(sys.executable).parent),
+            **os.environ,
             "HOME": str(repo.parent),
             "GIT_AUTHOR_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test",
             "GIT_COMMITTER_EMAIL": "test@example.com",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
         },
     )
     assert proc.returncode == 0, f"git {' '.join(args)} failed:\n{proc.stderr}"

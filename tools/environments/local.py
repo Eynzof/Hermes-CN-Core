@@ -1,8 +1,8 @@
 """Local execution environment — spawn-per-call with session snapshot."""
 
-import base64
+from tools.environments.local_background import _quote_bash_path
+
 import contextlib
-import gzip
 import logging
 import ntpath
 import os
@@ -202,10 +202,6 @@ def _bash_safe_path(path: str) -> str:
     return _windows_to_msys_path(path).replace("\\", "/") if _IS_WINDOWS and path else path
 
 
-def _quote_bash_path(path: str) -> str:
-    """Quote *path* for safe interpolation into a Git Bash script on Windows."""
-    import shlex
-    return shlex.quote(_bash_safe_path(path))
 
 
 def _cwd_usable(path: str) -> bool:
@@ -1305,111 +1301,13 @@ def _resolve_pwsh_session_reuse(shell_type: str) -> bool:
 class _SessionFallback(Exception):
     """Raised inside a fast path to punt a command to the spawn path."""
 
-_SIMPLE_COMMAND_PATTERNS = (
-    "dir", "echo", "type", "copy", "move", "del", "erase",
-    "mkdir", "md", "rmdir", "rd", "cd", "chdir", "cls",
-    "ver", "whoami", "hostname", "where",
+from tools.environments.local_cmd import (
+    is_simple_command, _cmd_fast_path_eligible, _resolve_cmd_fast_path, _decode_cmd_output, _encode_startup_script,
 )
 
-_SIMPLE_COMMAND_RE = re.compile(
-    r"^(?:" + "|".join(_SIMPLE_COMMAND_PATTERNS) + r")\b",
-    re.IGNORECASE,
-)
 
-_CMD_METACHAR_RE = re.compile(r"""[|&<>;`$%()'\"^!*?\[\]{}\n\r]""")
 
-_CMD_STATEFUL_RE = re.compile(
-    r"^(?:cd|chdir|pushd|popd|set|setx|start|call|exit)\b", re.IGNORECASE
-)
 
-def is_simple_command(command: str) -> bool:
-    """True when *command* looks like a bare cmd.exe-compatible builtin.
-
-    Coarse classifier from the P-042 plan: matches on the leading verb only
-    (``dir``/``echo``/``type``/``copy``/``move``/``del``/``mkdir``/``rmdir``/
-    ``cd`` …).  Callers that actually *route* to cmd.exe must additionally pass
-    :func:`_cmd_fast_path_eligible`, which rejects metacharacters and stateful
-    builtins so behaviour can't diverge from PowerShell.
-    """
-    return bool(command and _SIMPLE_COMMAND_RE.match(command.strip()))
-
-def _cmd_fast_path_eligible(command: str) -> bool:
-    """Strict gate: *command* is a bare builtin AND safe to run via cmd.exe.
-
-    Requires :func:`is_simple_command`, no shell metacharacters (so quoting /
-    redirection / chaining / globbing can't be reinterpreted), and no cwd/env-
-    mutating builtin (a one-shot ``cmd /c`` couldn't persist the change the
-    tracked session expects).  Everything it rejects simply falls through to the
-    unchanged PowerShell path — safety over coverage.
-    """
-    if not command:
-        return False
-    stripped = command.strip()
-    if not is_simple_command(stripped):
-        return False
-    if _CMD_METACHAR_RE.search(stripped):
-        return False
-    if _CMD_STATEFUL_RE.match(stripped):
-        return False
-    return True
-
-def _resolve_cmd_fast_path(shell_type: str) -> bool:
-    """True when the opt-in cmd.exe fast path is enabled (Windows + PowerShell).
-
-    Canonical setting ``terminal.cmd_fast_path`` in config.yaml; the internal
-    ``HERMES_CMD_FAST_PATH`` env var bridges it and wins when set.  Default OFF
-    — the persistent-session fast path is faster and preserves PowerShell
-    semantics, so cmd.exe routing is only for deployments that opt in.
-    """
-    if not _IS_WINDOWS or shell_type not in ("powershell", "pwsh"):
-        return False
-    override = os.environ.get("HERMES_CMD_FAST_PATH")
-    if override is not None:
-        return override.strip().lower() in ("1", "true", "yes", "on")
-    try:
-        from hermes_cli.config import load_config
-
-        cfg = load_config() or {}
-        return bool((cfg.get("terminal") or {}).get("cmd_fast_path", False))
-    except Exception:
-        return False
-
-def _decode_cmd_output(data: bytes) -> str:
-    """Decode cmd.exe output: UTF-8 first, then the system ANSI code page.
-
-    cmd builtins emit text in the console/OEM code page (cp936/GBK on a Chinese
-    Windows), so a hard UTF-8 decode would mojibake CJK.  Mirrors the file-read
-    fallback in file_operations (``_decode_file_bytes``).
-    """
-    if not data:
-        return ""
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    if _IS_WINDOWS:
-        try:
-            return data.decode("mbcs", errors="replace")
-        except (LookupError, ValueError):
-            pass
-    return data.decode("utf-8", errors="replace")
-
-def _encode_startup_script(script: str) -> str:
-    """Encode a multi-line startup script as a self-decoding one-liner.
-
-    Long multi-line scripts passed through the Windows command line to MSYS2
-    bash get corrupted (argv quoting heuristics).  A single-line base64+gzip
-    payload contains only safe ASCII characters and sidesteps every quoting
-    issue; the receiving shell decodes and evals it.
-
-    Ported from kimix ``bash_tool._encode_startup_script`` (stdlib
-    ``base64``/``gzip`` replace kimix's ``pybase64`` — identical output).
-    This is one third of the interactive-Git-Bash bootstrap set, together
-    with :func:`bash_compatibility_prelude` (bash_fix.py) and
-    :func:`_with_msystem_neutralized`.
-    """
-    payload = base64.b64encode(gzip.compress(script.encode("utf-8"))).decode("ascii")
-    return "eval \"$(printf '%s' '" + payload + "' | base64 -d | gzip -d)\""
 
 def _where_git_executables() -> list[str]:
     """Return candidate git.exe paths reported by ``where.exe git``.
@@ -1620,7 +1518,7 @@ def _is_wsl_bash_launcher(bash_path: str) -> bool:
             # Git Bash / MSYS reports "MINGW64_NT-..." / "MSYS_NT-...".
             probe = subprocess.run(
                 [bash_path, "--noprofile", "--norc", "-c", "uname -sr"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1856,117 +1754,7 @@ def _resolve_shell() -> tuple[str, str]:
 
     raise RuntimeError("No usable shell found.")
 
-def _build_powershell_background_script(
-    command: str,
-    cwd: str,
-    shell_type: str,
-    cwd_file: str | None = None,
-) -> str:
-    """Build a PowerShell wrapper suitable for detached background processes.
 
-    Mirrors ``LocalEnvironment._wrap_command_powershell`` but omits the stdout
-    CWD marker (background output goes to the process-registry buffer) and only
-    persists the final CWD to *cwd_file* when one is provided.
-
-    Args:
-        command: Raw user command (will be down-levelled for PS5.1 unless
-            *shell_type* is ``pwsh``).
-        cwd: Working directory to switch to before running *command*.
-        shell_type: ``pwsh`` or ``powershell``.
-        cwd_file: Optional path to write the final working directory to.
-            When provided, the wrapper writes ``(Get-Location).Path`` to this
-            file so ``LocalEnvironment._update_cwd`` can pick it up.
-
-    Returns:
-        A multi-line PowerShell script ready for ``-Command``.
-    """
-    # Same PowerShell-aware quoting repair as the foreground wrapper, and like
-    # there it runs FIRST, before any PS7→5.1 transform: fix unclosed
-    # strings/here-strings/comments so the background script stays legal.
-    # (No warning channel here — background output goes to the
-    # process-registry buffer.)
-    if command.strip():
-        fix = fix_pwsh_command(command)
-        if fix is not None and fix.changed:
-            command = fix.command
-    if shell_type != "pwsh":
-        command, _ = pwsh_transform(command)
-
-    escaped = command.replace("'", "''")
-    quoted_cwd = cwd.replace("'", "''")
-
-    parts = [
-        # Force UTF-8 output encoding for stdout/stderr.
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
-        "$OutputEncoding=[System.Text.Encoding]::UTF8",
-        # Set native command argument passing to Windows (backward-compat) mode.
-        # PS 7.3+ defaults to 'Standard' which can break legacy tools.
-        "if (Get-Command -Name pwsh -ErrorAction SilentlyContinue) { $PSNativeCommandArgumentPassing = 'Windows' }",
-        "$ErrorActionPreference = 'Continue'",
-        f"Set-Location -LiteralPath '{quoted_cwd}' -ErrorAction SilentlyContinue",
-        f"if ($?) {{ Set-Location -LiteralPath '{quoted_cwd}' }} else {{ exit 126 }}",
-        # Run the command and flush PowerShell's formatting pipeline.
-        # ``-Stream`` emits each object's rendered text as it arrives instead
-        # of accumulating everything until the pipeline completes — without
-        # it, output produced before a timeout kill is lost entirely.
-        # ``try/catch`` protects against malformed user commands so the exit
-        # code and cwd file are always written.  Parity with spawn path.
-        f"try {{ Invoke-Expression '{escaped}' | Out-String -Width 4096 -Stream | Write-Output }} catch {{ $_ | Out-String -Width 4096 -Stream | Write-Output }}",
-        # ``$Error.Count`` catches non-terminating errors that don't set
-        # ``$LASTEXITCODE`` (e.g. ``Get-ChildItem`` on a missing path).
-        "$hermes_ec = $LASTEXITCODE; if ($null -eq $hermes_ec -and $Error.Count -gt 0) { $hermes_ec = 1 }",
-    ]
-
-    if cwd_file:
-        quoted_cwd_file = cwd_file.replace("'", "''")
-        parts.append(
-            f"(Get-Location).Path | Out-File -Encoding utf8 -FilePath '{quoted_cwd_file}'"
-        )
-
-    parts.append("exit $hermes_ec")
-    return "\n".join(parts)
-
-def _build_bash_background_script(
-    command: str,
-    cwd: str,
-    cwd_file: str | None = None,
-) -> str:
-    """Build a bash wrapper suitable for detached background processes.
-
-    Mirrors ``_build_powershell_background_script`` for the bash-on-Windows
-    background path (used by ``process_registry`` when the resolved shell is
-    git-bash). The wrapper cd's to *cwd* (guarded — exits 126 when the
-    directory can't be entered), runs *command*, persists the final working
-    directory to *cwd_file* when one is provided, and exits with the
-    command's exit code.
-
-    The persisted ``pwd`` is in MSYS form (``/c/Users/x``) on Windows; the
-    consumer (``LocalEnvironment._update_cwd``) translates it via
-    ``_msys_to_windows_path`` for bash sessions.
-
-    Args:
-        command: Raw user command (bash syntax).
-        cwd: Working directory to switch to before running *command*.
-        cwd_file: Optional path to write the final working directory to.
-
-    Returns:
-        A multi-line bash script ready for ``bash -lc``.
-    """
-    escaped = command.replace("'", "'\\''")
-    quoted_cwd = _quote_bash_path(cwd)
-
-    parts = [
-        f"builtin cd -- {quoted_cwd} || exit 126",
-        f"eval '{escaped}'",
-        "__hermes_ec=$?",
-    ]
-
-    if cwd_file:
-        quoted_cwd_file = _quote_bash_path(cwd_file)
-        parts.append(f"pwd > {quoted_cwd_file} 2>/dev/null || true")
-
-    parts.append("exit $__hermes_ec")
-    return "\n".join(parts)
 
 _bash_starts_cache: dict[str, bool] = {}
 
@@ -2485,7 +2273,7 @@ class LocalEnvironment(BaseEnvironment):
         try:
             proc = subprocess.run(
                 cmdline,
-                cwd=effective_cwd if os.path.isdir(effective_cwd) else None,
+                check=False, cwd=effective_cwd if os.path.isdir(effective_cwd) else None,
                 env=run_env,
                 capture_output=True,
                 timeout=effective_timeout,

@@ -209,7 +209,7 @@ TOOL_FIELD_ALIASES = {
 # conflict with global aliases (e.g. ``delegate_task`` uses ``goal``
 # instead of ``prompt``, or ``cronjob`` uses ``action`` instead of
 # ``acp_command``).
-TOOL_SPECIFIC_ALIASES: Dict[str, Dict[str, str]] = {
+TOOL_SPECIFIC_ALIASES: dict[str, dict[str, str]] = {
     # delegate_task uses 'goal' rather than 'prompt'; redirect LLM
     # synonyms that would otherwise map to the wrong field globally.
     "delegate_task": {
@@ -242,8 +242,9 @@ TOOL_SPECIFIC_ALIASES: Dict[str, Dict[str, str]] = {
 # arrives as `path=<patch text>` and fails. See tools/file_tools.py PATCH_SCHEMA
 # (the V4A layer is advertised to OpenAI-family mains only) and its
 # ``cross_profile`` note.
-TOOL_ACCEPTED_EXTRA_KEYS: Dict[str, frozenset[str]] = {
+TOOL_ACCEPTED_EXTRA_KEYS: dict[str, frozenset[str]] = {
     "patch": frozenset({"mode", "patch", "cross_profile"}),
+    "terminal": frozenset({"notify_on_complete", "watch_patterns"}),
 }
 logger = logging.getLogger(__name__)
 # Optional callback for notifying external systems (TUI, ACP) about argument repairs.
@@ -395,7 +396,12 @@ def _run_async(coro):
 # module only when that tool is first requested; flipping the singleton into
 # lazy mode here is cheap (no AST scan, no imports) — the scan happens on first
 # real use and is itself disk-cached.
-registry.enable_lazy_builtins()
+from agent.safe_worker_policy import safe_worker_enabled
+
+if safe_worker_enabled():
+    discover_builtin_tools()
+else:
+    registry.enable_lazy_builtins()
 
 # MCP discovery is deliberately NOT run here: it blocks up to 120 s and the
 # gateway lazy-imports this module inside its event loop; each entry point
@@ -493,7 +499,7 @@ _LEGACY_TOOLSET_MAP = {
 # earliest check_fn verdict it was filtered on (registry.check_fn_verdict_window): a hit
 # never re-runs the checks, so without that expiry an MCP server that dropped and
 # reconnected without re-registering would stay hidden for the life of the process.
-_tool_defs_cache: Dict[tuple, Tuple[List[Dict[str, Any]], List[str]]] = {}
+_tool_defs_cache: dict[tuple, tuple[list[dict[str, Any]], list[str]]] = {}
 _tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
 # Reentrant: _clear_tool_defs_cache() can be called by a thread that already holds
 # the lock (the CLI/gateway pre-warm the dispatch path from a background thread
@@ -515,7 +521,7 @@ def _clear_tool_defs_cache() -> None:
         _tool_defs_expiry.clear()
 
 
-def _live_tool_defs_entry(cache_key: tuple) -> Optional[Tuple[List[Dict[str, Any]], List[str]]]:
+def _live_tool_defs_entry(cache_key: tuple) -> Optional[tuple[list[dict[str, Any]], list[str]]]:
     """The memo entry for *cache_key* unless missing or past its verdict expiry. Caller holds the lock."""
     cached = _tool_defs_cache.get(cache_key)
     if cached is None or time.monotonic() >= _tool_defs_expiry.get(cache_key, float("inf")):
@@ -570,12 +576,12 @@ _dispatch_warm_lock = threading.Lock()
 # Toolset fingerprints already warmed (or warming). Bounds thread churn on the
 # gateway, which builds a fresh AIAgent per message: only the FIRST agent for a
 # given (enabled, disabled) selection spawns a warmup thread.
-_dispatch_warmed_keys: Set[tuple] = set()
+_dispatch_warmed_keys: set[tuple] = set()
 
 
 def _dispatch_warm_key(
-    enabled_toolsets: Optional[List[str]],
-    disabled_toolsets: Optional[List[str]],
+    enabled_toolsets: Optional[list[str]],
+    disabled_toolsets: Optional[list[str]],
 ) -> tuple:
     return (
         frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
@@ -584,8 +590,8 @@ def _dispatch_warm_key(
 
 
 def _run_dispatch_warm(
-    enabled_toolsets: Optional[List[str]],
-    disabled_toolsets: Optional[List[str]],
+    enabled_toolsets: Optional[list[str]],
+    disabled_toolsets: Optional[list[str]],
     key: tuple,
 ) -> None:
     """Body of the warmup: complete discovery, build+cache the schema list, and
@@ -624,8 +630,8 @@ def _run_dispatch_warm(
 
 
 def warm_dispatch_path(
-    enabled_toolsets: Optional[List[str]] = None,
-    disabled_toolsets: Optional[List[str]] = None,
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
     *,
     background: bool = True,
     force: bool = False,
@@ -681,8 +687,8 @@ def _reset_dispatch_warm_state() -> None:
     with _dispatch_warm_lock:
         _dispatch_warmed_keys.clear()
 
-def get_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disabled_toolsets: Optional[List[str]] = None,
-                         quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> List[Dict[str, Any]]:
+def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+                         quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
     """Tool definitions for model API calls, filtered by toolset.
 
     enabled_toolsets None = all; disabled_toolsets are subtracted after enabling.
@@ -743,7 +749,7 @@ def get_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disabled_
     return list(cached[0])
 
 
-def _serve_cached_definitions(cached: Tuple[List[Dict[str, Any]], List[str]], quiet_mode: bool) -> List[Dict[str, Any]]:
+def _serve_cached_definitions(cached: tuple[list[dict[str, Any]], list[str]], quiet_mode: bool) -> list[dict[str, Any]]:
     """Serve a memo entry: refresh the resolved-name global, replay the captured
     status lines for non-quiet callers, and return a fresh shallow copy."""
     global _last_resolved_tool_names
@@ -791,11 +797,11 @@ def _tool_defs_cache_key(
 
 
 def _compute_tool_definitions_with_status(
-    enabled_toolsets: Optional[List[str]] = None,
-    disabled_toolsets: Optional[List[str]] = None,
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
     quiet_mode: bool = False,
     skip_tool_search_assembly: bool = False,
-) -> Tuple[List[Dict[str, Any]], List[str]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """:func:`_compute_tool_definitions` plus the tool-selection status lines it
     would have printed, captured instead of emitted.
 
@@ -803,7 +809,7 @@ def _compute_tool_definitions_with_status(
     definitions and prints the status lines itself); the memo needs the pair so a
     later non-quiet cache hit can replay the lines without recomputing.
     """
-    lines: List[str] = []
+    lines: list[str] = []
     previous = getattr(_status_sink_local, "lines", None)
     _status_sink_local.lines = lines
     try:
@@ -814,7 +820,7 @@ def _compute_tool_definitions_with_status(
     return result, lines
 
 
-def _apply_toolset_selection(tools: set, names: List[str], quiet_mode: bool, *, disable: bool) -> None:
+def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *, disable: bool) -> None:
     """Add (or subtract) every toolset in *names* to/from *tools*, printing the selection unless quiet."""
     from toolsets import bundle_non_core_tools, get_toolset
     verb, icon = ("Disabled", "🚫") if disable else ("Enabled", "✅")
@@ -1205,10 +1211,10 @@ def _sanitize_tool_error(error_msg: str) -> str:
 
 def repair_tool_arg_keys(
     tool_name: str,
-    args: Dict[str, Any],
+    args: dict[str, Any],
     _recursive: bool = False,
     _properties: dict[str, Any] | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Repair tool call argument keys to match the tool's JSON Schema.
 
     LLMs frequently use alternative field names (e.g. "file" instead of
@@ -1236,7 +1242,8 @@ def repair_tool_arg_keys(
         properties = (schema.get("parameters") or {}).get("properties")
         # Handler-accepted keys the schema does not advertise are "already ok"
         # too; treating them as drift renames them onto a lookalike field.
-        extra_keys = TOOL_ACCEPTED_EXTRA_KEYS.get(tool_name, frozenset())
+        entry = registry.get_entry(tool_name)
+        extra_keys = TOOL_ACCEPTED_EXTRA_KEYS.get(tool_name, frozenset()) | (entry.compat_args if entry else frozenset())
 
     if not properties:
         return args
@@ -1321,9 +1328,9 @@ def repair_tool_arg_keys(
 
 def _repair_nested_args(
     tool_name: str,
-    args: Dict[str, Any],
-    schema_properties: Dict[str, Any],
-) -> Dict[str, Any]:
+    args: dict[str, Any],
+    schema_properties: dict[str, Any],
+) -> dict[str, Any]:
     """Recursively repair field names inside nested dicts and lists of dicts.
 
     Walks through *args* using *schema_properties* to decide when a value
@@ -1641,12 +1648,8 @@ def handle_function_call(
     # agent-loop path) or a JSON string (some transports hand
     # ``tool_call.arguments`` straight through). Parse a string payload once here
     # so its arguments are preserved instead of being silently dropped to ``{}``.
-    if isinstance(function_args, str):
-        try:
-            _parsed_args = orjson.loads(function_args)
-        except (ValueError, TypeError):
-            _parsed_args = None
-        function_args = _parsed_args if isinstance(_parsed_args, dict) else {}
+    from tools.arg_coercion import decode_tool_args
+    function_args = decode_tool_args(function_args)
 
     # Coerce string arguments to their schema-declared types (e.g. "42"->42)
     function_args = coerce_tool_args(function_name, function_args)

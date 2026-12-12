@@ -103,10 +103,10 @@ def _run(
     proc = subprocess.run(
         args,
         cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
         text=text,
+        timeout=300,
     )
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or b"")

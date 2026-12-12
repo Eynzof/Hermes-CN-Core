@@ -285,7 +285,7 @@ class GatewayTurnPersistenceMixin:
                 served_model=agent_result.get("served_model"),
             )
         except Exception as _footer_err:
-            logger.debug("runtime_footer build failed: %s", _footer_err)
+            logger.debug("runtime_footer build failed: %s", _footer_err, exc_info=True)
             return ""
 
     async def _hmwa_post_turn_hooks(self, hook_ctx, agent_result, response):
@@ -825,7 +825,7 @@ class GatewayTurnPersistenceMixin:
                 try:
                     await adapter.send(source.chat_id, _footer_line, metadata=self._event_thread_metadata(event, source))
                 except Exception as _e:
-                    logger.debug("trailing footer send failed: %s", _e)
+                    logger.debug("trailing footer send failed: %s", _e, exc_info=True)
             # Return None so the body isn't sent twice; stash the delivered text on the event for the
             # /loop and /goal hooks that read the return value.
             with suppress(Exception):

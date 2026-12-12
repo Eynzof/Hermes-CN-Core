@@ -1053,3 +1053,15 @@ def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> No
     # Uncached a gets the 2.0s default estimate, between d and b.
     assert rtp._longest_first(files, cache, root) == [c, d, a, b]
     assert rtp._longest_first(files, {}, root) == files
+
+
+
+
+# ── --files-from: file-backed explicit file lists ───────────────────────────
+#
+# --files carries the whole list as ONE argv element, and Linux caps a
+# single argument at MAX_ARG_STRLEN (128 KiB) — a much smaller limit than
+# ARG_MAX. The whole-suite list (~210 KB) dies with E2BIG in execve before
+# the runner's first line runs. --files-from takes the same explicit list
+# from a file (or stdin via '-'), one path per line, so the list is bounded
+# by the filesystem instead of one argv element.

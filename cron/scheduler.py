@@ -12,7 +12,6 @@ import json
 import orjson
 import logging
 import os
-from agent.re_compat import re
 import subprocess
 import sys
 import threading
@@ -40,10 +39,10 @@ _checkout_root = Path(__file__).resolve().parent.parent
 if str(_checkout_root) not in sys.path:
     sys.path.append(str(_checkout_root))
 
+from agent.re_compat import re
 from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
-from hermes_constants import hermes_home_key
 import hermes_constants
 from cron.env_settings import cron_env_setting
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -3268,14 +3267,15 @@ def _install_fire_secret_scope() -> tuple[contextvars.Token, Optional[contextvar
     here rather than at the tick means no read is ever fail-closed without a scope to read — the
     restart-safe handoff in ``run_one_job`` runs before this and keeps today's semantics (#107692).
     """
-    from agent.secret_scope import set_multiplex_context, set_secret_scope
+    from agent.secret_scope import set_multiplex_context
+    from agent.runtime_scope import bind_state, scope_for_profile
     from cron.scheduler_provider import routed_profile_fire
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from tui_gateway.launch_profile_policy import owner_secret_scope
 
     home = Path(_get_hermes_home())
     hydrate_profile_secret_sources(home)
-    scope_token = set_secret_scope(owner_secret_scope(home), profile_home=str(home))
+    scope_token = bind_state(scope_for_profile(home), secrets=owner_secret_scope(home))
     context_token = set_multiplex_context(True) if routed_profile_fire() else None
     return scope_token, context_token
 
@@ -4132,7 +4132,6 @@ def _maybe_run_worktree_maintenance() -> None:
     global _last_worktree_maintenance_at
     import contextvars
 
-    from hermes_constants import get_hermes_home
 
     home = str(get_hermes_home())
     now = time.monotonic()
@@ -4485,7 +4484,7 @@ from cron.scheduler_delivery import (
     _deliver_result, _delivery_lane_value, _normalize_deliver_value, _resolve_delivery_target,
     _resolve_delivery_targets,
 )
-from cron.scheduler_script import (  # noqa: E402
+from cron.scheduler_script import (
     # [CN-fork] P-019 — ``_run_job_script`` keeps its pre-split name on ``cron.scheduler`` (the
     # frozen-runtime CN contract and the fork's cron tests import it from here).
     _get_session_db_timeout, _run_job_script, _run_job_script_with_claim_heartbeat,

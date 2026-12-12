@@ -391,8 +391,8 @@ async def _start_gateway_start_control_socket(runner):
             # Hosted-room transports install onto this listener; bind it here so every launcher
             # that starts the control socket (not only start_gateway) exposes it.
             runner.session_control_server = _control_server
-    except Exception as _cs_exc:
-        logger.error("Control socket startup failed; the gateway cannot start without it: %s", _cs_exc)
+    except Exception as _cs_exc:  # health: allow BLE001 -- gateway.run's imported logger records the traceback below
+        logger.error("Control socket startup failed; the gateway cannot start without it: %s", _cs_exc, exc_info=True)
         _control_server = None
     return _control_server
 
@@ -418,7 +418,7 @@ def _validate_cron_startup() -> bool:
                 )
                 return False
         try:
-            import croniter  # noqa: F401
+            import croniter
         except ImportError:
             logger.warning(
                 "Cron startup: 'croniter' package is not installed. "

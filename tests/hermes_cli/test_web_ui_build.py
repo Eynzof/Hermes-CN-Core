@@ -13,7 +13,7 @@ from tests.hermes_cli.test_source_build import (
     stamp_product,
     use_host_node_as_pm_node,
 )
-from tests.hermes_cli.test_source_build import source_checkout, source_products  # noqa: F401
+from tests.hermes_cli.test_source_build import source_checkout, source_products
 
 
 @pytest.fixture(autouse=True)

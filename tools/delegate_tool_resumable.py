@@ -156,7 +156,7 @@ def _git_lines(args: list[str], cwd: str) -> list[str]:
     if env is None:
         return []
     try:
-        res = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
+        res = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), text=True, encoding="utf-8",
                              errors="replace", timeout=10, stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
         return []

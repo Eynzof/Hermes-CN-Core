@@ -330,7 +330,7 @@ class _PwshScanner:
 
     # -- main scan -----------------------------------------------------------
 
-    def fix(self) -> PwshFix | None:
+    def fix(self) -> PwshFix | None:  # health: allow CC -- faithful port of the vendored shell_compat scanner; keep the upstream state machine intact
         s, n = self.s, self.n
         mode = _NORMAL
         here_quote = ""   # opening quote of the current here-string

@@ -169,7 +169,7 @@ def refresh_agent_mcp_tools(
     prefix_registered: Optional[set] = None
     if preserve_prefix:
         try:
-            prefix_registered = {entry.name for entry in registry.get_all_entries()}
+            prefix_registered = set(registry.get_all_tool_names())
         except Exception:
             pass  # fail open to the plain rebuild
     else:
@@ -340,7 +340,7 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     from tools.registry import registry
     fresh_defs = _agent_tool_defs(agent)
     fresh = {_def_name(t): t for t in fresh_defs}
-    registered_names = {entry.name for entry in registry.get_all_entries()}
+    registered_names = set(registry.get_all_tool_names())
     # A carried built-in may not have been imported on this surface yet (lazy tool discovery,
     # P-045): get_entry() imports its module before the lookup, get_all_entries() cannot see it.
     carried = {_def_name(d) for d in pinned_defs

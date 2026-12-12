@@ -82,8 +82,12 @@ def _pin_environment() -> None:
     socket.getaddrinfo = refuse  # type: ignore[assignment]
     # psutil picks its backend from ``sys.platform`` AT IMPORT TIME, so on a Windows host the
     # patch below would make the agent's later ``import psutil`` load ``_pslinux`` and die on
-    # ``import resource``. Import it first, while the real platform is still in place.
+    # ``import resource``. Import the host native extensions first, while the real platform
+    # is still in place: sysconfig also initialises the host ABI before the platform pin.
     import psutil  # noqa: F401
+    import sysconfig
+
+    sysconfig.get_config_vars()
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -238,7 +242,9 @@ def render(out: Path) -> int:
     # ``ignore_cleanup_errors``: a Windows render leaves the child's cwd inside the temp home, so
     # the final rmdir can fail after the snapshot is already written. Losing a temp dir is harmless.
     with tempfile.TemporaryDirectory(prefix="prompt-surface-", ignore_cleanup_errors=True) as tmp:
-        home = Path(tmp) / "home"
+        # macOS aliases /var to /private/var; pass one canonical spelling to
+        # both the runtime and scrubber so temporary paths never enter snapshots.
+        home = (Path(tmp) / "home").resolve()
         home.mkdir()
         staging = Path(tmp) / "out"
         env = {

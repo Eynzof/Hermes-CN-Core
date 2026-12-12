@@ -1273,7 +1273,7 @@ async def fs_list(path: str, request: Request, profile: Optional[str] = None):
     if backend is not None:
         try:
             listing = await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- _raise_fs_backend_error always raises the translated HTTP error
             _raise_fs_backend_error(exc)
         # Entry paths are the SSH host's own: hide its credential stores as the local scan does.
         listing["entries"] = [e for e in listing["entries"] if not _is_sensitive_path(PurePosixPath(e["path"]))]

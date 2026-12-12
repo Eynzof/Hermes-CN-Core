@@ -18,11 +18,10 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional, Tuple
 
-from tools.environments.local import (
+from tools.environments.local import _resolve_shell, _windows_to_msys_path
+from tools.environments.local_background import (
     _build_bash_background_script,
     _build_powershell_background_script,
-    _resolve_shell,
-    _windows_to_msys_path,
 )
 
 

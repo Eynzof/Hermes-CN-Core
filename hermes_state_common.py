@@ -430,9 +430,9 @@ def emit_session_deleted(db, deleted_ids, *, reason, primary=None, sessions_dir=
         return
     try:
         from hermes_cli.lifecycle import invoke_hook
-        from hermes_constants import (
-            get_hermes_home, profile_name_for_home, reset_hermes_home_override, set_hermes_home_override,
-        )
+        from contextlib import nullcontext
+        from hermes_constants import get_hermes_home, profile_name_for_home
+        from agent.runtime_scope import bind_profile_scope
 
         home = os.path.dirname(os.path.abspath(os.fspath(db.db_path)))
         profile = profile_name_for_home(home)
@@ -442,12 +442,8 @@ def emit_session_deleted(db, deleted_ids, *, reason, primary=None, sessions_dir=
         if sessions_dir is not None:
             payload["sessions_dir"] = str(sessions_dir)
         rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
-        token = set_hermes_home_override(home) if rebind else None
-        try:
+        with bind_profile_scope(home) if rebind else nullcontext():
             invoke_hook("on_session_delete", **payload)
-        finally:
-            if token is not None:
-                reset_hermes_home_override(token)
     except Exception:
         logger.warning("on_session_delete dispatch failed", exc_info=True)
 

@@ -393,7 +393,7 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[dict[str, Any]]) -> str:
     calls = anchor.get("tool_calls")
     if calls:
         calls = _redact_tool_calls(calls)
-        sources.append(calls if isinstance(calls, str) else json.dumps(calls, ensure_ascii=False))
+        sources.append(calls if isinstance(calls, str) else orjson.dumps(calls).decode("utf-8"))
     # LIKE-fallback snippets carry no markers: locate by their leading text instead.
     probes = terms or [str(fts_snippet or "").strip(". ")[:20]]
     text, pos = sources[0], -1

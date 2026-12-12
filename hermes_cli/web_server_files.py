@@ -206,26 +206,21 @@ def _agent_path_scope(profile_home: Path | None = None) -> Iterator[None]:
     agree about the backend.
     """
     from hermes_cli.config import get_hermes_home
-    from hermes_constants import (
-        get_hermes_home_override, get_process_hermes_home, reset_hermes_home_override,
-        set_hermes_home_override,
-    )
-    from tools.terminal_scope import get_terminal_scope, install_profile_terminal_scope, reset_terminal_scope
+    from hermes_constants import get_hermes_home_override, get_process_hermes_home
+    from tools.terminal_scope import get_terminal_scope
+    from tui_gateway.launch_profile_policy import profile_config_scope
 
-    home_token = scope_token = None
     if profile_home is not None and Path(profile_home).resolve() != get_hermes_home().resolve():
-        home_token = set_hermes_home_override(str(profile_home))
-    try:
-        foreign_override = (get_hermes_home_override() is not None
-                            and get_hermes_home().resolve() != get_process_hermes_home().resolve())
-        if home_token is not None or (foreign_override and get_terminal_scope() is None):
-            scope_token = install_profile_terminal_scope(get_hermes_home())
+        with profile_config_scope(profile_home):
+            yield
+        return
+    foreign_override = (get_hermes_home_override() is not None
+                        and get_hermes_home().resolve() != get_process_hermes_home().resolve())
+    if foreign_override and get_terminal_scope() is None:
+        with profile_config_scope(get_hermes_home()):
+            yield
+    else:
         yield
-    finally:
-        if scope_token is not None:
-            reset_terminal_scope(scope_token)
-        if home_token is not None:
-            reset_hermes_home_override(home_token)
 
 
 def _agent_container_path(

@@ -7,6 +7,8 @@ implementation serves every environment (local, docker, ssh, modal, ...). Compan
 (LintMixin), ``file_operations_search`` (SearchMixin).
 """
 
+from tools.file_operations_json import _refuse_introduced_json_constant
+
 import base64
 import binascii
 import os
@@ -113,7 +115,7 @@ def _get_file_lock(path: str) -> "threading.Lock":
     """
     try:
         key = os.path.normcase(os.path.abspath(path))
-    except Exception:  # noqa: BLE001 - never let path canonicalization break a write
+    except Exception:
         key = path
     return _file_lock_stripes[hash(key) % _FILE_LOCK_STRIPES]
 
@@ -249,59 +251,11 @@ def _decode_edit_bytes(data: bytes) -> str:
 
 # --- Binary-content identification -------------------------------------------
 
-_MAGIC_SIGNATURES: tuple = (
-    # (prefix bytes, human name) — ordered, first match wins. Longest
-    # prefixes for a shared first byte come first.
-    (b"\x89PNG\r\n\x1a\n", "PNG image data"),
-    (b"\xff\xd8\xff", "JPEG image data"),
-    (b"GIF87a", "GIF image data"),
-    (b"GIF89a", "GIF image data"),
-    (b"RIFF", "RIFF container (WAV/AVI/WebP family)"),
-    (b"%PDF-", "PDF document"),
-    (b"PK\x03\x04", "ZIP archive (also docx/xlsx/jar/apk)"),
-    (b"PK\x05\x06", "ZIP archive (empty)"),
-    (b"\x1f\x8b", "gzip compressed data"),
-    (b"BZh", "bzip2 compressed data"),
-    (b"\xfd7zXZ\x00", "xz compressed data"),
-    (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
-    (b"\x7fELF", "ELF executable"),
-    (b"MZ", "Windows PE executable"),
-    (b"\xcf\xfa\xed\xfe", "Mach-O executable (64-bit)"),
-    (b"\xca\xfe\xba\xbe", "Mach-O universal binary / Java class"),
-    (b"SQLite format 3\x00", "SQLite database"),
-    (b"OggS", "Ogg container"),
-    (b"fLaC", "FLAC audio"),
-    (b"ID3", "MP3 audio (ID3 tag)"),
-    (b"\x00\x00\x00", "ISO media container (MP4/MOV family)"),  # ftyp at +4
-    (b"BM", "BMP image data"),
-    (b"II*\x00", "TIFF image data (little-endian)"),
-    (b"MM\x00*", "TIFF image data (big-endian)"),
+from tools.file_operations_binary import (
+    _MAGIC_SIGNATURES, identify_binary_bytes, describe_binary_file,
 )
 
 
-def identify_binary_bytes(sample: bytes) -> str:
-    """Best-effort human name for binary content from its magic bytes; never raises.
-    The ISO-media entry additionally requires ``ftyp`` at offset 4 (three leading
-    NULs alone are too weak a signature)."""
-    for prefix, name in _MAGIC_SIGNATURES:
-        if sample.startswith(prefix):
-            if name.startswith("ISO media") and sample[4:8] != b"ftyp":
-                continue
-            return name
-    return "unknown binary"
-
-
-def describe_binary_file(sample: Optional[bytes], file_size: int) -> str:
-    """One-line binary-file refusal naming the TYPE ("PNG image data, 4.1 KB"), so the
-    model gets what-is-this in one read instead of hunting for tools it may lack."""
-    kind = identify_binary_bytes(sample or b"")
-    if file_size >= 1024 * 1024:
-        size = f"{file_size / (1024 * 1024):.1f} MB"
-    elif file_size >= 1024:
-        size = f"{file_size / 1024:.1f} KB"
-    else:
-        size = f"{file_size} bytes"
-    return f"Binary file ({kind}, {size}) — cannot display as text."
 
 
 class FileOperations(ABC):
@@ -388,38 +342,8 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     return output.split(sentinel + "\n")
 
 
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
 
 
-def _refuse_introduced_json_constant(path: str, content: str,
-                                     pre_content: Optional[str]) -> Optional[WriteResult]:
-    """Refuse a JSON write that INTRODUCES a nonstandard constant (strict JSON
-    consumers reject them). A file that already holds one keeps accepting
-    unrelated edits, which is why the lenient syntax gate can't do this check."""
-    constant = _json_nonstandard_constant(content)
-    if constant is None:
-        return None
-    if pre_content is not None and _json_nonstandard_constant(pre_content) is not None:
-        return None
-    return WriteResult(error=(
-        f"Refusing to write '{path}': candidate content uses {constant}, which is "
-        "not valid JSON. The file was NOT created or modified. Use null or a "
-        "string instead and retry."))
 
 
 class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
@@ -952,7 +876,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout="\n".join(names), exit_code=0)
             except OSError:
                 return ExecuteResult(stdout="", exit_code=1)
-        return self._exec(f"ls -1 {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
+        return self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
 
     def _prim_mkdirs(self, parent: str) -> "ExecuteResult":
         """Create ``parent`` and ancestors (POSIX: ``mkdir -p``)."""
@@ -1093,17 +1017,11 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return True
 
     def _is_local_env(self) -> bool:
-        """[CN-fork] P-033: True iff this FileOperations is wired to a local backend."""
-        env = getattr(self, "env", None)
-        if env is None:
-            # Defensive: some tests build ShellFileOperations via ``__new__``
-            # without going through ``__init__``, so ``self.env`` may be missing.
-            return False
-        try:
-            from tools.environments.local import LocalEnvironment
-        except Exception:  # noqa: BLE001
-            return False
-        return isinstance(env, LocalEnvironment)
+        """Whether file probes may use the host filesystem, including on Windows."""
+        from tools.environments.base import env_uses_host_filesystem
+
+        return env_uses_host_filesystem(getattr(self, "env", None))
+
     def _escape_native_tool_arg(self, arg: str) -> str:
         """Quote a path for a NATIVE Windows binary (rg, node, git ...): those don't
         understand the MSYS ``/c/...`` form and Hermes disables MSYS argument
@@ -1590,7 +1508,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
             file_size=file_size,
             file_ends_with_newline=(last_byte == b"\n") if file_size else None)
-        result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest.digest())
+        result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, digest.digest())
         return result
 
     @staticmethod

@@ -40,6 +40,13 @@ website/tsconfig.json
 website/README.md
 website/.gitignore
 website/.npmrc
+website/.docusaurus.config.js
+# Upstream renamed the published docs site website/ -> apps/docs/ (a Next.js
+# site: content/, src/, scripts/, public/, its own npm lockfile). Same decision,
+# same reason: this fork ships code, not documentation. The runtime data the
+# fork reads (the model catalog, catalog artwork, OAuth client metadata) still
+# lives under website/static/ upstream, so nothing the code loads moves yet.
+apps/docs/**
 
 # ── contributor attribution data (one file per commit-author email) ───────────
 contributors/**

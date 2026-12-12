@@ -310,7 +310,10 @@ infographic/
 infographics/
 infograficos/
 infografico/
-build/
+# Root-level build output only: a bare `build/` also swallowed upstream's
+# scripts/build/*.py sources, so `git add` refused every one of them on an
+# upstream sync (scripts/build is a source tree here, not an output dir).
+/build/
 
 # Windows system cache (never track)
 %SystemDrive%/

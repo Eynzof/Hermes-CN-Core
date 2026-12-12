@@ -99,6 +99,7 @@ def _run(
     cwd: Path | None = None,
     check: bool = True,
     text: bool = False,
+    stdin: str | bytes | None = None,
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         args,
@@ -107,6 +108,7 @@ def _run(
         check=False,
         text=text,
         timeout=300,
+        input=stdin,
     )
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or b"")
@@ -630,8 +632,29 @@ def stage(repo: Path, outcome: Outcome) -> None:
         return
     # ``git add -A`` also records the deletions and the conflict markers, so the
     # tree is exactly what a review (or `git merge --continue`) expects.
+    # A path this checkout's .gitignore covers cannot be staged — upstream deleted a
+    # file the fork never tracked — and naming one fails the whole batch, so those
+    # are dropped first.
+    ignored = _ignored_paths(repo, paths)
+    if ignored:
+        print(f"[git_merge] {len(ignored)} ignored path(s) left unstaged, e.g. "
+              + ", ".join(sorted(ignored)[:3]))
+        paths = [path for path in paths if path not in ignored]
     for start in range(0, len(paths), 200):
         _git("add", "-A", "--", *paths[start:start + 200], cwd=repo)
+
+
+def _ignored_paths(repo: Path, paths: list[str]) -> set[str]:
+    """The subset of *paths* the checkout's ignore rules cover.
+
+    NUL-separated on the way in and out: a path holding a character git would quote
+    (or the CRLF translation of a text-mode pipe) otherwise comes back wrapped and
+    never matches the path it stands for.
+    """
+    proc = _run(["git", "check-ignore", "--no-index", "-z", "--stdin"], cwd=repo, check=False,
+                stdin="\0".join(paths).encode("utf-8", "surrogateescape") + b"\0")
+    found = (proc.stdout or b"").decode("utf-8", "surrogateescape")
+    return {path for path in found.split("\0") if path}
 
 
 def write_report(path: Path, *, base: str, head: str, outcome: Outcome, upstream: str) -> None:

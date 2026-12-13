@@ -455,6 +455,15 @@ class Download:
             candidate = Source(url, source.dest, source.sha256, urls[index + 1:], source.http_mirror)
             try:
                 return candidate, operation(candidate)
+            except HashError as exc:
+                # [CN-fork] The CN Chromium mirror served bytes that are not the pinned build: fall back to the
+                # lockfile URL, which is held to the same hash. Every other source keeps failing on a mismatch.
+                from pm.artifact_mirror import is_cn_chromium_mirror
+
+                if index == len(urls) - 1 or not is_cn_chromium_mirror(url):
+                    raise
+                failures.append(DownloadTransportError(url, OSError(str(exc))))
+                logging.getLogger(__name__).warning("%s; trying %s", exc, urls[index + 1])
             except DownloadTransportError as exc:
                 failures.append(exc)
                 if not exc.fallback_allowed or index == len(urls) - 1:

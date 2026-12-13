@@ -33,7 +33,7 @@ class TestReminder:
     def test_slots(self):
         r = Reminder(type="t", content="c")
         with pytest.raises(AttributeError):
-            r.__dict__
+            _ = r.__dict__
 
 
 class TestReminderProvider:

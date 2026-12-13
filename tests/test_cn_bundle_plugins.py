@@ -30,7 +30,7 @@ def bundled(tmp_path_factory):
 
 def test_every_mirrored_plugin_is_bundled(bundled):
     listed = yaml.safe_load((ROOT / "cn_plugin_mirror" / "MIRROR.yaml").read_text(encoding="utf-8"))["plugins"]
-    placed = {p.name for category in ("platforms", "memory") for p in (bundled / category).iterdir()}
+    placed = {p.name for category in ("platforms", "memory", "model-providers") for p in (bundled / category).iterdir()}
     assert placed == set(listed)
     for plugin in bundled.glob("*/*"):
         assert (plugin / "__init__.py").is_file() and (plugin / "plugin.yaml").is_file()
@@ -107,7 +107,7 @@ def test_frozen_search_uses_the_shipped_ripgrep(tmp_path, monkeypatch):
     import os
     import sys
 
-    from tools import file_operations_search as search
+    from tools.builtin.files import search
 
     binary = tmp_path / "ripgrep" / ("rg.exe" if os.name == "nt" else "rg")
     binary.parent.mkdir()

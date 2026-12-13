@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated_at": "2026-12-11T19:38:20Z",
+  "updated_at": "2026-12-13T09:46:22Z",
   "metadata": {
-    "source": "hermes-agent repo",
-    "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
+    "source": "Hermes-CN-Core repo",
+    "docs": "https://github.com/Eynzof/Hermes-CN-Core/blob/main/website/docs/reference/model-catalog.md"
   },
   "providers": {
     "openrouter": {

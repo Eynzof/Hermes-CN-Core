@@ -414,7 +414,9 @@ def run_verification_code(code: str, timeout: int = 30) -> tuple[bool, str]:
             command = stripped[1:].strip()
             if not command:
                 return True, ""
-            proc = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",
+            # S602 here: [CN-fork] a MODEL-written todo verification command (``!``-prefixed ``code``). It runs
+            # without the terminal tool's dangerous-command approval; kept as shipped in cn.3, open for review.
+            proc = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",  # noqa: S602
                                   errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, check=False)
         else:
             is_py_file = stripped.lower().endswith(".py") and os.path.isfile(stripped)

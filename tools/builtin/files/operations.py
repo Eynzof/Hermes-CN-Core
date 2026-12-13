@@ -24,7 +24,7 @@ from pathlib import Path
 from terminal_backends.config import _is_container_backend, translate_mounted_host_path
 from terminal_backends.environment import env_uses_host_filesystem
 from terminal_backends.local import _IS_WINDOWS, _bash_safe_path, _cwd_usable, _msys_to_windows_path
-from tools.builtin.files.binary import has_binary_extension
+from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from agent.file_safety import get_write_denied_error
 from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
@@ -548,6 +548,10 @@ class ShellFileOperations(FileOperations):
 
     def _native_read_bytes(self, path: str, nbytes: Optional[int] = None) -> Optional[bytes]:
         """[CN-fork P-033] Bytes of a REGULAR file read in-process (None: missing/unreadable/not regular)."""
+        if os.name != "nt" and is_sqlite_database(path):
+            # Closing any descriptor of a file drops every POSIX lock this process holds on it, so a
+            # database this process has open is read through the shell, as upstream does (#162877).
+            return None
         import stat as _stat
         try:
             fd = os.open(self._native_path(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
@@ -969,7 +973,7 @@ class ShellFileOperations(FileOperations):
         (``b'\\xfe\\xff'``) embedded in a ``-c`` program. ``exec`` decodes
         and runs it unchanged.
         """
-        frozen = getattr(sys, "frozen", False) and self._lsp_local_only()  # [CN-fork] P-119
+        frozen = getattr(sys, "frozen", False) and self.shell.host_fs  # [CN-fork] P-119
         if py is None and (frozen or sys.platform == "win32" and self._native_read_enabled()):
             # [CN-fork P-033] PowerShell cannot run a quoted interpreter path without ``&``; the
             # host interpreter runs the snippet directly instead.
@@ -2010,8 +2014,8 @@ class ShellFileOperations(FileOperations):
                                offset: int, output_mode: str, context: int) -> SearchResult:
         """Content search via os.walk + per-line regex (line-oriented like rg without -U)."""
         import fnmatch
-        from tools.binary_extensions import BINARY_EXTENSIONS
-        from tools.file_operations_search import _pattern_has_regex_newline
+        from tools.builtin.files.binary import BINARY_EXTENSIONS
+        from tools.builtin.files.search import _pattern_has_regex_newline
         if _pattern_has_regex_newline(pattern):
             return SearchResult(total_count=0)
         try:

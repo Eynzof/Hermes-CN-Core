@@ -40,29 +40,20 @@ def test_keepalive_socket_options_enables_keepalive():
         assert (socket.IPPROTO_TCP, socket.TCP_KEEPCNT) in keys
 
 
-def test_anthropic_client_built_with_keepalive(monkeypatch):
-    """build_anthropic_client must forward keepalive socket_options to the
-    underlying httpx client so the kernel can detect a dead connection."""
-    from agent import httpx_clients
+def test_anthropic_client_built_with_keepalive():
+    """build_anthropic_client must give the SDK's own httpx transport keepalive socket_options so the
+    kernel can detect a dead connection (v1.0: added to the SDK client's pool, which keeps the SDK's
+    redirect policy, the same-origin redirect guard and close-on-collection)."""
+    import socket
+
     from agent import anthropic_adapter
 
-    captured = {}
-
-    def _fake_build_httpx_client(*, base_url=None, timeout=None, headers=None,
-                                 socket_options=None):
-        import httpx
-        captured["socket_options"] = socket_options
-        # Must be a real httpx.Client — the Anthropic SDK type-checks http_client.
-        return httpx.Client()
-
-    monkeypatch.setattr(httpx_clients, "build_httpx_client", _fake_build_httpx_client)
-    # The adapter imports the symbol lazily inside the function, so patching the
-    # source module is enough.
     client = anthropic_adapter.build_anthropic_client("sk-ant-dummy", None, timeout=30.0)
     assert client is not None
-    assert captured["socket_options"], "anthropic http_client got no keepalive options"
-    import socket
-    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in captured["socket_options"]
+    options = client._client._transport._pool._socket_options
+    assert options, "anthropic http_client got no keepalive options"
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options
+    assert client._client.follow_redirects  # still the SDK's own client
 
 
 # ── wedged Anthropic stream → bounded TimeoutError ───────────────────────────

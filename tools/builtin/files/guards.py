@@ -158,6 +158,10 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
             # (%LOCALAPPDATA%\hermes on Windows), so none is named here (#150443).
             "Change a setting with 'hermes config set <key> <value>' and read it back with "
             "'hermes config get <key>'; 'hermes config path' prints where the file is.")
+    if any(k.startswith(_SENSITIVE_PATH_PREFIXES) or k in _SENSITIVE_EXACT_PATHS for k in keys):
+        return (
+            f"Refusing to write to sensitive system path: {filepath}\n"
+            "Use the terminal tool with sudo if you need to modify system files.")
     # A hosted path names the tenant's sandbox, and its skills are not this host's: resolving it
     # against this profile's locked skills would stat host paths and name host skills.
     from tools.context import host_feature_enabled

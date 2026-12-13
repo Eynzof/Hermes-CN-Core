@@ -73,7 +73,7 @@ fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 
 ### Hermes CN 开发流程
 
-开发前预检（Core/Desktop 双仓同步 + worktree 隔离）和收尾流程见 [`docs/cn-dev-workflow.zh-CN.md`](docs/cn-dev-workflow.zh-CN.md)。
+预检与收尾见 [`docs/cn-dev-workflow.zh-CN.md`](docs/cn-dev-workflow.zh-CN.md)。
 
 ## Project Structure
 

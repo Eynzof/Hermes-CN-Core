@@ -165,7 +165,7 @@ def _offline(*_args, **_kwargs):
     raise OSError("network request while checking the bundled Google provider")
 
 
-socket.create_connection = socket.getaddrinfo = _offline
+socket.create_connection = socket.getaddrinfo = _offline  # ty: ignore[invalid-assignment]  -- deliberate offline stub, restored below
 socket.socket.connect = _offline
 try:
     from providers import get_provider_profile, list_providers

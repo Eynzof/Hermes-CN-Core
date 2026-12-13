@@ -227,10 +227,11 @@ def test_only_auth_and_publish_use_an_environment():
 
 
 def test_pr_code_is_built_only_on_the_blacksmith_runner():
+    # [CN-fork] GitHub free runners only (no Blacksmith on this repo, Enzo 2026-12-08): every job,
+    # the PR build included, runs on a fresh GitHub-hosted ubuntu-24.04 VM.
     runners = {name: spec.get("runs-on") for name, spec in jobs().items()}
-    assert runners.get("build") == "blacksmith-8vcpu-ubuntu-2404"
-    assert runners and {name: r for name, r in runners.items() if name != "build"} == {
-        name: "ubuntu-24.04" for name in runners if name != "build"}
+    assert runners.get("build") == "ubuntu-24.04"
+    assert runners and set(runners.values()) == {"ubuntu-24.04"}
 
 
 def test_every_job_is_time_bounded():

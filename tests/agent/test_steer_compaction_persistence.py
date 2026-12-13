@@ -85,7 +85,9 @@ def test_steer_after_model_switch_keeps_correction_through_repair_and_flush(tmp_
         agent, messages=messages, api_call_count=1, user_message=prompt, current_turn_user_idx=1,
     )
     messages = prep.messages
-    assert len(messages) == 1  # the repair merged the marker into the prompt row
+    # [CN-fork] P-088: the model-switch marker stays its own durable row (upstream merges it into the prompt).
+    assert [m.get("display_kind") for m in messages] == ["model_switch", None]
+    assert messages[prep.current_turn_user_idx]["content"] == prompt
     messages += [
         {"role": "assistant", "content": "", "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},

@@ -13,18 +13,23 @@ import sys
 from unittest.mock import patch
 
 
+def _bridged_var(name: str) -> bool:
+    # [CN-fork] P-016: ``terminal.shell`` bridges to HERMES_SHELL_TYPE (PowerShell/Git Bash on Windows).
+    return name.startswith("TERMINAL_") or name == "HERMES_SHELL_TYPE"
+
+
 def _probe_surface(bridge_fn, keys: set[str]) -> dict[str, str]:
     """Drive *bridge_fn(mapping)* with one probe key at a time and record written ``TERMINAL_*`` vars."""
     probe = "/hermes-bridge-probe"  # absolute so cwd placeholder skip never fires
     bridged: dict[str, str] = {}
     with patch.dict(os.environ):
         for key in sorted(keys):
-            for var in [v for v in os.environ if v.startswith("TERMINAL_")]:
+            for var in [v for v in os.environ if _bridged_var(v)]:
                 del os.environ[var]
             bridge_fn({key: probe})
             written = [
                 v for v, val in os.environ.items()
-                if v.startswith("TERMINAL_") and v != "TERMINAL_DOCKER_IMAGE_PINNED" and val == probe
+                if _bridged_var(v) and v != "TERMINAL_DOCKER_IMAGE_PINNED" and val == probe
             ]
             if written:
                 (bridged[key],) = written

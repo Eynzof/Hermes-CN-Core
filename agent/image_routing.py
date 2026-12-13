@@ -494,8 +494,13 @@ def _lookup_supports_vision(
     cfg: Optional[dict[str, Any]] = None,
     *,
     requested_provider: str = "",
+    first_party: bool = True,
 ) -> Optional[bool]:
     """Return True/False if vision capability can be resolved, None if unknown.
+
+    [CN-fork] P-091: ``first_party=False`` leaves out the relay -> vendor catalog fallback; the
+    tool-result image gate (``tools.vision_tools``) asks that way, since a relay serving a vision
+    model through its catalog entry is not known to carry images inside tool results.
 
     Order: config ``supports_vision`` override → :data:`_VISION_PROBES`
     (managed local runtime → models.dev catalog → Nous Portal catalog → Ollama probe). A plugin's
@@ -528,6 +533,8 @@ def _lookup_supports_vision(
         return None
 
     for label, probe in _VISION_PROBES:
+        if not first_party and label == "first-party caps lookup":
+            continue
         try:
             verdict = probe(provider, model, cfg)
         except Exception as exc:  # pragma: no cover - defensive

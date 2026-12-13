@@ -10,5 +10,5 @@ tests-js/scripts/desktop-smoke.test.ts	0041409a246e0f1d6c7f652442c66b161b22c0c65
 tests-js/scripts/desktop-smoke.test.ts	6558400a5c395363ab4ff583644b73895271ae64d19717248cc345af24021f56
 # 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tests/gateway/test_gateway_inline_bootstrap_identity.py
 tests/gateway/test_gateway_inline_bootstrap_identity.py	3016e331359da8e9d0f3c26745fbd02a1e08e53783be27e8238decf721f43eb0
-# 上游原样代码 upstream NousResearch/hermes-agent v0.23.6 tools/file_operations.py
-tools/file_operations.py	2a28afa0d0bfe984bfb1e0df3ed077ffcde92bce84081a9eca07a1ca41c7de72
+# 上游原样代码 upstream NousResearch/hermes-agent v1.0.3 tools/builtin/files/operations.py (moved from tools/file_operations.py)
+tools/builtin/files/operations.py	2a28afa0d0bfe984bfb1e0df3ed077ffcde92bce84081a9eca07a1ca41c7de72

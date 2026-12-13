@@ -7,6 +7,8 @@ full dependency rebuild, holding the per-install lock long enough to keep a sibl
 backend off its port.
 """
 
+import sys
+
 import pytest
 
 from speech.transcription import transcriber as transcription_tools
@@ -86,6 +88,8 @@ def test_chosen_cloud_provider_without_a_key_names_that_key(no_faster_whisper, m
     assert "No STT provider available" not in result["error"]
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="[CN-fork] D-0062: local Whisper is not installable on "
+                    "Python 3.15 (no faster-whisper wheels), so no install runs; see test_local_whisper_off_py315.py")
 def test_a_failed_install_reports_its_reason_and_runs_once_per_dictation(monkeypatch, clip):
     """An install that ran but needs a restart (or was refused) must say so, not "not installed";
     and one dictation (warm-up at recording start, then transcription) runs it once, not twice."""

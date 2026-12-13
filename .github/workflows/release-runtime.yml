@@ -544,6 +544,7 @@ jobs:
             --exclude-module hindsight_client_api \
             --exclude-module aiohttp_retry \
             --hidden-import tools.lazy_deps \
+            --hidden-import hermes_state_common \
             --collect-submodules supermemory \
             --collect-submodules mem0 \
             --collect-submodules honcho \

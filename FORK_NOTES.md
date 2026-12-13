@@ -1246,3 +1246,4 @@ Windows platform now requires PowerShell 7 (`pwsh`) or Windows PowerShell (syste
 - Unchanged and still needed: P-124 (upstream `hermes gateway restart` still stops and replaces; `restart_when_idle` covers SIGUSR1, `/restart` and pause-for-update only), P-125, P-122, the Desktop legacy dashboard session path (`HERMES_DESKTOP=1` + `HERMES_DASHBOARD_SESSION_TOKEN`).
 - CI runners: upstream's new `windows-latest-8-core-arm` labels map to `windows-11-arm`, like the other larger-runner labels.
 - Full per-patch table: maintainer notes `core-v1/patch-table-v1.md`.
+- `runtime-v1.0.3-cn.1`: build failed (P-119 smoke: v1.0's dashboard-started sessions-only gateway outlived the leftover-process check), not released; fix in #263. The first release of this kernel is `runtime-v1.0.3-cn.2`.

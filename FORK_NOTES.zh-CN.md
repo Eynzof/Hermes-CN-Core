@@ -960,3 +960,4 @@ Windows 平台现在要求使用 PowerShell 7（`pwsh`）或 Windows PowerShell�
 - 不变且仍需要：P-124（官方 `hermes gateway restart` 仍是停掉再替换；`restart_when_idle` 只覆盖 SIGUSR1、`/restart` 和更新暂停）、P-125、P-122、Desktop 旧的 dashboard 会话路径（`HERMES_DESKTOP=1` + `HERMES_DASHBOARD_SESSION_TOKEN`）。
 - CI 运行器：官方新增的 `windows-latest-8-core-arm` 映射为 `windows-11-arm`，与其他大规格运行器标签一致。
 - 逐个补丁的去留表见维护者笔记 `core-v1/patch-table-v1.md`。
+- cn.1 构建失败（P-119 冒烟），未发布，修复见 #263。这个内核的首个发布是 `runtime-v1.0.3-cn.2`。

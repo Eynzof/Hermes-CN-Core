@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 
 SETTLE, WATCH, LIMIT = 20, 60, 25
+IDLE_EXIT = 8  # seconds; the auto-started session owner must be gone well inside SETTLE
 
 
 def running(binary: Path) -> dict[int, str]:
@@ -58,6 +59,12 @@ def main() -> int:
 
     home = tempfile.mkdtemp(prefix="hermes-respawn-smoke-")
     env = {**os.environ, "HERMES_HOME": os.path.join(home, ".hermes"), "PYTHONUTF8": "1"}
+    # Since v1.0 the dashboard auto-starts a session owner (``gateway run --sessions-only --idle-exit``) that leaves
+    # on its own once no client uses it, after ``gateway.unmanaged_idle_exit_seconds`` (600 by default). A short
+    # window keeps the rule this check enforces: every process this binary starts must exit by itself in time.
+    os.makedirs(env["HERMES_HOME"])
+    Path(env["HERMES_HOME"], "config.yaml").write_text(
+        f"gateway:\n  unmanaged_idle_exit_seconds: {IDLE_EXIT}\n", encoding="utf-8")
     commands = [
         (["sessions", "list"], 0),
         (["plugins", "list"], 0),

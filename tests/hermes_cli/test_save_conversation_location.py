@@ -10,7 +10,6 @@ the absolute path plus the resume hint for the live session.
 from __future__ import annotations
 
 import json
-import sys
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,10 +46,6 @@ def test_save_conversation_writes_under_hermes_home(hermes_home, tmp_path, monke
     work = tmp_path / "somewhere-else"
     work.mkdir()
     monkeypatch.chdir(work)
-
-    # Import fresh to pick up the HERMES_HOME fixture
-    for mod in [m for m in sys.modules if m.startswith("cli") or m == "hermes_constants"]:
-        sys.modules.pop(mod, None)
 
     import cli
 
@@ -89,8 +84,6 @@ def test_save_conversation_writes_under_hermes_home(hermes_home, tmp_path, monke
 
 
 def test_save_conversation_empty_history_does_nothing(hermes_home, capsys):
-    for mod in [m for m in sys.modules if m.startswith("cli") or m == "hermes_constants"]:
-        sys.modules.pop(mod, None)
     import cli
 
     stub = _make_stub_cli([])
@@ -105,8 +98,6 @@ def test_save_conversation_empty_history_does_nothing(hermes_home, capsys):
 
 
 def test_save_conversation_bad_format_shows_usage(hermes_home, capsys):
-    for mod in [m for m in sys.modules if m.startswith("cli") or m == "hermes_constants"]:
-        sys.modules.pop(mod, None)
     import cli
 
     stub = _make_stub_cli([{"role": "user", "content": "hi"}])

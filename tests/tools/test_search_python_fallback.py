@@ -16,8 +16,8 @@ import sys
 
 import pytest
 
-import tools.file_operations as fo
-from tools.file_operations import ShellFileOperations
+import tools.builtin.files.operations as fo
+from tools.builtin.files.operations import ShellFileOperations
 
 
 @pytest.fixture()

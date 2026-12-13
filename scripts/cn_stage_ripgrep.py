@@ -3,7 +3,7 @@
 
 The frozen runtime cannot install PM packages, so file search would depend on a system ``rg``. Downloads
 the artifact ``pm/lock.json`` pins for the target, checks its sha256 and stages the binary with its licenses
-as ``<internal>/ripgrep/``, where ``tools.file_operations_search._bundled_rg`` finds it.
+as ``<internal>/ripgrep/``, where ``tools.builtin.files.search._bundled_rg`` finds it.
 
 Usage: python scripts/cn_stage_ripgrep.py <internal dir> <target, e.g. win32-x64>
 """

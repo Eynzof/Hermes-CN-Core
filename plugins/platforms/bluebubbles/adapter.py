@@ -106,8 +106,7 @@ def _closed_ext(mime: str, overrides: dict[str, str], fallback: str) -> str:
 
 
 def _temp_guid() -> str:
-    # CN fork (82dbe56172, Python 3.14): ``datetime.utcnow()`` is deprecated.
-    return f"temp-{datetime.now(tz=UTC).timestamp()}"
+    return f"temp-{datetime.now(UTC).timestamp()}"
 
 
 def _ok():

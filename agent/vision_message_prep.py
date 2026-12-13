@@ -139,11 +139,8 @@ class VisionMessagePrepMixin:
         > models.dev; see ``image_routing._supports_vision_override``)."""
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import _coerce_mode, _lookup_supports_vision
+            from agent.image_routing import _lookup_supports_vision
             cfg = load_config()
-            # [fork] agent.image_input_mode: native forces native vision (desktop acceptance fix 253efacc0d).
-            if _coerce_mode((cfg.get("agent") or {}).get("image_input_mode")) == "native":
-                return True
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
             requested = (getattr(self, "requested_provider", "") or "").strip()
@@ -194,12 +191,25 @@ class VisionMessagePrepMixin:
             cache[mode] = get_transport(mode)
         return cache[mode]
 
+    @staticmethod
+    def _cn_images_forced_native() -> bool:
+        """[CN-fork] ``agent.image_input_mode: native`` (the Desktop image setting) keeps the user's image
+        parts for a model the catalogs do not know (desktop acceptance fix 253efacc0d). Only this strip
+        step honours it: ``_model_supports_vision`` stays a capability answer (upstream 5e6d74b4dd8), so
+        tool-result images still need a known vision model."""
+        try:
+            from hermes_cli.config import load_config
+            from agent.image_routing import _coerce_mode
+            return _coerce_mode((load_config().get("agent") or {}).get("image_input_mode")) == "native"
+        except Exception:
+            return False
+
     def _prepare_messages_for_non_vision_model(self, api_messages: list) -> list:
         """Replace native image parts with cached vision_analyze text when the active model lacks vision;
         vision-capable models pass through unchanged (the provider adapter handles image parts natively)."""
         if not any(
             isinstance(msg, dict) and self._content_has_image_parts(msg.get("content")) for msg in api_messages
-        ) or self._model_supports_vision():
+        ) or self._model_supports_vision() or self._cn_images_forced_native():
             return api_messages
 
         transformed = copy.deepcopy(api_messages)

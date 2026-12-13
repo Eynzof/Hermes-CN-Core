@@ -1,4 +1,1 @@
-"""SQLite repositories of the ``authority`` family.
-
-[CN-fork] P-118: PyInstaller skips a folder without this file, and the frozen runtime then has no session store.
-"""
+"""Session authority repositories on SQLite: admissions, bindings, coordination, runtime and subagent records."""

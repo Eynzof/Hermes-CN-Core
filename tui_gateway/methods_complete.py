@@ -329,6 +329,7 @@ def _(rid, params: dict) -> dict:
     # NOT clobber disk config (with_overrides is truthy-only).
     payload = build_model_options_payload(
         _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
+        picker_usage=params.get("picker_usage") is True,
         include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh")))
     # CN fork: slug_filter (optional list[str]) restricts which canonical provider
     # rows are emitted, so a region-specific client can avoid surfacing providers

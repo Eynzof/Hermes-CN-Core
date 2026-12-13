@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from persistence.sqlite._state import darwinfds
 from persistence.sqlite._state.holders import canonical_sqlite_path, read_only_db_uri
 from persistence.sqlite._state.common import (
     FTS_REBUILD_DEFERRAL_KEY, path_is_under, stat_db_file_identity as _stat_db_file_identity
@@ -332,164 +333,6 @@ def _iter_proc_fd_targets():
                 yield int(pid_str), os.readlink(fd_path), fd_path
 
 
-# ── macOS fd enumeration (libproc) ──────────────────────────────────────────────────────────────
-#
-# macOS has no ``/proc`` and never reports a `` (deleted)`` suffix, but libproc can still describe
-# ANOTHER process's descriptors: ``proc_listpids`` names the processes, ``proc_pidinfo
-# (PROC_PIDLISTFDS)`` lists one process's fds, and ``proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)``
-# returns, for a vnode fd, its ``(st_dev, st_ino)`` together with the vnode's last pathname.  Both
-# survive unlink (the path keeps its last name, ``st_nlink`` drops to 0), for same-user processes
-# without elevation — which is the darwin counterpart of the Linux readlink leg, and the reason
-# ``psutil.Process.open_files()`` cannot stand in for it (it hides unlinked descriptors).  The
-# identity judgement is shared (:func:`_identity_is_truly_unlinked`); only its source differs.
-_DARWIN_ALL_PIDS = 1
-# [CN-fork] P-114: PROC_UID_ONLY. libproc only describes same-user descriptors without elevation,
-# so enumerating every pid on the host (1.5k+ on a busy Mac, VMs included) only adds cost.
-_DARWIN_UID_PIDS = 4
-# struct proc_fdinfo.proc_fdtype for a vnode (PROX_FDTYPE_VNODE); sockets, pipes, kqueues etc.
-# can never be a WAL sidecar, so they are skipped before the per-fd proc_pidfdinfo call.
-_DARWIN_FDTYPE_VNODE = 1
-_DARWIN_PIDLISTFDS = 1
-_DARWIN_PIDFDVNODEPATHINFO = 2
-_DARWIN_PROC_FD_INFO_SIZE = 8  # struct proc_fdinfo { int32 proc_fd; uint32 proc_fdtype; }
-_DARWIN_FD_RECORD_SIZE = 1200  # PROC_PIDFDVNODEPATHINFO_SIZE
-# Field offsets inside that 1200-byte record.  libproc does not lay the header's structs out
-# verbatim (it pads ``vnode_info`` and sizes the record to 1200, not to ``sizeof``'s 1192), so
-# these are pinned against live descriptors rather than derived from <libproc.h>.  ``vst_dev`` /
-# ``vst_ino`` are the same two fields the Linux leg compares; the path is the vnode's last
-# pathname, resolved by the kernel (``/private/var/...`` where the caller opened ``/var/...``).
-_DARWIN_FD_DEV_OFFSET = 24
-_DARWIN_FD_INO_OFFSET = 32
-_DARWIN_FD_PATH_OFFSET = 176
-_DARWIN_LIBPROC = None
-
-# Wall-clock budget for one darwin holder-scan pass (#113187). A single
-# proc_pidfdinfo call can block uninterruptibly in the kernel (a process stuck
-# in uninterruptible I/O on a dead network share), so no per-iteration check
-# can bound it: the whole pass runs in a daemon thread and is abandoned on
-# expiry, failing open per the guard's contract.
-_DARWIN_FD_SCAN_TIMEOUT_SECONDS = 5.0
-
-
-def _darwin_libproc():
-    """libproc's fd-enumeration entry points, loaded once per process.
-
-    macOS exports these from libSystem, so this process's own handle resolves them; a failure
-    here propagates to the caller's ``except Exception`` and keeps the guard fail-open."""
-    global _DARWIN_LIBPROC
-    lib = _DARWIN_LIBPROC
-    if lib is not None:
-        return lib
-    import ctypes
-
-    lib = ctypes.CDLL(None, use_errno=True)
-    lib.proc_listpids.restype = ctypes.c_int
-    lib.proc_listpids.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
-    lib.proc_pidinfo.restype = ctypes.c_int
-    lib.proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
-    lib.proc_pidfdinfo.restype = ctypes.c_int
-    lib.proc_pidfdinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
-    with contextlib.suppress(AttributeError):  # [CN-fork] P-114
-        lib.proc_name.restype = ctypes.c_int
-        lib.proc_name.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
-    _DARWIN_LIBPROC = lib
-    return lib
-
-
-def _darwin_all_pids(lib) -> list[int]:
-    """Every pid ``proc_listpids`` will name (the kernel silently omits ones we may not inspect).
-
-    [CN-fork] P-114: only this user's processes (``PROC_UID_ONLY``), falling back to all pids
-    when the uid filter is refused; root keeps the full list because it may inspect everyone."""
-    import ctypes
-
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    kind, typeinfo = (_DARWIN_UID_PIDS, uid) if uid != 0 else (_DARWIN_ALL_PIDS, 0)
-    size = 4096 * 8
-    while True:
-        buffer = ctypes.create_string_buffer(size)
-        used = lib.proc_listpids(kind, typeinfo, buffer, size)
-        if used <= 0 and kind != _DARWIN_ALL_PIDS:
-            kind, typeinfo = _DARWIN_ALL_PIDS, 0
-            continue
-        if used <= 0:
-            return []
-        if used < size:
-            return [pid for pid in struct.unpack_from(f"<{used // 4}i", buffer.raw) if pid > 0]
-        size *= 2
-
-
-# [CN-fork] P-114: process names that can hold a Hermes state.db connection: CPython under any
-# launcher (``python3.15``, framework ``Python``), upstream's frozen ``hermes`` and the CN desktop
-# runtime (``hermes-agent-cn-runtime*``). Matched case-insensitively on ``proc_name``.
-_DARWIN_HOLDER_NAME_PREFIXES = ("python", "hermes")
-
-
-def _darwin_candidate_pids(lib) -> Optional[list[int]]:
-    """[CN-fork] P-114: same-user pids whose process name can be a Hermes writer, or None.
-
-    The upstream pass walks every descriptor of every process (1.2-1.6k processes and ~240k
-    vnode fds on a busy Mac: 7-19s), so on such hosts it always hit the 5s budget and returned
-    [] -- i.e. it checked nothing. ``proc_name`` is one cheap call per pid; the fd walk then
-    covers only interpreter / Hermes processes and finishes well inside the budget."""
-    import ctypes
-
-    fn = getattr(lib, "proc_name", None)
-    if fn is None:
-        return None
-    picked: list[int] = []
-    buffer = ctypes.create_string_buffer(256)
-    for pid in _darwin_all_pids(lib):
-        used = fn(pid, buffer, 256)
-        if used <= 0:
-            continue
-        name = buffer.raw[:used].split(b"\x00", 1)[0].decode("utf-8", "replace").casefold()
-        if name.startswith(_DARWIN_HOLDER_NAME_PREFIXES):
-            picked.append(pid)
-    return picked
-
-
-def _iter_darwin_fd_targets(stop: Optional[threading.Event] = None,
-                            pids: Optional[list[int]] = None):
-    """Yield ``(pid, fd, last pathname, (st_dev, st_ino))`` for every vnode fd libproc reports.
-
-    The pathname and the identity both stay readable after the path is unlinked, which is what
-    makes an orphaned WAL generation visible at all on macOS.  Processes that cannot be inspected
-    (gone, or not ours) and descriptors that are not vnodes are skipped silently."""
-    import ctypes
-
-    lib = _darwin_libproc()
-    for pid in (_darwin_all_pids(lib) if pids is None else pids):
-        # [CN-fork] P-114: a timed-out pass is told to stop instead of spinning on as an
-        # abandoned thread until process exit (one leaked busy thread per state.db open).
-        if stop is not None and stop.is_set():
-            return
-        size = 4096
-        while True:
-            listing = ctypes.create_string_buffer(size)
-            used = lib.proc_pidinfo(pid, _DARWIN_PIDLISTFDS, 0, listing, size)
-            if used <= 0:
-                break  # process gone, or not ours to inspect
-            if used < size:
-                break
-            size *= 2
-        else:
-            continue
-        for offset in range(0, used - _DARWIN_PROC_FD_INFO_SIZE + 1, _DARWIN_PROC_FD_INFO_SIZE):
-            fd, fdtype = struct.unpack_from("<iI", listing.raw, offset)
-            if fdtype != _DARWIN_FDTYPE_VNODE:
-                continue  # [CN-fork] P-114: not a vnode, cannot be a sidecar
-            record = ctypes.create_string_buffer(_DARWIN_FD_RECORD_SIZE)
-            if lib.proc_pidfdinfo(pid, fd, _DARWIN_PIDFDVNODEPATHINFO, record,
-                                  _DARWIN_FD_RECORD_SIZE) <= 0:
-                continue
-            raw = record.raw
-            identity = (struct.unpack_from("<I", raw, _DARWIN_FD_DEV_OFFSET)[0],
-                        struct.unpack_from("<Q", raw, _DARWIN_FD_INO_OFFSET)[0])
-            target = raw[_DARWIN_FD_PATH_OFFSET:].split(b"\x00", 1)[0].decode("utf-8", "replace")
-            yield pid, fd, target, identity
-
-
 def _iter_darwin_sidecar_holders(db_path) -> list[tuple[int, str]]:
     """The macOS leg of :func:`iter_deleted_sqlite_sidecar_holders`: libproc enumeration matched
     against the watched sidecar paths, judged by identity.
@@ -501,41 +344,7 @@ def _iter_darwin_sidecar_holders(db_path) -> list[tuple[int, str]]:
     # APFS/HFS+ are case-insensitive by default and libproc reports the pathname as the opener
     # spelled it; ``os.path.normcase`` is the identity on darwin, so fold case here.
     watched = {path.casefold(): path for path in (base + "-wal", base + "-shm")}
-    holders: list[tuple[int, str]] = []
-    errors: list[BaseException] = []
-    stop = threading.Event()  # [CN-fork] P-114
-
-    def _scan() -> None:
-        try:
-            # [CN-fork] P-114: walk only interpreter / Hermes processes; every same-user
-            # process when libproc cannot name them.
-            candidates = None
-            with contextlib.suppress(Exception):
-                candidates = _darwin_candidate_pids(_darwin_libproc())
-            for pid, _fd, target, identity in _iter_darwin_fd_targets(stop, candidates):
-                literal = watched.get(target.casefold())
-                if literal is not None and _identity_is_truly_unlinked(identity, literal):
-                    holders.append((pid, target))
-        except BaseException as exc:
-            errors.append(exc)
-
-    # ponytail: abandoned daemon thread per timed-out scan; a kernel-blocked
-    # proc_pidfdinfo cannot be interrupted, so expiry leaks one thread that
-    # dies with the process. Fail open: partial/empty holders, never a refusal.
-    worker = threading.Thread(target=_scan, daemon=True)
-    worker.start()
-    worker.join(_DARWIN_FD_SCAN_TIMEOUT_SECONDS)
-    if worker.is_alive():
-        stop.set()  # [CN-fork] P-114: the thread exits at its next pid instead of spinning on
-        logger.warning(
-            "deleted-WAL holder scan timed out after %.1fs for %s; continuing fail-open",
-            _DARWIN_FD_SCAN_TIMEOUT_SECONDS,
-            db_path,
-        )
-        return []
-    if errors:
-        raise errors[0]
-    return holders
+    return darwinfds.scan_sidecar_holders(db_path, watched, _identity_is_truly_unlinked)
 
 
 def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
@@ -823,13 +632,12 @@ def has_invalid_sqlite_header_preopen(path: Path, *, probe_bytes: int = 100, for
 @contextlib.contextmanager
 def quarantine_cross_process_lock(path: Path, timeout: float = 5.0):
     """Acquire the cross-process lock for path.quarantine.lock."""
-    import platform
     lock_path = path.with_name(path.name + ".quarantine.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
     acquired = False
     try:
-        if platform.system() == "Windows":
+        if sys.platform == "win32":
             import msvcrt
             def _lock(mode):  # msvcrt locks a byte range from the current position
                 handle.seek(0)
@@ -1002,7 +810,7 @@ def count_db_holders(db_path: Path) -> Optional[int]:
             # (case, symlinked prefix), which is exactly what the sidecar leg had to case-fold around.
             st = os.stat(target)
             identity = (st.st_dev, st.st_ino)
-            return len({pid for pid, _fd, _path, ident in _iter_darwin_fd_targets() if ident == identity})
+            return len({pid for pid, _fd, _path, ident in darwinfds.iter_darwin_fd_targets() if ident == identity})
         if not sys.platform.startswith("linux"):
             return None
         return len({pid for pid, link, _fd_path in _iter_proc_fd_targets() if link == target})

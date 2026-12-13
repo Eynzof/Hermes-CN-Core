@@ -3,7 +3,8 @@
 
 The frozen CN runtime cannot run PM's plugin install (it needs an interpreter and an environment of its
 own), so the plugins in ``cn_plugin_mirror/MIRROR.yaml`` ship already in place: gateway platforms under
-``plugins/platforms/<name>/``, memory providers under ``plugins/memory/<name>/``. The kernel loads them like
+``plugins/platforms/<name>/``, memory providers under ``plugins/memory/<name>/``, model providers (Google, v1.0) under
+``plugins/model-providers/<name>/``. The kernel loads them like
 any bundled plugin and PM is never asked. Runs only in the release build; the copies are never committed.
 
 Usage: python scripts/cn_bundle_plugins.py [--plugins-dir DIR]
@@ -27,7 +28,7 @@ import hermes_yaml as yaml
 
 from scripts.cn_vendor_plugins import ROOT, _entries, _tree
 
-CATEGORY_DIR = {"platform": "platforms", "memory": "memory"}
+CATEGORY_DIR = {"platform": "platforms", "memory": "memory", "models": "model-providers"}
 _SKIP = shutil.ignore_patterns("pyproject.toml", "uv.lock", "__pycache__", "*.pyc", ".git")
 
 

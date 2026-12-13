@@ -1,0 +1,93 @@
+# Honcho Memory Provider
+
+Honcho gives Hermes memory of the user across sessions. Each Hermes chat is a Honcho session; Honcho reasons over the conversation in the background, the user's profile is loaded at the start of every session, and what Honcho knows about the user is added to each turn. The agent can also ask, search and save through four tools.
+
+Honcho docs: <https://docs.honcho.dev/v3/guides/integrations/hermes>
+
+## Get Started
+
+Run these in the Hermes profile you want to use:
+
+```bash
+hermes plugins install honcho
+hermes memory setup honcho
+hermes
+```
+
+Already set up Honcho for another agent? `uvx honcho-cli install hermes` installs and enables this plugin and uses the API key in `~/.honcho/config.json`, so Hermes shares memory with your other agents. Run `hermes memory setup honcho` afterwards for the options below.
+
+Accept the dependency prompt during install. Setup asks for Honcho cloud or a self-hosted server, then how to sign in: **OAuth** opens a browser and refreshes its own tokens, **device** prints a code to approve from any other machine (for SSH and headless setups), and **apikey** takes a key from [app.honcho.dev](https://app.honcho.dev). It then asks for your name, the agent's name and the workspace, and tests the connection. The desktop app offers the browser flow as a **Connect** link next to the memory-provider dropdown.
+
+Check it with `hermes honcho status`.
+
+## What It Does
+
+- **Sessions:** one Honcho session per Hermes chat. `/new`, `/resume` and `/branch` start a new one; compression continues the current one. This holds on Telegram, Discord and other gateways too.
+- **Scopes:** a new session joins its git repository's scope and this machine's scope, so `honcho_chat` can answer from one project or one machine. Messaging chats join the machine scope only.
+- **Saving:** every user and assistant message, in the background. Cron runs, heartbeats and the gateway's own notifications are skipped.
+- **Memory files:** the first time Honcho runs in a profile, Hermes' `MEMORY.md`, `USER.md` and `SOUL.md` are uploaded once, for the profile's owner (`peerName`). The host block records it as `memoryFilesUploaded`.
+- **At session start:** the memory directives and the user's profile card go into the system prompt.
+- **Each turn:** Honcho's answer about the user is added to the turn (see `autoRecall` below).
+- **When memory is paused:** if the Honcho account is out of credits or the credential is rejected, each turn reminds the agent until memory resumes, and the agent tells the user.
+
+## Tools
+
+| Tool | Description |
+|------|-------------|
+| `honcho_chat` | Ask Honcho about the user. `scope` limits the answer to a repository or machine scope; `workspace: true` asks across everyone in the workspace; `reasoning_level` defaults to `medium` |
+| `honcho_search` | Search past messages across sessions and return ranked excerpts |
+| `honcho_profile` | Read or replace the user's profile card |
+| `honcho_conclude` | Save, list or delete conclusions about the user |
+
+## Config
+
+Settings live in `$HERMES_HOME/honcho.json`, under `hosts.hermes` (or `hosts.hermes_<profile>` for a named profile). Setup writes the connection settings; the rest are optional. The Desktop settings panel shows all of them except `enabled` and the last two.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `apiKey` | — | API key, or the OAuth access token when signed in. Falls back to `HONCHO_API_KEY` |
+| `baseUrl` | Honcho cloud | Self-hosted server URL |
+| `workspace` | `hermes` | Honcho workspace |
+| `peerName` | — | Your name in Honcho |
+| `aiPeer` | `hermes` | The agent's name in Honcho |
+| `enabled` | on when a key or URL is set | Turn Honcho on or off for this profile |
+| `pinUserPeer`, `userPeerAliases`, `runtimePeerPrefix` | — | How gateway users (Telegram, Discord, ...) map to Honcho peers; see [Gateways and multiple users](https://docs.honcho.dev/v3/guides/integrations/hermes#gateways-and-multiple-users) |
+| `a2aSessions` | `true` | Save DMs from other bots in their own session per bot |
+| `autoRecall` | `true` | Add Honcho's answer about the user to each turn. `false` leaves Honcho to its tools |
+| `logging` | `false` | Write what each turn injected to `~/.honcho/injection.log` |
+| `dialecticReasoningLevel` | `medium` | Reasoning level of the per-turn answer. Edit `honcho.json` to change it |
+| `dialecticCadence` | `2` | Ask every N turns. Edit `honcho.json` to change it |
+
+Gateway identity mapping, several profiles sharing a workspace, self-hosting and troubleshooting are in the [Honcho docs](https://docs.honcho.dev/v3/guides/integrations/hermes).
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `hermes memory setup honcho` | Set up Honcho |
+| `hermes honcho status` | Show this profile's settings and test the connection |
+| `hermes honcho enable` / `disable` | Turn Honcho on or off for this profile |
+| `hermes honcho peer --user <name>` / `--ai <name>` | Rename your peer or the agent's |
+| `hermes honcho peers map` | Map gateway accounts to Honcho peers |
+| `hermes honcho identity <file>` | Seed the agent's identity from a file such as SOUL.md |
+| `hermes honcho sync` | Give every Hermes profile its own settings block |
+
+## Requirements
+
+- Honcho cloud, or a self-hosted Honcho server v3.1.0 or later
+- `honcho-ai` 2.5 or later, installed with the plugin
+
+## Development
+
+The unit tests run against a pinned Hermes install (the plugin imports Hermes core
+modules) and make no network calls:
+
+```bash
+cd hermes-plugin-honcho/tests
+uv run pytest
+```
+
+The Hermes pin is the `hermes-agent` entry in `tests/pyproject.toml`; bump it together
+with `uv lock` in `tests/`. Keep test dependencies out of the plugin's own
+`pyproject.toml`: Hermes locks that file, and a `hermes-agent` entry there breaks every
+install.

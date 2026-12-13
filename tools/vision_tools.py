@@ -568,7 +568,8 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
     if _supports_media_in_tool_results(provider, model):
         return True
     from agent.image_routing import _lookup_supports_vision
-    return _lookup_supports_vision(provider, model, cfg) is True
+    # [CN-fork] P-091: without the relay -> vendor catalog fallback (cn.3 gated this lane by provider).
+    return _lookup_supports_vision(provider, model, cfg, first_party=False) is True
 
 
 def _native_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
@@ -944,8 +945,9 @@ def check_video_requirements() -> bool:
     # No blanket except: a resolver crash must reach the registry, which logs it with a
     # traceback; a swallowed exception reads as "no vision backend configured" (#87950).
     with aux_probe_mode():
-        return any(
-            resolve_vision_provider_client(**kw)[1] is not None for kw in ({}, {"provider": "auto"})
+        return (
+            resolve_vision_provider_client()[1] is not None
+            or resolve_vision_provider_client(provider="auto")[1] is not None
         )
 
 

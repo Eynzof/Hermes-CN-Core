@@ -4,8 +4,11 @@ and to build the targeted remediation when none can."""
 
 import logging
 import ntpath
+import os
+import re
 import shutil
 import subprocess
+import tempfile
 
 from hermes_cli._subprocess_compat import bounded_probe_run, windows_hide_flags
 from platform_utils import is_windows
@@ -118,3 +121,43 @@ def _bash_starts(bash: str) -> bool:
         ok = False
     _bash_starts_cache[bash] = ok
     return ok
+
+# ── MSYS path translation ────────────────────────────────────────────────────
+# ``/c/Users/x`` / ``/cygdrive/c/..`` / ``/mnt/c/..`` -> native ``C:\Users\x`` so
+# ``isdir``/``Popen(cwd=)`` find it. No-op off Windows, for empty input and for
+# multi-segment POSIX paths like ``/home/x``; idempotent on native paths.
+_MSYS_DRIVE_PATH = re.compile(r"^/(?:(?:cygdrive|mnt)/)?([a-zA-Z])(/.*)?$")
+
+# Git Bash mounts the Windows temp directory at /tmp (``cygpath -w /tmp`` answers it), so
+# ``cd /tmp/x && pwd`` reports a virtual path no host API resolves.
+_MSYS_TEMP_MOUNT = "/tmp"  # no-tmp: ok — the Git Bash mount NAME, not scratch space
+
+
+def git_bash_temp_roots() -> tuple[str, ...]:
+    """The Windows directories a Git Bash ``/tmp`` can name, in the order bash picks them.
+
+    ``%TEMP%`` then ``%TMP%``: bash reads the environment, while ``tempfile.gettempdir()``
+    prefers ``TMPDIR``, which the test runner repoints at a per-run root that no shell
+    outside pytest knows about.
+    """
+    return tuple(
+        value for value in (os.environ.get(name, "").strip() for name in ("TEMP", "TMP")) if value
+    )
+
+
+def msys_to_windows_path(cwd: str) -> str:
+    """The native spelling of a Git Bash path, ``/tmp`` included."""
+    if not (_IS_WINDOWS and cwd):
+        return cwd
+    match = _MSYS_DRIVE_PATH.match(cwd)
+    if match:
+        tail = (match.group(2) or "").replace("/", "\\")
+        return f"{match.group(1).upper()}:{tail or chr(92)}"  # chr(92) = backslash
+    if cwd == _MSYS_TEMP_MOUNT or cwd.startswith(_MSYS_TEMP_MOUNT + "/"):
+        tail = cwd[len(_MSYS_TEMP_MOUNT):].replace("/", "\\")
+        candidates = [root.rstrip("\\/") + tail for root in (*git_bash_temp_roots(), tempfile.gettempdir())]
+        for candidate in candidates:
+            if os.path.isdir(candidate):
+                return candidate
+        return candidates[0] if candidates else cwd
+    return cwd

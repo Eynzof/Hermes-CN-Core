@@ -10,17 +10,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from tests.windows_child_env import child_env_allowlist
 
 
 @pytest.fixture
 def child_env(monkeypatch, tmp_path):
     # Never dump the operator's environment or source their shell startup files.
+    # The Windows loader/home block (SYSTEMROOT, USERPROFILE, ...) comes from the shared
+    # helper: a native child cannot start Python without it. See tests/windows_child_env.py.
     names = (
         "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
         "TEMP", "TMP", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
     )
-    seed = {k: v for k, v in os.environ.items() if k.upper() in names}
-    seed.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), USER="env-test",
+    seed = child_env_allowlist(names, home=tmp_path)
+    seed.update(USER="env-test",
                 HERMES_HOME=str(tmp_path / "hermes"),
                 HERMES_RUNTIME_DIR=str(tmp_path / "runtime"),
                 TERMINAL_ENV="local", TERMINAL_CWD=str(tmp_path), LANG="C.UTF-8")

@@ -155,6 +155,30 @@ code under test. Check these before reaching for a host marker:
 * A Windows shell need not keep `cwd` between terminal-tool calls, and git-bash prints
   `/c/...` (or its `/tmp` mount) instead of `C:\...`; compare a path tail
   (`Path(...).parts[-3:]`), not an absolute string.
+* A bare `"bash"` argv is not PATH-resolved on Windows: `CreateProcess` searches `System32`
+  before PATH, so it runs the WSL launcher (`C:\Windows\System32\bash.exe`) even when PATH
+  names Git for Windows — the script then sees `/mnt/c/...` instead of `C:\...`. Use
+  `tests.shells.bash()` (the PATH-resolved absolute path) for any shell a test spawns.
+* Chain-of-process tests: a child that itself spawns grandchildren needs `HOME` **and** the
+  Windows home block (`USERPROFILE`, `HOMEDRIVE`/`HOMEPATH`, `APPDATA`, `LOCALAPPDATA`) plus
+  the loader names (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, ...). `tests/windows_child_env.py`
+  builds that (`child_env_allowlist(names, home=...)`); do not hand-roll the allowlist.
+* A fake `threading.Thread` must forward `args`/`kwargs`: patching `module.threading.Thread`
+  patches the global module, so CPython's `Popen._readerthread` (`args=(fh, buffer)`) goes
+  through it too. Use `tests/immediate_thread.py::ImmediateThread`, never a local class.
+* Write a fixture that a test reads back byte-for-byte with `newline=""` (git writes CRLF
+  when `core.autocrlf` is set — set `core.autocrlf=false` in the fixture repo), and never
+  assert `\r\n`.
+* Never use a POSIX absolute literal as a root the product must accept: `Path("/repo")`,
+  `"/"` and `"/tmp/..."` are drive-relative on Windows — use `tmp_path`,
+  `Path(tempfile.gettempdir())` or `Path(...).anchor`.
+* A `clear=True` env wipe also drops `SystemRoot`, and on Windows `ssl.SSLContext()` then
+  fails with `[SSL] unknown error (0xa080024)` (no system certificate store). Keep the loader
+  names with `tests/windows_child_env.py::windows_loader_env()`.
+* The suite never uses the host's own HTTP proxy: `tests/conftest.py` pins
+  `urllib.request.getproxies` (and the `httpx`/`requests` bindings of it) to the *environment*
+  resolver, because a VPN client on `127.0.0.1` would tunnel a request past the DNS fence and
+  resolve the host on the proxy's side. A test that wants a proxy sets `HTTP(S)_PROXY` itself.
 
 ## Don't write change-detector tests
 

@@ -8,6 +8,9 @@ import pytest
 
 from hermes_cli.container_boot import reconcile_profile_gateways
 
+# The s6 foreground-gateway gate is driven through a FIFO (os.mkfifo): a POSIX primitive.
+pytestmark = pytest.mark.platforms("posix")
+
 _WRAPPER = ["/init", "/opt/hermes/docker/main-wrapper.sh"]
 
 

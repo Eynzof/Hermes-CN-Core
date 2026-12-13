@@ -57,7 +57,9 @@ def test_a_profile_home_names_the_root_store_and_writes_land_owner_only(home):
         {"kind": "remote", "label": "Homelab", "url": "10.0.0.5:9119/", "token": " tok-1234567890 "})
 
     on_disk = json.loads(store.store_path().read_text())
-    assert (store.store_path().stat().st_mode & 0o777) == 0o600
+    # chmod on Windows only flips the read-only bit; 0o600 is a POSIX contract.
+    if os.name == "posix":
+        assert (store.store_path().stat().st_mode & 0o777) == 0o600
     assert on_disk["revision"] == registry["revision"] == 1
     assert on_disk["connections"][1]["url"] == "http://10.0.0.5:9119"
     assert on_disk["connections"][1]["token"] == {"encoding": "plain", "value": "tok-1234567890"}
@@ -116,7 +118,9 @@ def test_a_corrupt_store_is_kept_aside_and_an_unreadable_one_refuses(home, tmp_p
     assert list(home.glob("gateway-connections.json.corrupt-*"))
     assert json.loads(store.store_path().read_text())["launchMode"] == "last-used"
 
-    if os.geteuid() != 0:
+    # Only a POSIX chmod can deny read: on Windows the mode is the read-only bit and
+    # there is no geteuid. The corrupt-store half above stays host-independent.
+    if os.name == "posix" and os.geteuid() != 0:
         store.store_path().chmod(0)
         with pytest.raises(store.ConnectionStoreBusy):
             store.set_launch_mode("primary")

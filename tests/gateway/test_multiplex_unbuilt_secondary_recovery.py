@@ -1,5 +1,6 @@
 """Secondary-profile platforms that boot with no adapter (a plugin load that failed or overran) and heal later,
 and the bot-claim holds every secondary takes while it is not connected (boot, teardown, queued reconnect, unserve)."""
+import os
 import logging
 import asyncio
 import threading
@@ -263,7 +264,11 @@ class TestSecondaryAdapterUnavailableRecovery:
         for bridge in list(runner._background_tasks):
             bridge.cancel()
         # Healable in ITS scope (the launch scope holds a registration), so it was queued.
-        assert [e for e in seen if e[0] == "classify"] == [("classify", "/profiles/reviewer")]
+        # The gateway hands over a host-normalised path, so compare as paths.
+        classified = [e for e in seen if e[0] == "classify"]
+        assert [(kind, os.path.normpath(path)) for kind, path in classified] == [
+            ("classify", os.path.normpath("/profiles/reviewer"))
+        ]
         assert len(runner._background_tasks) == 1
 
         async def stop_after_backoff(_delay):
@@ -273,10 +278,21 @@ class TestSecondaryAdapterUnavailableRecovery:
         seen.clear()
         await runner._run_secondary_profile_reconnect("reviewer", Platform("irc"))
 
-        assert ("load", "/profiles/reviewer", False) in seen  # the import a re-arm enables runs off the loop
-        assert [e for e in seen if e[0] in ("classify", "rearm")] == [
-            ("classify", "/profiles/reviewer"),
-            ("rearm", "/profiles/reviewer"),
+        # The gateway hands over a host-normalised path.
+        # `seen` mixes 2-tuples (classify/rearm) with the 3-tuple `load` event.
+        loads = [
+            (event[0], os.path.normpath(event[1]), event[2])
+            for event in seen
+            if len(event) == 3
+        ]
+        assert ("load", os.path.normpath("/profiles/reviewer"), False) in loads
+        # The gateway hands over a host-normalised path.
+        assert [
+            (kind, os.path.normpath(path))
+            for kind, path in [e for e in seen if e[0] in ("classify", "rearm")]
+        ] == [
+            ("classify", os.path.normpath("/profiles/reviewer")),
+            ("rearm", os.path.normpath("/profiles/reviewer")),
         ]
 
     @pytest.mark.asyncio

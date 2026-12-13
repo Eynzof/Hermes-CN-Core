@@ -42,7 +42,7 @@ from tools.environments.pwsh_fix import fix_pwsh_command
 from tools.environments import local_shell_mode as _shell_mode
 from tools.environments.shell_modes import resolve_shell_for_mode, shell_type_mode
 from tools.environments.windows_env import refresh_env_from_registry
-from tools.environments.local_gitbash_probe import ( _bash_probe_details_cache, _bash_starts, _git_bash_aslr_help, _looks_like_msys_spawn_failure, _mandatory_aslr_enabled)
+from tools.environments.local_gitbash_probe import ( _bash_probe_details_cache, _bash_starts, _git_bash_aslr_help, _looks_like_msys_spawn_failure, _mandatory_aslr_enabled, msys_to_windows_path)
 from hermes_cli._startup_fast import project_root_str
 
 # is_windows(), never platform.system(): the platform-based idiom drives
@@ -154,12 +154,11 @@ def _prune_terminal_temp_once() -> None:
 def _msys_to_windows_path(cwd: str) -> str:
     """``/c/Users/x`` / ``/cygdrive/c/..`` / ``/mnt/c/..`` -> native ``C:\\Users\\x`` so
     ``isdir``/``Popen(cwd=)`` find it. No-op off Windows, for empty input and for
-    multi-segment POSIX paths like ``/home/x``; idempotent on native paths."""
-    m = _IS_WINDOWS and cwd and re.match(r'^/(?:(?:cygdrive|mnt)/)?([a-zA-Z])(/.*)?$', cwd)
-    if not m:
-        return cwd
-    tail = (m.group(2) or "").replace('/', '\\')
-    return f"{m.group(1).upper()}:{tail or chr(92)}"  # chr(92) = backslash
+    multi-segment POSIX paths like ``/home/x``; idempotent on native paths.
+
+    The body lives in :mod:`tools.environments.local_gitbash_probe` (Git Bash path
+    facts), which also maps its ``/tmp`` mount."""
+    return msys_to_windows_path(cwd)
 
 
 def _resolve_local_initial_cwd(cwd: str) -> str:

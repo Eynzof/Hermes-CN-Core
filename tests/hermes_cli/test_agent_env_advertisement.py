@@ -22,6 +22,10 @@ import subprocess
 
 from hermes_cli.main import _advertise_agent_env
 
+from tests import shells
+
+_BASH = shells.bash()
+
 # Registry id — must stay in sync with huggingface.js agent-harnesses.ts.
 HARNESS_ID = "hermes-agent"
 
@@ -73,7 +77,7 @@ class TestWrapCommandAdvertisesHarness:
         clean_env = {k: v for k, v in os.environ.items()
                      if k not in ("AI_AGENT", "HERMES_AGENT")}
         out = subprocess.run(
-            ["bash", "-c", wrapped], capture_output=True, text=True,
+            [_BASH, "-c", wrapped], capture_output=True, text=True,
             env=clean_env, timeout=30,
             check=False,
         )
@@ -81,7 +85,7 @@ class TestWrapCommandAdvertisesHarness:
 
         outer_env = dict(clean_env, AI_AGENT="pi", HERMES_AGENT="false")
         out = subprocess.run(
-            ["bash", "-c", wrapped], capture_output=True, text=True,
+            [_BASH, "-c", wrapped], capture_output=True, text=True,
             env=outer_env, timeout=30,
             check=False,
         )

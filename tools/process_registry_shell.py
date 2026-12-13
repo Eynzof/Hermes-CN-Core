@@ -42,6 +42,12 @@ def windows_spawn_argv(
     """
     shell_type, shell_path = shell or (resolve or _resolve_shell)()
     if shell_type == "bash":
+        # The same rewrite a foreground command gets (`LocalEnvironment._wrap_command`), so a
+        # native path in `echo x > C:\\Users\\me\\out` is not eaten by Git Bash: without it the
+        # payload lands in a file literally named `C:Usersmeout` and the spawn reports success.
+        from tools.environments.bash_fix import fix_bash_command  # lazy: registry imports this module
+
+        safe_command = fix_bash_command(safe_command).command
         script = _build_bash_background_script(
             command=safe_command,
             cwd=_windows_to_msys_path(session.cwd),

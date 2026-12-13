@@ -16,6 +16,10 @@ import pytest
 from tools.bot_desktop import placement, runtime
 from tools.environments import streams
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 @pytest.mark.parametrize(
     ("setting", "backend", "expected"),
@@ -126,16 +130,16 @@ def test_remote_command_survives_the_ssh_remote_shell_reparse():
     over_ssh = streams.remote_command(_FakeSSH(), argv, child_env=child_env)
     assert over_ssh[:2] == ["ssh", "pn@sandbox.example"] and len(over_ssh) == 3
     remote_word = " ".join(over_ssh[2:])  # what sshd hands the login shell
-    out = subprocess.run(["bash", "-c", remote_word], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run([_BASH, "-c", remote_word], capture_output=True, text=True, check=True).stdout
     assert out == "hello world|it's $HOME"
-    env_out = subprocess.run(["bash", "-c", " ".join(streams.remote_command(
+    env_out = subprocess.run([_BASH, "-c", " ".join(streams.remote_command(
         _FakeSSH(), ["sh", "-c", 'printf "%s" "$AGENT_BROWSER_ARGS"'], child_env=child_env)[2:])],
         capture_output=True, text=True, check=True).stdout
     assert env_out == "--a=1,--b='x y'"
 
     docker_shape = streams.remote_argv(["docker", "exec", "-i", "c0ffee"], argv, env=child_env)
     assert docker_shape[:6] == ["docker", "exec", "-i", "c0ffee", "bash", "-c"] and len(docker_shape) == 7
-    out = subprocess.run(["bash", "-c", docker_shape[6]], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run([_BASH, "-c", docker_shape[6]], capture_output=True, text=True, check=True).stdout
     assert out == "hello world|it's $HOME"
 
 

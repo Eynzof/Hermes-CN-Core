@@ -1012,7 +1012,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         shell_type = getattr(env, "_shell_type", None) or getattr(env, "shell_type", None)
         if isinstance(shell_type, str) and shell_type:
             return shell_type in ("powershell", "pwsh")
-        if getattr(env, "is_local", None) is False:
+        if not self._is_local_env():  # a remote/container backend is always a POSIX shell
             return False
         return True
 

@@ -14,6 +14,10 @@ import pytest
 
 from hermes_cli import update_receipt
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 def _latest(home):
     return json.loads((home / "logs/update_receipts/latest.json").read_text())
@@ -222,7 +226,7 @@ def test_followup_line_is_the_one_both_desktop_handoffs_parse(tmp_path, monkeypa
     scripts = Path(__file__).resolve().parents[2] / "scripts/desktop-update"
     posix = (scripts / "posix.sh").read_text(encoding="utf-8")
     function = re.search(r"^owed_followup_steps\(\) \{.*?^\}", posix, re.DOTALL | re.MULTILINE).group(0)
-    steps = subprocess.run(["bash", "-c", f"{function}\nowed_followup_steps"], env={**os.environ, "OUT": out},
+    steps = subprocess.run([_BASH, "-c", f"{function}\nowed_followup_steps"], env={**os.environ, "OUT": out},
                            capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     assert steps == "gateway_restart windows_resume"
     pattern = re.search(r"\[regex\]::Matches\(\(\$res\.Output -join \"`n\"\), \"([^\"]+)\"\)",

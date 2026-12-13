@@ -7,6 +7,8 @@ home then held rows naming the old path, and ``owned_receipt`` refused each one 
 chats resumed.
 """
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +38,10 @@ def authority_for(tmp_path, monkeypatch):
 def _create(authority, request_id):
     from gateway.session_local import create_local_session
     actor = SessionActor('owner', authority.profile_id, _CAPS, 'socket')
-    params = {'request_id': request_id, 'source': 'gui', 'cwd': '/', 'model': 'frozen', 'toolsets': []}
+    # A host-absolute directory: '/' is drive-relative on Windows and the policy rightly
+    # refuses it as a cwd.
+    params = {'request_id': request_id, 'source': 'gui', 'cwd': str(Path(tempfile.gettempdir())),
+              'model': 'frozen', 'toolsets': []}
     return create_local_session(authority, actor, params)
 
 

@@ -56,7 +56,7 @@ def _install(home, name):
     dashboard.mkdir(parents=True)
     (dashboard / "manifest.json").write_text(json.dumps({"name": name, "api": "plugin_api.py"}))
     (dashboard / "plugin_api.py").write_text(_PLUGIN_API)
-    (dashboard / "index.js").write_text("export {}\n")
+    (dashboard / "index.js").write_text("export {}\n", newline="")
     return dashboard / "IMPORTED"
 
 

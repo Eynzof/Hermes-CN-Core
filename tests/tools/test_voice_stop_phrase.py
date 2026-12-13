@@ -19,6 +19,7 @@ from tools.voice_mode_transcript import (
     is_voice_stop_phrase,
     voice_stop_hint,
 )
+from tests.immediate_thread import ImmediateThread
 
 
 class TestVoiceStopHint:
@@ -156,16 +157,6 @@ class TestContinuousLoopStopPhraseSignal:
         assert still_active is False
 
 
-
-
-class _ImmediateThread:
-    """Thread stand-in that runs the target synchronously on start()."""
-
-    def __init__(self, target):
-        self._target = target
-
-    def start(self):
-        self._target()
 
 
 class TestStopPhraseSurvivesHallucinationFilter:

@@ -10,6 +10,10 @@ import pytest
 
 from tests.tools._child_env_fixtures import child_env, run_code
 
+# A git-bash client sends its PATH ':'-joined (`os.pathsep` is ';' on Windows, where the
+# shell still splits on ':'), so the fixture matches the shell that consumes it.
+_SHELL_SEP = ":" if os.name == "nt" else os.pathsep
+
 CLIENT = {'PATH': '/client/venv/bin:/usr/bin:/bin', 'VIRTUAL_ENV': '/client/venv', 'NVM_DIR': '/client/.nvm'}
 
 
@@ -21,7 +25,9 @@ def daemon_env(monkeypatch):
 
 
 def _parts(env):
-    return env['PATH'].split(os.pathsep)
+    # The client's PATH is a POSIX list; a Windows host joins the merged value with
+    # os.pathsep, so the client entry ends up inside a ':'-separated tail.
+    return [p for chunk in env['PATH'].split(os.pathsep) for p in chunk.split(':') if p]
 
 
 def test_terminal_run_env_starts_from_the_sessions_toolchain(daemon_env):
@@ -177,7 +183,7 @@ async def test_a_sessions_terminal_runs_with_its_clients_path(tmp_path, monkeypa
         for name, path in bins.items():
             ref = create_local_session(owner, connection.actor, {
                 'request_id': name, 'source': 'cli', 'cwd': str(home), 'toolsets': [],
-                'client_env': {'PATH': f'{path}{os.pathsep}/usr/bin{os.pathsep}/bin', 'NVM_DIR': str(path.parent),
+                'client_env': {'PATH': f'{path}{_SHELL_SEP}/usr/bin{_SHELL_SEP}/bin', 'NVM_DIR': str(path.parent),
                                'MY_TOOLCHAIN_HOME': f'/opt/{name}', 'MY_API_TOKEN': 'secret', 'UNLISTED': 'x'}},
                 client_local=True)  # attached through the gateway's own ticket
             policies[name] = restore_policy(local_receipt(owner.db, ref.session_id)['policy'])

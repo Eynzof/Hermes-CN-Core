@@ -16,6 +16,10 @@ from pathlib import Path
 
 import pytest
 
+from tests import shells
+
+_BASH = shells.bash()
+
 ROOT = Path(__file__).resolve().parents[3]
 INSTALL_SH = ROOT / "scripts" / "install.sh"
 INSTALL_PS1 = ROOT / "scripts" / "install.ps1"
@@ -28,7 +32,7 @@ def _desktop_product_present(tmp_path: Path) -> int:
     env = dict(os.environ, HOME=tmp_path.as_posix(), HERMES_HOME=(tmp_path / "home").as_posix(),
                HERMES_INSTALL_DIR=(tmp_path / "install").as_posix())
     script = f"source {shlex.quote(INSTALL_SH.as_posix())} --manifest >/dev/null\ndesktop_product_present\n"
-    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False).returncode
+    return subprocess.run([_BASH, "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False).returncode
 
 
 @pytest.mark.parametrize("unpacked", UNPACKED_DIRS)

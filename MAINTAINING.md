@@ -181,6 +181,31 @@ rm -rf "${TMPDIR:-/tmp}/hermes-cn-test"
 
 If the smoke test fails, do not merge the sync PR and do not cut a runtime release.
 
+## Windows test tail
+
+The unmarked suite (99 % of `tests/`) has a history of breaking only on native Windows,
+because the only Windows lane runs `pytest -m platforms`. Two scripts make the tail
+visible and keep it shrinking:
+
+```bash
+# Summarise a Windows full-suite log: one row per failing file, its count and first error.
+python scripts/ci/windows_tail_report.py .cache/win_mid.log
+
+# Shrink-only ratchet against scripts/ci/windows_tail_status.json (full-suite log only).
+python scripts/ci/check_windows_tail.py .cache/win_mid.log
+```
+
+`windows_tail_status.json` is the frozen set of known-failing files with their counts.
+A run may only report a subset: a new failing file, a grown count, or a listed file that
+went green (remove it in the same commit and fill the appendix's resolution) all fail the
+check. `--update` rewrites the file when a workstream closes files.
+
+When a test fails only on Windows, apply the portability rules in `tests/AGENTS.md`
+§"Windows / POSIX portability pitfalls" first: most of the tail is a POSIX-shaped spawn
+environment, a POSIX absolute root, CRLF from a text-mode fixture write, a fake thread
+that drops `Popen._readerthread`'s arguments, or a bare `bash` that resolves to the WSL
+launcher in `System32` instead of Git for Windows.
+
 ## Fork Patches
 
 Every fork-only change should be traceable:

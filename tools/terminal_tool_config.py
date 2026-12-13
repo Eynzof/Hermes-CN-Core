@@ -203,6 +203,15 @@ def _in_sandbox_home(cwd: Any, env: Any) -> bool:
     return cwd == home or cwd.startswith(home + "/")
 
 
+def _posix_view(path: str) -> str:
+    """*path* with the separator a remote POSIX shell compares: ``C:\\x`` becomes ``C:/x``.
+
+    Everything this module compares is a path on the SSH target, so a Windows host's own
+    spelling of the same directory has to look the same before the lexical rules run.
+    """
+    return path.replace("\\", "/") if os.sep == "\\" else path
+
+
 @functools.lru_cache(maxsize=32)
 def _launch_dirs(home: str, native_home: str) -> frozenset[str]:
     """The lexical launch set for one Hermes home. The root depends on that home and the platform default home
@@ -211,8 +220,10 @@ def _launch_dirs(home: str, native_home: str) -> frozenset[str]:
     from hermes_cli._startup_fast import project_root_str
     from hermes_constants import get_default_hermes_root
 
-    root = posixpath.normpath(str(get_default_hermes_root(home=home)))
-    return frozenset({home, root, posixpath.join(home, "home"), posixpath.join(root, "home"), project_root_str()})
+    home = _posix_view(home)
+    root = posixpath.normpath(_posix_view(str(get_default_hermes_root(home=home))))
+    return frozenset({home, root, posixpath.join(home, "home"), posixpath.join(root, "home"),
+                      _posix_view(project_root_str())})
 
 
 def _is_container_launch_dir(path: str) -> bool:
@@ -225,8 +236,9 @@ def _is_container_launch_dir(path: str) -> bool:
 
     if not is_container():
         return False
-    home = posixpath.normpath(str(get_hermes_home()))
-    return posixpath.normpath(path) in _launch_dirs(home, str(_get_platform_default_hermes_home()))
+    home = posixpath.normpath(_posix_view(str(get_hermes_home())))
+    native_home = _posix_view(str(_get_platform_default_hermes_home()))
+    return posixpath.normpath(_posix_view(path)) in _launch_dirs(home, native_home)
 
 
 @overload
@@ -253,16 +265,18 @@ def coerce_ssh_remote_cwd(cwd: str | None, env_type: str | None) -> str | None:
     text = cwd.strip()
     if not text or text.startswith("~"):
         return text or "~"
-    if not posixpath.isabs(text):
+    view = _posix_view(text)
+    # A drive-letter path (`C:/...`) is absolute for the host but not for posixpath.
+    if not (posixpath.isabs(view) or os.path.isabs(text)):
         return text
-    if _is_container_launch_dir(text):
+    if _is_container_launch_dir(view):
         return "~"
     from hermes_constants import get_real_home, get_subprocess_home
 
-    home = get_subprocess_home()
-    if not home or posixpath.normpath(home) == posixpath.normpath(get_real_home()):
+    home = _posix_view(get_subprocess_home() or "")
+    if not home or posixpath.normpath(home) == posixpath.normpath(_posix_view(get_real_home())):
         return text
-    rel = posixpath.relpath(posixpath.normpath(text), posixpath.normpath(home))
+    rel = posixpath.relpath(posixpath.normpath(view), posixpath.normpath(home))
     if rel == ".":
         return "~"
     return text if rel == ".." or rel.startswith("../") else f"~/{rel}"

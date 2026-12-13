@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from tests.windows_child_env import child_env_allowlist
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -79,8 +80,8 @@ _PROBE = textwrap.dedent("""
 def test_session_listener_serves_native_ws_before_importing_the_dashboard(tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
-    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "TZ", "HERMES_RUNTIME_DIR", "TMPDIR"}}
-    env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(REPO))
+    env = child_env_allowlist({"PATH", "LANG", "TZ", "HERMES_RUNTIME_DIR", "TMPDIR"}, home=tmp_path)
+    env.update(HERMES_HOME=str(home), PYTHONPATH=str(REPO))
     proc = subprocess.run([sys.executable, "-c", _PROBE, str(home)], cwd=str(REPO), env=env,
                           capture_output=True, text=True, timeout=120, check=False)
     lines = [ln for ln in (proc.stdout + proc.stderr).splitlines() if ln.startswith("RESULT ")]

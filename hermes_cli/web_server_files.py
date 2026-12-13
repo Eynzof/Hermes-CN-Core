@@ -298,8 +298,8 @@ def _agent_fs_path(
         )
         return translated if translated is not None else host
     translated = _agent_container_path(
-        raw, profile_home=profile_home, workspace_key=workspace_key, own_sandbox_only=own_sandbox_only,
-        workspace_cwd=workspace_cwd,
+        _file_url_container_text(raw), profile_home=profile_home, workspace_key=workspace_key,
+        own_sandbox_only=own_sandbox_only, workspace_cwd=workspace_cwd,
     )
     if translated is not None:
         return translated
@@ -309,12 +309,22 @@ def _agent_fs_path(
 
 
 def _file_url_container_text(raw: str) -> str:
-    """The path a POSIX gateway's ``file:`` URL names (``file:///workspace/x`` -> ``/workspace/x``),
-    so a container path spelled as a URL translates like the bare path. Any other text, and every
-    URL on a Windows gateway, is returned unchanged; ``_fs_path`` already refused a bad URL."""
-    if os.name == "nt" or not raw.lower().startswith("file:"):
+    """The path a ``file:`` URL names (``file:///workspace/x`` -> ``/workspace/x``), so a container
+    path spelled as a URL translates like the bare path. Any other text is returned unchanged;
+    ``_fs_path`` still validates the original text, so a miss here only skips translation.
+
+    A Windows gateway keeps the URL's own ``/``-form path rather than url2pathname: that would
+    anchor ``/workspace/x`` to the current drive, which is the path the translator must see. A
+    URL naming another host (UNC) is left alone; a caller that wants a drive path gets it back
+    from ``_fs_path``."""
+    if not raw.lower().startswith("file:"):
         return raw
     try:
+        if os.name == "nt":
+            parsed = urllib.parse.urlparse(raw)
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return raw
+            return urllib.parse.unquote(parsed.path) or raw
         return _file_url_path(raw)
     except ValueError:
         return raw

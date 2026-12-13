@@ -20,6 +20,7 @@ from ``tui_gateway.server._methods`` with ``threading.Thread`` patched to run th
 target inline, then asserts on the recorded override set/reset calls and the agent.
 """
 
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -97,7 +98,11 @@ class TestBackgroundProfileOverride:
         """prompt.background binds profile_home for the ephemeral turn and restores it."""
         _run("prompt.background", {"text": "hi", "session_id": "ui1"}, fake_session)
 
-        assert override_calls["homes"] == [PROFILE_HOME]
+        # The gateway stores a host-normalised path, so compare as paths: Windows
+        # rewrites the fixture's /home/user/... to \home\user\....
+        assert [os.path.normpath(h) for h in override_calls["homes"]] == [
+            os.path.normpath(PROFILE_HOME)
+        ]
         assert str(get_hermes_home()) != PROFILE_HOME
 
     def test_background_restores_override_on_error(self, fake_session, override_calls):
@@ -109,7 +114,11 @@ class TestBackgroundProfileOverride:
         override_calls["agent"].run_conversation.side_effect = _boom
         _run("prompt.background", {"text": "hi", "session_id": "ui1"}, fake_session)
 
-        assert override_calls["homes"] == [PROFILE_HOME]
+        # The gateway stores a host-normalised path, so compare as paths: Windows
+        # rewrites the fixture's /home/user/... to \home\user\....
+        assert [os.path.normpath(h) for h in override_calls["homes"]] == [
+            os.path.normpath(PROFILE_HOME)
+        ]
         assert str(get_hermes_home()) != PROFILE_HOME
 
 class TestPreviewRestartProfileOverride:
@@ -121,7 +130,11 @@ class TestPreviewRestartProfileOverride:
             fake_session,
         )
 
-        assert override_calls["homes"] == [PROFILE_HOME]
+        # The gateway stores a host-normalised path, so compare as paths: Windows
+        # rewrites the fixture's /home/user/... to \home\user\....
+        assert [os.path.normpath(h) for h in override_calls["homes"]] == [
+            os.path.normpath(PROFILE_HOME)
+        ]
         assert str(get_hermes_home()) != PROFILE_HOME
 
     def test_preview_does_not_close_agent(self, fake_session, override_calls):

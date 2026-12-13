@@ -24,6 +24,19 @@ def _block() -> str:
     return text[start:end]
 
 
+def _shell_path(path: Path) -> str:
+ """*path* in the form a POSIX shell PATH can hold: C:\\x becomes /c/x.
+
+ A colon-separated PATH splits on every ``:``, so a Windows drive path inside one yields the
+ entries ``C`` and ``\\x`` and the stub reads "command not found".
+ """
+ text = str(path)
+ if os.name != "nt":
+  return text
+ drive, rest = os.path.splitdrive(text)
+ return ("/" + drive[0].lower() + rest.replace("\\", "/")) if drive else text.replace("\\", "/")
+
+
 def _env(root: Path, backend_env: str | None) -> dict:
     env = {k: v for k, v in os.environ.items() if k != "HERMES_CONFIG_BACKEND"}
     env.update(PYTHONPATH=str(REPO), HERMES_MANAGED_DIR=str(root / "managed"))
@@ -40,16 +53,18 @@ def _run(home: Path, backend_env: str | None) -> str:
     bin_dir = root / "bin"  # s6-setuidgid is not a valid sh function name: stub it on PATH
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "s6-setuidgid"
-    stub.write_text('#!/bin/sh\nshift\ncase "$*" in *docker_config_migrate.py*) echo MIGRATE_RAN ;; *) exec "$@" ;; esac\n')
+    stub.write_text('#!/bin/sh\nshift\ncase "$*" in *docker_config_migrate.py*) echo MIGRATE_RAN ;; *) exec "$@" ;; esac\n',
+                   newline="\n")
     stub.chmod(0o755)
     venv_bin = root / "install" / ".venv" / "bin"
     venv_bin.mkdir(parents=True, exist_ok=True)
     python = venv_bin / "python"  # a wrapper, not a symlink: a moved venv symlink loses its site-packages
-    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', newline="\n")
     python.chmod(0o755)
     script = (
         "set -eu\n"
-        + f'PATH="{bin_dir}:$PATH"\nHERMES_HOME="{home}"\nINSTALL_DIR="{root / "install"}"\n'
+        + f'PATH="{_shell_path(bin_dir)}:$PATH"\nHERMES_HOME="{home}"\n'
+        + f'INSTALL_DIR="{root / "install"}"\n'
         + _block()
     )
     proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60,

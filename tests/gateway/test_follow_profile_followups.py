@@ -261,7 +261,7 @@ async def test_follow_session_runs_an_mcp_server_the_profile_added_after_creatio
             assert {'old_srv', 'new_srv'} <= set(follow_policy.current_toolsets(cfg))
         pinned_policy = policy_for_source(runner, pinned.source)
         with policy_scope(pinned_policy, authority=authority):
-            assert set(active_policy().toolsets) == {'web'}
+            assert set(active_policy().toolsets) - {'context_engine'} == {'web'}  # [CN-fork] built-in engine tools
             pinned_cfg = pinned_policy.config(authority)
             assert set(pinned_cfg.get('mcp_servers', {})) == {'old_srv'}
             assert pinned_cfg['mcp_servers']['old_srv']['headers'] == {'Authorization': 'Bearer old-tok'}
@@ -324,7 +324,7 @@ async def test_managed_worker_bootstrap_hydrates_current_toolsets_for_follow_ses
         f_mcp = json.loads(restored_f.config_json)['mcp_servers']
         assert f_mcp['old_srv']['headers'] == {'Authorization': 'Bearer rot-tok'}
         assert f_mcp['new_srv']['headers'] == {'Authorization': 'Bearer new-tok'}
-        assert set(restored_p.toolsets) == {'old_srv'}
+        assert set(restored_p.toolsets) - {'context_engine'} == {'old_srv'}  # [CN-fork] built-in engine tools
         assert set(json.loads(restored_p.config_json).get('mcp_servers', {})) == {'old_srv'}
 
         allowed = []

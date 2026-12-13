@@ -195,7 +195,7 @@ def source_fingerprint(paths=None) -> str:
     """
     if paths is None:
         paths = _default_target_list()
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)  # a cache-freshness digest, not a security check
     h.update(f"{sys.implementation.name}:{sys.version_info[:3]}:".encode())
     parts = []
     for f in _iter_source_files(paths):

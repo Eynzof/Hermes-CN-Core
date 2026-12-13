@@ -507,6 +507,24 @@ def _build_anthropic_client_with_bearer_hook(
     return _new_sdk_client(sdk, kwargs, headers, route=base_url, identity=(provider, requested_provider))
 
 
+def _cn_add_keepalive(client) -> None:
+    """[CN-fork] P-022: give every connection pool of the SDK client's httpx transport (and its proxy
+    mounts) TCP keepalive socket options. Pools that already carry options, and transports that are not
+    httpcore pools (a test's MockTransport, a caller's custom transport), are left alone."""
+    try:
+        from agent.httpx_clients import keepalive_socket_options
+
+        http = getattr(client, "_client", None)
+        transports = [getattr(http, "_transport", None), *getattr(http, "_mounts", {}).values()]
+        options = keepalive_socket_options()
+        for transport in transports:
+            pool = getattr(transport, "_pool", None)
+            if pool is not None and hasattr(pool, "_socket_options") and not pool._socket_options:
+                pool._socket_options = list(options)
+    except Exception:
+        logger.debug("anthropic keepalive socket options not applied", exc_info=True)
+
+
 def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route: str | None = None,
                     identity: tuple[str | None, str | None] = (None, None)):
     """``sdk.Anthropic(**kwargs)`` with ``headers`` attached, sending exactly ONE credential.
@@ -609,20 +627,13 @@ def build_anthropic_client(
         # get these from profile.default_headers, but this route never sees the profile.
         for k, v in _attribution_headers().items():
             headers.setdefault(k, v)
-    # [CN-fork] P-022: inject TCP keepalives (parity with the OpenAI-wire primary
-    # client) so the kernel surfaces a dead Anthropic streaming connection as a
-    # read error instead of leaving the worker thread blocked on recv() forever.
-    try:
-        from agent.httpx_clients import build_httpx_client, keepalive_socket_options
-
-        kwargs["http_client"] = build_httpx_client(
-            base_url=normalized_base_url,
-            timeout=kwargs.get("timeout"),
-            socket_options=keepalive_socket_options(),
-        )
-    except Exception:
-        pass
-    return _new_sdk_client(sdk, kwargs, headers, route=base_url, identity=(provider, requested_provider))
+    client = _new_sdk_client(sdk, kwargs, headers, route=base_url, identity=(provider, requested_provider))
+    # [CN-fork] P-022: TCP keepalives (parity with the OpenAI-wire primary client) so the kernel surfaces
+    # a dead Anthropic streaming connection as a read error instead of leaving the worker thread blocked
+    # on recv() forever. Added to the SDK's own client, so its redirect policy, the same-origin guard and
+    # close-on-collection stay as upstream has them.
+    _cn_add_keepalive(client)
+    return client
 
 
 def build_anthropic_bedrock_client(region: str, timeout: float | None = None):

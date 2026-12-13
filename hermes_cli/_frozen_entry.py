@@ -59,6 +59,14 @@ def _is_code(text: str) -> bool:
     return "\n" in text or _CODE.match(text) is not None
 
 
+def _is_scratch_trampoline(text: str) -> bool:
+    try:
+        from hermes_constants_scratch_detach import _TRAMPOLINE
+    except Exception:
+        return False
+    return text == _TRAMPOLINE
+
+
 def _tui_helper(path: str) -> bool:
     runtime_root = os.path.dirname(os.path.realpath(sys.executable))
     folder = os.path.join(runtime_root, "tui", "dist", "scripts")
@@ -95,6 +103,12 @@ def dispatch() -> None:
         _refuse(f"module {value!r}")
     elif head == "-c" and value.startswith(_MULTIPROCESSING):
         _multiprocessing_child()
+    elif head == "-c" and _is_scratch_trampoline(value):
+        # The scratch prune's hand-to-init intermediate (hermes_constants_scratch_detach): fork, then exec the
+        # real child, which is ``-m hermes_constants_scratch_detach`` here. Only this exact snippet runs.
+        sys.argv = ["-c", *rest[2:]]
+        exec(compile(value, "<scratch-trampoline>", "exec"), {"__name__": "__main__"})
+        raise SystemExit(0)
     elif head == "-c" and (as_interpreter or _is_code(value)):
         _refuse("inline code")
     elif head.endswith(".py") and _tui_helper(head):

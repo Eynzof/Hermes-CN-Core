@@ -23,6 +23,9 @@ class _FakePopen:
     def poll(self):
         return None
 
+    def wait(self, timeout=None):  # v1.0 reaps detached children on a thread (reap_in_background)
+        return 0
+
 
 def _spawn_capture(monkeypatch, tmp_path, *, extra_env=None):
     captured = {}

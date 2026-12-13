@@ -6,6 +6,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -118,9 +119,23 @@ def test_frozen_helpers_are_started_in_a_form_the_entry_accepts(run, monkeypatch
     spec.loader.exec_module(detach)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     started = []
-    monkeypatch.setattr("hermes_cli._subprocess_compat.popen_detached", lambda argv, **_kw: started.append(argv))
+    # v1.0 hands the pass to init through an intermediate it waits on briefly.
+    monkeypatch.setattr("hermes_cli._subprocess_compat.popen_detached",
+                        lambda argv, **_kw: started.append(argv) or types.SimpleNamespace(wait=lambda timeout=None: 0))
     detach.spawn_prune(tmp_path)
-    assert run(*started[0][1:])[0] == 0
+    if started[0][2:4] == ["-c", detach._TRAMPOLINE]:
+        # The hand-to-init intermediate: the entry runs exactly this snippet (its parent half here, which exits
+        # at once), and the child it execs is the worker module form below.
+        def _parent_exit(code):
+            raise SystemExit(code)
+
+        monkeypatch.setattr(os, "fork", lambda: 1)
+        monkeypatch.setattr(os, "_exit", _parent_exit)
+        assert run(*started[0][1:])[0] == 0
+        assert run(*started[0][5:])[0] == 0
+        assert run("-I", "-c", detach._TRAMPOLINE.replace("execv", "execvp"), "x")[0] == 2  # nothing else runs
+    else:
+        assert run(*started[0][1:])[0] == 0
     assert run(*runner_head()[1:], "--wait-reply", "x")[0] == 0
     assert run(*runtime_command(ROOT, ["a"], module="gateway.cgroup_cleanup")[1:])[0] == 0
     assert run(*runtime_command(ROOT, module="hermes_cli.default_plugins")[1:])[0] == 2
@@ -128,7 +143,7 @@ def test_frozen_helpers_are_started_in_a_form_the_entry_accepts(run, monkeypatch
 
 def test_frozen_file_tools_run_their_snippets_in_a_child(monkeypatch, tmp_path):
     from terminal_backends.local import LocalEnvironment
-    from tools.file_operations import ShellFileOperations
+    from tools.builtin.files.operations import ShellFileOperations
 
     target = tmp_path / "删我.txt"
     target.write_text("x", encoding="utf-8")
@@ -141,7 +156,8 @@ def test_frozen_file_tools_run_their_snippets_in_a_child(monkeypatch, tmp_path):
 
 # ``sys.executable -m`` targets the frozen runtime refuses on purpose: pip, updates and source builds do not exist
 # there, and the browser harness is only run where its package is bundled.
-_REFUSED = {"browser_harness.run", "hermes_cli.update_restart_recovery", "pip", "piper.download_voices", "playwright"}
+_REFUSED = {"browser_harness.run", "compileall", "hermes_cli.update_restart_recovery", "pip", "piper.download_voices",
+            "playwright"}
 
 
 def test_every_module_started_on_sys_executable_is_accounted_for():

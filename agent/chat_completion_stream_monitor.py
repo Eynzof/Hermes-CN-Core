@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
 # [CN-fork] P-022: keep the fork's ``HERMES_STREAM_STALE_MAX_KILLS`` knob (default 3) for this budget.
 try:
-    _STALE_ABANDON_KILLS = max(1, int(os.getenv("HERMES_STREAM_STALE_MAX_KILLS", 3)))
+    _STALE_ABANDON_KILLS = max(1, int(os.getenv("HERMES_STREAM_STALE_MAX_KILLS", "3")))
 except (TypeError, ValueError):
     _STALE_ABANDON_KILLS = 3
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from agent.prompt_builder import format_steer_marker
+from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN, steer_marker_text
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import (
     append_message,
@@ -22,7 +23,9 @@ from persistence.sqlite.conversation._store.messages import (
 from persistence.sqlite.conversation._store.sessions import create_session
 
 _CALLS = [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a\"}"}}]
-_MARKER = format_steer_marker("keep going").lstrip()
+# [CN-fork] /steer (888a947748) labels the marker body "User injection prompt: ..."; these digests were recorded
+# against upstream's unlabeled body, and the identity hash itself is unchanged, so the fixture uses that body.
+_MARKER = f"{STEER_MARKER_OPEN}\nkeep going\n{STEER_MARKER_CLOSE}"
 
 # Stored display identities, recorded before steer rows were keyed on their sidecar. A stored identity outlives
 # the build that wrote it: a row that hashed differently now would split from its earlier compaction copies.
@@ -92,7 +95,7 @@ def _steers_after_a_mid_turn_compaction(db, sid):
 
 
 def _shown_users(rows):
-    return [row["content"] if row.get("display_kind") != "steer" else row["api_content"].split("\n")[1]
+    return [row["content"] if row.get("display_kind") != "steer" else steer_marker_text(row["api_content"])  # [CN-fork] the label is stripped for display
             for row in rows if row["role"] == "user" and not str(row["content"]).startswith("[summary")]
 
 

@@ -257,6 +257,12 @@ class TestCatalogUrl:
         "https://raw.githubusercontent.com/NousResearch/hermes-agent"
         "/main/website/static/api/model-catalog.json"
     )
+    # v1.0: the manifest moved to the docs app; its raw copy is tried first, the legacy path second.
+    NEW_RAW = (
+        "https://raw.githubusercontent.com/NousResearch/hermes-agent"
+        "/main/apps/docs/public/api/model-catalog.json"
+    )
+    LEGACY_RAW = FALLBACK
 
     def test_default_url_points_to_cn_desktop_mirror(self, isolated_home):
         from hermes_cli import model_catalog

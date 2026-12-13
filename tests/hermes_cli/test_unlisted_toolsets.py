@@ -31,13 +31,17 @@ def test_an_active_context_engine_keeps_its_tools_whatever_an_old_toggle_saved(s
     config = {"context": {"engine": "lcm"}, **stale_off}
 
     assert "context_engine" in _enabled(config, "cli")
-    # The built-in compressor has no engine tools to add.
-    assert "context_engine" not in _enabled({**stale_off}, "cli")
+    # [CN-fork] The built-in compressor has engine tools here (compact, context_usage), on for every
+    # selection but an explicitly empty one (tools/toolsets.py), so an old toggle cannot drop them either.
+    assert "context_engine" in _enabled({**stale_off}, "cli")
 
 
 @pytest.mark.parametrize("engine", ["compressor", "default", "Default", "", None])
 def test_the_built_in_engine_and_its_legacy_aliases_add_no_engine_tools(engine):
-    assert "context_engine" not in _enabled({"context": {"engine": engine}}, "cli")
+    # [CN-fork] The built-in engine's compact / context_usage tools are on by default; only an explicitly
+    # empty selection turns them off.
+    assert "context_engine" in _enabled({"context": {"engine": engine}}, "cli")
+    assert "context_engine" not in _enabled({"context": {"engine": engine}, "platform_toolsets": {"cli": []}}, "cli")
 
 
 def test_a_discord_session_keeps_the_discord_toolsets_it_opted_into_through_a_checklist_save():

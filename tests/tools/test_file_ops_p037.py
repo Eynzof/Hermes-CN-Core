@@ -22,10 +22,10 @@ those cases are skipped until Enzo decides (see FORK_NOTES P-037).
 
 import pytest
 
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 try:  # P-037 #3 helper; absent until the GBK decode is ported
-    from tools.file_operations import _decode_file_bytes
+    from tools.builtin.files.operations import _decode_file_bytes
 except ImportError:
     _decode_file_bytes = None
 

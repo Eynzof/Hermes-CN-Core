@@ -17,7 +17,7 @@ Windows backend; the fork's own ``_IS_WINDOWS``/``_use_inproc_io`` gate is gone.
 
 import pytest
 
-from tools.file_operations import ExecuteResult, ShellFileOperations
+from tools.builtin.files.operations import ExecuteResult, ShellFileOperations
 from terminal_backends.local import LocalEnvironment
 
 

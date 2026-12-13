@@ -221,7 +221,9 @@ def test_own_unit_watchdog_follows_the_gateway_where_only_the_loaders_env_bridge
     unit = gateway_cli.generate_systemd_unit(system=False)
 
     expected = load_gateway_config().systemd_watchdog_seconds
-    assert expected == (legacy or {}).get("systemd_watchdog_seconds", 0)
+    # [CN-fork] 9085490d66: the invalid ``telegram`` block is held on its own and the rest of config.yaml
+    # still loads, so the gateway resolves the configured 52 rather than falling back to gateway.json.
+    assert expected == 52
     if expected:
         assert f"WatchdogSec={expected}s" in unit
     else:

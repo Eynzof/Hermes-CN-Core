@@ -105,14 +105,16 @@ def test_system_unit_writes_nothing_into_the_service_users_home(tmp_path, monkey
     [
         # config.yaml the loader cannot merge (platform ``extra: null``): gateway.json alone applies.
         ({"systemd_watchdog_seconds": 41},
-         "gateway: {systemd_watchdog_seconds: 52}\nplatforms: {discord: {extra: null}}\n", 41),
+         # [CN-fork] 9085490d66: a malformed channel block is held on its own and the rest of config.yaml
+         # still loads, so the loader (and the unit, which mirrors it) keep config.yaml's 52 here and below.
+         "gateway: {systemd_watchdog_seconds: 52}\nplatforms: {discord: {extra: null}}\n", 52),
         # A non-mapping gateway.json under a valid config.yaml: the loader leaves the watchdog off.
         (["abc"], "gateway: {systemd_watchdog_seconds: 52}\n", 0),
         # Shorthand block of a platform that left core with ``extra: null``: gateway.json alone applies.
         ({"systemd_watchdog_seconds": 41}, "gateway: {systemd_watchdog_seconds: 52, weixin: {extra: null}}\n", 41),
         # A non-mapping top-level ``telegram:`` next to ``require_mention`` fails the core env bridge.
-        ({"systemd_watchdog_seconds": 41}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\ntelegram: 1\n", 41),
-        ({}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\ntelegram: true\n", 0),
+        ({"systemd_watchdog_seconds": 41}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\ntelegram: 1\n", 52),
+        ({}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\ntelegram: true\n", 52),
         # A legacy platform slot the core env bridge cannot seed ``require_mention`` into.
         ({"platforms": {"telegram": {"extra": None}}}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\n", 0),
         ({"platforms": {"telegram": True}}, "gateway: {systemd_watchdog_seconds: 52}\nrequire_mention: true\n", 0),

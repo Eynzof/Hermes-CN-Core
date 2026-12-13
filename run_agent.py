@@ -69,7 +69,7 @@ def _launch_cwd_for_session(source: str) -> Optional[str]:
         return None
 
 
-def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
+def _gateway_origin_json(agent: AIAgent) -> Optional[str]:
     """Gateway routing ``origin_json`` for a session row; None when the agent carries no gateway identity.
 
     Mirrors ``SessionSource.to_dict()`` so state.db consumers see the same fields ``record_gateway_session_peer`` writes.
@@ -116,7 +116,9 @@ if not _loaded_env_paths:
 
 
 from model_tools import get_toolset_for_tool
-from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
+# PEP 810: the terminal backend stack (docker/ssh/modal/sandbox shapers, ~140 ms measured here)
+# is only touched when a turn ends or a batch is split, never while the agent starts.
+lazy from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
 from tools.interrupt import set_interrupt as _set_interrupt
 from tools.browser_session_lifecycle import cleanup_browser
 from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
@@ -327,7 +329,7 @@ class AIAgent(
             self.swarm_mode = SwarmMode()
         return self.swarm_mode
 
-    def warmup(self, *, background: bool = True) -> "Optional[threading.Thread]":
+    def warmup(self, *, background: bool = True) -> Optional[threading.Thread]:
         """Pre-warm this agent's tool-dispatch path (P-043).
 
         Completes deferred tool discovery, builds + caches the schema list for

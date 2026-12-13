@@ -13,9 +13,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from agent.monitoring import emitter
+lazy from agent.monitoring import emitter
 from agent.monitoring.events import GatewayDiagnosticEvent, GatewayHealthEvent
-from agent.monitoring.redaction import redact_bounded
+lazy from agent.monitoring.redaction import redact_bounded
 from hermes_logging import canonical_logger_name
 
 logger = logging.getLogger(__name__)

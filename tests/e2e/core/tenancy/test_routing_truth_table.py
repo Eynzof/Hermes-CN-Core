@@ -49,8 +49,14 @@ from ._routing_helpers import (
     pool_auth,
     reject_key,
     run_hermes,
-    write_home,
-)
+write_home,
+    )
+
+# POSIX-only by construction, so the lane selector can say so instead of the suite failing (or, before
+# the helper imports were made call-time, erroring at collection) on Windows: the harness starts every
+# child in its own session and reaps it with os.killpg/start_new_session (no Windows analogue), and the
+# child → loopback-fleet socket resets there (WinError 10054) rather than completing a turn.
+pytestmark = pytest.mark.platforms("posix")
 
 ROLES = ("main", "alias", "named", "legacy", "fallback", "pool", "aux", "deleg", "profile", "decoy", "cloud", "vendor")
 Q = ["chat", "-q", "hello"]

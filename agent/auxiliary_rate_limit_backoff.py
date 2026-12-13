@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
-from agent import retry_utils
+lazy from agent import retry_utils
 
 logger = logging.getLogger(__name__)
 

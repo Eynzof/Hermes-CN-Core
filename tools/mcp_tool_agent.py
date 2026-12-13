@@ -21,7 +21,7 @@ _agent_tools_lock = threading.Lock()
 # fresh agent per turn) is the same conversation and gets the freeze test the between-turns refresh applies.
 # Another process (``--resume`` there, a fresh worker) has no entry: its generation counter is unrelated, so
 # it cannot tell a check_fn flip from a registration and appends as before. Bounded, oldest first.
-_PINNED_SNAPSHOTS: "OrderedDict[tuple, tuple]" = OrderedDict()
+_PINNED_SNAPSHOTS: OrderedDict[tuple, tuple] = OrderedDict()
 _PINNED_SNAPSHOTS_MAX = 4096
 
 

@@ -361,6 +361,7 @@ jobs:
             --noupx \
             ${VERSION_FILE_ARG:-} \
             --collect-submodules hermes_cli \
+            --collect-submodules agent \
             --collect-submodules tui_gateway \
             --collect-submodules fastapi \
             --collect-submodules starlette \

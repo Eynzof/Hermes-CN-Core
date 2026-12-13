@@ -570,8 +570,10 @@ class TestBuildContextFilesPrompt:
             if loader == "startup":
                 return build_context_files_prompt(cwd=str(unpacked), skip_soul=True)
             from agent.subdirectory_hints import SubdirectoryHintTracker
-            # A $HOME working dir disables hints outright (#76902); "/" is the remaining wide root.
-            return SubdirectoryHintTracker(working_dir="/").check_tool_call(
+            # A $HOME working dir disables hints outright (#76902); the filesystem root is the remaining wide
+            # root. Name it per host: "/" is a drive-relative path on Windows, so anchor the fixture path.
+            filesystem_root = Path(unpacked).anchor or os.sep
+            return SubdirectoryHintTracker(working_dir=filesystem_root).check_tool_call(
                 "read_file", {"path": str(unpacked / "x.py")}) or ""
 
         link = unpacked / "AGENTS.md"

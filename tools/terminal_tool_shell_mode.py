@@ -132,7 +132,7 @@ def build_dynamic_description(probes=None) -> dict:
         # Both shells run here, so the leading sentence may not promise either one:
         # `auto` reads each command (P-075).
         platform_env = (
-            "Execute shell commands in bash (Git Bash / MSYS) or PowerShell on Windows — "
+            "Execute shell commands in bash (Git Bash / MSYS) or PowerShell on Windows. "
             '`shell="auto"` (the default) picks one per command'
             if probes.is_windows
             else "Execute shell commands in bash or PowerShell — "

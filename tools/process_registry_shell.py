@@ -26,12 +26,12 @@ from tools.environments.local_background import (
 
 
 def windows_spawn_argv(
-    shell: Optional[Tuple[str, str]],
+    shell: Optional[tuple[str, str]],
     session: Any,
     safe_command: str,
     cwd_file: Optional[str] = None,
     *,
-    resolve: Optional[Callable[[], Tuple[str, str]]] = None,
+    resolve: Optional[Callable[[], tuple[str, str]]] = None,
 ) -> list[str]:
     """Windows argv for *safe_command* in *shell* (``(shell_type, shell_path)``).
 

@@ -10,7 +10,7 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, Generator, List, Optional
 
-from agent.lazy_forward import forward as _forward
+lazy from agent.lazy_forward import forward as _forward
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")

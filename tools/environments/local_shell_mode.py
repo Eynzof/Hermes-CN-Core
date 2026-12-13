@@ -33,7 +33,7 @@ from tools.environments.shell_modes import (
 logger = logging.getLogger(__name__)
 
 
-def effective_shell(env: Any) -> Tuple[str, str]:
+def effective_shell(env: Any) -> tuple[str, str]:
     """``(shell_type, shell_path)`` for the command being executed (see module doc)."""
     mode = current_shell_mode()
     if not mode or mode == getattr(env, "shell_mode", None):
@@ -131,7 +131,7 @@ def _fast_path(
             )
         except _SessionFallback as exc:
             logger.info("PowerShell session fast path declined (%s); using spawn.", exc)
-        except Exception as exc:  # noqa: BLE001 - the spawn path is the safety net
+        except Exception as exc:
             logger.warning(
                 "PowerShell session execute failed (%s); using spawn.",
                 exc,
@@ -142,7 +142,7 @@ def _fast_path(
             return env._execute_via_cmd(command, cwd, timeout=timeout)
         except _SessionFallback as exc:
             logger.info("cmd fast path declined (%s); using spawn.", exc)
-        except Exception as exc:  # noqa: BLE001 - the spawn path is the safety net
+        except Exception as exc:
             logger.warning(
                 "cmd fast path failed (%s); using spawn.", exc, exc_info=True
             )

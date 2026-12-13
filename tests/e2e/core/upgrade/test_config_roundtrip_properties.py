@@ -956,6 +956,10 @@ _PERSISTENT_FAULTS = {
 @pytest.mark.parametrize("fault", sorted(_PERSISTENT_FAULTS))
 @pytest.mark.parametrize("op_name", list(_P3_OPS))
 def test_p3_unreadable_or_partial_file_is_never_rewritten(op_name, fault, web_app, home, monkeypatch):
+    # chmod only toggles the read-only attribute on Windows: mode 000 stays readable, so the premise
+    # (and os.geteuid, which does not exist there) is POSIX-only. The other two faults still run.
+    if fault == "unreadable" and sys.platform == "win32":
+        pytest.skip("mode-000 unreadability has no Windows analogue; the file stays readable")
     if fault == "unreadable" and os.geteuid() == 0:
         pytest.skip("root reads mode-000 files")
     case = gen_case(710, null_leaves=False, exclude_top={"display"})

@@ -18,7 +18,7 @@ from typing import Any
 from agent.onboarding_flow import (
     Applied, End, Event, Facts, Step, applies_to, apply, is_active, new_record,
 )
-from agent.onboarding_text import reminder
+lazy from agent.onboarding_text import reminder
 
 logger = logging.getLogger(__name__)
 

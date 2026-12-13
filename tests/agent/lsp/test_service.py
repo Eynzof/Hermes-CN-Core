@@ -223,11 +223,13 @@ def test_service_replaces_client_after_reader_failure(
             reader_task = client._reader_task
             assert reader_task is not None
             await client.open_file(str(source), language_id="python")
-            await asyncio.wait_for(asyncio.shield(reader_task), timeout=3.0)
+            # The reader's finally kills the server tree; on Windows that is a synchronous
+            # taskkill /T /F (up to 15 s), so the budget covers the kill, not just the read.
+            await asyncio.wait_for(asyncio.shield(reader_task), timeout=25.0)
             return client
 
-        first = svc._loop.run(_break_first_client(), timeout=5.0)
-        replacement = svc._loop.run(svc._get_or_spawn(str(source)), timeout=5.0)
+        first = svc._loop.run(_break_first_client(), timeout=40.0)
+        replacement = svc._loop.run(svc._get_or_spawn(str(source)), timeout=40.0)
 
         assert not first.is_running
         assert replacement is not None

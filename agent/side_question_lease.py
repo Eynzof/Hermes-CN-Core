@@ -23,7 +23,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from agent.side_question_request import SideQuestionCapture, ask_text_only, runtime_key
+lazy from agent.side_question_request import SideQuestionCapture, ask_text_only, runtime_key
 
 logger = logging.getLogger(__name__)
 

@@ -635,7 +635,7 @@ def warm_dispatch_path(
     *,
     background: bool = True,
     force: bool = False,
-) -> "Optional[threading.Thread]":
+) -> Optional[threading.Thread]:
     """Pre-warm the tool-dispatch path so the first real dispatch / first API
     request doesn't pay the cold-start tax.
 

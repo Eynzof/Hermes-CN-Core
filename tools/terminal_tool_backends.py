@@ -9,11 +9,14 @@ import logging
 import subprocess
 from typing import Any, Dict, Optional
 
-from tools.environments.docker import DockerEnvironment as _DockerEnvironment
-from tools.environments.local import LocalEnvironment as _LocalEnvironment
-from tools.environments.managed_modal import ManagedModalEnvironment as _ManagedModalEnvironment
-from tools.environments.modal import ModalEnvironment as _ModalEnvironment
-from tools.environments.ssh import SSHEnvironment as _SSHEnvironment
+# PEP 810: the backend classes pull the docker SDK, modal, paramiko and the local env policy
+# (~358 ms of import measured here) and are only constructed when a command selects that backend.
+# Every use is a call inside a builder, so the proxies resolve on first construction.
+lazy from tools.environments.docker import DockerEnvironment as _DockerEnvironment
+lazy from tools.environments.local import LocalEnvironment as _LocalEnvironment
+lazy from tools.environments.managed_modal import ManagedModalEnvironment as _ManagedModalEnvironment
+lazy from tools.environments.modal import ModalEnvironment as _ModalEnvironment
+lazy from tools.environments.ssh import SSHEnvironment as _SSHEnvironment
 from tools.managed_tool_gateway import is_managed_tool_gateway_ready
 from tools.terminal_tool_config import _get_plugin_env_provider
 from tools.tool_backend_helpers import (has_direct_modal_credentials, managed_nous_tools_enabled,

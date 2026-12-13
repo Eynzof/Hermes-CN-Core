@@ -41,6 +41,18 @@ def test_early_naive_iso_preserves_system_local_instant(epoch):
 
 
 @pytest.mark.platforms("windows")
+@pytest.mark.parametrize("epoch", [0.0, 1.0, 3_661.0, 86_399.0])
+def test_first_unix_day_renders_and_parses_back_to_the_same_instant(epoch):
+    """Render and parse must agree on the local zone inside the first Unix day.
+
+    Windows localizes a pre-1970 *naive* value from the OS zone while
+    ``format_message_timestamp`` follows ``TZ``, so with ``TZ`` set (as
+    ``scripts/run_tests.sh`` does on every host) a rendered stamp used to parse back hours away
+    from the instant it named. Both sides now resolve that interval through ``mktime``.
+    """
+    assert coerce_message_timestamp(format_message_timestamp(epoch)) == pytest.approx(epoch, abs=1e-6)
+
+
 @pytest.mark.parametrize("style", ["human", "iso"])
 @pytest.mark.parametrize("epoch", [0.0, 1.0, 86_399.0])
 def test_early_embedded_local_time_preserves_instant(style, epoch):
@@ -129,21 +141,18 @@ def legacy_windows_clock(monkeypatch):
 
 
 @pytest.mark.platforms("windows")
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unsupported_local_iso_is_uninterpretable_instead_of_raising(legacy_windows_clock):
     assert coerce_message_timestamp("1969-06-01T12:00:00") is None
 
 
 @pytest.mark.platforms("windows")
 @pytest.mark.parametrize("epoch", [float("nan"), float("inf"), -1.0])
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unrenderable_epoch_preserves_the_message_body(epoch, legacy_windows_clock):
     assert format_message_timestamp(epoch) == ""
     assert render_user_content_with_timestamp("hello", epoch) == "hello"
 
 
 @pytest.mark.platforms("windows")
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unsupported_embedded_time_keeps_metadata_fallback(legacy_windows_clock):
     content = "[Sun 1969-06-01 12:00:00] hello"
 
@@ -154,7 +163,6 @@ def test_unsupported_embedded_time_keeps_metadata_fallback(legacy_windows_clock)
 
 @pytest.mark.platforms("windows")
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows' pre-epoch range limit")
 def test_unsupported_embedded_time_does_not_abort_history(enabled, legacy_windows_clock):
     from gateway.run import _build_gateway_agent_history
 

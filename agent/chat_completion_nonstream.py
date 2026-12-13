@@ -2,8 +2,8 @@
 
 from typing import Any
 
-from agent import chat_completion_helpers as h
-from agent import chat_completion_wait_notice as wn
+lazy from agent import chat_completion_helpers as h
+lazy from agent import chat_completion_wait_notice as wn
 
 # [CN-fork] P-059 provider wait status: platforms with a persistent status rail. The
 # Desktop/TUI stall watchdog is driven by gateway events, so they need a periodic

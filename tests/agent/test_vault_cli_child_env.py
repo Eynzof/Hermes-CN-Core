@@ -36,6 +36,15 @@ def _assert_no_provider_keys(env):
     assert not set(PROVIDER_KEYS) & set(env)
 
 
+def _env_value(env, name):
+    """Windows env blocks are case-insensitive and spell names in their own case."""
+    folded = name.upper()
+    for key, value in env.items():
+        if key.upper() == folded:
+            return value
+    raise KeyError(name)
+
+
 @pytest.mark.usefixtures("provider_env")
 @pytest.mark.parametrize("multiplex", [False, True], ids=["single-profile", "multiplex"])
 def test_bws_fetch_child_gets_only_allowlisted_env(monkeypatch, tmp_path, multiplex):
@@ -116,7 +125,7 @@ def test_op_whoami_probe_gets_only_allowlisted_env(monkeypatch):
     ambient, candidate = seen
     for env in seen:
         _assert_no_provider_keys(env)
-        assert env["OP_SESSION_demo"] == "session"
+        assert _env_value(env, "OP_SESSION_DEMO") == "session"
         # Proxy / CA-bundle settings reach op, as they did before the allowlist.
         assert env["HTTPS_PROXY"] == "http://proxy.example:3128"
         assert env["SSL_CERT_FILE"] == "/etc/corp-ca.pem"

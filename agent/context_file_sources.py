@@ -18,8 +18,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent import prompt_builder as _pb
-from agent.model_metadata import estimate_tokens_rough
+lazy from agent import prompt_builder as _pb
+lazy from agent.model_metadata import estimate_tokens_rough
 
 # status -> (glyph, note shown after the token count; "" = none)
 _STATUS_DISPLAY = {

@@ -4308,7 +4308,10 @@ class TestDenormalizeProviderSwitch:
             }
         })
 
-        with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
+        with (
+            _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"),
+            _patch("hermes_cli.models.fetch_api_models", lambda *a, **kw: None),  # no live /v1/models probe: that listing drifts with the account
+        ):
             result = _denormalize_config_from_web({"model": "google/gemini-2.5-flash"})
         model = result["model"]
         assert model["provider"] == "openrouter"
@@ -4327,7 +4330,10 @@ class TestDenormalizeProviderSwitch:
 
         save_config({"model": {"default": "llama3.2", "provider": "ollama-local"}})
 
-        with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
+        with (
+            _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"),
+            _patch("hermes_cli.models.fetch_api_models", lambda *a, **kw: None),  # no live /v1/models probe: that listing drifts with the account
+        ):
             result = _denormalize_config_from_web({
                 "model": "google/gemini-2.5-flash",
                 "model_context_length": 128000,

@@ -84,7 +84,7 @@ def _pin_environment() -> None:
     # patch below would make the agent's later ``import psutil`` load ``_pslinux`` and die on
     # ``import resource``. Import the host native extensions first, while the real platform
     # is still in place: sysconfig also initialises the host ABI before the platform pin.
-    import psutil  # noqa: F401
+    import psutil
     import sysconfig
 
     sysconfig.get_config_vars()

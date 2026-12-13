@@ -332,6 +332,8 @@ reports/
 # Bundle/build scratch roots (scripts/bundles/, scripts/build/frontend-common.mjs)
 .build/
 .cache/
+# Local benchmark output (scripts/bench_startup.py, tests/performance baselines); never shipped.
+/.benchmarks/
 
 # PM lockfile advisory lock; kept in place so waiting writers share its inode
 /pm/.lock.json.lock

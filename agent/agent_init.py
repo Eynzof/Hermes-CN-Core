@@ -22,28 +22,28 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, urlunparse
 
-from agent.context_compressor import ContextCompressor
-from agent.agent_init_fallback import _fallback_entries, _init_fallback_chain, recompute_init_fallback_api_mode
+lazy from agent.context_compressor import ContextCompressor
+lazy from agent.agent_init_fallback import _fallback_entries, _init_fallback_chain, recompute_init_fallback_api_mode
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 # [CN-fork] P-041: the committed-tool-calls callback is fork-only, so it is appended here
 # rather than in upstream's agent/agent_init_params.py. Without it the constructor param is
 # silently dropped and the Desktop/gateway stream (tui_gateway/agent_callbacks.py) never
 # leaves ``awaitingResponse`` for a tool-call-only turn.
 _CALLBACK_PARAMS = (*_CALLBACK_PARAMS, "tool_calls_committed_callback")
-from agent.agent_runtime_helpers import _ra
+lazy from agent.agent_runtime_helpers import _ra
 from agent.gc_tuning import gc_frozen_init
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
 from agent.memory_context import StreamingContextScrubber
-from agent.memory_provider import is_core_memory_provider
+lazy from agent.memory_provider import is_core_memory_provider
 from agent.session_activity import ActivityProvenance
-from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
-from agent.process_transport import is_local_server
-from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
-from agent.agent_init_compression_notice import _emit_compression_summary
-from agent.primary_runtime_snapshot import _snapshot_primary_runtime
-from agent.process_bootstrap import _install_safe_stdio
-from agent.subdirectory_hints import SubdirectoryHintTracker
-from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
+lazy from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
+lazy from agent.process_transport import is_local_server
+lazy from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
+lazy from agent.agent_init_compression_notice import _emit_compression_summary
+lazy from agent.primary_runtime_snapshot import _snapshot_primary_runtime
+lazy from agent.process_bootstrap import _install_safe_stdio
+lazy from agent.subdirectory_hints import SubdirectoryHintTracker
+lazy from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig, ToolCallGuardrailController

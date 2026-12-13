@@ -46,13 +46,13 @@ MODE_BASH = "bash"
 MODE_PWSH = "pwsh"
 
 #: Modes the tool can actually execute, in description order.
-MODES: Tuple[str, ...] = (MODE_BASH, MODE_PWSH)
+MODES: tuple[str, ...] = (MODE_BASH, MODE_PWSH)
 
 #: What the tool schema advertises, in description order: ``auto`` first, because it is
 #: the default — a call that names no mode lets the command decide (see
 #: :func:`resolve_auto_shell`).  Only these spellings reach ``normalize_mode`` from the
 #: model; the alias table below is for the sloppier ones a model writes anyway.
-SCHEMA_MODES: Tuple[str, ...] = (MODE_AUTO,) + MODES
+SCHEMA_MODES: tuple[str, ...] = (MODE_AUTO,) + MODES
 
 #: LLM-friendly spellings mapped onto the two real modes.  Models emit whatever
 #: the surrounding docs used (``powershell``, ``ps7``, ``git-bash`` …); a synonym
@@ -103,7 +103,7 @@ class ShellModeUnavailable(RuntimeError):
     other mode) rather than a bare failure.
     """
 
-    def __init__(self, mode: str, reason: str, available: Tuple[str, ...]):
+    def __init__(self, mode: str, reason: str, available: tuple[str, ...]):
         self.mode = mode
         self.reason = reason
         self.available = available
@@ -214,7 +214,7 @@ def configured_mode() -> str:
         return MODE_AUTO
 
 
-_AVAILABILITY_CACHE: Dict[str, Tuple[str, bool, str]] = {}
+_AVAILABILITY_CACHE: dict[str, tuple[str, bool, str]] = {}
 
 
 def clear_cache() -> None:
@@ -222,7 +222,7 @@ def clear_cache() -> None:
     _AVAILABILITY_CACHE.clear()
 
 
-def _locate(probes: ShellProbes, mode: str) -> Tuple[str, str, str]:
+def _locate(probes: ShellProbes, mode: str) -> tuple[str, str, str]:
     """``(shell_type, path, reason)`` for *mode* on this host.
 
     ``path`` is ``""`` when the mode cannot run and ``reason`` then says why.
@@ -257,7 +257,7 @@ def _locate(probes: ShellProbes, mode: str) -> Tuple[str, str, str]:
     )
 
 
-def shell_for_spawn(mode: Optional[str]) -> Optional[Tuple[str, str]]:
+def shell_for_spawn(mode: Optional[str]) -> Optional[tuple[str, str]]:
     """``(shell_type, shell_path)`` for a background spawn's mode, or None for the default.
 
     [CN-fork P-073] ``terminal(shell="bash"/"pwsh", background=true)`` names the shell
@@ -274,7 +274,7 @@ def _probe(probes: Optional[ShellProbes] = None) -> ShellProbes:
     return probes or default_probes()
 
 
-def _resolve(mode: str, probes: Optional[ShellProbes] = None) -> Tuple[str, str, str]:
+def _resolve(mode: str, probes: Optional[ShellProbes] = None) -> tuple[str, str, str]:
     """Cached :func:`_locate` for the real probe set (probe spawning is expensive)."""
     real = probes is None
     probes = _probe(probes)
@@ -286,16 +286,16 @@ def _resolve(mode: str, probes: Optional[ShellProbes] = None) -> Tuple[str, str,
     return result
 
 
-def availability(probes: Optional[ShellProbes] = None) -> Dict[str, Tuple[bool, str]]:
+def availability(probes: Optional[ShellProbes] = None) -> dict[str, tuple[bool, str]]:
     """``{mode: (available, reason)}`` for this host; reason is empty when available."""
-    result: Dict[str, Tuple[bool, str]] = {}
+    result: dict[str, tuple[bool, str]] = {}
     for mode in MODES:
         _shell_type, path, reason = _resolve(mode, probes)
         result[mode] = (bool(path), reason)
     return result
 
 
-def available_modes(probes: Optional[ShellProbes] = None) -> Tuple[str, ...]:
+def available_modes(probes: Optional[ShellProbes] = None) -> tuple[str, ...]:
     """Modes this host can run, in :data:`MODES` order."""
     return tuple(mode for mode in MODES if _resolve(mode, probes)[1])
 
@@ -332,7 +332,7 @@ def default_mode(probes: Optional[ShellProbes] = None) -> str:
 
 def resolve_shell_for_mode(
     mode: str, probes: Optional[ShellProbes] = None
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """``(shell_type, shell_path)`` that implements *mode* on this host.
 
     ``shell_type`` is ``"bash"``, ``"pwsh"`` or ``"powershell"`` (the 5.1
@@ -458,10 +458,10 @@ def describe_modes(probes: Optional[ShellProbes] = None) -> str:
 
 
 __all__ = [
+    "MODES",
     "MODE_AUTO",
     "MODE_BASH",
     "MODE_PWSH",
-    "MODES",
     "SCHEMA_MODES",
     "AutoResolution",
     "ShellModeUnavailable",
@@ -479,8 +479,8 @@ __all__ = [
     "normalize_mode",
     "resolve_auto_shell",
     "resolve_shell_for_mode",
-    "shell_mode_scope",
     "shell_for_spawn",
+    "shell_mode_scope",
     "shell_type_mode",
     "unavailability_reason",
 ]

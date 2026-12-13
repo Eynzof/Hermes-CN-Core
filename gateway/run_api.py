@@ -320,7 +320,7 @@ def warm_gateway_dashboard(runner) -> None:
 _SESSION_SOCKET_MODULE = "tui_gateway.ws"
 
 
-def preload_session_socket() -> "asyncio.Task | None":
+def preload_session_socket() -> asyncio.Task | None:
     """Start importing the ``/api/ws`` handler (``tui_gateway.ws``, ~0.7 s of CPU) off the loop.
 
     Unloaded, the first upgrade imports it on the event loop while the client's 10 s open timeout
@@ -337,7 +337,7 @@ def preload_session_socket() -> "asyncio.Task | None":
     return task
 
 
-async def await_session_socket_preload(task: "asyncio.Task | None", *, timeout: float = 30.0) -> None:
+async def await_session_socket_preload(task: asyncio.Task | None, *, timeout: float = 30.0) -> None:
     """Let the preload finish before READY, for at most ``timeout`` seconds. Never raises: a failed or
     still-running import is finished (or retried) by the first attach (:func:`session_socket_handler`)."""
     if task is None:

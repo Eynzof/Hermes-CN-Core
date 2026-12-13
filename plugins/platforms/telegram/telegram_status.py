@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 
 async def send_or_update_status(
-    adapter: "TelegramAdapter", chat_id: str, status_key: str, content: str,
+    adapter: TelegramAdapter, chat_id: str, status_key: str, content: str,
     *, metadata: dict[str, Any] | None = None,
 ) -> SendResult:
     """Coalesce one key without lending its cached message to overlapping sends."""

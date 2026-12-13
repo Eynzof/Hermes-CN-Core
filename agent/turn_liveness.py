@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
-from agent.session_activity import AwakeIdleMeter
+lazy from agent.session_activity import AwakeIdleMeter
 
 logger = logging.getLogger(__name__)
 

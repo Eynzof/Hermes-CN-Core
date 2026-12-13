@@ -122,15 +122,39 @@ conftest's per-test host skips do the actual gating. A test gated with
 `@pytest.mark.skipif(sys.platform != "win32")` therefore runs on no host at
 all, silently — it is never imported by the lane that would run it, and the
 full-suite lanes skip it. `skipif(sys.platform == "win32")` becomes
-`platforms("posix")`; a non-host condition (`os.geteuid() == 0`) stays a
-separate `skipif` beside the marker. A misspelt spec is a collection error,
-not a skip. Don't stack a module-level `pytestmark =
+  `platforms("posix")`; a non-host condition (`os.geteuid() == 0`) stays a
+  separate `skipif` beside the marker. A misspelt spec is a collection error,
+  not a skip. `scripts/ci/check_host_platform_skips.py` enforces this as a
+  ratchet (`python scripts/check --only host-skips`): the marks that predate it
+  are listed in `tests/fixtures/host_skipif_baseline.json` and may only go down;
+  a file that gains one fails. Don't stack a module-level `pytestmark =
 platforms(...)` on a file whose tests carry their own host marker — the
 conftest hard-rejects tests carrying two `platforms()` markers (a test
 skipped on every host, reported green everywhere).
 Equally, don't `pytest.skip()` the non-host rows of a `@parametrize` over
 platforms — split it into one marked test per OS, or only the host's row ever
 executes.
+
+## Windows / POSIX portability pitfalls
+
+A test that passes on Linux can fail on Windows for reasons that have nothing to do with the
+code under test. Check these before reaching for a host marker:
+
+* `stat.S_IMODE(...) == 0o600` is a POSIX contract — `chmod` on Windows only flips the
+  read-only bit. Guard the assertion with `os.name == "posix"` rather than skipping the file
+  (the rest of the test still runs).
+* Environment names are case-insensitive on Windows and `os.environ` reports the case they
+  were created with (`OP_SESSION_demo` arrives as `OP_SESSION_DEMO`). Compare case-insensitively.
+* An open SQLite handle blocks `unlink` (`PermissionError: [WinError 32]`) and fails the
+  `TemporaryDirectory` teardown long after the test body passed. Close every `SessionDB` a
+  test creates; POSIX tolerates removing the file out from under the connection.
+* Never hard-code `/home/<user>` — use `Path.home()` or a `tmp_path` home.
+* Git config treats `\` as an escape, so a raw Windows path written into an included config
+  file is a fatal `bad config line`: write `path.as_posix()`.
+* `working_dir="/"` is drive-relative on Windows; use `Path(...).anchor`.
+* A Windows shell need not keep `cwd` between terminal-tool calls, and git-bash prints
+  `/c/...` (or its `/tmp` mount) instead of `C:\...`; compare a path tail
+  (`Path(...).parts[-3:]`), not an absolute string.
 
 ## Don't write change-detector tests
 

@@ -8,7 +8,7 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
-from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
+lazy from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
 
 import concurrent.futures
 import contextlib
@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from agent.display import (
+lazy from agent.display import (
     KawaiiSpinner,
     build_tool_preview as _build_tool_preview,
     build_tool_label as _build_tool_label,
@@ -34,12 +34,12 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
-from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
+lazy from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
 from agent.message_sanitization import coalesce_tool_call_id
-from agent.onboarding import observe_tool_result as observe_onboarding_result
-from agent import plugin_live_notes
-from agent.lsp import deferred as lsp_deferred
-from agent.prompt_cache_scope import conversation_id
+lazy from agent.onboarding import observe_tool_result as observe_onboarding_result
+lazy from agent import plugin_live_notes
+lazy from agent.lsp import deferred as lsp_deferred
+lazy from agent.prompt_cache_scope import conversation_id
 from agent.inline_tool_executors import (
     INLINE_TOOL_EXECUTORS,
     InlineToolContext,
@@ -49,9 +49,9 @@ from agent.inline_tool_executors import (
     is_memory_provider_tool,
     tool_hook_ids,
 )
-from agent.message_metadata import stamp_data_use
-from agent.session_persistence import sync_rewritten_tool_rows
-from agent.tool_dispatch_helpers import (
+lazy from agent.message_metadata import stamp_data_use
+lazy from agent.session_persistence import sync_rewritten_tool_rows
+lazy from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS,
     _is_destructive_command,
     _is_multimodal_tool_result,

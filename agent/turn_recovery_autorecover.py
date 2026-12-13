@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from agent.error_classifier import TRANSIENT_REASONS
+lazy from agent.error_classifier import TRANSIENT_REASONS
 
 logger = logging.getLogger("agent.conversation_loop")
 

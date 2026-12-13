@@ -71,6 +71,16 @@ jobs:
           # supply chain) and the base branch tip (blob size compares against HEAD^1).
           fetch-depth: 0
 
+      # Interpreter for every guard below. The shipped tree contains Python 3.15 syntax (PEP 810
+      # `lazy import`, see ruff.toml), and the AST-based guards parse the checkout with the
+      # interpreter that runs them: on the runner's stock python3 (3.12/3.13) `ast.parse` raises
+      # SyntaxError and the guards fail closed. Pin the same 3.15 the dev tooling uses
+      # (.python-version, scripts/hermes-python). Selects an interpreter only: no dependency
+      # install, nothing written to the checkout, so the guards still judge a bare clone.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.15"
+
       # ── Always: policy guards on the bare checkout ────────────────────────────────────────
 
       # PR infographics are rendered to an image-provider URL and embedded in the PR
@@ -122,6 +132,23 @@ jobs:
       - name: Check tools.lazy_deps imports in tracked production code
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/check_lazy_deps_imports.py
+
+      # `lazy import` is 3.15 syntax; requires-python keeps a 3.11 floor so an old install can
+      # still run `hermes update`, which imports the NEW tree's updater closure on the OLD
+      # interpreter after the swap. One lazy import in that closure bricks every such update.
+      # The closure is recomputed from tests/compat/old_updater_surface.json (never hand-listed);
+      # an offender prints file:line plus the importer chain. No allowlist by design.
+      - name: Check lazy imports stay outside the 3.11 updater parse floor
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_lazy_import_floor.py
+
+      # The OS lanes pick files by marker (scripts/ci/list_os_marked_tests.py), so a
+      # `skipif(sys.platform == ...)` is invisible to the lane it skips for and nothing re-checks it.
+      # Ratchet: tests/fixtures/host_skipif_baseline.json lists the marks that predate the guard and
+      # may only go down. Local: `python scripts/check --only host-skips`.
+      - name: Check tests gate on platforms(...) instead of a host skipif
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_host_platform_skips.py
 
       # Every retired updater shim must be listed in tests/fixtures/retired_updater_shims.json,
       # the data tests/hermes_cli/test_retired_shims_runtime.py calls for real (tests never read

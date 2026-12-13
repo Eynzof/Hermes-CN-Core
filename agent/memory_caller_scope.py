@@ -61,7 +61,7 @@ def _explicit_caller_home() -> Optional[str]:
 
 
 def _refuse(label: str, reason: str, caller_home: Any, bound_home: Any, multiplexed: bool) -> None:
-    logger.warning("Memory %s refused (%s): %s; caller profile home %r, provider bound to %r, multiplexed=%s",
+    logger.warning("Memory %s refused (%s): %s; caller profile home %s, provider bound to %s, multiplexed=%s",
                    label, CALLER_PROFILE_REFUSAL, reason, caller_home, bound_home, multiplexed)
 
 
@@ -140,15 +140,15 @@ def claim_instance(provider: Any, home: Any, *, manager: Any = None) -> bool:
         entry = _claims.get(pid)
         owner = entry[1] if entry is not None and entry[0]() is provider else None
         if owner is not None and owner != key:
-            logger.warning("Memory provider '%s' refused for profile home %r (%s): this same provider instance "
-                           "is already bound to %r; a provider must give every agent its own instance",
+            logger.warning("Memory provider '%s' refused for profile home '%s' (%s): this same provider instance "
+                           "is already bound to '%s'; a provider must give every agent its own instance",
                            getattr(provider, "name", "?"), str(home), SHARED_INSTANCE_REFUSAL, owner)
             return False
         try:
             ref = weakref.ref(provider, lambda dead, pid=pid: _forget(pid, dead))
         except TypeError:
             if multiplexed:
-                logger.warning("Memory provider '%s' refused for profile home %r (%s): the instance can't be "
+                logger.warning("Memory provider '%s' refused for profile home '%s' (%s): the instance can't be "
                                "tracked (no weak reference support), so sharing it can't be ruled out",
                                getattr(provider, "name", "?"), str(home), SHARED_INSTANCE_REFUSAL)
                 return False
@@ -158,8 +158,8 @@ def claim_instance(provider: Any, home: Any, *, manager: Any = None) -> bool:
                 previous = _no_weakref_claims.get(pid)
                 live = [ref for ref in previous[1] if ref() is not None] if previous else []
                 if live and previous[0] != key:
-                    logger.warning("Memory provider '%s' refused for profile home %r (%s): this same provider "
-                                   "instance is already bound to %r; a provider must give every agent its own "
+                    logger.warning("Memory provider '%s' refused for profile home '%s' (%s): this same provider "
+                                   "instance is already bound to '%s'; a provider must give every agent its own "
                                    "instance", getattr(provider, "name", "?"), str(home),
                                    SHARED_INSTANCE_REFUSAL, previous[0])
                     return False

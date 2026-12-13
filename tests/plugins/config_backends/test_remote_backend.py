@@ -6,6 +6,7 @@ refused client-side (nothing sent), the poller keeps the in-memory document thro
 migrations run in memory only, and the managed config.yaml is ignored.
 """
 from __future__ import annotations
+from tests.plugins.config_backends import child_env_allowlist
 
 import argparse
 import json
@@ -1578,7 +1579,7 @@ def _fresh_interpreter_boot(tmp_path, env, project_env):
             "from hermes_cli.config_backend import get_config_backend\n"
             "from hermes_cli.config import load_config\n"
             "print('RESULT=' + json.dumps([get_config_backend().name, load_config()['display']['personality']]))\n")
-    child = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "SYSTEMROOT")}
+    child = child_env_allowlist()
     child.update(env, PYTHONPATH=str(Path(__file__).resolve().parents[3]))
     return subprocess.run([sys.executable, "-c", code], env=child, capture_output=True, text=True,
                           timeout=120, stdin=subprocess.DEVNULL, cwd=str(tmp_path), check=False)

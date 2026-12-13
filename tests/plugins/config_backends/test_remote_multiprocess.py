@@ -2,6 +2,7 @@
 (design §4.4 step 6, G3): a CLI ``config set`` in one process is seen by a gateway-boot process
 and a TUI-gateway (dashboard) process, each of which fetched on its own at import time."""
 from __future__ import annotations
+from tests.plugins.config_backends import child_env_allowlist
 
 import json
 import os
@@ -33,8 +34,7 @@ def plane_env(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     with StubPlane() as plane:
-        env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "TMPDIR", "LANG", "TZ",
-                                                           "PYTHONHASHSEED", "HERMES_TEST_ISOLATION"}}
+        env = child_env_allowlist()
         env.update(remote_env(plane), HERMES_HOME=str(home), PYTHONPATH=str(REPO), HERMES_YOLO_MODE="",
                    PYTHONDONTWRITEBYTECODE="1")
         plane.upper = {"display": {"personality": "concise"}}

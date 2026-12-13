@@ -32,8 +32,25 @@ from tools.terminal_tool import (
 )
 
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
-PWSH7 = r"C:\Program Files\PowerShell\7\pwsh.exe"
 PS51 = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def _installed_pwsh7() -> str | None:
+    """PowerShell 7 ships under ``PowerShell\7`` or ``PowerShell\7-preview`` (winget/Store),
+    and some installs are only reachable through PATH."""
+    import os
+    import shutil
+
+    for candidate in (
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("pwsh")
+
+
+PWSH7 = _installed_pwsh7()
 POSIX_BASH = "/usr/bin/bash"
 
 
@@ -67,6 +84,8 @@ def isolated_home(tmp_path, monkeypatch):
 @pytest.fixture
 def host_without_git_bash(monkeypatch):
     """A host whose only shell is PowerShell (a Windows box without Git for Windows)."""
+    if not PWSH7:
+        pytest.skip("PowerShell 7 is not installed on this host")
     probes = _probes(windows=True, bash=None, pwsh=PWSH7)
     monkeypatch.setattr(sm, "default_probes", lambda: probes)
     sm.clear_cache()

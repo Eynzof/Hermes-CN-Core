@@ -7,7 +7,7 @@ import logging
 from contextlib import suppress
 from typing import Any
 
-from agent.agent_init_params import _GATEWAY_IDENTITY_PARAMS
+lazy from agent.agent_init_params import _GATEWAY_IDENTITY_PARAMS
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger("run_agent")

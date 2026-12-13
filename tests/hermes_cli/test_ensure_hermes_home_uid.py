@@ -25,7 +25,6 @@ import pytest
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="_resolve_hermes_uid_gid returns (None, None) on Windows")
 class TestResolveHermesUidGid:
     @pytest.mark.platforms("linux")
     def test_returns_parsed_values_when_both_set(self, monkeypatch):

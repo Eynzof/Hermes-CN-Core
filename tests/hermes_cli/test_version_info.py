@@ -280,6 +280,7 @@ def test_old_updater_version_stub_reads_the_same_stamp_as_version_info(tmp_path)
     assert read(unstamped)[0] == "0.0.0"
 
 
+@pytest.mark.platforms("posix")  # os.mkfifo: a FIFO has no Windows equivalent
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="the blocking untracked scan uses a FIFO")
 def test_a_timed_out_status_probe_never_strands_index_lock(tmp_path):
     """The update opens its receipt with this probe; killed by its 3 s timeout while refreshing

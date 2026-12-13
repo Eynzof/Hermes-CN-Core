@@ -105,7 +105,7 @@ _FILE_LOCK_STRIPES = 64
 _file_lock_stripes: tuple = tuple(threading.Lock() for _ in range(_FILE_LOCK_STRIPES))
 
 
-def _get_file_lock(path: str) -> "threading.Lock":
+def _get_file_lock(path: str) -> threading.Lock:
     """Return the stripe lock guarding writes to ``path``.
 
     Keyed on the normalized absolute path so two spellings of the same file
@@ -152,7 +152,7 @@ def _resolve_write_verify_crc() -> bool:
 _WRITE_VERIFY_CRC = _resolve_write_verify_crc()
 
 
-def _crc32_of_file(path: str, chunk_size: int = 1 << 20) -> "tuple[int, int]":
+def _crc32_of_file(path: str, chunk_size: int = 1 << 20) -> tuple[int, int]:
     """Return ``(crc32, byte_count)`` for *path*, streamed so a large file is
     never held in memory twice.  ``crc32`` is masked to 32 bits so it compares
     equal to ``zlib.crc32(data) & 0xFFFFFFFF``."""
@@ -789,7 +789,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         base = getattr(self.env, "cwd", None) or getattr(self, "cwd", None) or "."
         return os.path.join(base, path)
 
-    def _prim_stat_size(self, path: str) -> "ExecuteResult":
+    def _prim_stat_size(self, path: str) -> ExecuteResult:
         """Byte size of ``path`` (POSIX: ``wc -c``). Non-zero exit if missing."""
         if self._use_inproc_io():
             abs_path = self._abs_local(path)
@@ -810,7 +810,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout="", exit_code=1)
         return self._exec(f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null")
 
-    def _prim_read_sample(self, path: str, n: int) -> "ExecuteResult":
+    def _prim_read_sample(self, path: str, n: int) -> ExecuteResult:
         """First ``n`` bytes of ``path`` (POSIX: ``head -c n``), decoded text."""
         if self._use_inproc_io():
             abs_path = self._abs_local(path)
@@ -825,7 +825,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout="", exit_code=1)
         return self._exec(f"head -c {int(n)} {self._escape_shell_arg(path)} 2>/dev/null")
 
-    def _prim_read_all(self, path: str, suppress_stderr: bool = True) -> "ExecuteResult":
+    def _prim_read_all(self, path: str, suppress_stderr: bool = True) -> ExecuteResult:
         """Full file text (POSIX: ``cat``)."""
         if self._use_inproc_io():
             abs_path = self._abs_local(path)
@@ -837,7 +837,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         redir = " 2>/dev/null" if suppress_stderr else ""
         return self._exec(f"cat {self._escape_shell_arg(path)}{redir}")
 
-    def _prim_read_page(self, path: str, offset: int, end: int) -> "ExecuteResult":
+    def _prim_read_page(self, path: str, offset: int, end: int) -> ExecuteResult:
         """Lines ``offset..end`` 1-indexed inclusive (POSIX: ``sed -n``)."""
         if self._use_inproc_io():
             abs_path = self._abs_local(path)
@@ -854,7 +854,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ExecuteResult(stdout="\n".join(lines[offset - 1:end]), exit_code=0)
         return self._exec(f"sed -n '{offset},{end}p' {self._escape_shell_arg(path)}")
 
-    def _prim_count_lines(self, path: str) -> "ExecuteResult":
+    def _prim_count_lines(self, path: str) -> ExecuteResult:
         """Newline count (POSIX: ``wc -l``) — matches the truncation logic."""
         if self._use_inproc_io():
             abs_path = self._abs_local(path)
@@ -868,7 +868,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout="0", exit_code=1)
         return self._exec(f"wc -l < {self._escape_shell_arg(path)}")
 
-    def _prim_list_dir(self, dir_path: str) -> "ExecuteResult":
+    def _prim_list_dir(self, dir_path: str) -> ExecuteResult:
         """Up to 50 entry names of ``dir_path`` (POSIX: ``ls -1 | head -50``)."""
         if self._use_inproc_io():
             try:
@@ -878,7 +878,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout="", exit_code=1)
         return self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
 
-    def _prim_mkdirs(self, parent: str) -> "ExecuteResult":
+    def _prim_mkdirs(self, parent: str) -> ExecuteResult:
         """Create ``parent`` and ancestors (POSIX: ``mkdir -p``)."""
         if self._use_inproc_io():
             try:
@@ -888,7 +888,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return ExecuteResult(stdout=str(exc), exit_code=1)
         return self._exec(f"mkdir -p {self._escape_shell_arg(parent)}")
 
-    def _local_atomic_write(self, path: str, content: str) -> "ExecuteResult":
+    def _local_atomic_write(self, path: str, content: str) -> ExecuteResult:
         """In-process atomic write for the local Windows backend.
 
         Streams to a temp file in the target's own directory, verifies the

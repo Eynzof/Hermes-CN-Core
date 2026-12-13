@@ -17,3 +17,5 @@ plugins:
   - honcho
   - retaindb
   - byterover
+  # Model providers that left core (v1.0: Gemini / Google AI Ultra)
+  - google

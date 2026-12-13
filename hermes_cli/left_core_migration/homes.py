@@ -174,10 +174,12 @@ def _home_env(home: Path, name: str, *, process_env: bool) -> str:
 
 
 def ships_bundled(plugin: str) -> bool:
-    """[CN-fork] P-117: this runtime carries platform *plugin* in its own ``plugins/platforms`` tree
-    (``scripts/cn_bundle_plugins.py``), the test ``default_plugins._core_still_ships`` makes."""
+    """[CN-fork] P-117: this runtime carries *plugin* in its own bundled tree (``scripts/cn_bundle_plugins.py``):
+    a platform under ``plugins/platforms`` (the test ``default_plugins._core_still_ships`` makes) or, since v1.0,
+    the Google model provider under ``plugins/model-providers``."""
     from hermes_cli.plugin_identity import bundled_plugins_dir
-    return (bundled_plugins_dir() / "platforms" / plugin / "__init__.py").is_file()
+    root = bundled_plugins_dir()
+    return any((root / kind / plugin / "__init__.py").is_file() for kind in ("platforms", "model-providers"))
 
 
 def plugin_present(plugin: str, home: Path) -> bool:

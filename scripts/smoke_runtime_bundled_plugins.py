@@ -86,7 +86,7 @@ for name in PROVIDERS:
 for module in ("supermemory", "honcho", *(() if arm_windows else ("mem0",))):
     __import__(module)
 
-from tools.file_operations_search import _bundled_rg
+from tools.builtin.files.search import _bundled_rg
 
 rg = _bundled_rg()
 if getattr(sys, "frozen", False):
@@ -153,6 +153,34 @@ if getattr(sys, "frozen", False):
     assert listing["available"] == [] and downloads == [], downloads
     assert not (home / "cache" / "plugin-catalog.json").exists()
     print("Platform list without the plugin catalog: OK")
+
+# v1.0: the native Gemini provider left core; the CN runtime bundles the Google plugin (plugins/model-providers/google).
+# Offline: its profiles register, the picker lists it and the left-core migration wants no install. No Gemini API call.
+import socket
+
+_saved = (socket.create_connection, socket.getaddrinfo, socket.socket.connect)
+
+
+def _offline(*_args, **_kwargs):
+    raise OSError("network request while checking the bundled Google provider")
+
+
+socket.create_connection = socket.getaddrinfo = _offline
+socket.socket.connect = _offline
+try:
+    from providers import get_provider_profile, list_providers
+
+    for provider in ("gemini", "google-ai-ultra"):
+        assert get_provider_profile(provider) is not None, f"provider {provider} is not registered"
+    assert {"gemini", "google-ai-ultra"} <= {p.name for p in list_providers()}, sorted(p.name for p in list_providers())
+    from hermes_cli.models_catalog_static import CANONICAL_PROVIDERS
+
+    assert any(getattr(p, "slug", p) == "gemini" for p in CANONICAL_PROVIDERS), "gemini missing from the picker"
+    google_rows = tuple(row for row in LEFT_CORE if row.plugin == "google")
+    assert google_rows and _pending(home, say=said.append, process_env=True, rows=google_rows) == [], said
+finally:
+    socket.create_connection, socket.getaddrinfo, socket.socket.connect = _saved
+print("Bundled Google (Gemini) provider offline: OK")
 
 assert pm_requests == [], pm_requests
 print("Bundled CN plugins OK, PM requests: 0")

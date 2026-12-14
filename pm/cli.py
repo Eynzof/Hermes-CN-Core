@@ -1027,6 +1027,23 @@ def cmd_bundle(args) -> int:
 
 
 
+def _frozen_main(args) -> int:
+    """[CN-fork] P-127: a frozen runtime cannot re-run this CLI in PM's runtime (``run_cli`` provisioned a uv + Python
+    runtime first, then failed on ``pm/launch.py``, which a frozen bundle does not ship). ``install`` of the packages it
+    may fetch runs here, in process; every other command gets P-122's refusal."""
+    from hermes_cli.cn_bundled_only import FROZEN_INSTALLABLE, PACKAGES_REFUSED, PACKAGES_REMEDY
+    from pm.defaults import canonical_default_name
+
+    names = list(dict.fromkeys(canonical_default_name(name) for name in getattr(args, "names", None) or ()))
+    flags = ("extra", "without", "tools_only", "trust_recorded", "target")
+    if (args.cmd != "install" or not names or not set(names) <= FROZEN_INSTALLABLE
+            or any(getattr(args, flag, None) for flag in flags) or getattr(args, "test_environment", None) is not None):
+        print(f"✗ {PACKAGES_REFUSED}：{PACKAGES_REMEDY}。可以安装的只有："
+              f"{'、'.join(sorted(FROZEN_INSTALLABLE))}（hermes pm install chromium）", file=sys.stderr)
+        return 1
+    return 1 if _install_names(names) else 0
+
+
 def main(argv=None) -> int:
     # Isolated (-I) PM runtime children ignore PYTHONUTF8/PYTHONIOENCODING, so
     # redirected Windows pipes default to cp1252 (and bare C locales to ASCII).
@@ -1130,6 +1147,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "lock" and (args.name is None) != (args.version is None):
         lock_parser.error("--bump NAME and VERSION go together; run with neither to relock uv.lock")
+    if getattr(sys, "frozen", False):  # [CN-fork] P-127
+        return _frozen_main(args)
     from pm.runtime import is_runtime, run_cli
 
     try:

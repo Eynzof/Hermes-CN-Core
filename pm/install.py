@@ -231,6 +231,16 @@ def sealed() -> bool:
     return (paths.store_root().parent / "manifest.json").is_file()
 
 
+def _frozen_lazy_allowed(name: str) -> bool:
+    """[CN-fork] P-127: see ``hermes_cli.cn_bundled_only.frozen_lazy_install_allowed``."""
+    import sys
+
+    if not getattr(sys, "frozen", False):
+        return False
+    from hermes_cli.cn_bundled_only import frozen_lazy_install_allowed
+    return frozen_lazy_install_allowed(name)
+
+
 def _refuse_lazy(name: str, what: str) -> InstallError:
     from pm import receipt
 
@@ -698,7 +708,7 @@ def ensure(
         else:
             _refresh_found_env(package, location, target, _operation)
             checked.add(identity)
-    if missing and not explicit and not lazy_installs_allowed():
+    if missing and not explicit and not lazy_installs_allowed() and not _frozen_lazy_allowed(name):
         raise _refuse_lazy(name, ", ".join(p.name for p in missing))
     if missing:
         store = _operation.lock() if _operation is not None else Store(paths.writable_store_root())

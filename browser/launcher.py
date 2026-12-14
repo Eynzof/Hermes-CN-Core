@@ -211,7 +211,8 @@ def _maybe_autoinstall_chromium() -> bool:
     if running_in_docker() or is_termux() or _explicit_executable_configured(chromium_executable):
         return False
     from pm import InstallError, ensure, lazy_installs_allowed
-    if not lazy_installs_allowed():
+    from hermes_cli.cn_bundled_only import frozen_lazy_install_allowed
+    if not lazy_installs_allowed() and not frozen_lazy_install_allowed("chromium"):  # [CN-fork] P-127
         return False
     logger.info("browser: installing PM's pinned Chromium")
     try:

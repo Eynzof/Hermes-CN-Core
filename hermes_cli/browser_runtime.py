@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 
 import pm
 from hermes_cli.image_provenance import reads_image_markers
@@ -97,4 +98,7 @@ def chromium_missing_hint() -> str:
     if _pm_has_no_chromium():
         return ("No Chromium found: pm builds none for this platform. Install your distribution's "
                 "chromium package, or set browser.executable_path.")
+    if getattr(sys, "frozen", False):  # [CN-fork] P-127: the frozen runtime's own words, in Chinese
+        from hermes_cli.cn_bundled_only import frozen_chromium_hint
+        return frozen_chromium_hint()
     return "Chromium is not installed: run `hermes pm install chromium`."

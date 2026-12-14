@@ -298,12 +298,21 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
     return response["result"]
 
 
+def _frozen_in_process(name) -> bool:
+    # [CN-fork] P-127: a frozen runtime has no interpreter for the worker (P-122 refuses it), but Chromium is a pinned
+    # file download: fetch it here, through the install code the worker would run, hash check and mirrors included.
+    if not getattr(sys, "frozen", False):
+        return False
+    from hermes_cli.cn_bundled_only import installs_in_process
+    return installs_in_process(name)
+
+
 def ensure(name, *, base_env=None, explicit=False, verify=True, progress=None, pause_event=None,
            download_progress=None) -> Runner:
     from pm.install import env_for
     from pm.registry import get_package
 
-    if is_runtime():
+    if is_runtime() or _frozen_in_process(name):
         from pm.install import ensure as direct
         return direct(name, base_env=base_env, explicit=explicit, verify=verify, progress=progress,
                       pause_event=pause_event, download_progress=download_progress)

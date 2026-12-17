@@ -113,8 +113,13 @@ def _spawn_worker(env: dict[str, str]) -> subprocess.Popen:
     extra_kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
     # stdin/stdout/stderr stay explicit keyword args so scripts/check_subprocess_stdin.py sees them
     # (TUI gateway inherits stdin). stderr=DEVNULL: a chatty child would deadlock a stdout-only drain.
+    # PyInstaller-frozen runtime: sys.executable IS the Hermes CLI, so run the worker
+    # through the hidden ``__run-script`` entry (#161).
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+    worker_argv = (hermes_cli_argv("__run-script", worker_path)
+                   if is_frozen_runtime() else [sys.executable, worker_path])
     return subprocess.Popen(
-        [sys.executable, worker_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        worker_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=env, text=True, encoding="utf-8", errors="replace", **extra_kwargs,
     )
 
@@ -127,7 +132,12 @@ def _parse_envelope(raw: str, proc: subprocess.Popen) -> list[dict[str, Any]]:
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"DDGS worker returned invalid JSON: {raw[:200]!r}") from exc
+        # The worker writes its envelope last; anything a frozen CLI startup printed
+        # before it must not hide the result (#161).
+        try:
+            envelope = json.loads(raw.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            raise RuntimeError(f"DDGS worker returned invalid JSON: {raw[:200]!r}") from exc
     if not isinstance(envelope, dict):
         raise RuntimeError(f"DDGS worker returned an invalid envelope: {envelope!r}")
     if not envelope.get("ok"):

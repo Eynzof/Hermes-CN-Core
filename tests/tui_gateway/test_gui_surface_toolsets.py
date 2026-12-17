@@ -37,6 +37,8 @@ def no_desktop_env(monkeypatch):
     monkeypatch.delenv("HERMES_DESKTOP", raising=False)
     monkeypatch.delenv("HERMES_DESKTOP_TERMINAL", raising=False)
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
+    # CN fork (P-079): desktop_ui is opt-in — these tests assert the surface fold-in.
+    monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")
     return monkeypatch
 
 
@@ -155,3 +157,18 @@ class TestExplicitEmptySelection:
         assert result is not None
         assert "memory" in result
         assert "terminal" not in result
+
+
+class TestCnDesktopOptIn:
+    """CN fork (P-079): the CN desktop answers none of the desktop_ui bridge requests, so the
+    toolset is opt-in behind HERMES_DESKTOP_UI_TOOLS (the desktop that implements it sets it)."""
+
+    def test_desktop_session_has_no_desktop_ui_by_default(self, monkeypatch):
+        monkeypatch.delenv("HERMES_DESKTOP_UI_TOOLS", raising=False)
+        surface = server._gui_surface_toolsets("desktop")
+        assert "desktop_ui" not in surface
+        assert "project" in surface
+
+    def test_desktop_ui_returns_when_the_client_opts_in(self, monkeypatch):
+        monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")
+        assert "desktop_ui" in server._gui_surface_toolsets("desktop")

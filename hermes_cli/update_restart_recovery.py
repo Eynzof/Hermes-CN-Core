@@ -173,10 +173,14 @@ def _host_state_dir() -> str:
 
     This module imports no Hermes code at runtime — importing the freshly pulled tree is exactly
     what aborted the phase that calls us — so the rule is duplicated here rather than shared.
+    A relocated runtime (``HERMES_GATEWAY_RUNTIME_DIR``) keeps its locks in ``<dir>/token-locks``.
     """
     override = os.environ.get("HERMES_GATEWAY_LOCK_DIR")
     if override:
         return override
+    runtime = os.environ.get("HERMES_GATEWAY_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "token-locks")
     state_home = os.environ.get("XDG_STATE_HOME") or ""
     if not os.path.isabs(state_home):
         state_home = os.path.join(os.path.expanduser("~"), ".local", "state")

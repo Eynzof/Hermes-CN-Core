@@ -775,6 +775,10 @@ async def get_session_messages(
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     sid, _limit, messages = result
+    # CN fork (P-088/P-102): strip internal metadata prefixes (model-switch notices,
+    # image pre-analysis stubs) from persisted user content before display.
+    from hermes_cli.message_normalize import normalize_session_messages
+    messages = normalize_session_messages(messages)
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)

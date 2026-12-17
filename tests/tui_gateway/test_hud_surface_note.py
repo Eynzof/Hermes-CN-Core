@@ -73,8 +73,11 @@ class TestTurnRouting:
     def test_hud_turn_gets_the_note(self):
         assert server._hud_surface_note(_session(client_surface="hud")) == hud_surface_note(FULL_KIT)
 
-    def test_default_desktop_session_with_tool_search_gets_the_note(self):
+    def test_default_desktop_session_with_tool_search_gets_the_note(self, monkeypatch):
         """Real toolset resolution + real defer list: read_window_below is deferred, not dropped."""
+
+        # CN fork (P-079): the desktop_ui surface toolset is opt-in.
+        monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")
         from tools.registry import discover_builtin_tools
 
         discover_builtin_tools()

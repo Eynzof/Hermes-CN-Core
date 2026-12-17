@@ -437,6 +437,13 @@ def _script_argv(
         # exist to run Hermes' own dependency venv and would shadow the user's packages.
         python_exe, err = _resolve_cron_interpreter(interpreter)
         return ([python_exe, str(path)] if python_exe else None), {}, err
+    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
+    if is_frozen_runtime():
+        # CN fork P-069: the frozen runtime has no python.exe -- sys.executable IS the
+        # Hermes CLI, so the script runs through the hidden ``__run-script`` worker in a
+        # child process: timeout/cancel teardown still works and the gateway's argv/stdio
+        # stay untouched (#161).
+        return hermes_cli_argv("__run-script", str(path)), {}, None
     if sys.platform != "win32":
         argv, env_overlay = _posix_cron_script_argv(path)
         return argv, env_overlay, None
@@ -444,74 +451,6 @@ def _script_argv(
     if env_overlay:
         return _windows_cron_bootstrap_argv(python_exe, env_overlay, str(path)), env_overlay, None
     return [python_exe, str(path)], env_overlay, None
-
-
-def _is_frozen_runtime() -> bool:
-    """True when running inside the PyInstaller-frozen CN portable runtime.
-
-    [CN-fork] P-019 — the desktop runtime ships as a frozen ``hermes-agent-cn-runtime-*.exe``
-    with no standalone ``python.exe``: inside it ``sys.executable`` IS the Hermes CLI binary
-    itself. Spawning it with a script path would run ``hermes <script>.py`` and make argparse
-    reject the path as an invalid subcommand ("invalid choice: 'whitecat_inspect.py'"). Cron
-    scripts must therefore be executed in-process under this runtime.
-    """
-    return bool(getattr(sys, "frozen", False))
-
-
-def _redact_script_output(stdout: str, stderr: str) -> tuple[str, str]:
-    """Redact Hermes-managed secrets from cron script stdout/stderr.
-
-    [CN-fork] P-019 — mirrors the subprocess-path redaction so the in-process frozen-runtime
-    path cannot leak provider credentials (SECURITY.md §2.3).
-    """
-    try:
-        from agent.redact import redact_sensitive_text
-
-        return redact_sensitive_text(stdout), redact_sensitive_text(stderr)
-    except Exception as e:
-        logger.warning("Failed to redact sensitive text from output: %s", e)
-        return "[REDACTED - redaction failed]", "[REDACTED - redaction failed]"
-
-
-def _run_python_script_in_process(script_path: Path, timeout: int) -> tuple[bool, str]:
-    """Execute a cron script with the current interpreter, capturing output.
-
-    [CN-fork] P-019 — used ONLY under a PyInstaller-frozen runtime (see
-    ``_is_frozen_runtime``), where ``sys.executable`` is the Hermes CLI binary and spawning it
-    with a script path would run ``hermes <script>.py`` — argparse then rejects the path as an
-    invalid subcommand and every ``no_agent`` / data-collection cron job fails at first tick.
-
-    The trusted script (resolved inside HERMES_HOME/scripts/ by ``_resolve_script_path``) runs
-    through the fork's shared in-process runner (``tools.runtime_compat``, P-063), which gives
-    ``runpy.run_path`` semantics for ``__main__``/``sys.argv``, honours ``sys.exit`` codes and
-    bounds execution by ``timeout`` on a best-effort basis (a hung script is abandoned, the
-    daemon thread leaks, but the cron pool thread is returned — the same contract the
-    subprocess timeout branch documents).
-
-    Security note: in-process execution shares the gateway environment, so the subprocess env
-    sanitisation (SECURITY.md §2.3) cannot apply here — scripts are still confined to the
-    trusted HERMES_HOME/scripts/ directory.
-    """
-    # Function-local: cron must keep importing without the tools package in minimal runtimes.
-    from tools.runtime_compat import run_python_script_in_process
-
-    try:
-        exit_code, stdout, stderr = run_python_script_in_process(
-            str(script_path), timeout)
-    except Exception as exc:
-        return False, f"Script execution failed: {exc}"
-
-    stdout, stderr = _redact_script_output(stdout.strip(), stderr.strip())
-
-    if exit_code != 0:
-        parts = [f"Script exited with code {exit_code}"]
-        if stderr:
-            parts.append(f"stderr:\n{stderr}")
-        if stdout:
-            parts.append(f"stdout:\n{stdout}")
-        return False, "\n".join(parts)
-
-    return True, stdout
 
 
 def _run_job_script(
@@ -536,14 +475,6 @@ def _run_job_script(
     if path is None:
         return False, err
     script_timeout = _get_script_timeout()
-    # [CN-fork] P-019 — PyInstaller-frozen runtime (CN portable desktop): sys.executable is the
-    # Hermes CLI binary itself, so spawning it with the script path would run
-    # `hermes <script>.py` and die with argparse's "invalid choice" error
-    # (#whitecat_inspect). Execute the Python script in-process instead; .sh/.bash keep the
-    # subprocess path (bash is resolved from PATH, never sys.executable).
-    if _is_frozen_runtime() and path.suffix.lower() not in {".sh", ".bash"}:
-        return _run_python_script_in_process(path, script_timeout)
-
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:

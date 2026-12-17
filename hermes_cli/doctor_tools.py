@@ -182,6 +182,10 @@ def _check_git_and_rg(should_fix: bool, f: Finding) -> None:
     if not check_bool(rg, ("ripgrep (rg)", f"{rg_detail} (faster file search)".strip()),
                       ("ripgrep (rg) not found", "(file search uses grep fallback)")):
         check_info(f"Install for faster search: {_system_package_install_cmd('ripgrep')}")
+    from tools.rtk_provision import _find_rtk
+    if not check_bool(_find_rtk() is not None, ("rtk (token-kill)", "command rewriting for shorter output"),
+                      ("rtk not installed", "(optional; token-kill command rewriting is off)")):
+        check_info("Install: hermes pm install rtk")
 
 
 _BUILTIN_TERMINAL_BACKENDS = {"local", "docker", "modal", "managed_modal", "daytona", "vercel_sandbox", "ssh"}

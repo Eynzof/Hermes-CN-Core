@@ -191,7 +191,7 @@
       "stable": 1319,
       "volatile": 1135
     },
-    "tool_tokens": 10783,
+    "tool_tokens": 10168,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -201,7 +201,6 @@
       "execute_code",
       "memory",
       "patch",
-      "react_to_message",
       "read_file",
       "search_files",
       "skill_manage",

@@ -325,8 +325,13 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     """Toolsets that exist because of the CLIENT (off ``_HERMES_CORE_TOOLS``; this is the one gate).
     ``platform`` is the SESSION's source, never a process env var: the desktop may drive a URL/cloud
     backend where ``HERMES_DESKTOP`` is unset (AGENTS.md surface rule)."""
-    from toolsets import CLIENT_SURFACE_TOOLSETS
-    return set(CLIENT_SURFACE_TOOLSETS) if platform == "desktop" else {"project"}
+    from toolsets import CLIENT_SURFACE_TOOLSETS, desktop_ui_tools_enabled
+    if platform != "desktop":
+        return {"project"}
+    surface = set(CLIENT_SURFACE_TOOLSETS)
+    if not desktop_ui_tools_enabled():  # CN fork (P-079): desktop_ui is opt-in
+        surface.discard("desktop_ui")
+    return surface
 
 
 def _with_session_toolsets(selection, platform: str) -> list[str]:

@@ -1,5 +1,7 @@
 """Toolset helpers: get/resolve/validate named tool groups (static TOOLSETS + registry-registered)."""
 
+import os
+
 from typing import Dict, List, Any, Set, Optional, Tuple
 
 
@@ -65,6 +67,12 @@ _CODING_TOOLS = _core_without("image_generate", "text_to_speech", "cronjob_manag
 # Toolsets a CLIENT adds to its own sessions (tui_gateway/server.py::_gui_surface_toolsets), never
 # config: another surface lacking them made no configuration choice.
 CLIENT_SURFACE_TOOLSETS = frozenset({"project", "desktop_ui", "catalog"})
+
+
+def desktop_ui_tools_enabled() -> bool:
+    """CN fork (P-079): the desktop_ui toolset is opt-in (the CN desktop answers none of its bridge requests)."""
+    from utils import is_truthy_value
+    return is_truthy_value(os.environ.get("HERMES_DESKTOP_UI_TOOLS"))  # health: allow HX002 -- P-079: client-capability opt-in set by a desktop that implements the bridge (same name as the release line), not a user setting
 
 # Core toolset definitions: individual tools or references to other toolsets.
 TOOLSETS = {

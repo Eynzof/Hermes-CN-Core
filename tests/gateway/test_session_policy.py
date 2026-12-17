@@ -5,12 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 
-def test_policy_selects_surface_and_isolates_cwd(tmp_path):
+def test_policy_selects_surface_and_isolates_cwd(tmp_path, monkeypatch):
     from gateway.session_policy import build_policy, policy_scope
     from agent.runtime_cwd import resolve_agent_cwd
     from tools.terminal_scope import terminal_env
     from hermes_state_runtime import RuntimeStoreError
 
+    # CN fork (P-079): the desktop_ui surface toolset is opt-in.
+    monkeypatch.setenv('HERMES_DESKTOP_UI_TOOLS', '1')
     cfg = {'platform_toolsets': {'cli': ['terminal']}}
     before = dict(os.environ)
     policies = []
@@ -114,6 +116,8 @@ def test_launch_policy_reaches_real_turn_runner(tmp_path):
     state.mkdir()
     from tests.gateway.fixtures.local_recovery_probe import child_env
     env = child_env()
+    # CN fork (P-079): the desktop_ui surface toolset is opt-in; the peer models a desktop client.
+    env['HERMES_DESKTOP_UI_TOOLS'] = '1'
     env.update(HOME=str(home), USERPROFILE=str(home), HERMES_HOME=str(state), PYTHONPATH=str(repo))
     result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'session_policy_peer.py')],
                             cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=130, check=False)

@@ -759,6 +759,31 @@
       },
       "version": "15.2.0"
     },
+    "rtk": {
+      "artifacts": {
+        "win32-x64": {
+          "sha256": "f5824278f7f668a8638a6b0ec6286fd31190165b1f2bc7b031d53cb2dfa6ead5",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v0.44.0/rtk-x86_64-pc-windows-msvc.zip"
+        },
+        "darwin-x64": {
+          "sha256": "027e940d2e9928ea44290577163570bf2540b54c4698d23e3ba170bb34ffeffc",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v0.44.0/rtk-x86_64-apple-darwin.tar.gz"
+        },
+        "darwin-arm64": {
+          "sha256": "2f6492ffc6c5a2f355b159aef17f30e5bb250abd80329dc03a099b5411638b1c",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v0.44.0/rtk-aarch64-apple-darwin.tar.gz"
+        },
+        "linux-x64": {
+          "sha256": "3c3316cfc068e372432b415faeab73d46f8047750d488dd94d01d8d9f016a2a1",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v0.44.0/rtk-x86_64-unknown-linux-musl.tar.gz"
+        },
+        "linux-arm64": {
+          "sha256": "48be2ebe6332ceb67301909125ea20a3f557b07a7c6614defed29f9bf8e1d074",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v0.44.0/rtk-aarch64-unknown-linux-gnu.tar.gz"
+        }
+      },
+      "version": "0.44.0"
+    },
     "termux-docker": {
       "artifacts": {
         "linux-arm64-bionic": {

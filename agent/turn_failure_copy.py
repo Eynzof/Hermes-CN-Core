@@ -93,8 +93,12 @@ CONTENT_REFUSED_METADATA_KEY = "content_refused"
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
+    from agent.i18n import t
     if role == "assistant" and isinstance(content, str) and content.strip() in (
         FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        t("gateway.errors.failed_turn_notice"),
+        t("gateway.errors.partial_failed_turn_notice"),
+        t("gateway.errors.automation_interrupted_notice"),
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
@@ -102,12 +106,13 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
 
 def failed_turn_notice(turn_messages: Any) -> str:
     """Boundary copy for a failed turn: never claim "not processed" when a tool may have run."""
+    from agent.i18n import t
     for row in turn_messages or ():
         if isinstance(row, dict) and (
             row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
         ):
-            return PARTIAL_FAILED_TURN_NOTICE
-    return FAILED_TURN_NOTICE
+            return t("gateway.errors.partial_failed_turn_notice")
+    return t("gateway.errors.failed_turn_notice")
 
 
 def provider_label_for(provider: Any) -> str:
@@ -539,7 +544,6 @@ def nonretryable_copy(
     label = provider_label_for(provider)
     if getattr(classified, "is_auth", False):
         from agent.error_surface import auth_kind
-
         template = _AUTH_COPY[auth_kind(str(provider or ""))]
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
@@ -548,6 +552,12 @@ def nonretryable_copy(
         f"'{prefix_suggestion}'?"
         if prefix_suggestion else ""
     )
+    if not getattr(classified, "is_auth", False) and (
+        classified.reason == FailoverReason.model_not_found
+    ):
+        from agent.i18n import t
+        body = t("gateway.errors.model_not_found", model=model, label=label, prefix_hint=prefix_hint)
+        return f"{body}\n\nProvider said: {summary}"
     relogin = oauth_relogin_command(provider) if "{relogin}" in template else ""
     body = template.format(label=label, model=model, home=display_hermes_home(), prefix_hint=prefix_hint,
                            relogin=relogin)

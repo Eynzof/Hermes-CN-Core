@@ -20,7 +20,7 @@ from pathlib import Path
 
 from hermes_constants import get_process_hermes_home
 from platform_utils import is_windows
-from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._subprocess_compat import bounded_probe_run, windows_hide_flags
 from tools.environments._process_bash_command import _prepare_bash_cmd
 from tools.environments.base import BaseEnvironment, _SHELL_ENV_NAME_RE
 from tools.environments.base_output import _pipe_stdin
@@ -602,18 +602,12 @@ def restore_managed_env(env: dict) -> dict:
 
 # --- Shell discovery ---
 def _windows_bash_candidates(preferred: str | None, custom: str | None) -> list[str]:
-    """PM first, then the CN portable/git.exe/system/PATH discovery ladder."""
+    """PM first, then the CN portable/system/PATH ladder (the fast candidates: no subprocess)."""
     getenv = os.environ.get
     lad = getenv("LOCALAPPDATA", "")
     portable = [ntpath.join(lad, "hermes", "git", sub, "bash.exe")
                 for sub in ("bin", r"usr\bin")] if lad else []
     raw = [preferred, custom, *portable]
-    # git.exe derivation reaches per-user / chocolatey / scoop installs before
-    # the well-known roots, retaining the CN discovery order after the PM choice.
-    for git_path in _where_git_executables():
-        raw.append(str(_git_bash_candidate_from_git_path(git_path)))
-        if exec_path := _git_exec_path(git_path):
-            raw.extend(str(c) for c in _git_bash_candidates_from_exec_path(exec_path))
     roots = [
         ntpath.join(getenv("ProgramFiles", r"C:\Program Files"), "Git"),
         ntpath.join(getenv("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Git"),
@@ -622,6 +616,23 @@ def _windows_bash_candidates(preferred: str | None, custom: str | None) -> list[
     raw.extend(ntpath.join(root, "bin", "bash.exe") for root in roots if root)
     raw.append(_safe_which("bash"))
     return list(dict.fromkeys(c for c in raw if c and os.path.isfile(c)))
+
+
+def _windows_git_bash_candidates(known: list[str]) -> list[str]:
+    """Git-derived bash candidates (``where.exe git`` / ``git --exec-path``), probed LAST.
+
+    Spawning those probes for every git on PATH is the slowest source, and on some machines
+    the git probe used to hang session creation (#188), so they only run when none of the
+    fast candidates starts. ``known`` are the already-tried paths, skipped here.
+    """
+    raw: list[str] = []
+    for git_path in _where_git_executables():
+        raw.append(str(_git_bash_candidate_from_git_path(git_path)))
+        if exec_path := _git_exec_path(git_path):
+            raw.extend(str(c) for c in _git_bash_candidates_from_exec_path(exec_path))
+    seen = set(known)
+    return list(dict.fromkeys(
+        c for c in raw if c and os.path.isfile(c) and c not in seen))
 
 
 def _find_bash(raise_if_missing: bool = True) -> str | None:
@@ -658,22 +669,34 @@ def _find_bash(raise_if_missing: bool = True) -> str | None:
 
     custom = os.environ.get("HERMES_GIT_BASH_PATH")
     candidates = _windows_bash_candidates(preferred, custom)
+    def _first_starting(paths: list[str]) -> str | None:
+        for candidate in paths:
+            # Defense in depth: never probe/select WSL launchers or WindowsApps
+            # Store stubs even when they slipped in through another source
+            # (e.g. HERMES_GIT_BASH_PATH).
+            if _is_wsl_bash_launcher(candidate) or _is_windows_apps_stub(candidate):
+                logger.debug("Skipping non-Git-Bash candidate %s", candidate)
+                continue
+            if _bash_starts(candidate):
+                if candidate not in (preferred, custom) and custom and os.path.isfile(custom):
+                    logger.warning(
+                        "HERMES_GIT_BASH_PATH=%s fails to start; using %s instead",
+                        custom,
+                        candidate,
+                    )
+                return candidate
+        return None
 
-    for candidate in candidates:
-        # Defense in depth: never probe/select WSL launchers or WindowsApps
-        # Store stubs even when they slipped in through another source
-        # (e.g. HERMES_GIT_BASH_PATH).
-        if _is_wsl_bash_launcher(candidate) or _is_windows_apps_stub(candidate):
-            logger.debug("Skipping non-Git-Bash candidate %s", candidate)
-            continue
-        if _bash_starts(candidate):
-            if candidate not in (preferred, custom) and custom and os.path.isfile(custom):
-                logger.warning(
-                    "HERMES_GIT_BASH_PATH=%s fails to start; using %s instead",
-                    custom,
-                    candidate,
-                )
-            return candidate
+    started = _first_starting(candidates)
+    if started:
+        return started
+    # Git-derived candidates are the slowest source and used to hang (#188): probe them
+    # only once every fast candidate above failed to start.
+    git_candidates = _windows_git_bash_candidates(candidates)
+    started = _first_starting(git_candidates)
+    if started:
+        return started
+    candidates = candidates + git_candidates
 
     if candidates:
         probe_details = "\n".join(
@@ -1315,22 +1338,12 @@ def _where_git_executables() -> list[str]:
     nature (``where.exe`` is a cmd.exe builtin); returns ``[]`` on any error
     or when ``where.exe`` is unavailable.
     """
-    try:
-        result = subprocess.run(
-            ["where.exe", "git"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
-            stdin=subprocess.DEVNULL,
-        )
-    except OSError:
+    # bounded_probe_run, not subprocess.run: on Windows run()'s timeout cleanup drains the
+    # pipes with no timeout, and a descendant holding them hangs session creation (#188).
+    result = bounded_probe_run(["where.exe", "git"], timeout=5)
+    if result is None or result.returncode != 0:
         return []
-    if result.returncode != 0:
-        return []
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
 
 def _git_bash_candidate_from_git_path(git_path: str) -> Path:
     """Derive ``<gitRoot>/bin/bash.exe`` from the path to ``git.exe``."""
@@ -1343,23 +1356,12 @@ def _git_bash_candidate_from_git_path(git_path: str) -> Path:
 
 def _git_exec_path(git_path: str) -> str | None:
     """Run ``git --exec-path`` and return the first non-empty line."""
-    try:
-        result = subprocess.run(
-            [git_path, "--exec-path"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5,
-            creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    # ``cmd\git.exe`` is a launcher that spawns the real mingw git: subprocess.run(timeout=5)
+    # killed only the launcher and CPython's cleanup then waited on the pipes forever (#188).
+    result = bounded_probe_run([git_path, "--exec-path"], timeout=5)
+    if result is None or result.returncode != 0:
         return None
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
+    for line in (result.stdout or "").splitlines():
         exec_path = line.strip()
         if exec_path:
             return exec_path

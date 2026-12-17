@@ -2799,7 +2799,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         # frozen CN portable runtime has no standalone python, so tui_gateway
         # workers and the gateway restart-watcher are dispatched through the
         # CLI binary via these names.
-        "__slash-worker", "__compute-host", "__gateway-restart-watch",
+        "__run-script", "__slash-worker", "__compute-host", "__gateway-restart-watch",
         "__update-gateway-helper",
         # Plugin commands missing from top-level --help is an accepted trade-off.
         "help",
@@ -3316,29 +3316,26 @@ def _register_plugin_cli_commands(subparsers) -> None:
         logging.getLogger(__name__).debug("Plugin CLI discovery failed: %s", _exc)
 
 
-# [CN-fork] P-063: route every "spawn python as interpreter" site through the
-# frozen-runtime chokepoint. The CN portable desktop runtime is a PyInstaller
-# frozen exe with no standalone ``python.exe`` — inside it ``sys.executable`` IS
-# the Hermes CLI binary, so ``[sys.executable, "-m", mod]`` / ``-c`` spawns run
-# ``hermes <arg>`` and die with argparse "invalid choice". These hidden
-# subcommands let the frozen CLI play the worker/watcher role directly.
+# [CN-fork] P-063: hidden worker subcommands let the frozen CLI (no python.exe, so
+# ``[sys.executable, "-m", mod]`` would run ``hermes <arg>``) play the worker role.
 def _register_internal_worker_subcommands(subparsers) -> None:
-    """Register hidden internal worker subcommands on the top-level parser.
-
-    The PyInstaller-frozen CN portable runtime ships no standalone
-    ``python.exe`` — ``sys.executable`` IS the Hermes CLI binary.  Code that
-    previously spawned workers with ``[sys.executable, "-m", module]`` or
-    ``[sys.executable, "-c", code]`` would run ``hermes <arg>`` and die with
-    argparse's "invalid choice".  These hidden subcommands let the frozen CLI
-    dispatch straight to the worker mains / watcher logic instead, and are a
-    no-op on source checkouts (where the plain spawn paths remain).
+    """Register hidden internal worker subcommands on the top-level parser (frozen runtime).
 
     Subcommands:
+      __run-script          — execute a Python script in a child process (cron, hooks)
       __slash-worker        — run tui_gateway.slash_worker.main()
       __compute-host        — run tui_gateway.compute_host.main()
       __gateway-restart-watch  — poll a PID then respawn the gateway
       __update-gateway-helper  — run `hermes update --gateway` detached
     """
+    def _cmd_run_script(args):
+        from hermes_cli._run_script_worker import main as _run_script_main
+        _run_script_main(args)
+
+    script_parser = subparsers.add_parser("__run-script", help=argparse.SUPPRESS)
+    script_parser.add_argument("script")
+    script_parser.add_argument("script_args", nargs=argparse.REMAINDER)
+    script_parser.set_defaults(func=_cmd_run_script)
 
     # tui_gateway.server / host_supervisor spawn slash-worker and compute-host
     # children with ``python -m tui_gateway.slash_worker`` / ``-m

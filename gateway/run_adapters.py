@@ -63,6 +63,13 @@ class _UnresolvedProfileHome:
 UNRESOLVED_PROFILE_HOME = _UnresolvedProfileHome()
 
 
+def _teardown_is_cancelling_itself() -> bool:
+    """True when the current task (this teardown) is itself being cancelled — the runner is
+    shutting down or aborting, so a ``CancelledError`` must propagate rather than be logged."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     """Adapter lifecycle: connect/teardown, fatal recovery, reconnect watcher, multiplex profiles."""
 
@@ -110,6 +117,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+        An adapter-originated ``CancelledError`` (a teardown step cancelling a task of its own) is
+        contained here; the runner's own cancellation still propagates.
         """
         timeout = self._adapter_disconnect_timeout_secs()
         suffix = f" (profile: {profile})" if profile else ""
@@ -120,13 +129,24 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
                     platform.value, timeout, suffix,
                 )
+        except asyncio.CancelledError:
+            if _teardown_is_cancelling_itself():
+                raise
+            logger.warning("✗ %s background-task cancel raised CancelledError%s", platform.value, suffix)
         except Exception as e:
             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
         with _log_suppressed(
             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
             platform.value, time.monotonic() - started_at, suffix,
         ):
-            if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
+            try:
+                disconnected = await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout)
+            except asyncio.CancelledError:
+                if _teardown_is_cancelling_itself():
+                    raise
+                logger.warning("✗ %s disconnect raised CancelledError%s", platform.value, suffix)
+                return
+            if disconnected:
                 logger.info(
                     "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
                 )

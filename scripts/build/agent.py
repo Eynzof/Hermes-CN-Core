@@ -116,7 +116,8 @@ def assemble(inputs: AgentInputs, out: Path) -> dict:
     python, site = location(inputs.python), location(inputs.site_packages)
     tools = location(inputs.tools) if inputs.tools else "tools"
     if referenced:
-        commands = {name: str(inputs.command_dir / name) for name in entries}
+        # [CN-fork] BuildInputs refuses "references" without command_dir; ty checks this file since .gitignore's /build/.
+        commands = {name: str(inputs.command_dir / name) for name in entries}  # ty: ignore[unsupported-operator]
         for command in commands.values():
             if not Path(command).is_file():
                 raise FileNotFoundError(f"prepared command missing: {command}")

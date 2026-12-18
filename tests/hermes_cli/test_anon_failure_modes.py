@@ -278,3 +278,7 @@ def test_retry_after_is_the_whole_wait_not_the_wait_plus_float_dust(monkeypatch)
     failure = anon_auth.MintFailure(code=anon_auth.ANON_SERVER_ERROR, message="x", retryable=True,
                                     retry_after=60.0, not_before=now + 60.0)
     assert failure.as_payload()["retry_after"] == 60
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

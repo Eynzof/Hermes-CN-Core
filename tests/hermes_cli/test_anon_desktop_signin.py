@@ -109,3 +109,7 @@ def test_a_sign_in_cancelled_while_waiting_stops_the_token_poll_and_persists_not
     state = _load_auth_store()["providers"]["nous"]
     assert state["anon_token"] == guest["anon_token"] and anon_auth.is_guest_state(state)
     assert web_server_oauth._oauth_sessions.get(start["session_id"]) is None
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

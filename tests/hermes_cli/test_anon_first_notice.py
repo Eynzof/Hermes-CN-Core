@@ -52,3 +52,7 @@ def test_signed_in_account_is_never_told_about_the_free_tier(portal):
     assert not anon_auth.guest_notice_pending()
     assert anon_auth.mark_guest_notice_shown() is False
     assert anon_auth.GUEST_NOTICE_FLAG not in _load_auth_store()["providers"]["nous"]
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

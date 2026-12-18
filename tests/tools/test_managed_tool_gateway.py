@@ -210,7 +210,8 @@ def test_default_bearer_gate_accepts_both_deployed_hosts_only():
             assert not managed_gateway_auth.is_managed_nous_gateway_url(untrusted)
 
 
-def test_read_nous_provider_state_falls_back_to_global_root_for_share_auth_profiles(tmp_path, monkeypatch):
+# [CN-fork] P-128: exercises the guest path, so it runs with nous.guest on (cn_nous_guest_on).
+def test_read_nous_provider_state_falls_back_to_global_root_for_share_auth_profiles(tmp_path, monkeypatch, cn_nous_guest_on):
     # A profile created with ``share_auth`` has no auth.json of its own; it signs in with the
     # root identity. The connector gate must see that identity, or manage_connections vanishes
     # from the profile's tool list while every other credential reader still works.

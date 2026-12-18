@@ -419,3 +419,7 @@ def test_the_inference_url_override_is_read_inside_the_profile_scope(portal, fre
     finally:
         reset_multiplex_context(multiplexed)
     assert _load_auth_store()["providers"]["nous"]["inference_base_url"] == staging
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

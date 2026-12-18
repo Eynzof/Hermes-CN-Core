@@ -5,6 +5,8 @@ in ``credential_pool.nous``. In a process that is not that backend (plain CLI, g
 drop that row instead of handing its welcome-host token to the runtime.
 """
 
+import pytest
+
 from hermes_cli import anon_auth
 from tests.hermes_cli.anon_portal import claimed_trial, install_portal, off_local_desktop
 
@@ -21,3 +23,7 @@ def test_a_claimed_guest_pool_row_serves_every_surface(monkeypatch, tmp_path):
     off_local_desktop(monkeypatch)  # cron, the CLI, a side agent: not the Desktop
 
     assert any(e.source == "device_code" for e in load_pool("nous").entries())
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -186,3 +186,7 @@ def test_a_failed_offer_write_is_retried_on_the_next_sighting(portal, gateway, m
 
     _result("connectors.list", ACCOUNT)
     assert free_tier_offer.offer_due_in(free_tier_offer.CONNECTOR) == free_tier_offer.OFFER_DELAY_S
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

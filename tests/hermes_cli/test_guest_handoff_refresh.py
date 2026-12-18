@@ -143,3 +143,7 @@ def test_profiles_sharing_an_account_stay_in_step_while_the_store_holds_a_guest(
     monkeypatch.setenv("HERMES_HOME", str(fourth))
     adopted = anon_auth.ensure_portal_identity(explicit=True)
     assert adopted["anon_token"] == anon and "renewal" not in adopted
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -369,3 +369,7 @@ def test_a_configured_model_beats_the_trial_for_cron_jobs_and_kanban_workers(por
 
     assert _cron_model() == "anthropic/claude-sonnet-4"
     assert _kanban_worker_model(monkeypatch, tmp_path) == "anthropic/claude-sonnet-4"
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -251,3 +251,7 @@ class TestPersistedState:
         assert auth_mod.resolve_nous_access_token() == token
         assert resolve_nous_runtime_credentials()["api_key"] == token
         assert nas.token_requests == []
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

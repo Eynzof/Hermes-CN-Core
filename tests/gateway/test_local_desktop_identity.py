@@ -366,3 +366,7 @@ async def test_a_desktop_chat_saved_before_the_mark_moved_still_resumes_and_runs
             assert on_local_desktop_backend() is True
     finally:
         await conn.connection.close()
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

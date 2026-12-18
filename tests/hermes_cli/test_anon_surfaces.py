@@ -235,3 +235,7 @@ def test_a_claimed_guest_reads_as_the_free_tier_on_the_cli_too(isolated_store, m
     auth_commands.auth_status_command(SimpleNamespace(provider="nous"))
     text = capsys.readouterr().out
     assert "free tier" in text.lower()
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

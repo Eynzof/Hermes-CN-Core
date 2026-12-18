@@ -130,3 +130,36 @@ def test_loading_the_plugin_does_not_import_the_qr_library():
     lines = done.stdout.splitlines()
     assert lines and lines[0] == "[]", done.stdout + done.stderr
     assert lines[-1] == "True", done.stdout + done.stderr
+
+
+def test_disconnect_releases_resources_when_ws_teardown_raises():
+    """[CN-fork] P-134 (#266): the release half of ``disconnect()`` runs in ``finally``."""
+    from unittest.mock import AsyncMock, Mock
+
+    feishu = _feishu()
+    adapter = object.__new__(feishu.FeishuAdapter)
+    adapter._running = True
+    adapter._ws_supervisor = None
+    adapter._ws_client = None
+    adapter._ws_thread_loop = None
+    adapter._pending_text_batch_tasks = {}
+    adapter._pending_media_batch_tasks = {}
+    for name in ("_cancel_ws_stuck_timer", "_reset_batch_buffers", "_disable_websocket_auto_reconnect",
+                 "_shutdown_sdk_executor", "_persist_seen_message_ids", "_mark_disconnected"):
+        setattr(adapter, name, Mock())
+    for name in ("_cancel_pending_tasks", "_stop_webhook_server", "_release_app_lock"):
+        setattr(adapter, name, AsyncMock(return_value=None))
+    adapter._teardown_ws_thread = AsyncMock(side_effect=RuntimeError("ws wedge"))
+
+    try:
+        asyncio.run(adapter.disconnect())
+    except RuntimeError as exc:
+        assert str(exc) == "ws wedge"
+    else:
+        raise AssertionError("the teardown error must still propagate")
+
+    adapter._shutdown_sdk_executor.assert_called_once()
+    adapter._persist_seen_message_ids.assert_called_once()
+    adapter._release_app_lock.assert_awaited_once()
+    adapter._mark_disconnected.assert_called_once()
+

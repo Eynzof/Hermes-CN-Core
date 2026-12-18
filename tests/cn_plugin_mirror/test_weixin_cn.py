@@ -69,3 +69,22 @@ def test_expired_session_reported_through_errcode_too(monkeypatch):
         monkeypatch, weixin, [{"errcode": weixin.SESSION_EXPIRED_ERRCODE} for _ in range(3)])
     assert len(polls) == 1 and sleeps == []
     assert adapter._fatal_error_code == "weixin_session_expired"
+
+
+def _upload_url_payload(monkeypatch, weixin, **extra):
+    from unittest.mock import AsyncMock
+
+    post = AsyncMock(return_value={"upload_param": "p"})
+    monkeypatch.setattr(weixin, "_api_post", post)
+    asyncio.run(weixin._get_upload_url(
+        None, base_url="https://x", token="t", to_user_id="u", media_type=1, filekey="k", rawsize=1,
+        rawfilemd5="m", filesize=16, aeskey_hex="a", **extra))
+    return post.await_args.kwargs["payload"]
+
+
+def test_get_upload_url_carries_the_context_token(monkeypatch):
+    """[CN-fork] P-135 (#130): getUploadUrl is bound to the conversation like sendMessage."""
+    weixin = load_mirror_plugin("weixin", "adapter")
+    assert _upload_url_payload(monkeypatch, weixin, context_token="CTX")["context_token"] == "CTX"
+    assert "context_token" not in _upload_url_payload(monkeypatch, weixin)
+

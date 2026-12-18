@@ -1729,32 +1729,36 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def disconnect(self) -> None:
         """Disconnect from Feishu/Lark."""
         self._running = False
-        self._cancel_ws_stuck_timer()
-        if self._ws_supervisor is not None:
-            self._ws_supervisor.cancel()
-            self._ws_supervisor = None
-        await self._cancel_pending_tasks(self._pending_text_batch_tasks)
-        await self._cancel_pending_tasks(self._pending_media_batch_tasks)
-        self._reset_batch_buffers()
-        # ``_disable_websocket_auto_reconnect()`` nils ``_ws_client`` — capture first.
-        # Send a WebSocket CLOSE frame to Feishu BEFORE tearing down the thread loop. Without this, Feishu's
-        # server never learns the connection is dead and continues routing messages to the stale endpoint —
-        # the channel goes silent until the server-side CLOSE-WAIT expires (minutes to hours). See issue
-        # #10202.
-        ws_client = self._ws_client
-        ws_thread_loop = self._ws_thread_loop
-        self._disable_websocket_auto_reconnect()
-        await self._stop_webhook_server()
-        await self._teardown_ws_thread(ws_client, ws_thread_loop)
-        self._ws_future = None
-        self._ws_thread_loop = None
-        self._loop = None
-        self._event_handler = None
-        self._shutdown_sdk_executor()
-        self._persist_seen_message_ids()
-        await self._release_app_lock()
-        self._mark_disconnected()
-        logger.info("[Feishu] Disconnected")
+        # [CN-fork] P-134 (#266): the release half runs even when a teardown step raises, so the SDK
+        # executor, the app lock and the seen-message ids are not left behind.
+        try:
+            self._cancel_ws_stuck_timer()
+            if self._ws_supervisor is not None:
+                self._ws_supervisor.cancel()
+                self._ws_supervisor = None
+            await self._cancel_pending_tasks(self._pending_text_batch_tasks)
+            await self._cancel_pending_tasks(self._pending_media_batch_tasks)
+            self._reset_batch_buffers()
+            # ``_disable_websocket_auto_reconnect()`` nils ``_ws_client`` — capture first.
+            # Send a WebSocket CLOSE frame to Feishu BEFORE tearing down the thread loop. Without this, Feishu's
+            # server never learns the connection is dead and continues routing messages to the stale endpoint —
+            # the channel goes silent until the server-side CLOSE-WAIT expires (minutes to hours). See issue
+            # #10202.
+            ws_client = self._ws_client
+            ws_thread_loop = self._ws_thread_loop
+            self._disable_websocket_auto_reconnect()
+            await self._stop_webhook_server()
+            await self._teardown_ws_thread(ws_client, ws_thread_loop)
+            self._ws_future = None
+            self._ws_thread_loop = None
+            self._loop = None
+            self._event_handler = None
+        finally:
+            self._shutdown_sdk_executor()
+            self._persist_seen_message_ids()
+            await self._release_app_lock()
+            self._mark_disconnected()
+            logger.info("[Feishu] Disconnected")
 
     async def _teardown_ws_thread(self, ws_client: Any, ws_thread_loop: Any) -> None:
         """CLOSE frame → cancel the WS thread's tasks → wait for the thread future."""

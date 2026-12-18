@@ -79,6 +79,7 @@ def _upload_url_payload(monkeypatch, weixin, **extra):
     asyncio.run(weixin._get_upload_url(
         None, base_url="https://x", token="t", to_user_id="u", media_type=1, filekey="k", rawsize=1,
         rawfilemd5="m", filesize=16, aeskey_hex="a", **extra))
+    assert post.await_args is not None
     return post.await_args.kwargs["payload"]
 
 

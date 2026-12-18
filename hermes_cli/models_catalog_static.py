@@ -215,8 +215,10 @@ _PROVIDER_MODELS: dict[str, list[str]] = _CuratedCatalog({
     "xai-oauth": _xai_finalize_catalog(list(_XAI_STATIC_FALLBACK)),
     "zai": [
         "glm-5.4",  # CN fork P-086
-        "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5", "glm-5v-turbo", "glm-5-turbo",
-        "glm-4.7", "glm-4.5", "glm-4.5-flash",
+        # [CN-fork] P-136 (#193): the offline floor lists every GLM the endpoints serve (glm-5.3-flashx was missing).
+        "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1", "glm-5", "glm-5v-turbo", "glm-5-turbo",
+        "glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-4.6", "glm-4.6v", "glm-4.6v-flash",
+        "glm-4.5", "glm-4.5-air", "glm-4.5-flash", "glm-4.5v",
     ],
     "xai": _xai_finalize_catalog(list(_XAI_STATIC_FALLBACK)),
     # Nemotron flagships, then third-party agentic models hosted on build.nvidia.com.

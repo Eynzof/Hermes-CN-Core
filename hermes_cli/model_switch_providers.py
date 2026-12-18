@@ -564,6 +564,17 @@ def _extend_unique(target: list, items) -> None:
             target.append(item)
 
 
+def _merge_declared_with_discovered(declared, discovered):
+    """[CN-fork] P-136 (#193): an endpoint row is the live ids first, then each declared ``models:`` id
+    the live list omits. A successful probe replaced the declared list, so a preset the endpoint did
+    not list (mid-rollout, or a plan that hides its "flashx"/"highspeed" SKUs) vanished from the picker.
+    Callers pass *declared* only for an explicit allowlist. Keeps the list subclass (native-catalog marker)."""
+    extras = [m for m in declared or () if m not in (discovered or ())]
+    if discovered is None or not extras:
+        return discovered
+    return type(discovered)([*discovered, *extras]) if isinstance(discovered, list) else [*discovered, *extras]
+
+
 def _norm_url(url: Any) -> str:
     # Effective base URLs of every built-in row we emit (normalized lower+rstrip). Section 4 uses this to
     # hide ``custom_providers`` entries that point at the same endpoint as a built-in (e.g. a user-defined
@@ -818,8 +829,8 @@ class _PickerBuild:
         headers: dict | None, api_mode: str | None, discovery_allowed: bool, is_current: bool,
     ) -> tuple[list | None, bool, bool]:
         """Probe policy shared by sections 3 and 4 (returns ``(models, native_empty, probed)``):
-        with an api_key live /models is the source of truth (replaces the partial ``models:``
-        subset); without one, an allowlist-shaped ``models:`` narrows a public endpoint and skips
+        with an api_key live /models leads and a declared ``models:`` allowlist is appended (P-136,
+        ``_merge_declared_with_discovered``); without one, an allowlist-shaped ``models:`` narrows a public endpoint and skips
         the probe. A dict-shaped ``models:`` is metadata, so still probe; pin with
         ``discover_models: false``."""
         probe_live = (
@@ -1063,8 +1074,8 @@ def _lap_user_provider_rows(b: _PickerBuild, user_providers: dict) -> None:
             ep_name if str(ep_name).strip().lower() in {"ollama", "custom:ollama"} else "custom",
             grp["has_explicit_models"], headers=grp["headers"] or None, api_mode=grp["api_mode"],
             discovery_allowed=grp["discovery_allowed"], is_current=is_current)
-        if discovered is not None:
-            models_list = discovered
+        if discovered is not None:  # [CN-fork] P-136: live ∪ declared, never live alone
+            models_list = _merge_declared_with_discovered(grp["models"] if grp["has_explicit_models"] else None, discovered)
 
         b.add_endpoint_row(ep_name, display_name, api_url, models_list, is_current, native_catalog_empty)
         b.seen_slugs.update(ep_aliases)
@@ -1201,12 +1212,13 @@ def _lap_custom_provider_rows(b: _PickerBuild, custom_providers: list) -> None:
             bool(grp.get("has_explicit_models")), headers=grp.get("extra_headers") or None,
             api_mode=grp.get("api_mode"), discovery_allowed=bool(api_url) and grp.get("discover_models", True),
             is_current=is_current)
-        if discovered is not None:
-            grp["models"] = discovered
+        if discovered is not None:  # [CN-fork] P-136: live ∪ declared, and the union is what gets saved
+            grp["models"] = _merge_declared_with_discovered(
+                grp["models"] if grp.get("has_explicit_models") else None, discovered)
             if probe_live:  # a successful live probe persists the catalog for no-probe surfaces
                 try:
                     _save_discovered_models_to_config(
-                        api_url, discovered, api_mode=grp.get("api_mode"), headers=grp.get("extra_headers") or None,
+                        api_url, grp["models"], api_mode=grp.get("api_mode"), headers=grp.get("extra_headers") or None,
                         credential_identity=grp["credential_identity"])
                 except Exception:
                     pass

@@ -108,3 +108,7 @@ def test_desktop_picker_payload_never_locks_the_free_tier_row(guest_home, monkey
     assert row["models"] == ["nous/welcome"]
     assert row.get("unavailable_models", []) == []
     assert not row.get("free_tier_pending") and not row.get("pricing_pending")
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

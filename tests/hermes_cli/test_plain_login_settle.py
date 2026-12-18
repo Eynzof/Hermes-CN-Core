@@ -91,3 +91,7 @@ def test_the_terminal_sign_in_prints_what_moved(portal, free_account, monkeypatc
     out = capsys.readouterr().out
     assert f"Your apps moved to {EMAIL}: Gmail." in out
     assert f"Reconnect in {EMAIL}: Slack." in out
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

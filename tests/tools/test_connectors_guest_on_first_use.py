@@ -91,3 +91,7 @@ def test_guest_opt_out_keeps_connectors_closed(nas):
     assert not connectors_available()
     assert ensure_guest_identity() is None
     assert nas.calls == []
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

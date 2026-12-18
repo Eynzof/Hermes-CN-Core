@@ -445,3 +445,7 @@ def test_status_copy_never_names_the_mechanism(portal):
     moved = guest_handoff.status_lines({"state": "claimed", "connectors_kind": "moved", "account_email": "a@b.c",
                                         "moved_toolkits": ["gmail", "googlecalendar"], "dropped_toolkits": ["linear"]})
     assert moved == ["Your apps moved to a@b.c: Gmail, Google Calendar.", "Reconnect in a@b.c: Linear."]
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -213,3 +213,7 @@ def test_the_cached_due_answer_follows_shared_auth_and_the_managed_layer(portal,
     write(managed)
 
     assert _call("onboarding.state")["result"][moved] is False
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -875,11 +875,15 @@ def _windows_local_shell_hint() -> str:
     if shell == "powershell":
         return _WINDOWS_POWERSHELL_SHELL_HINT
     try:
-        from terminal_backends.local import _IS_WINDOWS, _find_bash
+        from terminal_backends.local import _IS_WINDOWS, _usable_git_bash
 
         # Gate on local._IS_WINDOWS so the probe means "Git Bash" specifically (on non-Windows the
         # discovery returns any POSIX bash, making CI results host-dependent).
-        has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
+        # [CN-fork] P-129: the same probe ``_resolve_shell`` picks the terminal's shell with, so the hint
+        # names the shell that actually runs. ``_find_bash`` takes no arguments: the old
+        # ``_find_bash(raise_if_missing=False)`` raised TypeError, swallowed below, so the hint said
+        # PowerShell even when Git Bash ran the commands.
+        has_git_bash = bool(_IS_WINDOWS and _usable_git_bash())
     except Exception:
         has_git_bash = False
     if has_git_bash:

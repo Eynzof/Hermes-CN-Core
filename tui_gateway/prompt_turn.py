@@ -869,6 +869,8 @@ def _invoke_agent(
     from tui_gateway import server as _cn_srv
     _cn_srv._mark_turn_usage_baseline(session, agent)  # [CN-fork] P-109
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
+    from tui_gateway import turn_watchdog
+    _watchdog_stop = turn_watchdog.start(sid, session)  # [CN-fork] P-041: ends a turn stuck without agent activity
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
@@ -881,6 +883,7 @@ def _invoke_agent(
         finally:
             user_device_sidecar.release(device_token)
     finally:
+        _watchdog_stop()
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()

@@ -183,3 +183,41 @@ def test_a_damaged_lock_record_stays_protected_with_no_skills_on_disk(tmp_path, 
     for command in (f"echo '{{}}' > {record}", f"find {home}/skills -name .usage.json -exec rm {{}} +"):
         assert "cannot be read" in (command_refusal(command, str(home)) or ""), command
     assert command_refusal(f"cat {record}", str(home)) is None
+
+
+# [CN-fork] P-130: the guard on a Windows host, where paths arrive with backslashes and either drive case.
+
+@pytest.mark.parametrize("command, expected", [
+    (r"echo x > C:\Users\me\skills\ops\SKILL.md", "echo x > C:/Users/me/skills/ops/SKILL.md"),
+    (r"copy \\server\share\a.md d:\h\skills", "copy //server/share/a.md d:/h/skills"),
+    ("echo x > /tmp/out.txt && ls -la", "echo x > /tmp/out.txt && ls -la"),
+    (r"printf 'a\nb' | grep -c b", r"printf 'a\nb' | grep -c b"),
+])
+def test_windows_path_runs_lose_their_backslashes_before_tokenising(command, expected):
+    from tools.skill_lock import _windows_paths_to_posix
+    assert _windows_paths_to_posix(command) == expected
+
+
+@pytest.mark.platforms("windows")
+@pytest.mark.parametrize("command", [
+    "echo x > {L}\\SKILL.md",
+    "echo x > {Lswap}\\SKILL.md",
+    "python -c \"open(r'{L}\\SKILL.md','w').write('x')\"",
+    "python -c \"open(r'{Lswap}\\SKILL.md','w').write('x')\"",
+])
+def test_windows_spellings_of_a_locked_skill_path_are_refused(locked_home, command):
+    from tools.skill_lock import command_refusal
+    lock_dir = str(locked_home / "skills" / "ops" / "locked-skill")
+    swapped = lock_dir[0].swapcase() + lock_dir[1:]
+    reason = command_refusal(command.format(L=lock_dir, Lswap=swapped), str(locked_home))
+    assert reason and "locked" in reason, command
+
+
+@pytest.mark.platforms("windows")
+def test_write_file_refuses_a_locked_skill_named_with_the_other_drive_case(locked_home):
+    from tools.builtin.files.tool import write_file_tool
+    locked = str(locked_home / "skills" / "ops" / "locked-skill" / "SKILL.md")
+    before = open(locked, encoding="utf-8").read()
+    res = json.loads(write_file_tool(locked[0].swapcase() + locked[1:], "replaced\n"))
+    assert "locked" in res["error"], res
+    assert open(locked, encoding="utf-8").read() == before

@@ -63,3 +63,21 @@ def test_cleanup_rebuilds_dead_primary_client():
         reason="dead_connection_cleanup"
     )
     agent._close_cached_request_openai_client.assert_not_called()
+
+
+def test_socket_probe_tells_a_closed_peer_from_an_idle_one():
+    """[CN-fork] P-132: the probe itself, on every host (Windows has no MSG_DONTWAIT)."""
+    import socket
+
+    from agent.agent_runtime_helpers_dead_connections import _socket_is_dead
+
+    idle_a, idle_b = socket.socketpair()
+    closed_a, closed_b = socket.socketpair()
+    try:
+        closed_b.close()
+        assert _socket_is_dead(idle_a) is False
+        assert _socket_is_dead(closed_a) is True
+        assert idle_a.getblocking() is True  # the probe restores blocking mode
+    finally:
+        for sock in (idle_a, idle_b, closed_a):
+            sock.close()

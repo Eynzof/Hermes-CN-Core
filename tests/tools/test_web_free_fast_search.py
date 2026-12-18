@@ -183,3 +183,7 @@ def test_free_fast_search_eligibility_follows_the_served_profile(monkeypatch, tm
         set_multiplex_active(False)
     assert seen[0] == seen[2] == "perplexity"
     assert seen[1] != "perplexity"
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

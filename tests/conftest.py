@@ -2283,3 +2283,11 @@ def real_bash() -> str:
             if candidate.exists():
                 return str(candidate)
     return found or "bash"
+
+
+@pytest.fixture
+def cn_nous_guest_on(monkeypatch):
+    """[CN-fork] P-128: CN ships ``nous.guest`` off; the upstream free-tier tests exercise it on."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    monkeypatch.setitem(DEFAULT_CONFIG["nous"], "guest", True)

@@ -116,6 +116,11 @@ class ClientCapabilitiesParams(Params):
     #: it (the setting went Off). Sent as its own call, and only to a backend whose answer said
     #: ``device_bridge``: an older one refuses the unknown key.
     device: UserDeviceDescriptor | UserDeviceOff | None = None
+    #: [CN-fork] P-137: the client renders the ``manage_connections`` / ``manage_catalog`` connection card
+    #: (``connection.request`` → ``connection.respond``). A WebSocket client that never says so gets those
+    #: actions refused at once with nothing changed, instead of a turn held until the operation's 600 s
+    #: deadline for a card nobody draws. Sent only to a backend whose answer said ``connection_cards``.
+    connection_cards: bool = False
 
 
 class ClientCapabilitiesResult(Result):
@@ -152,6 +157,8 @@ class ClientCapabilitiesResult(Result):
     #: This backend reads a device declaration's ``connection_id`` (per-agent settings are per saved
     #: connection). One that only says ``device_bridge_profiles`` refuses the key, so it is sent only on this.
     device_bridge_connections: bool = False
+    #: [CN-fork] P-137: this backend reads ``connection_cards``; an older one refuses the unknown key.
+    connection_cards: bool = False
 
 
 method("client.capabilities", params=ClientCapabilitiesParams, result=ClientCapabilitiesResult,

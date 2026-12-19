@@ -2559,6 +2559,7 @@ export interface ClientCapabilitiesParams {
   desktop_local?: boolean
   client?: CanonicalClientIdentity | null
   device?: UserDeviceDescriptor | UserDeviceOff | null
+  connection_cards?: boolean
 }
 /** A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64 printable ASCII without spaces, ``kind`` is 1-32 characters (``desktop``, ``webapp``, ``tui`` and ``mobile`` are known; another is kept off the label, not refused). Attribution only: on ``session.create`` (owners advertising ``session-client-v1``) and in the per-connection hello (``client.capabilities`` ``client``). */
 export interface CanonicalClientIdentity {
@@ -2600,6 +2601,7 @@ export interface ClientCapabilitiesResult {
   device_bridge?: boolean
   device_bridge_profiles?: boolean
   device_bridge_connections?: boolean
+  connection_cards?: boolean
 }
 export interface ClientActivityParams {
   sessions: string[]

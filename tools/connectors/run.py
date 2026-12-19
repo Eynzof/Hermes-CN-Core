@@ -33,6 +33,54 @@ _WAKE_SLICE_SECONDS = 0.25
 
 Callback = Callable[[dict[str, Any]], Optional[str]]
 
+# [CN-fork] P-137: Hermes CN Desktop draws no connection card, so an operation opened for it waited out
+# the 600 s deadline (F-16 / F-18). A callback that can tell (``renderable``, set by the TUI gateway
+# from the client's ``connection_cards`` capability) and says no gets the action refused before any
+# operation, mint, OAuth flow or config change. Callbacks without ``renderable`` keep the card.
+_MCP_VERBS = {"install": "添加", "enable": "启用", "disable": "停用", "remove": "删除", "authorize": "授权"}
+NO_CARD_TAIL = "不要再调用这个工具重试这一步，把上面的话转告用户即可。"
+
+
+def card_unrenderable(connection_callback: Optional[Callback]) -> bool:
+    """[CN-fork] P-137: True when the callback reports that no attached client draws the card."""
+    probe = getattr(connection_callback, "renderable", None)
+    if connection_callback is None or not callable(probe):
+        return False
+    try:
+        return not probe()
+    except Exception:  # health: allow BLE001 -- an unreadable probe keeps the old behavior (the card)
+        return False
+
+
+def no_card_error(kind: str, action: str, names: Sequence[str]) -> str:
+    """[CN-fork] P-137: the model-facing refusal: nothing changed, and where the user does it instead."""
+    from tools.registry import tool_error
+
+    shown = "、".join(f"'{name}'" for name in names)
+    if kind == "mcp":
+        verb = _MCP_VERBS.get(action, action)
+        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示确认卡片，无法{verb} MCP 服务 {shown}。"
+                f"请让用户在 设置 → MCP 里自己{verb} {shown} 后再试。")
+    elif kind == "connector":
+        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示连接卡片，无法连接 {shown}。"
+                "请让用户在桌面端的设置里自己连接后再试。")
+    elif kind == "display":
+        text = ("没有做任何改动：当前的 Hermes 桌面端不能在对话里显示连接卡片。"
+                "请让用户在桌面端的设置里自己查看和连接账号。")
+    else:
+        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示安装卡片，无法安装 {shown}。"
+                "请让用户在桌面端的设置里自己安装后再试。")
+    return tool_error(f"{text}{NO_CARD_TAIL}")
+
+
+def _no_card_error_for(operation: ConnectionOperation) -> str:
+    targets = list(operation.targets)
+    if not targets:
+        return no_card_error("display", "display", [])
+    first = targets[0]
+    kind = first.kind if first.kind in ("mcp", "connector") else "catalog"
+    return no_card_error(kind, first.action, [target.name for target in targets])
+
 
 @dataclass
 class Kind:
@@ -126,6 +174,8 @@ def open_and_drive(
     with_urls_in_result: bool,
 ) -> str:
     """Register ``operation`` as the session's open one and drive it; one open per session."""
+    if card_unrenderable(connection_callback):  # [CN-fork] P-137: before the op, its prepare and the card
+        return _no_card_error_for(operation)
     try:
         live.open(operation)
     except live.OperationAlreadyOpen as exc:

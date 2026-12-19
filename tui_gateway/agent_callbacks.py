@@ -144,6 +144,24 @@ def _emit_reasoning_delta(sid: str, text: str) -> None:
     _emit("reasoning.delta", sid, {"text": text, **({"verbose": True} if _session_verbose(sid) else {})})
 
 
+class _ConnectionCardCallback:
+    """[CN-fork] P-137: the ``connection.request`` emitter, with ``renderable()`` saying whether a client
+    attached to the session draws the card; ``tools/connectors/run.py`` refuses the action before opening
+    an operation when it does not."""
+
+    def __init__(self, sid: str) -> None:
+        self.sid = sid
+
+    def __call__(self, payload) -> None:
+        from tui_gateway import server
+        server._emit("connection.request", self.sid, dict(payload))
+
+    def renderable(self) -> bool:
+        from tui_gateway import server
+        # Published onto ``server`` by session_transports.register (bind_module), which ty cannot see.
+        return bool(server._session_renders_connection_cards(self.sid))  # ty: ignore[unresolved-attribute]
+
+
 def _agent_cbs(sid: str) -> dict:
     # Late import: bind_module rebinds this function to server.py's globals and skips plain imports.
     from tui_gateway.theme_bridge import theme_request
@@ -194,7 +212,7 @@ def _agent_cbs(sid: str) -> dict:
         "read_window_below_callback": lambda: _ask("window.read", sid, {}, timeout=30),
         # manage_connections card. Fire-and-forget: the tool thread waits on its own operation
         # (tools/connectors/run.py), and the card drives it through connection.respond by op_id.
-        "connection_callback": lambda payload: _emit("connection.request", sid, dict(payload)) and None,
+        "connection_callback": _ConnectionCardCallback(sid),  # [CN-fork] P-137
         # tour (desktop GUI): renderer drives driver.js and answers the ``tour`` request.
         "tour_callback": lambda payload: _tour_request(sid, payload),
         # set_theme (desktop GUI): theme.apply with the tour probe ladder, or a theme.pick card.

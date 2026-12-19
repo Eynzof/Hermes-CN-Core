@@ -44,6 +44,8 @@ def apply_client_capabilities(transport, params: dict) -> dict:
         # The user's computer this Desktop connection can act on (null: the setting went Off).
         from gateway.user_device_bridge import declare
         declare(transport, device)
+    if "connection_cards" in params and hasattr(transport, "connection_cards"):
+        transport.connection_cards = bool(params.get("connection_cards"))  # [CN-fork] P-137
     if "desktop_local" in params and hasattr(transport, "auth_identity"):
         transport.desktop_local = local_desktop_client(transport.auth_identity, params.get("desktop_local"))
         if transport.desktop_local:
@@ -54,6 +56,7 @@ def apply_client_capabilities(transport, params: dict) -> dict:
             "client_activity": getattr(transport, "client_presence", None) is not None,
             "client_activity_connection": hasattr(getattr(transport, "client_presence", None), "read_client"),
             "project_sessions_paging": True, "device_bridge": True,
+            "connection_cards": True,  # [CN-fork] P-137
             # Per-agent Off (``off_profiles``), its saved connection (``connection_id``) and the owner on each
             # request need the session authority; the legacy sidecar's routes have no profile, so the app
             # applies its strictest setting there.

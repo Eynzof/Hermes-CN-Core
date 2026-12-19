@@ -678,3 +678,54 @@ def test_failed_column_reconcile_rolls_back_every_addition(tmp_path):
     assert "nothing was changed" in str(caught.value.detail)
     assert _file_state(path) == before
     assert "last_read_at" not in _session_columns(path)
+
+
+@pytest.mark.parametrize("message", ["database is locked", "interrupted"])
+def test_reconcile_operational_error_answers_the_actionable_503(tmp_path, monkeypatch, message):
+    """#262 (P-138): an OperationalError escaping the browse catch-up (``database is locked`` from
+    BEGIN IMMEDIATE, or ``interrupted`` before the budget flag was set) answers the actionable
+    "too slow / nothing was changed" 503, never the generic "unavailable or corrupt" one."""
+    from persistence.sqlite.admin import _reconcile
+
+    path = _pre_merge_store(_profile_home(tmp_path) / "state.db")
+
+    def boom(target, budget):
+        raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr(_reconcile, "_apply_additive_schema", boom)
+    with pytest.raises(HTTPException) as caught:
+        _open_session_db_at_path(path, read_only=True)
+    assert caught.value.status_code == 503
+    detail = str(caught.value.detail)
+    assert "nothing was changed" in detail
+    assert "`hermes -p scribe sessions repair`" in detail
+    assert "unavailable or corrupt" not in detail
+
+
+def test_the_browse_budget_covers_the_durability_barriers(tmp_path, monkeypatch):
+    """#262 (P-138): the budget is armed before the durability barriers and BEGIN IMMEDIATE, so a
+    slow disk spends it there too. Armed after them, a slow barrier ran unbounded and BEGIN
+    IMMEDIATE's ``interrupted`` escaped as the generic 503 (on a slow macOS runner the browse held
+    gateway.lock past boot's wait)."""
+    from persistence.sqlite._state import repair
+    from persistence.sqlite.admin import _reconcile
+
+    path = _pre_merge_store(_profile_home(tmp_path) / "state.db")
+    budget = _reconcile._Budget(60.0)
+    seen = []
+
+    def slow_barriers(conn):
+        budget.deadline -= 120  # the slow disk spends the whole budget here
+        try:
+            conn.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) "
+                         "SELECT count(*) FROM c").fetchone()
+        except sqlite3.OperationalError as exc:
+            seen.append(str(exc))
+            raise
+        seen.append("ran to the end")
+
+    monkeypatch.setattr(repair, "_reapply_durability_barriers", slow_barriers)
+    with pytest.raises(_reconcile.BrowseBudgetExceeded):
+        _reconcile._apply_additive_schema(path, budget)
+    assert seen == ["interrupted"]
+    assert not set(_ADDED_TABLES) & _tables(path)

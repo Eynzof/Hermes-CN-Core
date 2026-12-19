@@ -345,7 +345,9 @@ infographic/
 infographics/
 infograficos/
 infografico/
-build/
+# [CN-fork] Root-level build output only. A bare `build/` also swallowed the
+# scripts/build/ source tree, so a new file there was silently left out of `git add`.
+/build/
 
 # Windows system cache (never track)
 %SystemDrive%/

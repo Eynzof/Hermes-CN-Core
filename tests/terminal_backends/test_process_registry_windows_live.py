@@ -100,3 +100,14 @@ class TestWindowsSpawnParity:
         result = registry.kill_process(session.id)
         assert result.get("status") in {"killed", "already_exited"}
         assert session.systemd_unit == ""
+
+    def test_background_redirect_to_a_native_path_lands_there(self, registry, tmp_path):
+        """[CN-fork] P-131: under Git Bash the background command gets bash_fix like a
+        foreground one; without it the payload went to a file named ``C:Users...``."""
+        target = tmp_path / "native-redirect.txt"
+        session = registry.spawn_local(f"echo win-live-native > {target}")
+        done = _wait_exit(registry, session.id)
+
+        assert done.exit_code == 0
+        data = target.read_bytes()  # Windows PowerShell 5.1 writes UTF-16 when Git Bash is absent
+        assert b"win-live-native" in data or "win-live-native".encode("utf-16-le") in data

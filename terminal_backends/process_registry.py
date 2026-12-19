@@ -22,7 +22,7 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
-from terminal_backends.local import _build_powershell_background_script, _resolve_shell  # [CN-fork P-016/P-019]
+from terminal_backends.process_registry_windows_shell import _git_bash_background_command, _windows_powershell_bg_argv  # [CN-fork] P-016/P-019, P-131
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -66,19 +66,6 @@ def _output_since(session, cursor: int) -> str:
 def _output_truncated(session) -> bool:
     """[CN-fork P-061] True once the rolling window dropped older output."""
     return int(session.total_output_chars or 0) > len(session.output_buffer or "")
-
-
-def _windows_powershell_bg_argv(command: str, cwd: str) -> Optional[list]:
-    """[CN-fork P-016/P-019] On Windows without a usable Git Bash (or with
-    HERMES_SHELL_TYPE=pwsh/powershell) background commands run under the same
-    PowerShell the foreground terminal uses; None everywhere else."""
-    if not _IS_WINDOWS:
-        return None
-    shell_type, shell_path = _resolve_shell()
-    if shell_type not in ("pwsh", "powershell"):
-        return None
-    script = _build_powershell_background_script(command=command, cwd=cwd, shell_type=shell_type)
-    return [shell_path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
 
 
 def _checkpoint_path() -> Path:
@@ -818,7 +805,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # the rewriter makes it ``A && { B & }`` (#68915). Lazy: terminal_tool imports this module.
         from terminal_backends.sudo import _rewrite_compound_background as _rewrite_bg
 
-        safe_command = _append_dropped_path_entries(_rewrite_bg(command), self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
+        shell_command = _rewrite_bg(command)
+        if _IS_WINDOWS:  # [CN-fork] P-131: same order as the foreground path (compound rewrite, then bash_fix)
+            shell_command = _git_bash_background_command(shell_command)
+        safe_command = _append_dropped_path_entries(shell_command, self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
                                     persist_on_release=persist_on_release)
         pty_scope_attempted = False

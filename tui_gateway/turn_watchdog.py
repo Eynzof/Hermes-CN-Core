@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from agent.memory_provider import spawn_context_thread
+from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
 
 logger = logging.getLogger(__name__)
@@ -98,9 +98,9 @@ def _fire(sid: str, session: dict, threshold: float) -> None:
 def start(sid: str, session: dict, *, threshold: float | None = None,
           poll_seconds: float = POLL_SECONDS) -> Callable[[], None]:
     """Watch the running turn of *sid*; returns the stop function the turn calls when it ends."""
-    if threshold is None:
-        from tui_gateway import server
+    from tui_gateway import server
 
+    if threshold is None:
         threshold = configured_seconds(server._load_cfg())
     if threshold <= 0:
         return lambda: None
@@ -127,5 +127,7 @@ def start(sid: str, session: dict, *, threshold: float | None = None,
                 _fire(sid, session, threshold)
                 return
 
-    spawn_context_thread(watch, name=f"turn-watchdog-{sid}").start()
+    # server's import-time Thread, as the usage ticker: tests swap threading.Thread for an inline stub,
+    # and inline this loop would hold the turn until the threshold. ctx_bound keeps the contextvars.
+    server._RealThread(target=ctx_bound(watch), name=f"turn-watchdog-{sid}", daemon=True).start()
     return stop.set

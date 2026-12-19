@@ -136,3 +136,24 @@ def test_zero_turns_it_off(monkeypatch):
     monkeypatch.setattr(turn_watchdog, "threading", SimpleNamespace(
         Event=lambda: pytest.fail("a disabled watchdog must not start a watch")))
     turn_watchdog.start("s1", _session(_Agent(idle=3600.0)))()
+
+
+def test_an_inline_thread_stub_does_not_hold_the_turn(monkeypatch):
+    """Turn tests swap ``threading.Thread`` for a synchronous stub; the watch must still run beside the turn."""
+    class _Inline:
+        def __init__(self, target, **_kwargs):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    caller = threading.Thread  # the real class, taken before the swap
+    monkeypatch.setattr(threading, "Thread", _Inline)
+    stops: list = []
+    starter = caller(target=lambda: stops.append(
+        turn_watchdog.start("s1", _session(_Agent(idle=0.0)), threshold=600, poll_seconds=0.01)), daemon=True)
+    starter.start()
+    starter.join(5)
+    assert not starter.is_alive(), "start() ran the watch inline and held the turn"
+    stops[0]()
+

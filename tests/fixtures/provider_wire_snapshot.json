@@ -12050,8 +12050,7 @@
      "role": "user"
     }
    ],
-   "model": "glm-5.2",
-   "reasoning_effort": "high",
+   "model": "glm-5.4",
    "timeout": 1800.0,
    "tools": [
     {
@@ -12074,7 +12073,7 @@
     }
    ]
   },
-  "model": "glm-5.2",
+  "model": "glm-5.4",
   "off": {
    "extra_body": {
     "thinking": {
@@ -12114,7 +12113,7 @@
      "role": "user"
     }
    ],
-   "model": "glm-5.2",
+   "model": "glm-5.4",
    "timeout": 1800.0,
    "tools": [
     {
@@ -12171,7 +12170,7 @@
      "role": "user"
     }
    ],
-   "model": "glm-5.2",
+   "model": "glm-5.4",
    "timeout": 1800.0,
    "tools": [
     {

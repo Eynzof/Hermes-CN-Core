@@ -110,3 +110,7 @@ def test_auth_add_nous_forces_fresh_device_login_when_profile_already_signed_in(
 
     assert asked == []
     assert len(fresh_logins) == 1
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

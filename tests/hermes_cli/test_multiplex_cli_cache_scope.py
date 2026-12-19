@@ -208,6 +208,7 @@ def test_banner_skills_are_the_routed_profiles(homes):
         banner._available_skills_cache = None
 
 
+@pytest.mark.usefixtures("cn_nous_guest_on")  # [CN-fork] P-128: exercises the guest path
 def test_failed_guest_mint_only_suppresses_that_profile(homes, monkeypatch, tmp_path):
     a, b = homes
     monkeypatch.setenv("HERMES_SHARED_AUTH_DIR", str(tmp_path / "shared"))

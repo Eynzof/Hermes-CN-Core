@@ -265,3 +265,7 @@ class TestSignInCompletionSettlesTheModel:
         out = capsys.readouterr().out
         assert "Default model is now" not in out
         assert "run `hermes model` to pick one" in out
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

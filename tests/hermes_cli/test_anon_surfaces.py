@@ -251,3 +251,7 @@ def test_used_up_allowance_commands_name_the_profile_that_ran_out(tmp_path, monk
     assert "`hermes -p work model`" in terminal and "`hermes -p work auth upgrade`" in terminal
     # The card carries its own buttons: no commands at all.
     assert "`hermes" not in anon_auth.welcome_refusal_copy(refusal, door=False)
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

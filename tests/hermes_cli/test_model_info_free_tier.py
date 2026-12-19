@@ -54,3 +54,7 @@ def test_an_explicit_provider_beside_the_free_tier_keeps_its_model(free_tier_ins
     info = get_model_info()
 
     assert (info["model"], info["provider"]) == ("anthropic/claude-opus-4.6", "openrouter")
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

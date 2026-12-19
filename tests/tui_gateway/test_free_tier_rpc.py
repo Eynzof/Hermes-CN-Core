@@ -160,3 +160,7 @@ def test_sign_in_offer_is_moot_once_signed_in(guest, monkeypatch):
         _save_auth_store(store)
     assert "nudge_due_in" not in _call("free_tier.status")
     assert _call("free_tier.claim_nudge") == {"claimed": False}
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -125,3 +125,7 @@ def test_the_handoff_route_needs_the_session_token():
 def test_with_no_record_the_handoff_is_idle(portal, since):
     params = {"wait": 0} if since is None else {"since": since, "wait": 0}
     assert _handoff(**params)["state"] == "idle"
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

@@ -41,7 +41,7 @@ def _stub_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_session_info", lambda agent, session=None: {})
     monkeypatch.setattr(server, "_sync_session_key_after_compress", lambda *a, **k: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: "")
-    monkeypatch.setattr(server, "_start_turn_watchdog", lambda sid, session: lambda: None, raising=False)  # [CN-fork] gone in v0.23.6
+    monkeypatch.setattr("tui_gateway.turn_watchdog.start", lambda sid, session: lambda: None)  # [CN-fork] P-041
 
     events: list = []
     monkeypatch.setattr(

@@ -13052,6 +13052,11 @@
             ],
             "default": null,
             "title": "Device"
+          },
+          "connection_cards": {
+            "default": false,
+            "title": "Connection Cards",
+            "type": "boolean"
           }
         },
         "title": "ClientCapabilitiesParams",
@@ -13105,6 +13110,11 @@
           "device_bridge_connections": {
             "default": false,
             "title": "Device Bridge Connections",
+            "type": "boolean"
+          },
+          "connection_cards": {
+            "default": false,
+            "title": "Connection Cards",
             "type": "boolean"
           }
         },

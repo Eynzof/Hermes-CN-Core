@@ -12,7 +12,7 @@ from tools.connectors.contract import Actor, SettleReason, TargetState, allowed
 from tools.connectors.gateway.config import ensure_guest_identity, operation_session_key
 from tools.connectors.gateway.errors import RateLimited, ToolGatewayError
 from tools.connectors.operation import ConnectionOperation, DetachedOperation, IllegalTransition, Target
-from tools.connectors.run import Kind, run_operation
+from tools.connectors.run import Kind, card_unrenderable, no_card_error, run_operation
 from tools.connectors.targets import HostedTarget
 from tools.registry import tool_error
 
@@ -424,6 +424,10 @@ def run_managed_action(
 
     if connectors_available is not None and not connectors_available():
         return tool_error("Connectors are not available in this session.")
+    # [CN-fork] P-137: no client draws the card, so refuse before any portal client exists.
+    card_callback = connection_callback if action != "display" or card_surface else None
+    if (action == "display" or (action in ("connect", "reconnect") and targets)) and card_unrenderable(card_callback):
+        return no_card_error("display" if action == "display" else "connector", action, [t.name for t in targets])
     try:
         if action == "rename":
             return _rename_result(targets[0])

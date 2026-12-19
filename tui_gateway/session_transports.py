@@ -68,6 +68,22 @@ def _session_client_answers_requests(sid: str) -> bool:
     return not clients or any(server_requests.answers_requests(peer) for peer in clients)
 
 
+def _session_renders_connection_cards(sid: str) -> bool:
+    """[CN-fork] P-137: whether a ``connection.request`` card for *sid* has a client to draw it. False when
+    WebSocket clients are attached and none declared ``connection_cards`` (Hermes CN Desktop draws no
+    card), or when the session's WebSocket client is gone (the parked sentinel). The stdio TUI, compute-host
+    relays and a session with no live WebSocket client otherwise keep the card as before."""
+    from tui_gateway import server
+    from tui_gateway.ws import WSTransport
+    session = server._sessions.get(sid)
+    if session is None:
+        return True
+    if session.get("transport") is server._detached_ws_transport:
+        return False
+    clients = [peer for peer in _session_live_transports(session) if isinstance(peer, WSTransport)]
+    return not clients or any(getattr(peer, "connection_cards", False) for peer in clients)
+
+
 def _session_answering_clients(sid: str) -> list:
     """The live WebSocket clients attached to *sid* that advertised answering server→client requests:
     the windows whose unanimous "not shown here" settles a window-owned request (server_requests.py)."""

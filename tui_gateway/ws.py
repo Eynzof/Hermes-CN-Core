@@ -178,6 +178,8 @@ class WSTransport:
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
         self.auth_identity = auth_identity
         self.desktop_local = False
+        #: [CN-fork] P-137: the client declared it renders connection cards (``client.capabilities``).
+        self.connection_cards = False
         #: The client label this peer announced (``client.capabilities`` ``client``, unknown kind removed);
         #: None until it does. Self-declared, attribution only.
         self.client_identity: dict | None = None

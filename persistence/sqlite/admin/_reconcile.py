@@ -270,10 +270,13 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
     budget.check()
     with closing(_connect_tracked_db(path, tracking_path=path, timeout=budget.busy_timeout(),
                                      isolation_level=None)) as conn:
-        _reapply_durability_barriers(conn)
+        # [CN-fork] P-138: armed before the barriers, and the barriers and BEGIN IMMEDIATE run inside
+        # the try, so a slow disk spends the budget there too and is answered as too slow (#262).
         budget.arm(conn)
-        conn.execute('BEGIN IMMEDIATE')
         try:
+            _reapply_durability_barriers(conn)
+            budget.check()
+            conn.execute('BEGIN IMMEDIATE')
             cursor = conn.cursor()
             apply_declared_schema(cursor, path.parent)
             # Postcondition, still inside the transaction: every declared table/column resolves.
@@ -287,9 +290,10 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
             budget.check()
             conn.execute('COMMIT')
         except BaseException as exc:
+            conn.set_progress_handler(None, 0)  # the expired budget would interrupt the ROLLBACK too
             with contextlib.suppress(sqlite3.Error):
                 conn.execute('ROLLBACK')
-            if budget.expired and isinstance(exc, sqlite3.OperationalError):
+            if isinstance(exc, sqlite3.OperationalError) and (budget.expired or 'interrupted' in str(exc).lower()):
                 raise BrowseBudgetExceeded('browse schema catch-up exceeded its time budget') from exc
             raise
 
@@ -519,6 +523,10 @@ def reconcile_drift_for_browse(path: Path) -> bool:
                         'profile.') from exc
         except BrowseBudgetExceeded as exc:
             raise too_slow() from exc
+        except sqlite3.OperationalError as exc:
+            if any(w in str(exc).lower() for w in ('interrupted', 'locked', 'busy')):
+                raise too_slow() from exc
+            raise
         except _SiblingStillBusy as exc:
             raise DeclarativeDrift(
                 f"Session store for profile '{label}' is being brought up to date by another Hermes "

@@ -443,11 +443,11 @@ Upstream sync merged `NousResearch/hermes-agent` main (08606fc2317f591f4e7329267
 
 | dev-fix number | dev-fix content | Here |
 |---|---|---|
-| P-041 (shared) | Watchdog pauses while the session waits for an answer, approval or credential (`4a94c472875`, `1572426ab58`) | Equivalent commit `10991b48177`; the watchdog itself was not carried by the v1.0.3 merge (see the sync record) |
+| P-041 (shared) | Watchdog pauses while the session waits for an answer, approval or credential (`4a94c472875`, `1572426ab58`) | Equivalent commit `10991b48177`; the watchdog itself, dropped by the v1.0.3 merge, is back in cn.4 and pauses while a request that waits on a person (clarify, approval, sudo, secret) is open (see P-041) |
 | P-052 (shared) | Three `bash_fix` upgrades (`cfad1c22160`, `efbc700345a`, `9a90528c9fc`) | Not ported (decision pending); this line keeps the 2026-08-11 `bash_fix` |
 | P-062 (second meaning) | Moss TTS plugin | Not ported (decision pending) |
 | P-063 (second meaning) | Moss transcription and backend API | Not ported (decision pending); plugin STT selection is upstream in v1.0.3 |
-| P-067 (first meaning) | GLM: merge discovered and declared `models:` (#193, `2bc898d8174`) | Not ported yet |
+| P-067 (first meaning) | GLM: merge discovered and declared `models:` (#193, `2bc898d8174`) | P-136 |
 | P-067 (second meaning), P-072 (second meaning) | Desktop version probe, `hermes_embedded` | Not ported: `/api/version` is in `hermes_cli/web_routers/cn_fork.py`; `hermes_embedded` was retired |
 | P-068 | Python 3.15 ceiling | Already here (`requires-python <3.16`) |
 | P-069 | One state.db writer per process | Upstream since v1.0.3 (`open_persistence`) |
@@ -459,7 +459,7 @@ Upstream sync merged `NousResearch/hermes-agent` main (08606fc2317f591f4e7329267
 | P-075 | Shell defaults to `auto`, picked per command | Not ported (decision pending; needs P-073) |
 | none | `468dee0f4a1` (Windows test tail) | P-130 (skill_lock), P-131 (background Git Bash rewrite); the rest not ported |
 | none | `598966c768e` (`MSG_DONTWAIT`) | P-132 |
-| none | `34b3c92c800` (#254 cua-driver console) | P-133 |
+| none | `34b3c92c800` (15 tracker issues, among them #254 cua-driver console, #266 adapter teardown `CancelledError`, #130 Weixin `getUploadUrl` token) | P-133 (#254), P-134 (#266), P-135 (#130); the other issues not ported |
 | none | `8b5a63e5ece` (`.gitignore` `build/`) | Ported without a number (`/build/`; the bare rule was a fork line) |
 
 ## Release/support changes

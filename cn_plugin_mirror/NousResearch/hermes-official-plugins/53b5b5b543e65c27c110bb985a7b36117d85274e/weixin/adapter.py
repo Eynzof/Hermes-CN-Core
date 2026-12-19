@@ -343,11 +343,15 @@ async def _get_config(session: aiohttp.ClientSession, *, base_url: str, token: s
 
 async def _get_upload_url(
     session: aiohttp.ClientSession, *, base_url: str, token: str, to_user_id: str, media_type: int, filekey: str, rawsize: int,
-    rawfilemd5: str, filesize: int, aeskey_hex: str,
+    rawfilemd5: str, filesize: int, aeskey_hex: str, context_token: Optional[str] = None,
 ) -> dict[str, Any]:
     payload = {
         "filekey": filekey, "media_type": media_type, "to_user_id": to_user_id, "rawsize": rawsize, "rawfilemd5": rawfilemd5,
         "filesize": filesize, "no_need_thumb": True, "aeskey": aeskey_hex}
+    # [CN-fork] P-135 (#130): bind the upload to the conversation, as sendMessage does; without it iLink
+    # can answer getUploadUrl with ret -2 and the image or file never goes out.
+    if context_token:
+        payload["context_token"] = context_token
     return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPLOAD_URL, payload=payload, token=token, timeout_ms=API_TIMEOUT_MS)
 
 
@@ -1344,9 +1348,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey, aes_key = secrets.token_hex(16), secrets.token_bytes(16)
         rawsize, rawfilemd5 = len(plaintext), hashlib.md5(plaintext).hexdigest()
+        context_token = self._token_store.get(self._account_id, chat_id)
         upload_response = await _get_upload_url(
             self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
-            rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
+            rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex(),
+            context_token=context_token)
         upload_param = str(upload_response.get("upload_param") or "")
         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
         # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
@@ -1355,7 +1361,6 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not upload_url:
             raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
         encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext=ciphertext, upload_url=upload_url)
-        context_token = self._token_store.get(self._account_id, chat_id)
         # iLink expects aes_key as base64(hex_string), not base64(raw_bytes) — otherwise images render as grey boxes.
         item_kwargs = {
             "encrypt_query_param": encrypted_query_param, "aes_key_for_api": base64.b64encode(aes_key.hex().encode("ascii")).decode("ascii"),

@@ -34,6 +34,7 @@ from gateway.run_adapters_recovery import (
     _adapter_unavailable_message,
     discount_suspended_wait,
 )
+from gateway.adapter_cancel import contain_adapter_cancel  # [CN-fork] P-134 (#266)
 from gateway.run_shutdown import _log_suppressed
 from gateway.session import SessionSource
 from hermes_cli.env_loader import resolve_home_dotenv
@@ -113,22 +114,24 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+        A ``CancelledError`` the adapter raises is contained; this task's own cancellation propagates.
         """
         timeout = self._adapter_disconnect_timeout_secs()
         suffix = f" (profile: {profile})" if profile else ""
         started_at = time.monotonic()
         try:
-            if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
-                logger.warning(
-                    "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
-                    platform.value, timeout, suffix,
-                )
+            with contain_adapter_cancel(f"{platform.value} background-task cancel{suffix}"):  # [CN-fork] P-134
+                if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
+                    logger.warning(
+                        "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
+                        platform.value, timeout, suffix,
+                    )
         except Exception as e:
             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
         with _log_suppressed(
             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
             platform.value, time.monotonic() - started_at, suffix,
-        ):
+        ), contain_adapter_cancel(f"{platform.value} disconnect{suffix}"):  # [CN-fork] P-134
             if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
                 logger.info(
                     "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,

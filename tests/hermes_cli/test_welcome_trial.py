@@ -447,3 +447,7 @@ def test_first_run_on_the_free_tier_says_which_model_actually_answers(portal, mo
     setup_quick._print_first_run_primer({"model": {"default": "anthropic/claude-opus-4.6"}})
 
     assert f"Model: {anon_auth.GUEST_MODEL} (free)" in capsys.readouterr().out
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

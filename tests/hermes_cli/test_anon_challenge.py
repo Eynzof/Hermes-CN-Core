@@ -431,3 +431,7 @@ class TestPresenting:
         anon_challenge.present(challenge)
         err = capsys.readouterr().err
         assert "A quick check." in err and f"{PORTAL}/challenge?code=t" in err
+
+
+# [CN-fork] P-128: these upstream free-tier tests run with nous.guest on (CN default is off).
+pytestmark = pytest.mark.usefixtures("cn_nous_guest_on")

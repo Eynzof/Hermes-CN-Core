@@ -2660,7 +2660,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # first use (inference on nous/welcome + connectors) and offers `/login` (terminal:
         # `hermes auth upgrade`) to sign in. false turns the free tier off entirely: nothing is set
         # up and nothing is used.
-        "guest": True,
+        # [CN-fork] P-128: CN 默认关闭。CN 用户没有 Nous 身份，开着会在模型调用 manage_connections 时去
+        # Nous Portal 建访客身份，再等一张桌面端不处理的连接卡片（回合卡 600 秒，F-16）。登录 Nous
+        # Portal 的用户不受影响；要用免费层可在 config.yaml 里写 nous.guest: true。
+        "guest": False,
     },
     # Google Vertex AI (Gemini). Auth is OAuth2 from a service-account JSON or ADC, NOT an API key;
     # the credential path lives in .env (VERTEX_CREDENTIALS_PATH / GOOGLE_APPLICATION_CREDENTIALS).

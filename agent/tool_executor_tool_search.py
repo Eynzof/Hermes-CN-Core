@@ -7,6 +7,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+
 def _tool_search_scoped_names(agent) -> frozenset:
     """Deferrable tool names the session may invoke via ``tool_call``; the unwrap bypasses
     the bridge's scope check in ``model_tools.handle_function_call``, so restricted sessions
@@ -31,7 +32,6 @@ def _tool_search_scoped_names(agent) -> frozenset:
         return frozenset()
 
 
-
 def _unwrap_tool_search_call(
     agent, function_name: str, function_args: dict, *, flatten_probe: bool = False
 ) -> tuple[str, dict, Optional[str]]:
@@ -41,18 +41,22 @@ def _unwrap_tool_search_call(
 
     The unwrap bypasses handle_function_call's scope check, so session toolset scope is
     enforced HERE. Returns ``(name, args, scope_block)``; ``scope_block`` is the block
-    message when the underlying tool is out of scope or its args fail the deferred-schema
-    probe (``flatten_probe`` collapses the probe's JSON payload to one plain string for
-    callers that wrap the message in ``{"error": ...}``).
+    message when the underlying tool is out of scope, not yet activated by tool_search, or
+    its args fail the deferred-schema probe (``flatten_probe`` collapses the probe's JSON
+    payload to one plain string for callers that wrap the message in ``{"error": ...}``).
     """
     scope_block: Optional[str] = None
     try:
         from tools import tool_search as _ts
         if function_name != _ts.TOOL_CALL_NAME:
             return function_name, function_args, None
-        underlying, underlying_args, err = _ts.resolve_underlying_call(function_args)
+        from agent.tool_search_activation import session_key_of
+        underlying, underlying_args, err = _ts.resolve_underlying_call(
+            function_args, session_key=session_key_of(agent))
         if err or not underlying:
-            return function_name, function_args, None
+            # Activation gate / wrong-door / parse errors block the bridge call before
+            # any tool logic runs (same scope_block channel as the schema probe).
+            return function_name, function_args, err
         if underlying == _ts.CONNECTOR_BATCH_SENTINEL:
             # Both executors retain the wrapper: scope/probe/hooks run per entry
             # in the batch dispatcher, not against a synthetic registry name.

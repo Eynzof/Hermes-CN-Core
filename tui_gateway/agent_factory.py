@@ -695,6 +695,22 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    from agent.onboarding_session import builds_onboarding
+    if builds_onboarding(agent):
+        # Onboarding's scripted prompts call setup_beat/set_theme/gui_tour/desktop_preview
+        # and skill_view/web_extract directly; pre-activate this guided session's
+        # second-class tools so the search-first gate does not block the first-run script.
+        try:
+            import model_tools
+            from agent.tool_search_activation import activate
+            from tools.tool_search import scoped_deferrable_names
+            scoped = scoped_deferrable_names(model_tools.get_tool_definitions(
+                enabled_toolsets=getattr(agent, 'enabled_toolsets', None),
+                disabled_toolsets=getattr(agent, 'disabled_toolsets', None),
+                quiet_mode=True, skip_tool_search_assembly=True) or [])
+            activate(agent.session_id, sorted(scoped))
+        except Exception:
+            logger.debug('onboarding tool activation prewarm failed', exc_info=True)
     if fallback_notice:
         # Emitted once on the first successful reply via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice

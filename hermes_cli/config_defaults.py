@@ -1975,10 +1975,10 @@ DEFAULT_CONFIG = {
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
     },
-    # Tool Search replaces deferred tools in the model-facing array with the
+    # Tool Search replaces second-class tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.
-    # Working-set core tools stay eager, while the explicit ``defer`` list below
-    # may include cold, event-triggered built-ins as well as plugin/MCP tools.
+    # First-class tools (the whitelist below) stay eager; every other registered tool
+    # (remaining core tools, MCP, plugins, in-scope GUI tools) is second-class.
     "tools": {
         "tool_search": {
             # Tiered: tier 0 (no deferred tools) = everything eager; tier 1 = bridge + a
@@ -1996,7 +1996,7 @@ DEFAULT_CONFIG = {
             "search_default_limit": 5,
             # Hard upper bound the model may request via `limit` (per query). Range 1..50.
             "max_search_limit": 25,
-            # Catalog listing embedded in the bridge description (name + first sentence ≤60 chars,
+            # Catalog listing embedded in the bridge description (name + first sentence <=80 chars,
             # grouped by server/toolset). "auto" = include when it fits (falls back to names-only,
             # then bare tier-2 bridge); "on" = same rendering, explicit intent; "off" = always the
             # bare bridge.
@@ -2004,17 +2004,21 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
             # Range 200..60000.
             "listing_max_tokens": 4000,
-            # Tools replaced by the bridge by default. This list intentionally includes cold,
-            # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
-            # tool eager. The runtime fallback in tools/tool_search.py derives from this value.
-            "defer": [
-                "computer_use", "session_search", "image_generate",
-                "todo_list", "process_manage", "cronjob_manage", "browser_vault", "text_to_speech", "manage_connections",
-                # Desktop GUI surface (desktop_ui, project and catalog toolsets)
-                "drive_preview", "gui_tour", "desktop_preview", "annotate_preview", "manage_catalog",
-                "show_tip", "desktop_project", "close_terminal",
-                "set_theme", "read_terminal", "read_window_below", "focus_pane",
+            # First-class whitelist: these tools are sent with full schemas on every call and
+            # never defer. An explicit list replaces this default wholesale; every other
+            # registered tool becomes second-class (discoverable via tool_search).
+            "first_class": [
+                "terminal", "read_file", "write_file", "patch", "search_files", "clarify",
             ],
+            # Gate: a second-class tool cannot be invoked until tool_search/tool_describe has
+            # mentioned it in this session (Call tool_search first). Set false to keep the
+            # tiering/catalog but allow direct calls without searching.
+            "require_search_first": True,
+            # Legacy compatibility: when a user config explicitly sets this list WITHOUT an
+            # explicit first_class, the old semantics apply (core tools + session-gated GUI
+            # tools stay eager; only this list + MCP/plugin tools defer). [] in legacy mode
+            # keeps every core tool eager. The runtime default derives from this value.
+            "defer": [],
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires

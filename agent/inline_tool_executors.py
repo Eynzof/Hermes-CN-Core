@@ -357,6 +357,19 @@ def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
         from tools.hosted_tool_policy import hosted_tool_refusal
         if refusal := hosted_tool_refusal(name):  # the table is an execution primitive: same allowlist
             return json.dumps({"error": refusal}, ensure_ascii=False)
+        # Defense in depth: the agent loop gates second-class calls in validate_tool_calls /
+        # tool_call unwrap, but a side path (execute_code RPC, direct invoke_tool) reaching
+        # an inline executor must still be refused until tool_search activates the name.
+        try:
+            from agent.tool_search_activation import second_class_gate, session_key_of
+            from tools.tool_search import is_deferrable_tool_name, load_config_readonly
+            gate_cfg = load_config_readonly()
+            if is_deferrable_tool_name(name, gate_cfg):
+                gate = second_class_gate(session_key_of(agent), name, config=gate_cfg)
+                if gate:
+                    return json.dumps({"error": gate}, ensure_ascii=False)
+        except Exception:
+            pass
         return call_with_arg_checks(
             registry.get_entry(name), coerce_tool_args(name, args), lambda checked: executor(agent, checked, ctx))
     return _exec

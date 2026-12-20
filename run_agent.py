@@ -481,10 +481,15 @@ class AIAgent(
     def reset_session_state(self, previous_messages: Optional[list] = None, old_session_id: Optional[str] = None,
                             carry_over_context: bool = False):
         """Reset session-scoped token/cost counters and compressor state for a fresh session.
-
         With ``previous_messages`` / ``old_session_id`` / ``carry_over_context`` the context engine gets the
         full transition lifecycle instead of a bare reset.
         """
+        from agent.tool_search_activation import reset_session_activation
+        new_sid = getattr(self, "session_id", None)
+        if new_sid:
+            reset_session_activation(new_sid)
+        if old_session_id and old_session_id != new_sid:
+            reset_session_activation(old_session_id)
         for counter in (
             "session_total_tokens", "session_input_tokens", "session_output_tokens", "session_prompt_tokens",
             "session_completion_tokens", "session_cache_read_tokens", "session_cache_write_tokens",

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from agent.message_metadata import append_message
@@ -19,6 +19,7 @@ from agent.message_sanitization import (close_interrupted_tool_sequence, coalesc
                                           normalize_provider_tool_call_ids)
 from agent.turn_failure_copy import site_copy, stamp_failure
 from hermes_constants import FINISH_REASON_LENGTH
+from tools.registry import tool_error
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -30,12 +31,15 @@ class ToolValidationVerdict:
     ``action``: ``"ok"`` (dispatch the calls), ``"continue"`` (re-issue the API call —
     error results / retry state were recorded) or ``"return"`` (terminal partial
     result in ``result``). ``mixed_invalid_batch`` is True when the batch contains BOTH
-    valid and unknown tool names: only the invalid calls get error results, the valid
-    ones run."""
+    valid and invalid/blocked tool names: only the invalid calls get error results, the
+    valid ones run. ``blocked_results`` maps ``id(tool_call)`` to the gate message for
+    second-class calls refused before tool_search activation (overrides the generic
+    unknown-tool text in a mixed batch)."""
 
     action: str
     result: Optional[dict[str, Any]]
     mixed_invalid_batch: bool
+    blocked_results: Dict[int, str] = field(default_factory=dict)
 
 
 def _preview_name(name: str) -> str:
@@ -53,29 +57,38 @@ def _append_tool_error_results(messages, tool_calls, content_for) -> None:
         })
 
 
-def _route_deferred_call(agent, tc) -> bool:
-    """Rewrite a call to a deferred tool by its real name into the ``tool_call`` bridge call, so
-    the executor's scope check, schema probe and hooks run on it as on a model-written one."""
+def _route_deferred_call(agent, tc) -> str:
+    """Handle a direct call to a second-class tool by its real name.
+
+    Returns ``"routed"`` (activated/allowed -> rewritten into the ``tool_call`` bridge), 
+    ``"blocked"`` (deferred but not activated yet -> the caller records a role=tool error
+    with the Call tool_search first hint; the name is left untouched) or ``"not_deferred"``
+    (normal invalid-name path)."""
     from agent.tool_executor import _canonical_tool_name, _tool_search_scoped_names
     from tools.tool_search_catalog import TOOL_CALL_NAME
 
     # A legacy alias (``process``) names a deferred tool too, and hints still spell it that way.
     name = _canonical_tool_name(tc.function.name)
     if TOOL_CALL_NAME not in agent.valid_tool_names or name not in _tool_search_scoped_names(agent):
-        return False
+        return "not_deferred"
     args = tc.function.arguments or "{}"
     if isinstance(args, str):
         try:
             args = json.loads(args.strip() or "{}")
         except json.JSONDecodeError:
-            return False
+            return "not_deferred"
     if not isinstance(args, dict):
-        return False
+        return "not_deferred"
+    from agent.tool_search_activation import second_class_gate, session_key_of
+    from tools.tool_search import load_config_readonly
+    config = load_config_readonly()
+    if second_class_gate(session_key_of(agent), name, config=config):
+        return "blocked"
     tc.function.name = TOOL_CALL_NAME
     tc.function.arguments = json.dumps({"calls": [{"name": name, "arguments": args}]}, ensure_ascii=False)
     agent._vprint(f"{agent.log_prefix}🔧 Routed deferred tool '{name}' through '{TOOL_CALL_NAME}'",
                   force=True, diagnostic=True)
-    return True
+    return "routed"
 
 
 def _partial_exit(agent, messages, conversation_history, api_call_count, final_response: str) -> dict[str, Any]:
@@ -107,9 +120,11 @@ def validate_tool_calls(
 
     tool_calls = assistant_message.tool_calls
     valid_names = agent.valid_tool_names
+    blocked_gate: Dict[int, str] = {}
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
-        return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch)
+        return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch,
+                                     blocked_results=dict(blocked_gate))
 
     # Uniquify duplicate tool-call ids BEFORE any downstream consumer: the
     # pre-API sanitizer keeps only the first call/result per id, and the desktop
@@ -127,8 +142,16 @@ def validate_tool_calls(
     repaired_ids = set()
     for tc in tool_calls:
         if tc.function.name not in valid_names:
-            if _route_deferred_call(agent, tc):
+            route = _route_deferred_call(agent, tc)
+            if route == "routed":
                 repaired_ids.add(id(tc))
+                continue
+            if route == "blocked":
+                from agent.tool_executor import _canonical_tool_name
+                from agent.tool_search_activation import gate_message, session_key_of, second_class_gate
+                blocked_name = _canonical_tool_name(tc.function.name)
+                gate = second_class_gate(session_key_of(agent), blocked_name) or gate_message(blocked_name)
+                blocked_gate[id(tc)] = tool_error(gate)
                 continue
             repaired = agent._repair_tool_call(tc.function.name)
             if repaired:
@@ -145,6 +168,8 @@ def validate_tool_calls(
     from hermes_cli.observability.shared_metrics_model import record_tool_call_quality
     record_tool_call_quality(agent, tool_calls, repaired_ids)
     invalid_tool_calls = [tc.function.name for tc in tool_calls if tc.function.name not in valid_names]
+    true_invalid = [tc for tc in tool_calls
+                    if tc.function.name not in valid_names and id(tc) not in blocked_gate]
     # Mixed batch: error-result ONLY the invalid calls and run the valid
     # ones; voiding the turn discards real work. Strikes advance only when a
     # turn has NO valid call, so a degenerate model still halts at 3.
@@ -155,30 +180,37 @@ def validate_tool_calls(
         agent._invalid_tool_retries = 0
         _n_valid = sum(1 for tc in tool_calls if tc.function.name in valid_names)
         agent._buffer_vprint(
-            f"⚠️  Unknown tool '{_preview_name(invalid_tool_calls[0])}' in batch — erroring that call, "
+            f"⚠️  Invalid tool '{_preview_name(invalid_tool_calls[0])}' in batch — erroring that call, "
             f"executing {_n_valid} valid call(s)"
         )
     elif invalid_tool_calls:
-        agent._invalid_tool_retries += 1
-        # Return helpful error to model — model can agent-correct next turn
-        invalid_preview = _preview_name(invalid_tool_calls[0])
-        agent._buffer_vprint(f"⚠️  Unknown tool '{invalid_preview}' — sending error to model for agent-correction ({agent._invalid_tool_retries}/3)")
+        if true_invalid:
+            agent._invalid_tool_retries += 1
+            # Return helpful error to model — model can agent-correct next turn
+            invalid_preview = _preview_name(true_invalid[0].function.name)
+            agent._buffer_vprint(f"⚠️  Unknown tool '{invalid_preview}' — sending error to model for agent-correction ({agent._invalid_tool_retries}/3)")
 
-        if agent._invalid_tool_retries >= 3:
-            agent._flush_status_buffer()
-            agent._vprint(f"{agent.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True, diagnostic=True)
+            if agent._invalid_tool_retries >= 3:
+                agent._flush_status_buffer()
+                agent._vprint(f"{agent.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True, diagnostic=True)
+                agent._invalid_tool_retries = 0
+                return _verdict("return", _partial_exit(
+                    agent, messages, conversation_history, api_call_count,
+                    f"Model generated invalid tool call: {invalid_preview}",
+                ))
+        else:
+            # Blocked second-class calls are self-correctable: no invalid-name strike.
             agent._invalid_tool_retries = 0
-            return _verdict("return", _partial_exit(
-                agent, messages, conversation_history, api_call_count,
-                f"Model generated invalid tool call: {invalid_preview}",
-            ))
+            agent._buffer_vprint(
+                f"⚠️  Deferred tool call(s) blocked before tool_search — sending Call tool_search first hint")
 
         append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
         # See _invalid_tool_name_error_content for the blank-name anti-priming rationale (#47967).
         _append_tool_error_results(
             messages, tool_calls,
             lambda tc: (
-                _invalid_tool_name_error_content(tc.function.name, valid_names)
+                blocked_gate[id(tc)] if id(tc) in blocked_gate
+                else _invalid_tool_name_error_content(tc.function.name, valid_names)
                 if tc.function.name not in valid_names
                 else "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
             ),

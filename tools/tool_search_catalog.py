@@ -36,6 +36,9 @@ class CatalogEntry:
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_EXACT_SEP_RE = re.compile(r"[\s\-_./:]+")
 _thread_local = threading.local()
 
 
@@ -50,9 +53,22 @@ def _stem(token: str) -> str:
 
 
 def _tokenize(text: str) -> list[str]:
-    """Lowercase alphanumeric tokens, Snowball-stemmed (English); shared by the index and
-    query paths so "issues" matches ``create_issue``."""
-    return [_stem(token.lower()) for token in _TOKEN_RE.findall(text)] if text else []
+    """Lowercase tokens shared by index and query paths: ASCII words are camelCase-split
+    and Snowball-stemmed (English); CJK runs become bigrams (single characters kept) so
+    Chinese queries hit mixed Chinese/English descriptions."""
+    if not text:
+        return []
+    tokens: list[str] = []
+    for run in _CJK_RE.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.extend(run[i:i + 2] for i in range(len(run) - 1))
+    for raw in _TOKEN_RE.findall(text):
+        for part in _CAMEL_RE.split(raw):
+            if part:
+                tokens.append(_stem(part.lower()))
+    return tokens
 
 
 def _fn(td: dict[str, Any]) -> dict[str, Any]:
@@ -76,9 +92,30 @@ def _registry_toolset(name: str) -> Optional[str]:
     return toolset if isinstance(toolset, str) else None
 
 
+def _param_search_text(params: Any) -> str:
+    """Descriptions + first 12 enum values of top-level parameters (kimi's
+    _extract_param_text): a query naming an enum value or a parameter's wording reaches
+    the tool even when the description omits it."""
+    props = params.get("properties") if isinstance(params, dict) else None
+    if not isinstance(props, dict):
+        return ""
+    parts: list[str] = []
+    for spec in props.values():
+        if not isinstance(spec, dict):
+            continue
+        desc = spec.get("description")
+        if isinstance(desc, str) and desc:
+            parts.append(desc)
+        enum = spec.get("enum")
+        if isinstance(enum, list):
+            parts.extend(str(v) for v in enum[:12]
+                         if isinstance(v, (str, int, float)) and not isinstance(v, bool))
+    return " ".join(parts)
+
+
 def _entry_search_text(td: dict[str, Any], source_label: str = "") -> str:
     """Search-text blob: split name words + source label + description + top-level parameter
-    names (schema bodies are noise with no recall gain). The ``mcp__`` prefix is dropped — it
+    names, parameter descriptions and enum values. The ``mcp__`` prefix is dropped — it
     is in every MCP document, so its IDF is ~0. The source label lets a service-name query
     ("linear") reach a tool whose own name omits the vendor."""
     fn = _fn(td)
@@ -86,8 +123,42 @@ def _entry_search_text(td: dict[str, Any], source_label: str = "") -> str:
     name = name.removeprefix("mcp__")
     name_words = re.sub(r"[_.:-]", " ", name)
     extra = source_label if source_label and source_label not in name_words.split() else ""
-    param_names = " ".join(((fn.get("parameters") or {}).get("properties") or {}).keys())
-    return f"{name_words} {extra} {fn.get('description', '') or ''} {param_names}"
+    params = fn.get("parameters") or {}
+    properties = params.get("properties") if isinstance(params, dict) else None
+    param_names = " ".join(properties.keys()) if isinstance(properties, dict) else ""
+    return (f"{name_words} {extra} {fn.get('description', '') or ''} "
+            f"{param_names} {_param_search_text(params)}")
+
+
+def normalize_exact_name(name: str) -> str:
+    """Fold case, separators and camelCase for exact-name lookup: ``Todo_List``,
+    ``TODO-LIST``, ``todo list`` and ``todoList`` all normalize to ``todo_list``."""
+    text = _CAMEL_RE.sub("_", str(name or "").strip())
+    return _EXACT_SEP_RE.sub("_", text).strip("_").lower()
+
+
+def _bare_mcp_name(name: str) -> str:
+    return name.rsplit("__", 1)[-1] if name.startswith("mcp__") else name
+
+
+def find_exact_entry(catalog: list[CatalogEntry], query: str,
+                     ) -> tuple[Optional[CatalogEntry], list[CatalogEntry]]:
+    """Resolve ``query`` to one catalog entry by normalized name. Returns ``(entry, hits)``;
+    entry is None when unmatched or ambiguous (bare MCP suffix shared by >1 tool never
+    resolves — exact lookup must not guess)."""
+    norm = normalize_exact_name(query)
+    if not norm:
+        return None, []
+    full = [e for e in catalog if normalize_exact_name(e.name) == norm]
+    if len(full) == 1:
+        return full[0], full
+    if len(full) > 1:
+        return None, full
+    bare = [e for e in catalog
+            if e.name.startswith("mcp__") and normalize_exact_name(_bare_mcp_name(e.name)) == norm]
+    if len(bare) == 1:
+        return bare[0], bare
+    return None, bare
 
 
 def _classify_source(name: str) -> tuple[str, str]:
@@ -191,17 +262,20 @@ def search_catalog(catalog: list[CatalogEntry], query: str, limit: int = 5, *,
     gate = _gate_token(query_tokens, doc_freq, corpus_stats[3])
     answerable = {t for t in query_tokens if doc_freq.get(t, 0) > 0}
     required_terms = _required_term_coverage(len(answerable))
-    exact_name = query.strip().lower()
+    query_norm = normalize_exact_name(query)
+
+    def _is_exact(entry: CatalogEntry) -> bool:
+        return bool(query_norm) and normalize_exact_name(entry.name) == query_norm
 
     def _admitted(entry: CatalogEntry) -> bool:
         """Carries the intent word AND enough of the answerable terms (exact name is exempt)."""
-        if entry.name.lower() == exact_name:
+        if _is_exact(entry):
             return True
         tokens = set(entry._tokens)
         return gate in tokens and sum(1 for t in answerable if t in tokens) >= required_terms
 
     scored = [
-        (float("inf") if entry.name.lower() == exact_name
+        (float("inf") if _is_exact(entry)
          else _bm25_score(query_tokens, entry._tokens, *corpus_stats), entry)
         for entry in catalog if _admitted(entry)]
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -262,6 +336,19 @@ def hidden_declared_sources() -> list[dict[str, Any]]:
     return rows
 
 
+def _is_builtin_tool_name(name: str) -> bool:
+    """Builtin (non-MCP, non-plugin) tool: static core list or a ``tools.*`` handler."""
+    try:
+        from tools.tool_search_policy import core_tool_names
+        if name in core_tool_names():
+            return True
+    except Exception:
+        pass
+    entry = _registry_entry(name)
+    module = getattr(getattr(entry, "handler", None), "__module__", "") or ""
+    return module.startswith("tools.")
+
+
 def build_catalog_listing_with_form(
     deferrable: list[dict[str, Any]], *, max_tokens: int = 4000) -> tuple[Optional[str], str]:
     """Render the deferred-catalog manifest: ``- name: short desc`` lines grouped per source.
@@ -269,18 +356,42 @@ def build_catalog_listing_with_form(
     collapsed to a name + count line), ``"groups"`` (every server summarized) or ``"none"``
     (over budget even summarized -> text is None). Ordering is deterministic (sorted groups
     and tools) so the block is byte-stable — the request prefix stays cacheable. Degradation
-    is PER SERVER, largest first: one huge server must not cost a small one its listing."""
+    is PER SERVER, largest first: one huge server must not cost a small one its listing.
+
+    Builtin second-class tools are the discovery channel (their names must always reach the
+    model), so they form a group that degrades full -> names and is NEVER collapsed into a
+    count; only MCP/plugin/extension groups are summarized under budget pressure."""
+    builtin: list[tuple[str, str]] = []
     groups: dict[str, list[tuple[str, str]]] = {}
     for td in deferrable:
         fn = _fn(td)
         name = fn.get("name", "")
-        if name:
+        if not name:
+            continue
+        item = (name, _short_desc(fn.get("description", "")))
+        if _is_builtin_tool_name(name):
+            builtin.append(item)
+        else:
             # _classify_source gives ("other", "") when unregistered; the label of "" is "other".
             label = _listing_group_label(_classify_source(name)[1])
-            groups.setdefault(label, []).append((name, _short_desc(fn.get("description", ""))))
+            groups.setdefault(label, []).append(item)
     unavailable = hidden_declared_sources()
-    if not groups and not unavailable:
+    if not builtin and not groups and not unavailable:
         return None, "none"
+    builtin_sorted = sorted(builtin)
+
+    def render_builtin(mode: str) -> Optional[str]:
+        if not builtin_sorted:
+            return None
+        if mode == "full":
+            lines = [f"- {name}: {desc}" if desc else f"- {name}" for name, desc in builtin_sorted]
+            if len(lines) == 1:
+                return lines[0]
+            return "\n".join([f"Builtin tools ({len(lines)}):", *lines])
+        names = ", ".join(name for name, _ in builtin_sorted)
+        if len(builtin_sorted) == 1:
+            return f"- {names}"
+        return "\n".join([f"Builtin tools ({len(builtin_sorted)}):", names])
 
     def render_group(label: str, mode: str) -> str:
         """Render one server's block. mode: 'full' | 'names' | 'summary'."""
@@ -298,7 +409,7 @@ def build_catalog_listing_with_form(
     header = ("Deferred tool catalog (call schemas via "
               f"`{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
 
-    def assemble_if_fits(modes: dict[str, str]) -> Optional[str]:
+    def assemble_if_fits(modes: dict[str, str], builtin_mode: str = "names") -> Optional[str]:
         # Headless one-tool lines go first, straight under the catalog header: placed between
         # groups they would read as members of the group above them.
         singles = [render_group(label, modes[label]) for label in sorted(groups)
@@ -317,20 +428,34 @@ def build_catalog_listing_with_form(
             available_blocks[label] if label in available_blocks else unavailable_blocks[label]
             for label in sorted(available_blocks | unavailable_blocks)
         ]
-        text = "\n".join([header] + singles + blocks)
+        parts = [header]
+        builtin_block = render_builtin(builtin_mode)
+        if builtin_block is not None:
+            parts.append(builtin_block)
+        text = "\n".join(parts + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
-    for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
-        text = assemble_if_fits({lbl: mode for lbl in groups})
-        if text is not None:
-            return text, mode
+    for builtin_mode in ("full", "names"):
+        for mode in ("full", "names"):
+            text = assemble_if_fits({lbl: mode for lbl in groups}, builtin_mode)
+            if text is not None:
+                return text, "full" if builtin_mode == mode == "full" else "names"
     # 3. Collapse the LARGEST rendered groups first (deterministic: size then label); the servers
     # left uncollapsed get their full lines back when those fit, else names-only.
     summarized: set[str] = set()
     for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
         summarized.add(lbl)
-        for rest in ("full", "names"):
-            text = assemble_if_fits({g: "summary" if g in summarized else rest for g in groups})
-            if text is not None:
-                return text, "groups" if len(summarized) == len(groups) else "mixed"
+        for builtin_mode in ("full", "names"):
+            for rest in ("full", "names"):
+                text = assemble_if_fits(
+                    {g: "summary" if g in summarized else rest for g in groups}, builtin_mode)
+                if text is not None:
+                    return text, "groups" if len(summarized) == len(groups) else "mixed"
+    if builtin_sorted:
+        # Hard floor: the builtin discovery names survive any budget. Extension summaries are
+        # dropped before a builtin name is ever lost.
+        text = assemble_if_fits({g: "summary" for g in groups}, "names")
+        if text is not None:
+            return text, "groups" if groups else "names"
+        return "\n".join([header, render_builtin("names")]), "groups" if groups else "names"
     return None, "none"

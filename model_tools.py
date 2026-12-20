@@ -886,12 +886,19 @@ def _fn_def(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _rewrite_execute_code(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
-    """List only sandbox tools that are actually available."""
-    # Without this, the model sees "web_search is available in execute_code" even when the API key isn't
-    # configured or the toolset is disabled (#560-discord).
+    """Advertise only first-class sandbox tools (activation never changes this schema:
+    stable tools[] bytes for prompt caching). The model can still reach activated
+    second-class tools through tool_call/handle_function_call, which the gate governs."""
     from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, build_execute_code_schema, _get_execution_mode
-    return _fn_def(build_execute_code_schema(SANDBOX_ALLOWED_TOOLS & available, mode=_get_execution_mode()))
-
+    try:
+        from tools.tool_search import load_config_readonly
+        from tools.tool_search_policy import is_first_class_tool_name
+        policy_cfg = load_config_readonly()
+        enabled = {n for n in (SANDBOX_ALLOWED_TOOLS & available)
+                   if is_first_class_tool_name(n, policy_cfg)}
+    except Exception:
+        enabled = SANDBOX_ALLOWED_TOOLS & available
+    return _fn_def(build_execute_code_schema(enabled, mode=_get_execution_mode()))
 
 def _discord_rewriter(schema_fn_name: str):
     """Schema depends on the bot's privileged intents and the config action allowlist; None drops the tool."""
@@ -1062,19 +1069,19 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     except Exception as e:  # pragma: no cover — defensive
         logger.warning("Schema sanitization skipped: %s", e)
 
-    # Tool Search (progressive disclosure): replace MCP/plugin tools with the
-    # tool_search/describe/call bridge when the deferrable surface exceeds the
-    # configured share of the context window. Core tools are never deferred.
-    # Must be the LAST step (after sanitization); idempotent if called twice.
+    # Tool Search (progressive disclosure): replace second-class tools (every registered
+    # tool outside the first-class whitelist/config/declarations) with the
+    # tool_search/describe/call bridge. Must be the LAST step (after sanitization);
+    # idempotent if called twice.
     try:
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
             if assembly.activated:
-                _emit_status(f"🔎 Tool Search (tier {assembly.tier}): {assembly.deferred_count} "
-                             f"MCP/plugin tools deferred (~{assembly.deferred_tokens} tokens) behind "
-                             f"tool_search/describe/call — "
+                _emit_status(f"🔎 Tool Search (tier {assembly.tier}): {assembly.first_class_count} "
+                             f"first-class tools kept, {assembly.deferred_count} tools deferred "
+                             f"(~{assembly.deferred_tokens} tokens) behind tool_search/describe/call — "
                              f"{_TOOL_SEARCH_LISTING_FORMS.get(assembly.listing_form, assembly.listing_form)}.",
                              quiet_mode)
             filtered_tools = assembly.tool_defs
@@ -1465,13 +1472,19 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     args = function_args or {}
     from tools.managed_gateway_identity import CallRef
     call = CallRef(turn_id=ids.turn_id, tool_call_id=ids.tool_call_id) if ids else None
+    # Stateless (None) only for direct test/display callers; real dispatches always
+    # carry a session identity, including the "" fallback for session-less paths.
+    session_key = ((ids.session_id or ids.task_id or "") if ids is not None else None)
     if function_name == ts.TOOL_SEARCH_NAME:
-        return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call), None
+        return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call,
+                                       session_key=session_key), None
     if function_name == ts.TOOL_DESCRIBE_NAME:
-        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call), None
+        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call,
+                                         session_key=session_key), None
     # Session-scoped names for the error path below: a core tool stripped from this
     # session (clarify in a subagent) must not be told to "call it directly".
-    underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
+    underlying_name, underlying_args, err = ts.resolve_underlying_call(
+        args, ts.session_tool_names(current_defs), session_key=session_key)
     if err or not underlying_name:
         return tool_error(err or "tool_call could not be resolved"), None
     if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
@@ -1704,6 +1717,24 @@ def handle_function_call(
             return _emit(tool_error("Connectors are not available in this session."))
         if is_connector_name(function_name) and parse_connector_name(function_name) is None:
             return _emit(tool_error("Malformed connector tool name; expected connectors__<connector>__{tool}."))
+
+    # Second-class gate for programmatic/external callers (execute_code RPC, session kernel,
+    # MCP host, plugins): a deferred tool is not callable before tool_search/tool_describe
+    # activates it in this session. Bridge calls were handled above and never gate here;
+    # recursive tool_call dispatch arrives with the tool already activated.
+    try:
+        from tools.tool_search import is_bridge_tool as _ts_is_bridge, is_deferrable_tool_name as _ts_deferrable
+        from tools.tool_search import load_config_readonly as _ts_load_cfg
+        if not _ts_is_bridge(function_name):
+            gate_cfg = _ts_load_cfg()
+            if _ts_deferrable(function_name, gate_cfg):
+                from agent.tool_search_activation import second_class_gate
+                gate = second_class_gate(ids.session_id or ids.task_id or "", function_name, config=gate_cfg)
+                if gate:
+                    return _emit(tool_error(gate), status="blocked",
+                                 error_type="tool_search_gate", error_message=gate)
+    except Exception:
+        logger.debug("tool_search gate check failed", exc_info=True)
 
     original_args = dict(function_args)
     if not skip_tool_request_middleware:

@@ -1,10 +1,14 @@
-"""Progressive tool disclosure ("tool search"): MCP/plugin tools and a curated set of
-event-triggered core tools are replaced in the model-visible array by three bridge tools —
-tool_search / tool_describe / tool_call. Invariants: core tools (``toolsets._HERMES_CORE_TOOLS``)
-and session-gated GUI toolsets never defer unless named in ``defer``; ANY deferrable tool
-activates the bridge (the listing scales with budget, not activation); the catalog is
-stateless — rebuilt from the live tool-defs every assembly (a session-keyed one drifts and
-silently drops tools); bridge calls route through ``model_tools.handle_function_call``."""
+"""Progressive tool disclosure ("tool search"): second-class tools are replaced in the
+model-visible array by three bridge tools — tool_search / tool_describe / tool_call.
+Invariants: first-class tools (the central whitelist, ToolEntry.first_class declarations
+and config overrides — see tools/tool_search_policy.py) are sent with full schemas and
+never defer; every other registered tool (remaining core tools, MCP, plugins, in-scope
+GUI tools) is second-class; ANY second-class tool activates the bridge (the listing
+scales with budget, not activation); the catalog is stateless — rebuilt from the live
+tool-defs every assembly (a session-keyed one drifts and silently drops tools); bridge
+calls route through ``model_tools.handle_function_call``; a second-class name is not
+callable until tool_search/tool_describe has mentioned it in this session
+(agent/tool_search_activation.py)."""
 
 from __future__ import annotations
 
@@ -18,11 +22,18 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from tools.registry import tool_error
-from toolsets import CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
+from tools.tool_search_policy import (
+    DIRECT_SURFACE_TOOLSETS as _DIRECT_SURFACE_TOOLSETS,
+    classify_tools as _policy_classify_tools,
+    core_tool_names as _core_tool_names,
+    default_first_class_names,
+    is_bridge_tool,
+    is_deferrable_tool_name,
+)
 from tools.tool_search_catalog import (
     BRIDGE_TOOL_NAMES, CHARS_PER_TOKEN, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
     CatalogEntry, _fn, _listing_group_label, _registry_entry, _registry_toolset,
-    build_catalog, build_catalog_listing_with_form, search_catalog)
+    build_catalog, build_catalog_listing_with_form, find_exact_entry, search_catalog)
 from tools.tool_search_validation import (
     local_batch_error, normalize_tool_call_entries, not_deferrable_error, session_unavailable_error,
     unavailable_in_session_reason, validate_deferred_call_args)
@@ -51,29 +62,69 @@ class ToolSearchConfig:
     max_search_limit: int
     listing: str = "auto"  # "auto"/"on" = embed the manifest when it fits; "off" = bare bridge
     listing_max_tokens: int = 4000  # budget = min(this, threshold_pct% of context)
-    # None = curated default; an explicit list replaces it wholesale ([] = defer no core tools).
+    # None = default policy; explicit lists replace their respective defaults wholesale.
     defer_tools: Optional[frozenset] = None
+    first_class_tools: Optional[frozenset] = None
+    # Gate: a second-class tool must be activated by tool_search/tool_describe first.
+    require_search_first: bool = True
+
+    @property
+    def legacy_defer_mode(self) -> bool:
+        """Explicit user ``defer`` without an explicit ``first_class`` = pre-P-076 behavior."""
+        return self.defer_tools is not None and self.first_class_tools is None
 
     @property
     def effective_defer_tools(self) -> frozenset:
-        return _DEFAULT_DEFERRED_TOOLS if self.defer_tools is None else self.defer_tools
+        return self.defer_tools if self.defer_tools is not None else frozenset()
+
+    @property
+    def effective_first_class_tools(self) -> frozenset:
+        """First-class names for display/tests; policy handles legacy mode specially."""
+        defer = self.effective_defer_tools
+        if self.first_class_tools is not None:
+            return self.first_class_tools - defer
+        if self.legacy_defer_mode:
+            return _core_tool_names() - defer
+        return default_first_class_names() - defer
 
     @classmethod
-    def from_raw(cls, raw: Any) -> ToolSearchConfig:
+    def from_raw(cls, raw: Any, *, explicit_keys: Optional[set[str]] = None) -> ToolSearchConfig:
         """Build from a raw dict / legacy bool / None; every field is clamped and unknown
-        values fall back to safe defaults — a config typo must not break the agent."""
+        values fall back to safe defaults — a config typo must not break the agent.
+
+        ``explicit_keys`` names the keys the user's own config file wrote (see
+        ``hermes_cli.config.read_raw_config_readonly``): ``load_config()`` always merges
+        DEFAULT_CONFIG, so only explicit keys decide new-default vs legacy-defer mode."""
         if not isinstance(raw, dict):  # legacy bool / None
             raw = {"enabled": "off" if raw is False else "auto"}
+        keys = set(raw.keys()) if explicit_keys is None else set(explicit_keys)
         max_search_limit = _clamped_int(raw.get("max_search_limit"), 25, 1, 50)
-        defer_raw = raw.get("defer")
-        if defer_raw is not None and not isinstance(defer_raw, (list, tuple, set)):
-            # Loud, then the curated default: a scalar here means the user tried to shrink the
-            # tool surface and got nothing — never silently ignore it (#116404).
-            logger.warning(
-                "tools.tool_search.defer is %r, expected a YAML list of tool names "
-                "(e.g. [todo_list, computer_use]; [] keeps every tool eager) - "
-                "using the curated default set.", defer_raw)
-            defer_raw = None
+
+        def _name_list(key: str, *, example: str, fallback_desc: str) -> Optional[frozenset]:
+            if key not in keys:
+                return None
+            value = raw.get(key)
+            if value is None:
+                return None
+            if not isinstance(value, (list, tuple, set)):
+                logger.warning(
+                    "tools.tool_search.%s is %r, expected a YAML list of tool names (%s) - "
+                    "using the %s.", key, value, example, fallback_desc)
+                return None
+            return frozenset(str(n).strip() for n in value if str(n).strip())
+
+        defer_tools = _name_list(
+            "defer", example="e.g. [todo_list, computer_use]; [] keeps every core tool eager",
+            fallback_desc="default set")
+        first_class_tools = _name_list(
+            "first_class", example="e.g. [terminal, read_file, web_search]",
+            fallback_desc="default first-class whitelist")
+        if first_class_tools is not None and defer_tools:
+            overlap = sorted(first_class_tools & defer_tools)
+            if overlap:
+                logger.warning(
+                    "tools.tool_search: %s listed in both first_class and defer; defer wins.",
+                    ", ".join(overlap))
         return cls(
             enabled=_tri_state(raw.get("enabled", "auto")),
             threshold_pct=max(0.0, min(100.0, _safe_float(raw.get("threshold_pct"), 5.0))),
@@ -82,11 +133,20 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=_tri_state(raw.get("listing", "auto")),
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
-            defer_tools=(frozenset(str(n).strip() for n in defer_raw if str(n).strip())
-                         if isinstance(defer_raw, (list, tuple, set)) else None))
+            defer_tools=defer_tools,
+            first_class_tools=first_class_tools,
+            require_search_first=_bool_setting(raw.get("require_search_first", True)),
+        )
 
 
 _TRI_STATE_ALIASES = {"true": "on", "1": "on", "yes": "on", "false": "off", "0": "off", "no": "off"}
+_FALSE_STRINGS = {"false", "0", "no", "off", "none", ""}
+
+
+def _bool_setting(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_STRINGS
+    return bool(value)
 
 
 def _tri_state(value: Any) -> str:
@@ -111,59 +171,46 @@ def _safe_float(value: Any, fallback: float) -> float:
         return fallback
 
 
+def _explicit_config_keys(_cfg_mod: Any, merged_ts: Any) -> Optional[set[str]]:
+    """Keys the user's config.yaml actually wrote for tools.tool_search.
+
+    ``load_config()`` merges DEFAULT_CONFIG (which now carries first_class + defer), so
+    presence in the merged dict cannot tell an operator's explicit ``defer`` (legacy mode)
+    from the default. Raw-config keys do; a merged value that differs from DEFAULT_CONFIG
+    also counts (test/loader overrides). Fail-open to None = treat present keys explicit."""
+    try:
+        raw = _cfg_mod.read_raw_config_readonly() or {}
+        raw_tools = raw.get("tools") if isinstance(raw, dict) else None
+        raw_ts = raw_tools.get("tool_search") if isinstance(raw_tools, dict) else None
+        explicit: set[str] = set(raw_ts.keys()) if isinstance(raw_ts, dict) else set()
+    except Exception:
+        return None
+    if isinstance(merged_ts, dict):
+        default_ts = DEFAULT_CONFIG["tools"]["tool_search"]
+        explicit |= {k for k in ("defer", "first_class")
+                     if k in merged_ts and merged_ts.get(k) != default_ts.get(k)}
+    return explicit
+
+
 def _config_from_loader(loader_name: str) -> ToolSearchConfig:
     """Tool-search config via ``hermes_cli.config.<loader_name>`` (defaults on any failure)."""
     try:
         import hermes_cli.config as _cfg_mod
         tools_cfg = (getattr(_cfg_mod, loader_name)() or {}).get("tools")
         tools_cfg = tools_cfg if isinstance(tools_cfg, dict) else {}
-        return ToolSearchConfig.from_raw(tools_cfg.get("tool_search"))
+        merged_ts = tools_cfg.get("tool_search")
+        explicit = _explicit_config_keys(_cfg_mod, merged_ts)
+        return ToolSearchConfig.from_raw(merged_ts, explicit_keys=explicit)
     except Exception as e:
         logger.debug("Failed to load tool-search config: %s", e)
-        return ToolSearchConfig.from_raw(None)
+        return ToolSearchConfig.from_raw(None, explicit_keys=set())
 
 
 load_config = functools.partial(_config_from_loader, "load_config")
 load_config_readonly = functools.partial(_config_from_loader, "load_config_readonly")  # no copy
 
-
-def _core_tool_names() -> frozenset[str]:
-    """Names that never defer by default (lazy: ``toolsets`` imports ``tools.registry``)."""
-    try:
-        from toolsets import _HERMES_CORE_TOOLS
-        return frozenset(_HERMES_CORE_TOOLS)
-    except Exception:
-        return frozenset()
-
-
-# Session-gated GUI toolsets: off ``_HERMES_CORE_TOOLS`` so non-GUI clients never pay
-# their schema; once enabled they stay direct unless the deferral list names them.
-_DIRECT_SURFACE_TOOLSETS = CLIENT_SURFACE_TOOLSETS | TOOLSET_SESSION_PLATFORMS.keys()
-
-# Event-triggered tools deferred BY DEFAULT (a catalog stub suffices). Keep the curated
-# list in DEFAULT_CONFIG so config discovery and runtime behavior cannot drift. An explicit
-# ``defer`` list replaces this wholesale ([] = everything eager). ``clarify`` is deliberately
-# absent: A/B showed deferring it collapsed structured-clarify usage (18/18 -> 7/18) — the
-# ask-the-user affordance must be ambient, a stub is not enough. ``manage_connections`` is
-# deferred only because its catalog line names both of its jobs: with the old first sentence a
-# weak model installed MCP servers through the terminal (18/20 -> 10/20); with the line naming
-# MCP installs it matched eager (18/20, evals/tts_connections_deferral). Keep that sentence.
+# Kept for callers/tests of the pre-P-076 names (the policy module owns classification).
 _DEFAULT_DEFERRED_TOOLS = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"])
-
-
-def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
-    """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
-    user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
-    plugin tool). Bridge names never defer."""
-    if name in BRIDGE_TOOL_NAMES:
-        return False
-    if defer_tools is not None and name in defer_tools:
-        return True
-    if name in _core_tool_names():
-        return False
-    toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
-    return toolset is not None and (
-        toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS)
 
 
 def _tool_def_names(tool_defs: Iterable[dict[str, Any]]) -> Iterable[str]:
@@ -178,21 +225,17 @@ def session_tool_names(tool_defs: Iterable[dict[str, Any]]) -> frozenset[str]:
     return frozenset(n for n in _tool_def_names(tool_defs) if n)
 
 
-def classify_tools(tool_defs: list[dict[str, Any]], defer_tools: Optional[frozenset] = None,
+def classify_tools(tool_defs: list[dict[str, Any]], config: Any = None,
                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split a tool-defs list into (visible, deferrable); bridge tools are dropped (re-added
-    after classification)."""
-    visible: list[dict[str, Any]] = []
-    deferrable: list[dict[str, Any]] = []
-    for td, name in zip(tool_defs, _tool_def_names(tool_defs)):
-        if name not in BRIDGE_TOOL_NAMES:
-            (deferrable if is_deferrable_tool_name(name, defer_tools) else visible).append(td)
-    return visible, deferrable
+    """Split a tool-defs list into (first-class/visible, second-class/deferrable) under
+    *config* (ToolSearchConfig, legacy defer-name set, or None); bridge tools are dropped
+    (re-added after classification)."""
+    return _policy_classify_tools(tool_defs, config)
 
 
 def _deferrable_in(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deferrable subset of pre-assembly ``tool_defs`` under the read-only user config."""
-    return classify_tools(tool_defs, load_config_readonly().effective_defer_tools)[1]
+    """Second-class subset of pre-assembly ``tool_defs`` under the read-only user config."""
+    return classify_tools(tool_defs, load_config_readonly())[1]
 
 
 def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
@@ -248,9 +291,13 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
     desc = (
         (f"Search {deferred_count} additional tools that are loaded on demand. "
          if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). ")
-        + "Send one keyword query per capability you need; returns matching tool names "
-        f"and descriptions. Then `{TOOL_DESCRIBE_NAME}` loads schemas and `{TOOL_CALL_NAME}` "
-        "invokes. Tools already in your tool list need no search."
+        + "Use `exact_name` to load one tool's full JSON schema directly "
+        "(e.g. exact_name=\"todo_list\"); or send one keyword `queries` entry per capability "
+        "to see matching tool names and descriptions. Every match is activated: call the tool "
+        f"directly by name afterwards (or through `{TOOL_CALL_NAME}`), and `{TOOL_DESCRIBE_NAME}` "
+        "loads complete schemas in batch. Tools already in your tool list need no search. "
+        "Calling a deferred tool directly before tool_search is rejected — search first, then "
+        "call it directly by name."
         + (_CONNECTIONS_HINT if connections_granted else ""))
     if not listing:
         return desc
@@ -282,6 +329,10 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
             TOOL_SEARCH_NAME,
             _search_description(deferred_count, listing, listing_form, connections_granted),
             {
+                "exact_name": {
+                    "type": "string",
+                    "description": "Exact tool name to look up directly (case/separator insensitive; a bare MCP tool suffix is accepted when unique). Returns the complete JSON schema and activates the tool. Takes precedence over queries.",
+                },
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -292,13 +343,13 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                     "description": "Max matches per query (default 5).",
                 },
             },
-            ["queries"],
+            [],
         ),
         _bridge_schema(
             TOOL_DESCRIBE_NAME,
-            f"Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}`. "
-            f"Required before `{TOOL_CALL_NAME}` if a tool's parameters are unknown. "
-            "Batch every schema you need into one call.",
+            f"Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}` and activate "
+            f"them for direct calls. Required before `{TOOL_CALL_NAME}` if a tool's parameters are "
+            "unknown. Batch every schema you need into one call.",
             {
                 "names": {
                     "type": "array",
@@ -310,9 +361,11 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         ),
         _bridge_schema(
             TOOL_CALL_NAME,
-            "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per "
-            "invocation (batch independent calls; results come back in order). Arguments match "
-            f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual.",
+            "Invoke activated deferred tools: `calls` is an array of {name, arguments}, one entry "
+            "per invocation (batch independent calls; results come back in order). Arguments match "
+            f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual. A tool "
+            "must be activated by tool_search/tool_describe first; calling it before that is "
+            "rejected.",
             {
                 "calls": {
                     "type": "array",
@@ -343,28 +396,30 @@ class AssemblyResult:
     # 0 = passthrough; 1 = bridge + per-tool listing; 2 = bare bridge / server summary only.
     tier: int = 0
     listing_form: str = "none"  # "full" | "names" | "mixed" | "groups" | "none"
+    first_class_count: int = 0
 
 
 def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optional[int] = None,
                        config: Optional[ToolSearchConfig] = None) -> AssemblyResult:
-    """Tool-defs the model should see: passthrough when inactive, else deferrable tools
+    """Tool-defs the model should see: passthrough when inactive, else second-class tools
     replaced by the three bridge tools. Idempotent — existing bridge tools are stripped first."""
     config = config or load_config()
     incoming = [td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
                 if name not in BRIDGE_TOOL_NAMES]
-    visible, deferrable = classify_tools(incoming, config.effective_defer_tools)
+    visible, deferrable = classify_tools(incoming, config)
     connections_granted = connections_in_scope(incoming)
     if not deferrable:
         if should_activate(config, 0, context_length, connections_granted=connections_granted):
             return AssemblyResult(tool_defs=incoming + bridge_tool_schemas(0, connections_granted=connections_granted),
-                                  activated=True, tier=2)
-        return AssemblyResult(tool_defs=incoming, activated=False)
+                                  activated=True, tier=2, first_class_count=len(visible))
+        return AssemblyResult(tool_defs=incoming, activated=False, first_class_count=len(visible))
     deferrable_tokens = estimate_tokens_from_schemas(deferrable)
     if not should_activate(config, deferrable_tokens, context_length):
         return AssemblyResult(
             tool_defs=incoming, activated=False, deferred_count=len(deferrable),
             deferred_tokens=deferrable_tokens,
-            threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0)
+            threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0,
+            first_class_count=len(visible))
     listing, listing_form = None, "none"
     listing_budget = listing_token_budget(config, context_length)
     if config.listing != "off":
@@ -380,11 +435,7 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     return AssemblyResult(
         tool_defs=visible + bridge, activated=True, deferred_count=len(deferrable),
         deferred_tokens=deferrable_tokens, threshold_tokens=listing_budget,
-        tier=tier, listing_form=listing_form)
-
-
-def is_bridge_tool(name: str) -> bool:
-    return name in BRIDGE_TOOL_NAMES
+        tier=tier, listing_form=listing_form, first_class_count=len(visible))
 
 
 def _clip_description(text: str, cap: int = 500) -> str:
@@ -406,6 +457,7 @@ def _shared_tool_record(entry: CatalogEntry) -> dict[str, Any]:
     except (TypeError, KeyError, AttributeError):
         required = []
     return {"source": entry.source, "source_name": entry.source_name,
+            "tier": "second_class",
             "description": _clip_description(entry.description or ""),
             "required": [r[:64] for r in (required if isinstance(required, list) else [])
                          if isinstance(r, str)][:32]}
@@ -440,19 +492,104 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
+def _record_activation(session_key: Optional[str], names: list[str]) -> list[str]:
+    """Activate *names* for the session (skipped on stateless direct calls, session_key None)."""
+    if session_key is None or not names:
+        return []
+    from agent.tool_search_activation import activate
+    return activate(session_key, names)
+
+
+def _activation_fields(new_names: list[str]) -> dict[str, Any]:
+    """``activated`` always present (so callers can assert emptiness); ``next`` when useful."""
+    payload: dict[str, Any] = {"activated": list(new_names)}
+    if new_names:
+        payload["next"] = (
+            f"Activated: {', '.join(new_names)}. Call "
+            f"{'them' if len(new_names) > 1 else 'it'} directly by name now.")
+    return payload
+
+
+def _full_tool_record(entry: CatalogEntry, *, description: str, parameters: Any) -> dict[str, Any]:
+    record = _shared_tool_record(entry)
+    record["description"] = description
+    record["parameters"] = parameters if isinstance(parameters, dict) else {}
+    return record
+
+
+def _dispatch_exact_search(exact_name: str, *, catalog: list[CatalogEntry],
+                           current_tool_defs: list[dict[str, Any]],
+                           session_key: Optional[str], call: Optional[Any]) -> str:
+    """``tool_search(exact_name=...)``: full schema + activation, or a self-correcting error."""
+    entry, hits = find_exact_entry(catalog, exact_name)
+    if entry is not None:
+        fn = _fn(entry.schema)
+        new_names = _record_activation(session_key, [entry.name])
+        _record_search_metric(current_tool_defs, catalog=catalog, hits=1, outcome="hits")
+        payload: dict[str, Any] = {
+            "mode": "exact",
+            "tools": {entry.name: _full_tool_record(
+                entry, description=entry.description or "",
+                parameters=fn.get("parameters", {}))},
+        }
+        payload.update(_activation_fields(new_names))
+        return json.dumps(payload, ensure_ascii=False)
+    if is_connector_name(exact_name) and connections_in_scope(current_tool_defs):
+        remote_schemas, hosted_failure = remote_schemas_for(
+            [exact_name], current_tool_defs, call=call)
+        remote_fn = remote_schemas.get(exact_name)
+        if isinstance(remote_fn, dict):
+            _record_search_metric(current_tool_defs, hits=1, outcome="hits")
+            payload = {"mode": "exact", "tools": {exact_name: {
+                "source": "connector", "source_name": "", "tier": "second_class",
+                "description": str(remote_fn.get("description", "")),
+                "parameters": remote_fn.get("parameters", {}),
+            }}, "activated": []}
+            if hosted_failure:
+                payload["connectors"] = connectors_unavailable(hosted_failure, verb="searched")
+            return json.dumps(payload, ensure_ascii=False)
+        if hosted_failure:
+            _record_search_metric(current_tool_defs, hits=0, outcome="connector_unavailable")
+            return tool_error(
+                f"Connector tool '{exact_name}' could not be described right now.",
+                connectors=connectors_unavailable(hosted_failure, verb="searched"))
+    _record_search_metric(current_tool_defs, catalog=catalog, hits=0, outcome="no_hits")
+    message = (f"Tool '{exact_name}' was not found among searchable deferred tools. "
+               "Try a broader queries search (keywords, not a question), or check the name "
+               "in the tool_search listing.")
+    extra: dict[str, Any] = {
+        "hint": "Deferred tools are only discoverable by tool_search; first-class tools are "
+                "already in your tool list and need no search."}
+    if len(hits) > 1:
+        extra["candidates"] = sorted(h.name for h in hits)
+        extra["hint"] = "That name is ambiguous; use one of the candidates."
+    return tool_error(message, **extra)
+
+
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
-                         connector_search: Optional[Any] = None, call: Optional[Any] = None) -> str:
+                         connector_search: Optional[Any] = None, call: Optional[Any] = None,
+                         session_key: Optional[str] = None) -> str:
     config = config or load_config()
+    catalog = build_catalog(classify_tools(current_tool_defs, config)[1])
+    exact_raw = args.get("exact_name")
+    exact_name = str(exact_raw).strip() if exact_raw is not None else ""
+    if exact_name:
+        return _dispatch_exact_search(exact_name, catalog=catalog,
+                                      current_tool_defs=current_tool_defs,
+                                      session_key=session_key, call=call)
     queries, err = _string_list_arg(args, "queries", dedupe=False, max_items=_MAX_QUERIES_PER_CALL,
                                     retry_hint="Retry with fewer, more targeted queries.")
     if err:
+        if args.get("queries") is None:
+            err = tool_error(
+                "tool_search requires 'queries' or 'exact_name' (both were empty). "
+                "Try exact_name=\"<tool>\" or queries=[\"<keywords>\"].",)
         _record_search_metric(current_tool_defs, hits=0, outcome="error")
         return err
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
-    catalog = build_catalog(_deferrable_in(current_tool_defs))
     remote_entries: list[list[CatalogEntry]] = [[] for _ in queries]
     hosted_failure: Optional[str] = None
     if connections_in_scope(current_tool_defs):
@@ -460,12 +597,16 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
             queries, connector_search=connector_search, call=call)
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
+    local_hits: list[str] = []
+    local_names = {e.name for e in catalog}
     available_sources = _available_source_summary(catalog)
     for position, query in enumerate(queries):
         corpus = catalog + remote_entries[position]
         hits = search_catalog(corpus, query, limit=limit)
         for h in hits:
             tools_map.setdefault(h.name, _shared_tool_record(h))
+            if h.name in local_names and h.name not in local_hits:
+                local_hits.append(h.name)
         matches = [h.name for h in hits]
         group: dict[str, Any] = {"query": query, "matches": matches}
         if not matches and available_sources:
@@ -477,15 +618,15 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
                 "object before concluding the capability is unavailable.")
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
+    new_names = _record_activation(session_key, local_hits)
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
+    payload.update(_activation_fields(new_names))
     if hosted_failure:
         payload["connectors"] = connectors_unavailable(hosted_failure, verb="searched")
     _record_search_metric(current_tool_defs, catalog=catalog, hits=len(tools_map),
                           outcome="connector_unavailable" if hosted_failure else "hits" if tools_map else "no_hits")
     return json.dumps(payload, ensure_ascii=False)
-    return orjson.dumps({"queries": queries, "total_available": len(catalog) + remote_count, "results": results,
-                       "tools": tools_map}).decode('utf-8')
 
 
 def _record_search_metric(current_tool_defs: list[dict[str, Any]], *, hits: int, outcome: str,
@@ -501,14 +642,15 @@ def _record_search_metric(current_tool_defs: list[dict[str, Any]], *, hits: int,
 
 def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                            config: Optional[ToolSearchConfig] = None,
-                           connector_describe: Optional[Any] = None, call: Optional[Any] = None) -> str:
+                           connector_describe: Optional[Any] = None, call: Optional[Any] = None,
+                           session_key: Optional[str] = None) -> str:
     config = config or load_config_readonly()
     names, err = _string_list_arg(
         args, "names", dedupe=True, max_items=_MAX_DESCRIBE_NAMES_PER_CALL,
         retry_hint="Retry with fewer names per call.")
     if err:
         return err
-    deferrable = _deferrable_in(current_tool_defs)
+    deferrable = classify_tools(current_tool_defs, config)[1]
     by_name = {name: _fn(td) for td, name in zip(deferrable, _tool_def_names(deferrable)) if name}
     remote_schemas, hosted_failure = remote_schemas_for(names, current_tool_defs, connector_describe, call=call)
 
@@ -516,28 +658,32 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     not_found: list[str] = []
     undescribed: list[str] = []
     errors: dict[str, str] = {}
+    activated_names: list[str] = []
     session_names = session_tool_names(current_tool_defs)
     for name in names:
         fn = by_name.get(name)
         remote_fn = remote_schemas.get(name)
         if fn is not None:
             tools[name] = {"description": fn.get("description", ""),
-                           "parameters": fn.get("parameters", {})}
+                           "parameters": fn.get("parameters", {}),
+                           "tier": "second_class"}
+            activated_names.append(name)
         elif isinstance(remote_fn, dict):
             tools[name] = {"description": str(remote_fn.get("description", "")),
-                           "parameters": remote_fn.get("parameters", {})}
+                           "parameters": remote_fn.get("parameters", {}),
+                           "tier": "second_class"}
         elif is_connector_name(name):
             (undescribed if hosted_failure else not_found).append(name)
         elif unavailable := session_unavailable_error(name, session_names):
             # A core tool absent here, deferred or not: tool_search cannot surface it.
             errors[name] = unavailable
-        elif _registry_entry(name) is not None and not is_deferrable_tool_name(
-            name, load_config_readonly().effective_defer_tools):
-            # Registered but bridge/core/GUI-surface: a real name, wrong door.
+        elif _registry_entry(name) is not None and not is_deferrable_tool_name(name, config):
+            # Registered but first-class/bridge: a real name, wrong door.
             errors[name] = not_deferrable_error(name, session_names)
         else:
             not_found.append(name)
     result: dict[str, Any] = {"tools": tools}
+    result.update(_activation_fields(_record_activation(session_key, activated_names)))
     if not_found:
         result["not_found"] = not_found
         result["hint"] = "Names in not_found are not currently available. Re-run tool_search to refresh."
@@ -549,12 +695,12 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
 
 
 def scoped_deferrable_names(tool_defs: list[dict[str, Any]]) -> frozenset[str]:
-    """Deferrable names in the *pre-assembly* ``tool_defs`` of the session scope — the
+    """Second-class names in the *pre-assembly* ``tool_defs`` of the session scope — the
     universe ``tool_call`` may reach. Gates bridge dispatch AND the executor unwrap so a
     restricted session cannot invoke an out-of-scope tool via the bridge."""
-    defer_tools = load_config_readonly().effective_defer_tools
+    config = load_config_readonly()
     return frozenset(n for n in _tool_def_names(tool_defs)
-                     if n and is_deferrable_tool_name(n, defer_tools))
+                     if n and is_deferrable_tool_name(n, config))
 
 
 def out_of_scope_reason(name: str) -> Optional[str]:
@@ -583,6 +729,8 @@ def scope_block_reason(name: str) -> str:
 
 
 def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[Iterable[str]] = None,
+                            session_key: Optional[str] = None,
+                            config: Optional[ToolSearchConfig] = None,
                             ) -> tuple[Optional[str], dict[str, Any], Optional[str]]:
     """Parse a ``tool_call`` invocation into (underlying_name, args, error_msg).
 
@@ -601,8 +749,13 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     through so a core tool this session cannot reach reports *unavailable* rather than
     "call it directly" — the static core list cannot tell the two apart.
 
+    ``session_key`` (when not None) enables the activation gate: a second-class tool
+    that tool_search/tool_describe has not mentioned in this session is rejected with
+    the self-correcting "Call tool_search first" message. Display-only callers omit it.
+
     On parse error, returns ``(None, {}, error_message)``.
     """
+    config = config or load_config_readonly()
     entries, err = normalize_tool_call_entries(args)
     if err:
         return None, {}, err
@@ -617,8 +770,13 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     unavailable = session_unavailable_error(name, session_tool_names)
     if unavailable:
         return None, {}, unavailable
-    if not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
+    if not is_deferrable_tool_name(name, config):
         return None, {}, not_deferrable_error(name, session_tool_names)
+    if session_key is not None:
+        from agent.tool_search_activation import second_class_gate
+        gate = second_class_gate(session_key, name, config=config)
+        if gate:
+            return None, {}, gate
     return name, raw_args, None
 
 

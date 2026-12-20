@@ -58,15 +58,17 @@ class TestNoteContents:
     def test_no_tools_at_all(self):
         assert hud_surface_note(None) == ""
 
-    def test_deferred_tools_count_and_are_routed_through_the_bridge(self):
-        """Tool search defers the desktop tools by default; the note must still fire and name the bridge."""
+    def test_deferred_tools_count_and_are_search_first(self):
+        """Tiering defers the desktop tools by default; the note still fires and tells the
+        model to tool_search (exact_name) first, then call them directly."""
         note = hud_surface_note({"tool_call"}, {"read_window_below", "computer_use"})
-        bridge_clause = note[note.index("Call "):]
 
         assert "read_window_below identifies that app" in note
-        assert "read_window_below" in bridge_clause and "computer_use" in bridge_clause
+        assert "tool_search with the exact_name first" in note
+        assert "read_window_below and computer_use are deferred behind tool search" in note
         mixed = hud_surface_note({"read_window_below"}, {"computer_use"})
-        assert "read_window_below" not in mixed[mixed.index("Call "):]  # a direct tool is never sent to the bridge
+        assert "computer_use are deferred behind tool search" in mixed
+        assert "read_window_below" not in mixed[mixed.index("computer_use are deferred"):]
 
 
 class TestTurnRouting:
@@ -87,7 +89,7 @@ class TestTurnRouting:
 
         note = server._hud_surface_note(_session(client_surface="hud") | {"agent": agent})
 
-        assert "read_window_below" in note and "through the tool_call bridge" in note
+        assert "read_window_below" in note and "deferred behind tool search" in note and "exact_name" in note
 
     def test_app_window_turn_gets_nothing(self):
         assert server._hud_surface_note(_session(client_surface="")) == ""

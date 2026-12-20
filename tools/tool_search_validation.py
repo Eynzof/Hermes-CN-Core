@@ -253,7 +253,7 @@ def not_deferrable_error(name: str, session_tool_names: Optional[Iterable[str]] 
     if name in _core_tool_names() or _registry_entry(name) is not None:
         if session_tool_names is not None and name not in set(session_tool_names):
             return unavailable_in_session_reason(name)
-        return (f"'{name}' is a directly-listed tool, not a deferred one. "
+        return (f"'{name}' is a first-class (directly-listed) tool, not a deferred one. "
                 "Call it directly instead of via tool_call.")
     suffix = f"__{name}"
     try:

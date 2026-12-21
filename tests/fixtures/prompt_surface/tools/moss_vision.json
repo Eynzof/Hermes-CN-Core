@@ -1,0 +1,50 @@
+{
+  "description": "Moss MOSS-VL: image/video understanding (OCR, captioning, video Q&A) via the moss-vl-1.0 model. Pass 1-5 images OR exactly 1 video (never mixed). Each media item may be a local file path, a `file_id:<id>` handle, or a public URL. Returns {text, status}. When status is 'incomplete' (max_output_tokens truncation) a warning is included — retry with a higher max_output_tokens.",
+  "name": "moss_vision",
+  "parameters": {
+    "properties": {
+      "image_urls": {
+        "description": "Explicit public image URLs (alternative to images).",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 5,
+        "type": "array"
+      },
+      "images": {
+        "description": "Images: local paths, `file_id:<id>` handles, or public URLs (≤5 total across images + image_urls).",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 5,
+        "type": "array"
+      },
+      "instruction": {
+        "description": "What to look at / ask about the media (e.g. 'OCR this receipt', 'describe the scene').",
+        "type": "string"
+      },
+      "max_output_tokens": {
+        "description": "Cap on output tokens (1-8192). Truncation is reported via status/warning.",
+        "maximum": 8192,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "model": {
+        "description": "Moss vision model (default moss-vl-1.0; moss-vl-1.0-2026-07-08 accepted).",
+        "type": "string"
+      },
+      "video": {
+        "description": "Single video: local path, `file_id:<id>` handle, or public URL (cannot be combined with images).",
+        "type": "string"
+      },
+      "video_url": {
+        "description": "Explicit public video URL (alternative to video).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "instruction"
+    ],
+    "type": "object"
+  }
+}

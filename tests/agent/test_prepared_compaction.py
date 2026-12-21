@@ -93,12 +93,13 @@ def _grow(msgs: list, n: int, size: int = 1200, tag: str = "new") -> list:
     return msgs + _messages(n, size=size, tag=tag)[1:]
 
 
-def _agent(cc, tokens: int = 19500):
+def _agent(cc, tokens: int = 25000):
     cc.last_prompt_tokens = tokens
-    return SimpleNamespace(context_compressor=cc, compression_enabled=True, api_mode="chat_completions")
+    return SimpleNamespace(context_compressor=cc, compression_enabled=True, api_mode="chat_completions",
+                           valid_tool_names={"session_search"})
 
 
-def _prepare(cc, msgs, tokens: int = 19500):
+def _prepare(cc, msgs, tokens: int = 25000):
     thread = pc.maybe_prepare(_agent(cc, tokens), msgs, origin="tool-batch")
     assert thread is not None, "expected a pass to start"
     thread.join(5.0)
@@ -131,14 +132,14 @@ def test_config_flag_reaches_the_compressor_through_the_loader(tmp_path, monkeyp
     from hermes_cli.config import DEFAULT_CONFIG, load_config_readonly
 
     agent = SimpleNamespace(model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True)
-    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] is False
-    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is False
+    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] is True
+    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is True
 
     home = tmp_path / "profile"
     home.mkdir()
-    (home / "config.yaml").write_text("compression:\n  prepare_ahead: true\n", encoding="utf-8")
+    (home / "config.yaml").write_text("compression:\n  prepare_ahead: false\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is True
+    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is False
 
 
 # --------------------------------------------------------------------------- the pass
@@ -158,7 +159,7 @@ def test_pass_leaves_live_transcript_and_compressor_untouched():
 
 
 @pytest.mark.parametrize("setup", [
-    lambda a, cc: setattr(cc, "last_prompt_tokens", int(20000 * (1 - pc.PREPARE_BAND_RATIO)) - 1),
+    lambda a, cc: setattr(cc, "last_prompt_tokens", pc.effective_soft_tokens(a, cc) - 1),
     # A small absolute trigger on a large window: the band is sized from the trigger, not the window.
     lambda a, cc: (setattr(cc, "context_length", 200_000), setattr(cc, "threshold_tokens", 20000),
                    setattr(cc, "last_prompt_tokens", 1000)),
@@ -657,10 +658,9 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
 
     from run_agent import AIAgent
 
-    if prepare_ahead:
-        Path(os.environ["HERMES_HOME"], "config.yaml").write_text(
-            "compression:\n  prepare_ahead: true\n", encoding="utf-8",
-        )
+    Path(os.environ["HERMES_HOME"], "config.yaml").write_text(
+        f"compression:\n  prepare_ahead: {'true' if prepare_ahead else 'false'}\n", encoding="utf-8",
+    )
     tool_defs = [{"type": "function", "function": {
         "name": "web_search", "description": "search", "parameters": {"type": "object", "properties": {}},
     }}]
@@ -677,8 +677,8 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
     agent.save_trajectories = False
     cc = agent.context_compressor
     assert (cc.prepared_compaction is not None) is prepare_ahead
-    cc.context_length, cc.threshold_tokens, cc.tail_token_budget = 40960, 20000, 2500
-    band_floor = int(cc.threshold_tokens * (1 - pc.PREPARE_BAND_RATIO))
+    cc.context_length, cc.threshold_tokens, cc.tail_token_budget = 40960, 37683, 2500
+    band_floor = pc.effective_soft_tokens(agent, cc)
 
     summaries, tool_started = [], threading.Event()
 

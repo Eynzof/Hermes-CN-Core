@@ -441,6 +441,99 @@ def _hydrate_hit(db, lineage_root: str, match_info: dict[str, Any], result_detai
         detail=result_detail)
 
 
+_SESSION_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(\d{8}_\d{6}_[A-Za-z0-9_]+)(?![A-Za-z0-9_])")
+_SESSION_ID_ARG_RE = re.compile(r"session_id\s*[=:]\s*[\"']?([A-Za-z0-9_\-:]{6,})")
+_TASK_REPORT_RE = re.compile(
+    r"<task-report[^>]*(?:session_id|child_session_id)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_CHILD_POINTER_RE = re.compile(r"\b(?:child_)?session_id\s*[=:]\s*[\"']?([A-Za-z0-9_\-:]{6,})")
+
+
+def _pointer_session_ids(text: Any) -> list[str]:
+    """Session ids a query or report text explicitly points at (ordered, unique)."""
+    if not isinstance(text, str) or not text:
+        return []
+    found: list[str] = []
+    for regex in (_TASK_REPORT_RE, _CHILD_POINTER_RE, _SESSION_ID_ARG_RE, _SESSION_TOKEN_RE):
+        for match in regex.finditer(text):
+            sid = str(match.group(1) or "").strip()
+            if sid and sid not in found:
+                found.append(sid)
+    return found
+
+
+def _result_pointer_text(entry: dict[str, Any]) -> str:
+    parts = [str(entry.get("snippet") or "")]
+    for msg in entry.get("messages") or []:
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            parts.append(msg["content"])
+    return "\n".join(parts)
+
+
+def _clean_query_for_child(query: str, child_sids: list[str]) -> str:
+    cleaned = query
+    for sid in child_sids:
+        cleaned = cleaned.replace(sid, " ")
+    return " ".join(cleaned.split()) or query
+
+
+def _child_session_match(db, sid: str, query: str, role_filter: Optional[list[str]], limit: int,
+                         sort: Optional[str], after_ts: Optional[int], before_ts: Optional[int]) -> Optional[dict]:
+    """First matching row of a pointed-at child session (None when nothing matches)."""
+    clean = _clean_query_for_child(query, [sid])
+    roles = role_filter or ["user", "assistant"]
+    for q in dict.fromkeys((clean, query)):
+        rows, err = _loud(lambda q=q: db.search_messages(
+            query=q, role_filter=roles, limit=max(limit * 4, 10), offset=0, sort=sort,
+            fields=_DISCOVER_SEARCH_FIELDS, after_ts=after_ts, before_ts=before_ts),
+            "child session search failed: %s", "Search failed")
+        if err:
+            return None
+        for row in rows or []:
+            if row.get("session_id") == sid:
+                return dict(row)
+    if clean == query and _SESSION_TOKEN_RE.fullmatch(query.strip()):
+        rows = _quiet(lambda: db.get_messages(sid), None, "child session read failed: %s", with_exc=True) or []
+        if rows:
+            last = rows[-1]
+            return {"id": last.get("id"), "session_id": sid, "role": last.get("role"),
+                    "snippet": str(last.get("content") or "")[:200],
+                    "timestamp": last.get("timestamp"), "source": "subagent",
+                    "model": "", "session_started": None}
+    return None
+
+
+def _append_child_session_hits(db, query: str, results: list, *, role_filter, limit: int, sort,
+                               detail: str, link_profile, after_ts, before_ts,
+                               current_session_id, excluded_roots: set) -> None:
+    """Follow explicit child-session pointers at most one hop, capped by the remaining hit budget."""
+    candidates: list[str] = list(_pointer_session_ids(query))
+    for entry in list(results):
+        if len(candidates) >= 5:
+            break
+        for sid in _pointer_session_ids(_result_pointer_text(entry)):
+            if sid not in candidates:
+                candidates.append(sid)
+    if not candidates:
+        return
+    actual = [e.get("session_id") for e in results if isinstance(e, dict)]
+    for sid in candidates:
+        if len(results) >= limit:
+            return
+        if sid in actual or sid in (excluded_roots or set()) or (current_session_id and sid == current_session_id):
+            continue
+        if not _get_session_meta(db, sid):
+            continue
+        match = _child_session_match(db, sid, query, role_filter, limit, sort, after_ts, before_ts)
+        if match is None:
+            continue
+        entry = _hydrate_hit(db, sid, match, "full" if detail == "full" or not results else "compact")
+        if entry is None:
+            continue
+        entry["link"] = _session_link(entry["session_id"], link_profile)
+        results.append(entry)
+        actual.append(entry.get("session_id"))
+
+
 def _discover(db, query: str, role_filter: Optional[list[str]], limit: int, sort: Optional[str],
               detail: str, current_session_id: str | None = None, link_profile: str | None = None,
               after_ts: Optional[int] = None, before_ts: Optional[int] = None,
@@ -527,6 +620,10 @@ def _discover(db, query: str, role_filter: Optional[list[str]], limit: int, sort
         entry = _hydrate_hit(db, lineage_root, match_info, "full" if detail == "full" or not results else "compact")
         if entry is not None:
             results.append(entry)
+    _append_child_session_hits(
+        db, query, results, role_filter=role_filter, limit=limit, sort=sort, detail=detail,
+        link_profile=link_profile, after_ts=after_ts, before_ts=before_ts,
+        current_session_id=current_session_id, excluded_roots=excluded_roots)
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], link_profile)
     return _discover_payload(db, query, detail, results, sessions_searched=len(seen_sessions),
@@ -728,7 +825,7 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
 
 def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
-              after=None, before=None, exclude_session_ids=None) -> str:
+              after=None, before=None, exclude_session_ids=None, include_tools=False) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set."""
     if isinstance(session_id, str) and session_id.strip():
         if around_message_id is not None:
@@ -744,9 +841,14 @@ def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
         after_ts, before_ts = _parse_iso_bound(after), _parse_iso_bound(before)
     except ValueError as e:
         return tool_error(str(e), success=False)
+    roles = [r.strip() for r in role_filter.split(",") if r.strip()] if isinstance(role_filter, str) else None
+    if include_tools:
+        roles = list(roles or ["user", "assistant"])
+        if "tool" not in roles:
+            roles.append("tool")
     return _discover(
         db=db, query=query.strip(), limit=limit, sort=sort_norm if sort_norm in ("newest", "oldest") else None,
-        role_filter=([r.strip() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None,
+        role_filter=roles or None,
         detail="full" if isinstance(detail, str) and detail.strip().lower() == "full" else "adaptive",
         current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
         exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids))
@@ -755,7 +857,8 @@ def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
 def session_search(query: str = "", role_filter: str | None = None, limit: int | None = None, db=None,
                    current_session_id: str | None = None, session_id: str | None = None, around_message_id: int | None = None,
                    window: int = 5, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
-                   after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None) -> str:
+                   after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None,
+                   include_tools: bool = False) -> str:
     """Run session search, closing DBs opened here. Positional order is frozen for old callers;
     new parameters are appended after ``detail``."""
     from hermes_constants import get_hermes_home
@@ -798,7 +901,8 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     try:
         return _dispatch(query, role_filter, limit, db, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids)
+                         after=after, before=before, exclude_session_ids=exclude_session_ids,
+                         include_tools=bool(include_tools))
     finally:
         for owned_db in reversed(owned_dbs):
             _quiet(lambda: release_or_close(owned_db), None, "Failed to close session_search SessionDB")
@@ -897,6 +1001,14 @@ SESSION_SEARCH_SCHEMA = {
                     "explores instead of repeating the same hit. Cap 20."
                 ),
             },
+            "include_tools": {
+                "type": "boolean",
+                "description": (
+                    "Discovery shape only. Also search tool results from archived "
+                    "turns (default false)."
+                ),
+                "default": False,
+            },
             "session_id": {
                 "type": "string",
                 "description": (
@@ -955,6 +1067,6 @@ registry.register(
         query=args.get("query") or "", limit=args.get("limit"), window=args.get("window", 5),
         detail=args.get("detail", "adaptive"), db=kw.get("db"), current_session_id=kw.get("current_session_id"),
         **{k: args.get(k) for k in ("role_filter", "session_id", "around_message_id", "sort", "profile",
-                                    "after", "before", "exclude_session_ids")}),
+                                    "after", "before", "exclude_session_ids", "include_tools")}),
     check_fn=check_session_search_requirements,
     emoji="🔍")

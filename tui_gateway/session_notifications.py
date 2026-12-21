@@ -685,7 +685,75 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None
     complete_event_delivery(evt, claim)
 
 
-def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, completions=None, *, owned=False) -> bool:
+def _notif_dispatch_delegation_batch(sid: str, session: dict, delegations: list, registry, deferred) -> None:
+    """Deliver async-delegation completions as ONE ordered turn-boundary state block.
+
+    Single event keeps the existing per-event path/display contract; multiple events are
+    deduped by delegation id, ordered (awaiting_human/failed/review_failed, completed, running),
+    claimed/acknowledged through the existing durable watermarks, and submitted once."""
+    if not delegations:
+        return
+    from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
+    if len(delegations) == 1:
+        event, text = delegations[0][0], delegations[0][1]
+        if not _notif_claim_turn(session):
+            registry.completion_queue.put(event)
+            if deferred is None:
+                time.sleep(0.25)
+            return
+        _notif_dispatch_event(sid, session, event, text)
+        return
+    from gateway.run_notifications_batch import order_pairs, render_state_block
+    ordered = order_pairs(delegations)
+    if not _notif_claim_turn(session):
+        for item in ordered:
+            (deferred.append if deferred is not None else registry.completion_queue.put)(item[0])
+        if deferred is None:
+            time.sleep(0.25)
+        return
+    claimed: list = []
+    try:
+        for event, text in ordered:
+            claim = claim_event_delivery(event, "tui-delegation-batch")
+            if claim is not None:
+                claimed.append((event, text, claim))
+        block = render_state_block([(event, text) for event, text, _claim in claimed])
+    except Exception as exc:  # health: allow BLE001 -- _notif_log_failure records it; every claim is released below
+        _notif_log_failure("delegation batch preparation failed", exc)
+        _notif_release_turn(session)
+        for event, _text, claim in claimed:
+            release_event_delivery(event, claim)
+        return
+    if not block:
+        _notif_release_turn(session)
+        for event, _text, claim in claimed:
+            release_event_delivery(event, claim)
+        return
+    first_evt = claimed[0][0]
+    try:
+        accepted = _notif_submit(
+            f"__notif__{int(time.time() * 1000)}", sid, session, block,
+            "delegation batch dispatch failed", report_ownership_refusal=False,
+            display_kind="async_delegation_complete",
+            display_metadata=_async_delegation_display_metadata(first_evt),
+        )
+    except Exception:  # health: allow BLE001 -- a failed submit releases every claim below; the poller retries later
+        for event, _text, claim in claimed:
+            release_event_delivery(event, claim)
+        return
+    if not accepted:
+        for event, _text, claim in claimed:
+            _notif_defer_event(event, claim,
+                deferred.append if deferred is not None else registry.completion_queue.put)
+        if deferred is None:
+            _notif_refusal_backoff(session)
+        return
+    for event, _text, claim in claimed:
+        complete_event_delivery(event, claim)
+
+
+def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, completions=None, *, owned=False,
+                        delegations=None) -> bool:
     """Route one dequeued event: foreign (another live session owns it) → requeued, or onto ``deferred`` during the
     shutdown drain; unowned (addressed but unprovable — never adopt an orphan) → parked for a bounded window so the
     owner's resume can still claim it (``_notif_unowned_event``); ours (or ownerless legacy,
@@ -728,6 +796,9 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
         return True
     if evt_type == "completion" and completions is not None:
         completions.append((evt, text))
+        return True
+    if evt_type == "async_delegation" and delegations is not None:
+        delegations.append((evt, text))
         return True
     if not _notif_claim_turn(session):
         queue.put(evt)
@@ -790,6 +861,7 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
     """One ready snapshot: ownership and UI emission per event, one turn per completion run. Events this pass
     does not route (busy session, or an event whose routing raised) go back to ``deferred`` / the queue."""
     completions = []
+    delegations = []
     hand_back = deferred.append if deferred is not None else registry.completion_queue.put
     for index, event in enumerate(events):
         if event.get("type", "completion") != "completion":
@@ -797,13 +869,14 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
             completions = []
         try:
             routed = _notif_handle_event(sid, session, event, emitted, registry, fmt, deferred, completions,
-                                         owned=owned)
+                                         owned=owned, delegations=delegations)
         except Exception:
             # The snapshot is the only in-memory copy of everything after this event: hand it back, and the
             # failed delegation's offer to the ledger, before the caller logs the failure.
             for remaining in events[index + 1:]:
                 hand_back(remaining)
             _notif_dispatch_completions(sid, session, completions, registry, deferred)
+            _notif_dispatch_delegation_batch(sid, session, delegations, registry, deferred)
             from tools.async_delegation import return_completion_offer
             return_completion_offer(event)
             raise
@@ -812,6 +885,7 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
                 hand_back(remaining)
             break
     _notif_dispatch_completions(sid, session, completions, registry, deferred)
+    _notif_dispatch_delegation_batch(sid, session, delegations, registry, deferred)
 
 
 def _notification_poller_loop(stop_event: threading.Event, sid: str, session: dict) -> None:

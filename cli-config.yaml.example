@@ -742,6 +742,21 @@ compression:
   # cap above the window is a no-op. Survives model switches and fallback activations.
   # threshold_tokens: 200000
 
+  # Two-line async compaction (default prepare_ahead: true): a background summary starts at
+  # soft_threshold of the effective input window (soft_threshold_no_retrieval when the session
+  # has no session_search tool, clamped <= hard_threshold - 0.02) and the synchronous trigger
+  # blocks at hard_threshold. Set prepare_ahead: false to restore the legacy threshold: 0.50 path.
+  # prepare_ahead: true
+  # soft_threshold: 0.60
+  # hard_threshold: 0.92
+  # soft_threshold_no_retrieval: 0.85
+  # External constraint ledger: post-turn deterministic extraction from authenticated user text
+  # and the cap on the injected <constraint_ledger> block (tokens).
+  # ledger_extraction: true
+  # ledger_max_tokens: 500
+  # Char budget for the verbatim user-message section of a lean summary (prepare_ahead on).
+  # lean_user_messages_budget_chars: 8000
+
   # Existing Codex gpt-5.5 behavior: raise Hermes' compaction trigger to 85%
   # for the ChatGPT Codex OAuth route. Set false to opt back down to threshold.
   codex_gpt55_autoraise: true
@@ -1219,6 +1234,15 @@ skills:
   # Set to 0 to disable.
   creation_nudge_interval: 15
 
+  # Token budget for the <available_skills> block: min(catalog_budget_pct% of the
+  # model's context window, catalog_max_tokens), chars/4. Every skill name is always
+  # listed; descriptions go to pinned skills (hermes-agent + auto_load) then to the
+  # rest in 30-day-halflife usage order until the budget fills. 0 disables budgeting
+  # (legacy alphabetical render).
+  # catalog_budget_pct: 2.0
+  # catalog_max_tokens: 5000
+  # catalog_desc_max_chars: 1024
+
   # External skill directories — share skills across tools/agents without
   # copying them into ~/.hermes/skills/.  Each path is expanded (~ and ${VAR})
   # and resolved to an absolute path.  External dirs are read-only: skill
@@ -1227,6 +1251,34 @@ skills:
   # external_dirs:
   #   - ~/.agents/skills
   #   - /home/shared/team-skills
+
+# =============================================================================
+# Tool Search and tools[] window freeze
+# =============================================================================
+# Tool Search replaces second-class tools (MCP, plugins, non-first-class core
+# tools) with the tool_search / tool_describe / tool_call bridges.
+# "auto" is budget-gated: defer only when the second-class set exceeds
+# defer_max_tools (0 disables this count leg) OR its estimated schema tokens
+# exceed min(defer_max_tokens, auto_context_ratio x context window).
+# "on" always defers (pre-budget behavior); "off" disables the bridge.
+# tools:
+#   tool_search:
+#     enabled: auto
+#     defer_max_tools: 64
+#     defer_max_tokens: 27500
+#     auto_context_ratio: 0.15
+#     listing_max_tokens: 2000
+#   # Freeze tools[] for each compaction window; mid-window MCP/registry changes
+#   # arrive as a cumulative trailing user-message note instead of rewriting the
+#   # cached request prefix (unfreezes on compaction, /reload-mcp, model/PTC switch).
+#   freeze_per_compaction_window: true
+# computer_use:
+#   # Attach a compact semantic AX diff (~/+/- lines) after mutating actions and batches.
+#   semantic_diff: true
+#   # Max steps accepted by action='batch' (schema maxItems 15).
+#   batch_max_steps: 15
+#   # Max changed lines in the attached diff before an explicit truncation count.
+#   ax_diff_max_lines: 50
 
 # =============================================================================
 # Agent Behavior
@@ -1964,6 +2016,31 @@ delegation:
   # fallback_providers:                       # Fallback chain for delegated children (same entry format as the
   #   - provider: "openrouter"                # top-level list). Pinned children use only a declared child chain;
   #     model: "deepseek/deepseek-chat"       # unpinned children inherit when unset. [] disables fallback (#65038).
+
+  # Bounded FIFO admission queue for background units beyond max_concurrent_children (default: 20;
+  # 0 = disabled = the pre-queue behavior). A queued unit is recorded as state='queued' in the durable
+  # ledger and starts automatically when a slot frees. Non-coordinator sessions keep the synchronous
+  # fallback when the queue is full; coordinator mode never falls back and returns a rejection instead.
+  # max_queued_children: 20
+  # A unit paused on a human escalation releases its concurrency slot so the next queued unit can
+  # start; false keeps the slot occupied. At most max_pending_human_escalations per profile may be
+  # pending before FIFO dequeues pause (queued units stay queued).
+  # release_slot_on_human_wait: true
+  # max_pending_human_escalations: 5
+  # Coordinator reports (agent.role: coordinator) are capped at this many tokens (~4 chars/token;
+  # 4000 = ~16,000 chars; 0 disables the extra ceiling) and trimmed 50/50 head/tail with the child
+  # session id plus the spilled full-text pointer in the footer.
+  # coordinator_max_summary_tokens: 4000
+  # report_head_tail_ratio: 0.5
+  # Rolling window (seconds) for merging completion reports that arrive while a turn is active into
+  # one ordered state block delivered at the next turn boundary (0 disables batching).
+  # report_batch_window_seconds: 60
+  # Two-regime routing preset: "inherit" (children inherit the parent model unless delegation.model
+  # is set) or "asymmetric_flash" (children default to worker_model/worker_provider while the
+  # coordinator keeps its own model; an explicit delegation.model/provider still wins).
+  # routing_preset: "inherit"
+  # worker_model: ""
+  # worker_provider: ""
 
 # =============================================================================
 # Display

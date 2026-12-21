@@ -57,7 +57,7 @@ def test_compaction_over_an_unanswered_prompt_keeps_one_copy_of_every_row(sessio
         ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
     assert not any({MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS, RETIRED_DURABLE_ROWS} & set(m) for m in request)
     _turn(db, agent, cli, surface, 13, 5_000)
-    _turn(db, agent, cli, surface, 14, 200_000)  # real usage over the threshold: the next turn compacts first
+    _turn(db, agent, cli, surface, 14, 250_000)  # usage over the 0.92 hard line (235,520 of 256K): next turn compacts first
 
     _turn(db, agent, cli, surface, 15, 20_000)
 

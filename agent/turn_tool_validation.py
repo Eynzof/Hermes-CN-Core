@@ -39,7 +39,7 @@ class ToolValidationVerdict:
     action: str
     result: Optional[dict[str, Any]]
     mixed_invalid_batch: bool
-    blocked_results: Dict[int, str] = field(default_factory=dict)
+    blocked_results: dict[int, str] = field(default_factory=dict)
 
 
 def _preview_name(name: str) -> str:
@@ -67,6 +67,10 @@ def _route_deferred_call(agent, tc) -> str:
     from agent.tool_executor import _canonical_tool_name, _tool_search_scoped_names
     from tools.tool_search_catalog import TOOL_CALL_NAME
 
+    # A tool frozen into this window's tools[] that the live registry dropped is handled as a
+    # non-strike blocked call (unavailable message), never the invalid-name path.
+    if _unavailable_window_tool(agent, tc.function.name):
+        return "blocked"
     # A legacy alias (``process``) names a deferred tool too, and hints still spell it that way.
     name = _canonical_tool_name(tc.function.name)
     if TOOL_CALL_NAME not in agent.valid_tool_names or name not in _tool_search_scoped_names(agent):
@@ -91,6 +95,18 @@ def _route_deferred_call(agent, tc) -> str:
     return "routed"
 
 
+
+def _blocked_call_message(agent: Any, raw_name: str) -> str:
+    """Error text for a direct call ``_route_deferred_call`` blocked: unavailable-in-window first, else the gate hint."""
+    if gone := _unavailable_window_tool(agent, raw_name):
+        return (f"Tool '{gone}' is currently unavailable (server disconnected or removed). "
+                "It was present when this compaction window's tools[] was frozen; the live "
+                "registry no longer provides it. Use tool_search or the remaining tools.")
+    from agent.tool_executor import _canonical_tool_name
+    from agent.tool_search_activation import gate_message, session_key_of, second_class_gate
+    blocked_name = _canonical_tool_name(raw_name)
+    return second_class_gate(session_key_of(agent), blocked_name) or gate_message(blocked_name)
+
 def _partial_exit(agent, messages, conversation_history, api_call_count, final_response: str) -> dict[str, Any]:
     """Terminal partial result. Prior retries or an earlier tool batch leave a tool-result
     tail; close it as interrupt aborts do so the next turn is not tool→user (#48879).
@@ -107,6 +123,16 @@ def _partial_exit(agent, messages, conversation_history, api_call_count, final_r
     }, "truncated", True)
 
 
+
+def _unavailable_window_tool(agent: Any, raw_name: str) -> str:
+    """Name of a tool that was in the frozen tools[] snapshot but left the live registry ("" otherwise)."""
+    from agent.mcp_tools_delta import unavailable_in_window
+    if unavailable_in_window(agent, raw_name):
+        return raw_name
+    from agent.tool_executor import _canonical_tool_name
+    canonical = _canonical_tool_name(raw_name)
+    return canonical if canonical and unavailable_in_window(agent, canonical) else ""
+
 def validate_tool_calls(
     agent: Any, assistant_message: Any, finish_reason: str, *, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
@@ -120,7 +146,7 @@ def validate_tool_calls(
 
     tool_calls = assistant_message.tool_calls
     valid_names = agent.valid_tool_names
-    blocked_gate: Dict[int, str] = {}
+    blocked_gate: dict[int, str] = {}
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
         return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch,
@@ -147,11 +173,7 @@ def validate_tool_calls(
                 repaired_ids.add(id(tc))
                 continue
             if route == "blocked":
-                from agent.tool_executor import _canonical_tool_name
-                from agent.tool_search_activation import gate_message, session_key_of, second_class_gate
-                blocked_name = _canonical_tool_name(tc.function.name)
-                gate = second_class_gate(session_key_of(agent), blocked_name) or gate_message(blocked_name)
-                blocked_gate[id(tc)] = tool_error(gate)
+                blocked_gate[id(tc)] = tool_error(_blocked_call_message(agent, tc.function.name))
                 continue
             repaired = agent._repair_tool_call(tc.function.name)
             if repaired:
@@ -202,7 +224,7 @@ def validate_tool_calls(
             # Blocked second-class calls are self-correctable: no invalid-name strike.
             agent._invalid_tool_retries = 0
             agent._buffer_vprint(
-                f"⚠️  Deferred tool call(s) blocked before tool_search — sending Call tool_search first hint")
+                "⚠️  Deferred tool call(s) blocked before tool_search — sending Call tool_search first hint")
 
         append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
         # See _invalid_tool_name_error_content for the blank-name anti-priming rationale (#47967).

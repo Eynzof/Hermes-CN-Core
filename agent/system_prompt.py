@@ -852,6 +852,13 @@ def invalidate_system_prompt(agent: Any) -> None:
     """
     agent._cached_system_prompt = None
     agent._cached_system_prompt_static = None
+    # A rebuilt prompt opens a new compaction window: drop the frozen tools[] snapshot and the
+    # staged delta state so the next answered turn freezes the fresh array (model switch, PTC-mode
+    # switch, compaction boundary all invalidate the prompt through here).
+    agent._window_tools_frozen = False
+    agent._window_tools_snapshot = {}
+    agent._mcp_tools_note = None
+    agent._mcp_tools_told = None
     if hasattr(agent, "_plugin_system_prompt_sections_snapshot"):
         agent._plugin_system_prompt_sections_previous = agent._plugin_system_prompt_sections_snapshot
         del agent._plugin_system_prompt_sections_snapshot

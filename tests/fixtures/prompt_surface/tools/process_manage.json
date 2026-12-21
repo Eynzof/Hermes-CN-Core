@@ -1,0 +1,69 @@
+{
+  "description": "Poll, wait on, send input to, or kill terminal(background=true) processes. Completed results remain retrievable by session_id when resuming their owning conversation (up to 7 days, newest 64 results per profile; rolling output tail). poll: status + new output. log: full output, paged. wait: block until exit or timeout (partial output on timeout). write vs submit: submit appends Enter — use it to answer prompts; write sends raw bytes, no newline. close: EOF stdin. kill: terminate. handoff (subagents only): transfer a running process you started to your parent agent, which then receives its completion; `data` = one sentence on its purpose. Subagent-owned processes are otherwise killed when the subagent finishes and their notifications never reach the parent. Prefer wait with pattern= for mid-process signals (server readiness, migration-done) instead of blind polling; inactivity_timeout= returns early on output silence. poll takes offset= for new-output-only reads; log takes output_path= to export the full accumulated buffer to a file.",
+  "name": "process_manage",
+  "parameters": {
+    "properties": {
+      "acknowledge": {
+        "description": "'poll' on an exited process: you handled its result, so skip its notify_on_complete turn.",
+        "type": "boolean"
+      },
+      "action": {
+        "enum": [
+          "list",
+          "poll",
+          "log",
+          "wait",
+          "kill",
+          "write",
+          "submit",
+          "close",
+          "handoff"
+        ],
+        "type": "string"
+      },
+      "block": {
+        "description": "With action='poll': block until the process exits or `timeout` elapses (same as action='wait'). kimi-style convenience: process(action='poll', block=true).",
+        "type": "boolean"
+      },
+      "data": {
+        "description": "Stdin text for write/submit; purpose sentence for handoff.",
+        "type": "string"
+      },
+      "inactivity_timeout": {
+        "description": "With action='wait': return early with partial output after this many seconds of output SILENCE while the process still runs (status='timeout', inactivity_timeout=true). Default 120 when pattern is set, so a silent process never blocks you forever.",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "limit": {
+        "description": "Max log lines.",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "description": "Log line offset (default: last 200).",
+        "type": "integer"
+      },
+      "output_path": {
+        "description": "With action='log'/'wait': also write the FULL accumulated output to this file (absolute path, or 'auto' for a session temp file) so you can page the middle of a long log that the 200KB rolling window may have dropped.",
+        "type": "string"
+      },
+      "pattern": {
+        "description": "Regex to wait for in NEW output (with action='wait'). Returns as soon as it matches (status='matched', wait_matched=true) even while the process keeps running — the blocking counterpart of watch_patterns. Use for server-readiness signals instead of polling.",
+        "type": "string"
+      },
+      "session_id": {
+        "description": "From terminal background output; any unique prefix works ('4dae' for proc_4dae56ca81f6). Required except for 'list'.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Max seconds for 'wait'.",
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  }
+}

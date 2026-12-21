@@ -118,6 +118,83 @@ def _get_max_concurrent_children() -> int:
         )
     return result
 
+def _get_max_queued_children() -> int:
+    """delegation.max_queued_children: bounded FIFO admission queue size (0 = disabled)."""
+    return _knob(
+        "max_queued_children", None, lambda v: max(0, int(v)), 20,
+        "delegation.max_queued_children=%r is not a valid integer; using default 20",
+    )
+
+
+def _get_release_slot_on_human_wait() -> bool:
+    raw = _cfg().get("release_slot_on_human_wait", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("false", "0", "no", "off", "none", "")
+    return bool(raw)
+
+
+def _get_max_pending_human_escalations() -> int:
+    return _knob(
+        "max_pending_human_escalations", None, lambda v: max(1, int(v)), 5,
+        "delegation.max_pending_human_escalations=%r is not a valid integer; using default 5",
+    )
+
+
+def _get_coordinator_max_summary_tokens() -> int:
+    return _knob(
+        "coordinator_max_summary_tokens", None, lambda v: max(0, int(v)), 4000,
+        "delegation.coordinator_max_summary_tokens=%r is not a valid integer; using default 4000",
+    )
+
+
+def _get_report_batch_window_seconds() -> float:
+    raw = _cfg().get("report_batch_window_seconds", 60)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _get_report_head_tail_ratio() -> float:
+    raw = _cfg().get("report_head_tail_ratio", 0.5)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.1, min(0.9, value))
+
+
+def _get_routing_preset() -> str:
+    raw = str(_cfg().get("routing_preset") or "inherit").strip().lower()
+    return raw if raw in ("inherit", "asymmetric_flash") else "inherit"
+
+
+def _get_worker_model() -> str:
+    return str(_cfg().get("worker_model") or "").strip()
+
+
+def _get_worker_provider() -> str:
+    return str(_cfg().get("worker_provider") or "").strip()
+
+
+def _routing_preset_overrides(cfg: dict) -> dict:
+    """Child model/provider defaults from delegation.routing_preset (explicit config wins)."""
+    preset_raw = cfg.get("routing_preset") if isinstance(cfg, dict) else None
+    preset = str(preset_raw or "").strip().lower() or _get_routing_preset()
+    if preset != "asymmetric_flash":
+        return {}
+    worker_model = str(cfg.get("worker_model") if cfg.get("worker_model") is not None
+                       else _get_worker_model()).strip()
+    worker_provider = str(cfg.get("worker_provider") if cfg.get("worker_provider") is not None
+                          else _get_worker_provider()).strip()
+    out: dict[str, str] = {}
+    if not str(cfg.get("model") or "").strip() and worker_model:
+        out["model"] = worker_model
+    if not str(cfg.get("provider") or "").strip() and worker_provider:
+        out["provider"] = worker_provider
+    return out
+
+
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
     completion messages that land as each finishes. Off = one consolidated message when the whole call is done."""
@@ -504,6 +581,9 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     ``provider`` set → full bundle via the runtime provider system (same path as CLI/gateway startup); neither →
     None values, child inherits everything. ``request_overrides`` is honored on every branch. Raises ValueError
     with a user-facing message."""
+    preset = _routing_preset_overrides(cfg)
+    if preset:
+        cfg = {**cfg, **preset}
     values = {k: str(cfg.get(k) or "").strip() or None for k in ("model", "provider", "base_url", "api_key")}
     values["api_mode"] = str(cfg.get("api_mode") or "").strip().lower() or None
     explicit_request_overrides = cfg.get("request_overrides") if isinstance(cfg.get("request_overrides"), dict) else None

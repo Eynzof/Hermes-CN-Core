@@ -1,0 +1,57 @@
+{
+  "description": "Moss speech-to-text: transcribe an audio file into text, with optional multi-speaker diarization (moss-transcribe-diarize-pro). Accepts a local file path, a `file_id:<id>` handle, or a public URL. Returns {transcript} and, when diarized, {segments} with start/end/text/speaker. With async_mode=true it returns a task_id; call again with that task_id to poll for the result.",
+  "name": "moss_transcribe",
+  "parameters": {
+    "properties": {
+      "async_mode": {
+        "description": "Start an async task and return its task_id; poll it by calling moss_transcribe with task_id.",
+        "type": "boolean"
+      },
+      "audio_path": {
+        "description": "Audio to transcribe: a local file path, a `file_id:<id>` handle from a previous Moss file upload, or a public URL. Localhost/private URLs are rejected.",
+        "type": "string"
+      },
+      "diarize": {
+        "description": "When true, force moss-transcribe-diarize-pro and return speaker-separated segments.",
+        "type": "boolean"
+      },
+      "keyterms": {
+        "description": "Vocabulary boost terms (≤20, ≤30 chars each). Only supported on the diarize-pro model; ignored otherwise.",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 20,
+        "type": "array"
+      },
+      "language": {
+        "description": "Optional language hint (logged/ignored by the backend — Moss has no language param).",
+        "type": "string"
+      },
+      "model": {
+        "description": "Transcription model. Diarization automatically uses moss-transcribe-diarize-pro when diarize=true.",
+        "enum": [
+          "moss-transcribe-1.0",
+          "moss-transcribe-diarize-pro"
+        ],
+        "type": "string"
+      },
+      "response_format": {
+        "description": "Response shape. json returns text + segments.",
+        "enum": [
+          "json",
+          "text",
+          "diarized_json"
+        ],
+        "type": "string"
+      },
+      "task_id": {
+        "description": "When set, poll a previously-started async transcription (from async_mode=true) and return its final result.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "audio_path"
+    ],
+    "type": "object"
+  }
+}

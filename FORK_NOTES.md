@@ -25,6 +25,10 @@ now — root-level output only — which is what `scripts/build` needs to stay a
 
 | ID | Target file | What it does | Why we need it | Upstream status |
 |---|---|---|---|---|
+| P-079 | `tools/async_delegation.py`, `tools/delegate_tool_config.py`, `tools/delegate_tool_dispatch.py`, `tools/delegate_tool_results.py`, `agent/coordinator_mode.py` (new), `gateway/run_notifications_batch.py` (new), `gateway/run_notifications.py`, `tui_gateway/session_notifications.py`, `hermes_cli/config_defaults.py`, `cli-config.yaml.example`, tests | MiniMax-Code efficiency primitives M6a (Stage 3): bounded FIFO admission queue for background delegation (`delegation.max_queued_children` 20, 0 = disabled = old immediate rejection); at capacity a unit is recorded `state='queued'` (durable ledger + `list_async_delegations`) and `_dequeue_next` starts the oldest queued unit of the same profile when a slot frees (finalize, cancel, awaiting-human), preserving the dispatching contextvars so the launch runs in the owning profile scope; the stall monitor skips queued units (`_started` set by the worker) and the executor pool sizes by live workers. `mark_awaiting_human` releases the slot and dequeues the next unit (cap `delegation.max_pending_human_escalations` 5 pauses dequeues); `interrupt_all` / `interrupt_for_session` cancel queued and awaiting-human units of their scope as `interrupted` (queued: "Interrupted before start", no dequeue) so `/stop` and session end strand nothing, and `recover_abandoned_delegations` reports a dead owner's queued row as never started instead of leaving it in the ledger forever. Coordinator mode (`agent.role: coordinator`, coordinator toolset or `agent.coordinator_mode`) never falls back to a synchronous run: an at-capacity dispatch returns `status: rejected` with a note; non-coordinator sessions keep the sync fallback (and the dispatch handle carries `queued: [ids]` + a queued note). Coordinator reports are capped at `delegation.coordinator_max_summary_tokens` 4000 (~16,000 chars, 0 disables) beside `max_summary_chars` and trimmed 50/50 head/tail (`report_head_tail_ratio` 0.5, non-coordinator callers keep 75/25) with the child session id + spill pointer in the footer (`head_tail_with_footer(..., head_ratio=, session_id=)`); `gateway/run_notifications.py` orders a multi-report batch via `gateway/run_notifications_batch.order_pairs` (awaiting_human/failed/review_failed → completed → running, deduped by delegation id, claims/watermarks unchanged; a batch whose child failed sorts as failed) and the TUI notification poller delivers multiple `async_delegation` events as ONE ordered state block (`_notif_dispatch_delegation_batch`, `render_state_block`) through the existing claim/ack path. `delegation.routing_preset` (`inherit` | `asymmetric_flash`) with `worker_model` / `worker_provider` gives children the worker route while explicit `delegation.model` / `provider` still win. | Paper §M6.2/§M6.3: at-capacity background calls either ran synchronously (blocking the orchestrator) or were rejected, paused workers kept their slot, and completion reports arrived as separate messages in arrival order. The queue, slot release and ordered state block are generic; coordinator role remains opt-in. | Worth upstreaming (queue, report ordering, routing preset); coordinator mode is a fork-side opt-in |
+| P-078 | `agent/prepared_compaction.py`, `agent/context_compressor.py`, `agent/agent_init.py`, `agent/constraint_ledger.py` (new), `hermes_state_common.py`, `agent/turn_finalizer.py`, `agent/turn_context.py`, `tools/delegate_tool_child_run.py`, `tools/delegate_tool.py`, `tools/session_search_tool.py`, `tools/browser_use_compact.py` (new), `tools/browser_use_cli.py`, `tools/computer_use/ax_diff.py` (new), `tools/computer_use/schema.py`, `tools/computer_use/tool.py`, `hermes_cli/config_defaults.py`, `cli-config.yaml.example`, `tests/fixtures/prompt_surface/`, `agent/inline_tool_executors.py`, tests | MiniMax-Code efficiency primitives M4+M5 (Stage 2). Two-line async compaction: `compression.prepare_ahead` defaults true, `soft_threshold` 0.60 starts the background pass (`soft_threshold_no_retrieval` 0.85 when `session_search` is unavailable, clamped below hard−0.02), `hard_threshold` 0.92 is the synchronous trigger (legacy threshold 0.50 only when prepare_ahead false; absolute threshold_tokens cap still lowers it), prepared summary budget capped at min(0.2×soft, 25,000) tokens, lean verbatim user budget uses `lean_user_messages_budget_chars` 8,000 (ledger block prepended outside that budget), recovery footer names `session_search(include_tools=true)`. External persistent constraint ledger (`constraint_ledger` table in state.db; add/list/supersede/close/expire; sanitized via memory_tool_store threat scanner; authenticated role="user" deterministic extraction post-turn; `<constraint_ledger>` injected into lean summaries and child briefs; extraction config `ledger_extraction`, cap `ledger_max_tokens` 500; expiry sweep on the turn thread). `session_search` gains `include_tools` (tool rows via LIKE fallback) and one-hop child-session pointer drill-down. Browser `browser_exec` gets `inspect_compact()` (one-line actionable refs e1..eN + truncation + query_element) and live AX locators `by_role/by_label/by_text` with auto-wait; `_HELPERS_DIGEST` one-sentence update. `computer_use` gains `action="batch"` (fail-closed up-front safety + approvals, max 15 steps, stop at first failed/unverified step), semantic AX diff (`ax_diff.py`, `_LAST_AX_MAP` bounded LRU, extra mode="ax" capture after mutating actions/batches, `computer_use.semantic_diff` default true, `ax_diff_max_lines` 50, skip wait/list/capture/focus), and `action="zoom"` (crop latest full-res frame, returns origin_x/origin_y/scale_x/scale_y mapping + image; requires a prior capture). Also fixed inline-tool gate: second-class activation gating only applies while `tool_call` is in the session's tools[] (budget-gated auto sends small toolsets inline). | Paper §3.4/§3.5/§3.6: compaction blocking stalls + lost constraints, verbose browser/CU perception. Budgets/knobs all default-on only where safe; ledger is additive/visible and threat-scanned; PTC not involved. | Two-line compaction, ledger, include_tools and AX diff/zoom/batch are generic; upstream-worthy |
+| P-077 | `tools/tool_search.py`, `tools/tool_search_catalog.py`, `tools/tool_search_validation.py`, `tools/mcp_tool_agent.py`, `agent/mcp_tools_delta.py` (new), `agent/skills_index_budget.py` (new), `agent/skills_index_delta.py`, `agent/prompt_builder.py`, `agent/skill_utils.py` (read-only import), `agent/turn_context.py`, `agent/turn_response_check.py`, `agent/system_prompt.py`, `agent/turn_tool_validation.py`, `tools/skill_usage.py`, `hermes_cli/config_defaults.py`, `cli-config.yaml.example`, `pyproject.toml`, `uv.lock`, `tests/fixtures/prompt_surface/`, tests | MiniMax-Code efficiency primitives M1+M2 (Stage 1): `tools.tool_search.enabled: "auto"` becomes budget-gated (defer only when second-class count > 64 OR tokens > min(27.5k, 15% of context); `"on"` keeps the old always-defer override, `"off"` unchanged, connectors unchanged); the assembled `tools[]` is frozen per compaction window after the first answered turn (`tools.freeze_per_compaction_window`, default true) and mid-window MCP/registry add/remove/schema changes ride one cumulative trailing user-message note (`agent/mcp_tools_delta.py`, `consume_mcp_tools_note`) while removed-tool direct calls return a non-strike "currently unavailable" error; unfreezes at compaction, explicit `/reload-mcp`, model switch (`invalidate_system_prompt`) and PTC-mode switch; catalog listing default 4000 → 2000; `jsonschema==4.26.0` promoted to a direct pinned dependency (`uv.lock` updated by `uv lock`, no version churn). `<available_skills>` gets a token budget (`skills.catalog_budget_pct` 2.0, `catalog_max_tokens` 5000, `catalog_desc_max_chars` 1024 = min(2% of window, 5000) tokens of the index lines), pinned `hermes-agent` + `skills.auto_load` descriptions, 30-day half-life decayed usage ranking quantized to deterministic log2 tiers (`tools/skill_usage.py::decayed_usage_weights`), every skill name still listed via `[names only]` when descriptions don't fit, and budget 0 restores the legacy alphabetical bytes; skills delta notes now detect description edits (`Descriptions updated` section) and keep the cumulative full-diff contract. | Paper §3.2/§3.4: small toolsets paid a search round trip for no prefix gain, mid-window registry edits re-prefilled the whole conversation, and the skills index ballooned at scale. Budget/usage ranking plus description-aware notes close those gaps without touching the cached prompt mid-session. | Both are generic prompt-caching wins; 0 kills either feature via config |
+| P-076 | `tools/tool_search.py`, `tools/tool_search_policy.py`, `tools/tool_search_validation.py`, `agent/tool_search_activation.py`, `model_tools.py`, `tools/registry.py`, `agent/turn_tool_validation.py`, `agent/turn_tool_round.py`, `agent/prompt_builder.py`, `gateway/session.py`, `tui_gateway/agent_factory.py`, `hermes_cli/config_defaults.py`, tests | (Context row for HEAD 490eec11c7 "deferred tool search", merged before this pass and recorded here for numbering.) First-class whitelist policy + activation gate + BM25/CJK catalog + prefix-preserving MCP refresh landed in tree. | Pre-existing fork work referenced by analyze.md as P-076. | n/a (already in tree) |
 | **P-075** | `tools/environments/shell_detect.py` (new), `tools/environments/shell_modes.py`, `tools/terminal_tool_shell_mode.py`, `tools/terminal_tool.py`, `tools/code_execution_tool.py`, `tests/tools/test_shell_detect.py` (new), `tests/tools/test_shell_detect_corner_cases.py` (new), `tests/tools/test_terminal_auto_shell.py` (new), `tests/tools/test_terminal_shell_mode.py`, `tests/tools/test_terminal_dynamic_description.py`, `tests/fixtures/prompt_surface/` | **`shell` defaults to `auto`, and the command picks the shell.** On a host that can run both, the command text is parsed — POSIX/bash syntax runs in Git Bash, a cmdlet / `$var` / `@{…}` / PowerShell operator runs in PowerShell, and a command both shells accept keeps the configured default — and the result names what answered (`"shell": "bash"`, `"shell_mode": "auto"`). On a host with one shell there is nothing to detect and nothing is said. | P-073 gave the tool a per-call shell but left the choice to the model, which had to know its host before writing a line; guessing wrong costs a turn (POSIX text in PowerShell, a cmdlet in bash). Detection is what makes `auto` a safe default. | Worth upstreaming: the parser is generic and a tool that reads its own command is a real gain |
 | **P-074** | `agent/prompt_builder.py`, `tools/terminal_tool.py`, `tools/terminal_tool_shell_mode.py`, `tools/environments/shell_modes.py`, `tools/code_execution_tool.py`, `tools/browser_use_cli.py`, `scripts/ci/prompt_surface.py`, `tests/fixtures/prompt_surface/`, `tests/agent/test_oneshot_footprint.py` | **The prompt surface is measured, and the verbose blocks are back to their dieted size.** All 9 system-prompt surfaces and 25 tool schemas were rendered and audited; every rule was kept and restated once, in one place: `terminal` 2,068 to 1,328 chars, `execute_code` 2,444 to 1,699, `browser_exec` 2,532 to 1,975, the `## Skills` preamble 1,414 to 752, memory guidance 1,036 to 739, parallel/task/help guidance -256/-97/-52. `scripts/ci/prompt_surface.py` now renders on Windows (psutil import order, USERPROFILE, 8.3 short paths, LF-only output), and the committed snapshot was regenerated to describe this fork's real schema instead of upstream's. | The fork's official prompt snapshot was stale enough that its own CI check could never pass, so no prompt change since the last upstream sync could be reviewed as prompt text. Rendering on Windows is the only way this fork can see what it ships, and the audit found four blocks that had regrown to restate what another block in the same request already said. | Worth upstreaming the renderer fixes and the `_TOOL_STUBS` drift fix; the prose trims follow upstream's own diet commits |
 | **P-073** | `tools/environments/shell_modes.py` (new), `tools/environments/local_shell_mode.py` (new), `tools/terminal_tool_shell_mode.py` (new), `tools/process_registry_shell.py` (new), `tools/environments/local.py`, `tools/terminal_tool.py`, `tools/terminal_tool_background.py`, `tools/process_registry.py`, `tests/tools/test_shell_modes.py` (new), `tests/tools/test_terminal_shell_mode.py` (new), `tests/tools/test_terminal_dynamic_description.py` | **Both shells, one terminal tool.** `terminal(shell="bash"|"pwsh")` runs a single command under Git Bash (native POSIX syntax always translated by `bash_fix`) or PowerShell (7 when installed, else 5.1 with PS7 syntax always down-levelled by `pwsh_fix`/`pwsh_transform`), and a mode the host cannot run is REFUSED with an actionable error instead of silently running the other shell. | Windows users switch between POSIX build scripts and PowerShell tooling in one session; the old surface made that a config-only, session-wide choice, and `terminal.shell: bash` on a box without Git for Windows silently ran PowerShell (POSIX syntax in the wrong shell). | Worth upstreaming — a per-call shell is generic, and the availability-aware schema text is the difference between a retry and a wasted turn |
@@ -1480,3 +1484,162 @@ asserting WHICH shell answered), plus the updated `test_shell_modes.py`, `test_t
 `tool_tokens` 10,049 → 10,127); `tests/ci/test_prompt_surface.py` is green.
 **Should we upstream?** Yes. `auto` is the only sane default for a per-call shell, the parser has no fork
 specifics in it, and the one-shell silence is what keeps the result envelope free of noise.
+
+P-077: Stage 1 of the MiniMax-Code efficiency plan — budget-gated Tool Search, tools[] window freeze, budgeted skills index
+**Symptom / need.** Tool Search's `"auto"` deferred even tiny stock toolsets (every session paid a search round trip for no
+prefix gain), between-turn MCP refreshes could drop/append tools and move the cached request prefix mid-window, the
+embedded catalog defaulted to 4,000 tokens, jsonschema was only transitive, `<available_skills>` had no aggregate budget
+or usage ranking (alphabetical, 60-char clips), and a mid-session skill description edit produced no delta note.
+**What was implemented (working tree only, no commit).**
+1. **tools/tool_search.py + config_defaults.py.** `ToolSearchConfig` gains `defer_max_tools` (64), `defer_max_tokens`
+   (27,500), `auto_context_ratio` (0.15); `should_activate(..., deferrable_count=...)` treats `"auto"` as budget-gated
+   (count > defer_max_tools OR tokens > min(defer_max_tokens, ctx x ratio)), `"on"` as always-defer, `"off"` never,
+   connectors always active; `assemble_tool_defs` passes the deferrable count; `listing_max_tokens` default 4000 → 2000
+   (also `tools/tool_search_catalog.py::build_catalog_listing_with_form`). Stock sessions now send all tools eager with no
+   bridge; `tools.freeze_per_compaction_window: true` added under `tools`.
+2. **agent/mcp_tools_delta.py (new).** `snapshot_from_defs` (sha256[:12] of canonical function schema), `freeze_window_tools`
+   (idempotent, config-gated, called from `agent/turn_response_check.py` after the first accepted response),
+   `unfreeze_window_tools`, `stage_tools_index_note` (cumulative added/removed/changed note, deduped by diff signature,
+   accurate-again when reverted), `unavailable_in_window`. `tools/mcp_tool_agent.py::refresh_agent_mcp_tools` stages the note
+   and returns `set()` without publishing when frozen + `preserve_prefix` + config on; a non-prefix-preserving rebuild
+   (explicit reload, compaction) unfreezes first. `agent/turn_context.py` consumes the note through `_merge_gateway_notes`
+   (one-shot trailing user-message channel), and the between-turns fast path runs while frozen too. `invalidate_system_prompt`
+   clears the window state (model/PTC switch/compaction). `agent/turn_tool_validation.py` turns a direct call to a
+   frozen-then-deregistered tool into a non-strike blocked error (`unavailable_in_window`).
+3. **Dependency.** `pyproject.toml` pins `jsonschema==4.26.0; python_version >= '3.14'` as a direct dependency; `uv.lock`
+   was refreshed with `uv lock` (two added link lines, no version churn; `hermes pm lock`'s install path failed on the
+   lock-check before the update, so `uv lock` was run with the store's pinned uv).
+4. **agent/skills_index_budget.py (new) + agent/prompt_builder.py + tools/skill_usage.py.** `<available_skills>` renderer
+   takes `catalog_budget_pct` 2.0 / `catalog_max_tokens` 5000 / `catalog_desc_max_chars` 1024 (clamped; 0 disables and
+   reproduces the legacy alphabetical bytes). Pinned skills (`hermes-agent` + `skills.auto_load`) keep full descriptions;
+   the rest are ranked by `(-usage_tier, name)` with `usage_tier = min(4, int(log2(w+1)))` from the new read-only
+   `decayed_usage_weights` (30-day half-life over use/view counts); every name always stays (described rows + trailing
+   `[names only]` lines). Snapshot version 6 stores `description_long` (unclipped normalized description; the 60-char
+   `clip_skill_description` contract is untouched for other callers). Cache key includes budget/desc/pinned, not usage.
+5. **agent/skills_index_delta.py.** Third diff class + `Descriptions updated ...` section; notes carry full-diff rows so a
+   second edit supersedes correctly; parsing/round-trip handles added/changed rows and removed names; fresh-agent
+   read-back from transcript preserved.
+6. **Tests + snapshot.** New: tests/tools/test_tool_search_auto_gate.py, tests/agent/test_mcp_tools_delta.py,
+   tests/tools/test_window_tools_freeze.py, tests/agent/test_skills_catalog_budget.py,
+   tests/agent/test_skills_index_delta_descriptions.py, tests/tools/test_skill_usage_decay.py; packaging invariant in
+   tests/test_project_metadata.py; bridge-mechanics fixtures pinned to enabled `"on"` (and `require_search_first: false`
+   where the test exercises fork carrier wiring, not the activation gate) in tests/agent/test_plugin_session_fork_tool_search.py;
+   `tool_search_validation.not_deferrable_error` punctuation fixed to match its existing test ("first-class, directly-listed
+   tool"). Prompt surface regenerated: bridge tools (`tool_search`/`tool_describe`/`tool_call`) disappear, formerly deferred
+   stock tools appear inline, `execute_code.json` reflects the inlined available-tool list, and the memory guidance gains
+   the `session_search` sentence now that the tool is always listed.
+**Deliberate non-changes.** `"on"`/`"off"` and connector-bridge behavior untouched; `tools.freeze_per_compaction_window: false`
+restores the old prefix-preserving merge; `catalog_* = 0` restores legacy skills bytes; no usage data in the skills cache key.
+**Should we upstream?** Yes — the budget gate, window freeze note and budgeted skills renderer are generic prompt-cache wins.
+
+P-078: Stage 2 — two-line async compaction, external constraint ledger, compact browser/computer-use perception
+**Symptom / need.** Default compaction blocked the turn synchronously at threshold 0.50 with no retrieval hint for tool
+rows/child reports, superseded user instructions lived only in a 24K-char verbatim dump, `browser_exec` required raw AX
+walks for every inspection, and `computer_use` was one action per call with no compact before/after perception.
+**What was implemented (working tree only, no commit).**
+1. **Two-line async compaction.** `config_defaults.py` compression gains `prepare_ahead: True`, `soft_threshold: 0.60`,
+   `hard_threshold: 0.92`, `soft_threshold_no_retrieval: 0.85`, `ledger_max_tokens: 500`,
+   `lean_user_messages_budget_chars: 8000`, `ledger_extraction: True` (parsed with clamping in
+   `agent/agent_init.py::_parse_compression_config`, standalone `ContextCompressor` still defaults `prepare_ahead=False`).
+   `agent/prepared_compaction.py::effective_soft_tokens` uses the compressor's effective input window
+   (`_effective_input_window`), raises the soft line without `session_search`, clamps strictly below the hard line;
+   `_blocked()` uses it instead of the removed `PREPARE_BAND_RATIO`; `_worker_copy` caps `_prepared_summary_cap` at
+   min(0.2×soft, 25,000) which `ContextCompressor._compute_summary_budget` honours on the prepared path only;
+   `ContextCompressor.threshold_tokens`/`_derive_trigger` use the hard threshold when `prepare_ahead` is on (per-model
+   override + raise-only small-context floor + absolute cap preserved); lean verbatim user section takes the configured
+   budget; ledger block is prepended before it (never consumes its budget).
+2. **External constraint ledger (`agent/constraint_ledger.py`).** `constraint_ledger` table + index appended to
+   `hermes_state_common.SCHEMA_SQL`; SQLite access through `SessionDB` under `get_hermes_home()`;
+   `add_entry/close_entry/expire_due/active_entries/render_ledger_block/extract_from_user_message/maybe_extract_from_turn`.
+   Entries are stripped/length-capped to 500 chars, fail closed through `tools.memory_tool_store._scan_memory_content`,
+   only from authenticated role="user" text (role="tool"/dict message with other role adds nothing), paste heuristics skip
+   >2,000-char messages, ≤3 entries per message, idempotent per message hash + active-content dedupe. Post-turn extraction
+   hooked in `agent/turn_finalizer.py` (skips vetoed turns); expiry sweep runs on the turn thread in
+   `prepared_compaction.maybe_prepare`; active entries (open questions last) render as `<constraint_ledger>` in lean
+   summaries and delegated child briefs. `agent/turn_context.py` captures `_current_turn_user_text` for the brief.
+3. **Delegated child brief.** `_build_child_goal_message` / `_apply_child_brief` prepend verbatim triggering user words
+   (truncated ~1,000 chars) and the parent session's ≤500-token ledger block; absent inputs omit headings; child builds
+   carry `_delegate_user_words` and `_delegate_parent_session_id`.
+4. **On-demand retrieval.** `session_search` schema/signature gain `include_tools` (default false) which adds `"tool"`
+   to the role filter (existing LIKE fallback); discovery follows explicit child session pointers (`<task-report
+   session_id=...>` / session-id tokens in query or hydrated results) at most one hop, capped by the hit limit; recovery
+   footer keeps its exact hints and adds the `session_search(include_tools=true)` line. Inline executor passes the new
+   arg through the schema handler.
+5. **Compact browser perception.** `tools/browser_use_compact.py` defines `COMPACT_HELPERS_PREAMBLE` (compiles free of
+   f-strings/triple-quote clashes): `inspect_compact(max_elements, scope_selector, print_result)` prints refs e1..eN with
+   href/value/disabled/checked/expanded annotations, explicit truncation count, scope-selector miss note, and
+   `query_element(ref)`; `by_role/by_label/by_text` locators with `.click/.fill/.input_value/.wait_for/.count` over live
+   AX/CDP polling (auto-wait, RuntimeError on timeout/miss). Injected in `browser_exec` after `_OWN_TAB_PREAMBLE` (once
+   per script); `_HELPERS_DIGEST` names them in one sentence (P-074 diet).
+6. **Batched / diffed computer_use.** `schema.py` adds `batch` + `zoom` actions, `steps` (maxItems 15) and `region`
+   properties. `tool.py` adds `_batch_plan` (fail-closed safety + up-front approval scopes per step in
+   `handle_computer_use`, max `computer_use.batch_max_steps`, nested batch rejected, defaults mode/app/pid/window_id),
+   `_do_batch` (sequential, stops at first failed/unverified step, JSON result with completed_steps/total_steps/failed_at/
+   reason/results/diff), `ax_diff.py` pure `signature/map_from_elements/diff` (`~`/`+`/`-`, numeric ref order, max_lines
+   truncation count), bounded `_LAST_AX_MAP` LRU cleared by session release/reset, `_post_action_ax_diff` extra
+   mode="ax" capture after mutating actions/batches (skipped for capture/zoom/wait/list/focus_app, `semantic_diff:
+   false`, or a previous map above `ax_max_elements`), and `_do_zoom` cropping the latest stored full frame through
+   `vision_tools_image_prep._crop_image_region` with origin_x/origin_y/scale_x/scale_y mapping (capture-first error,
+   clamping/zero-area rejection, optional downscale to 1456px).
+7. **Config/example + prompt surface.** Defaults above mirrored in `cli-config.yaml.example` (comments only). Prompt
+   surface regenerated: `browser_exec.json` (helper digest), `computer_use.json` (batch/zoom/steps/region),
+   `session_search.json` (include_tools), plus the Stage 1 inlining changes.
+8. **Tests.** New: tests/agent/test_prepared_compaction_thresholds.py, tests/agent/test_constraint_ledger.py,
+   tests/tools/test_session_search_include_tools.py, tests/tools/test_browser_use_compact.py, tests/tools/test_ax_diff.py,
+   tests/tools/test_computer_use_zoom.py, tests/tools/test_computer_use_batch.py (placed under tests/tools/ to mirror the
+   source tree; tests/computer_use/ does not exist in this fork). Updated tests/agent/test_prepared_compaction.py for the
+   new defaults/thresholds.
+**Deliberate non-changes.** `prepare_ahead: false` restores the legacy 0.50 path; compression `threshold` and
+`threshold_tokens` remain for legacy and as a hard cap; no LLM ledger extractor; no /ledger slash command added (API
+functions exposed; noted as deferred); browser/CU approvals and safety gates unchanged (batch checks up front, fails closed).
+**Known pre-existing failures (not introduced here, reproduced in P-074):** 4 `tests/tools/test_browser_use_cli.py::
+TestExecHybridPrivateUrlRouting` cases (no managed browser CLI in this environment).
+
+**Tests updated for the new defaults.** `tests/agent/test_in_place_preflight_rewind.py` and `tests/agent/test_in_place_merged_user_rows.py` push the simulated turn-14 usage past the 0.92 hard line (250,000 of 256K tokens) so turn-start compaction still fires under `prepare_ahead: true`; `tests/agent/test_skills_index_format.py` asserts the budgeted catalog row contract (1024-char word-boundary clip) with a separate legacy 60-char render test; `tests/agent/test_notification_turn_empty_reply.py` keeps its no-tools stub for the whole test so a between-turn refresh cannot look like a registry change.
+**Should we upstream?** Yes for two-line compaction, the ledger (with the security caveats), `include_tools`/child
+pointer, and computer_use batch/AX diff/zoom. Browser compact preamble is generic too.
+
+
+P-079: Stage 3 (M6a) — FIFO admission queue, awaiting-human slot release, coordinator report cap/batching, routing preset
+**Symptom / need.** A background delegation call at `max_concurrent_children` either ran synchronously (blocking the
+orchestrator turn for the whole batch) or was rejected; a child paused on a human task kept its slot; coordinator completion
+reports arrived as separate messages in arrival order with a 75/25 trim; two-regime model pairing (frontier orchestrator,
+cheap workers) had to be spelled out as `delegation.model` overrides.
+**What was implemented (working tree only, no commit).**
+1. **FIFO queue + awaiting-human slot release (`tools/async_delegation.py`).** `delegation.max_queued_children` (default
+   20, 0 = disabled), `release_slot_on_human_wait` (default true), `max_pending_human_escalations` (default 5).
+   `_QUEUED_STATE` / `_AWAITING_HUMAN_STATE` are live states; `_dispatch_admitted` records `state='queued'` when the pool is
+   full and the queue has room (rejects with "The FIFO queue is full (N queued)." when it does not), `_next_dispatched_at`
+   is the strictly increasing FIFO key; `_dequeue_next` starts the oldest queued unit of the same profile under its captured
+   contextvars; `_finalize(..., dequeue=, only_from=)` accepts `awaiting_human` (late worker return still finalizes), a
+   cancelled queued unit starts nothing; `mark_awaiting_human` releases the lease/slot and dequeues; `_cancel_waiting` +
+   `interrupt_all` / `interrupt_for_session` cancel queued/awaiting units of their scope; `recover_abandoned_delegations`
+   includes `queued` and names a dead owner's queued row as "never started" (state `unknown`, pending delivery);
+   `_launch` sizes the executor by live workers (awaiting_human included) and `_reset_for_tests` resets the dispatch clock.
+2. **Dispatch surface (`tools/delegate_tool_dispatch.py`).** Units pass the queue knobs + `user_words` to the registry;
+   a queued dispatch is reported as `queued: [delegation_ids]` with a note; coordinator sessions (`agent/coordinator_mode.py`
+   — `agent.role == "coordinator"`, the coordinator toolset, or `agent.role` config) get a `status: rejected` payload instead
+   of the synchronous fallback; non-coordinator sessions keep the fallback.
+3. **Report cap and 50/50 trim (`tools/delegate_tool_results.py`, `tools/delegate_tool_config.py`).**
+   `delegation.coordinator_max_summary_tokens` (default 4000 → ~16,000 chars, 0 disables) joins `max_summary_chars` and the
+   dynamic headroom as a ceiling for coordinator parents; `head_tail_with_footer` takes `head_ratio` / `session_id` /
+   `artifact_path`, the coordinator path uses 0.5 and reports `child_session_id` in the result entry.
+4. **Ordered state block (`gateway/run_notifications_batch.py`, `gateway/run_notifications.py`,
+   `tui_gateway/session_notifications.py`).** `event_status` / `order_pairs` / `order_events` / `render_state_block` /
+   `ReportBatcher` implement the order awaiting_human / failed / review_failed → completed → running with dedupe by
+   delegation id (a batch with any failed child sorts as failed). The gateway orders its deliverable group with
+   `order_pairs`; the TUI poller accumulates `async_delegation` events and delivers 2+ as one state block through the
+   existing claim/complete watermarks.
+5. **Routing preset (`tools/delegate_tool_config.py`).** `delegation.routing_preset` (`inherit` | `asymmetric_flash`),
+   `worker_model`, `worker_provider`; `_routing_preset_overrides` feeds `_resolve_delegation_credentials` so explicit
+   `delegation.model` / `provider` still win and `worker_provider` resolves through the existing runtime provider path.
+6. **Config mirror + tests.** `hermes_cli/config_defaults.py` delegation keys + commented `cli-config.yaml.example` block.
+   New tests: `tests/tools/test_async_delegation_queue.py`, `tests/tools/test_delegate_queue_fallback.py`,
+   `tests/tools/test_delegate_report_cap.py`, `tests/tools/test_delegate_routing_preset.py`,
+   `tests/gateway/test_report_batching.py`.
+**Deliberate non-changes / not implemented in this pass.** Coordinator mode's toolset boundary and coordinator toolset,
+escalation bus / `request_human_escalation` tool, `delegate_task(action="review"|"cancel"|"summarize")`, CLI `/ledger`
+command and M3 (PTC v2: `ptc_mode`, dynamic stubs, Node worker) remain for a later stage; `mark_awaiting_human` and
+`ReportBatcher` are exposed and tested but have no production caller until the escalation tool lands. `max_queued_children: 0`
+restores the pre-queue reject/sync-fallback behavior; non-coordinator delegation behavior is unchanged when the queue has room.
+**Should we upstream?** Yes for the queue, report ordering and routing preset; coordinator mode stays a fork-side opt-in.

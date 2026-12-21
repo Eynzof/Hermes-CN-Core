@@ -1,0 +1,76 @@
+{
+  "description": "Search or read past Hermes conversations (FTS5), or scroll inside one. Four shapes, picked by args: `query` = discovery (top-N matching sessions, top result fully hydrated); `session_id` + `around_message_id` = scroll (window of messages around an anchor); `session_id` alone = read a whole session — how you resolve an `@session:<profile>/<id>` link (split on '/' into profile + id); no args = browse recent sessions. Results are actual DB messages, no LLM. Searches conversation history ONLY — when the user gave a direct source (URL, file, contact, live system), inspect that first; never conclude 'not found' from history alone. Use for questions about past conversations: 'what did we do about X', 'where did we leave Y'. When referring the user to a session, write its `link` value verbatim inline (it renders as a titled link).",
+  "name": "session_search",
+  "parameters": {
+    "properties": {
+      "after": {
+        "description": "Discovery shape only. Inclusive lower bound on session start time. ISO date/datetime (e.g. 2026-06-01) or relative duration (7d, 24h, 2w = within the last N). Use only when the user names a time frame. sort is a ranking bias, not a bound.",
+        "type": "string"
+      },
+      "around_message_id": {
+        "description": "Scroll shape. Message id to center the window on — use match_message_id from a discovery result, or any id from a prior window.",
+        "type": "integer"
+      },
+      "before": {
+        "description": "Discovery shape only. Exclusive upper bound on session start time. ISO date/datetime (a date-only value is midnight UTC that day) or relative duration (7d = older than a week). Use only when the user names a time frame.",
+        "type": "string"
+      },
+      "detail": {
+        "default": "adaptive",
+        "description": "Discovery shape only. 'adaptive' (default) fully hydrates the top-ranked result and returns only the exact anchor message for lower-ranked results. 'full' returns bookends and the complete anchored window for every result.",
+        "enum": [
+          "adaptive",
+          "full"
+        ],
+        "type": "string"
+      },
+      "exclude_session_ids": {
+        "description": "Discovery shape only. Session ids already inspected this task. Those sessions and their lineage are omitted so a later query explores instead of repeating the same hit. Cap 20.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "include_tools": {
+        "default": false,
+        "description": "Discovery shape only. Also search tool results from archived turns (default false).",
+        "type": "boolean"
+      },
+      "limit": {
+        "description": "Max sessions to return. Discovery defaults to 3; browse/no-args defaults to 10. Max 10. Bump discovery to 5–10 when the topic likely spans several sessions and you want to pick the right one to scroll into.",
+        "type": "integer"
+      },
+      "profile": {
+        "description": "Optional. Read sessions from another Hermes profile's database (read-only). Use when resolving an `@session:<profile>/<id>` link: pass the profile segment here with session_id as the id segment. Omit to use the current profile.",
+        "type": "string"
+      },
+      "query": {
+        "description": "Search query (discovery shape). Keywords, phrases, or boolean expressions to find in past sessions. Omit to browse recent sessions. Ignored when session_id + around_message_id are set (scroll shape).",
+        "type": "string"
+      },
+      "role_filter": {
+        "description": "Optional. Comma-separated roles to include. Discovery defaults to 'user,assistant' (tool output is usually noise). Pass 'user,assistant,tool' to include tool output (debugging tool behaviour) or 'tool' to search tool output only.",
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Scroll shape. Session to read inside. Use the session_id returned from a prior discovery call. Must be paired with around_message_id.",
+        "type": "string"
+      },
+      "sort": {
+        "description": "Discovery shape only. Temporal bias on top of FTS5 ranking: omit for relevance-only (exploratory recall), 'newest' for \"where did we leave X\", 'oldest' for \"how did X start\".",
+        "enum": [
+          "newest",
+          "oldest"
+        ],
+        "type": "string"
+      },
+      "window": {
+        "default": 5,
+        "description": "Scroll shape only. Messages to return on each side of the anchor (anchor itself always included). Clamped to [1, 20]. Default 5.",
+        "type": "integer"
+      }
+    },
+    "required": [],
+    "type": "object"
+  }
+}

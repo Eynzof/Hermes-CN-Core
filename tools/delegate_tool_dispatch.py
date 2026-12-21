@@ -398,9 +398,13 @@ _BACKGROUND_NOTES = {
         "Each subagent streams a human-readable transcript of its operations to the file listed above (append-only, "
         "one per task). Read or `tail -f` these paths at any time to watch a child work while it runs."
     ),
+    "queued": (
+        "Queued behind the running background pool (FIFO): the unit starts automatically when a slot frees and its "
+        "result re-enters the conversation like any other. Do not re-dispatch it."
+    ),
 }
 
-def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
+def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]], *, queued_ids=None) -> dict:
     """Model-facing handle for an accepted background call: one entry per async unit."""
     goals = [t["goal"] for t in batch.task_list]
     n = len(batch.children)  # running children; refused tasks are listed under "refused"
@@ -409,6 +413,9 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
         "note": _BACKGROUND_NOTES["one"] if n == 1 else _BACKGROUND_NOTES["many"].format(n=n, k=len(units)),
     }
+    if queued_ids:
+        payload["queued"] = sorted(queued_ids)
+        payload["note"] += " " + _BACKGROUND_NOTES["queued"]
     if len(units) > 1:
         payload["units"] = [
             {"delegation_id": uid, "group": unit.group, "task_indexes": [i for (i, _, _) in unit.children]}
@@ -445,6 +452,9 @@ def _units_of(batch: _Batch) -> list[_Batch]:
 def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
     """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
     from tools.async_delegation import dispatch_async_delegation_batch
+    from tools.delegate_tool_config import (
+        _get_max_queued_children, _get_release_slot_on_human_wait,
+    )
     child_agents = [c for (_, _, c) in unit.children]
 
     def _interrupt():
@@ -465,7 +475,11 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
         task_transcripts={str(i): str(unit.live_writers[i].path) for i, _, _ in unit.children
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
                           and unit.live_writers[i].path is not None},
-        progress_fn=lambda: _batch_progress_token(child_agents), **routing,
+        progress_fn=lambda: _batch_progress_token(child_agents),
+        max_queued_children=_get_max_queued_children(),
+        release_slot_on_human_wait=_get_release_slot_on_human_wait(),
+        user_words=str(getattr(unit.parent_agent, "_current_turn_user_text", "") or ""),
+        **routing,
     )
 
 def _restore_parent_cancellation(unit: _Batch) -> None:
@@ -497,6 +511,7 @@ def _dispatch_background(batch: _Batch) -> str:
 
     units = [replace(unit, refused=[]) for unit in _units_of(batch)]
     dispatched: list[tuple[_Batch, str]] = []
+    queued_ids: set[str] = set()
     inline_results: list[dict] = []
     slot_key: Optional[str] = None
     for k, unit in enumerate(units):
@@ -514,11 +529,20 @@ def _dispatch_background(batch: _Batch) -> str:
         if dispatch.get("status") == "dispatched":
             slot_key = slot_key or dispatch["delegation_id"]
             dispatched.append((unit, dispatch["delegation_id"]))
+            if dispatch.get("queued"):
+                queued_ids.add(dispatch["delegation_id"])
             continue
         _restore_parent_cancellation(unit)
         if not dispatched and batch.detached_only:
             return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
         if not dispatched:
+            from agent.coordinator_mode import is_coordinator_agent
+            if is_coordinator_agent(parent_agent):
+                # Coordinator mode never blocks in a synchronous run: surface the queue/capacity refusal.
+                return json.dumps({"status": "rejected", "error": dispatch.get("error", "rejected"),
+                                   "note": "Coordinator mode never falls back to a synchronous delegation; "
+                                           "retry after a running child finishes or raise delegation.max_queued_children."},
+                                  ensure_ascii=False)
             logger.info(
                 "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
                 dispatch.get("error", "rejected"),
@@ -528,7 +552,7 @@ def _dispatch_background(batch: _Batch) -> str:
         # the unit inline so no task is silently dropped.
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
         inline_results.extend(_execute_and_aggregate(unit)["results"])
-    payload = _dispatched_payload(batch, dispatched)
+    payload = _dispatched_payload(batch, dispatched, queued_ids=queued_ids)
     if inline_results:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)

@@ -364,7 +364,14 @@ def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
             from agent.tool_search_activation import second_class_gate, session_key_of
             from tools.tool_search import is_deferrable_tool_name, load_config_readonly
             gate_cfg = load_config_readonly()
-            if is_deferrable_tool_name(name, gate_cfg):
+            # Only an ACTIVE bridge (tool_call in this session's tools[]) gates direct calls:
+            # under the budget-gated "auto" default a small toolset ships every tool inline and
+            # no tool_search round trip exists to activate anything (P-077/P-078).
+            _names = getattr(agent, "valid_tool_names", None)
+            if _names is None:
+                _names = {(t.get("function") or {}).get("name")
+                          for t in (getattr(agent, "tools", None) or []) if isinstance(t, dict)}
+            if "tool_call" in (_names or ()) and is_deferrable_tool_name(name, gate_cfg):
                 gate = second_class_gate(session_key_of(agent), name, config=gate_cfg)
                 if gate:
                     return json.dumps({"error": gate}, ensure_ascii=False)

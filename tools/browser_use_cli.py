@@ -837,8 +837,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # SHARED browser (/browser connect CDP override): pin each named session to its own tab (see
     # _OWN_TAB_PREAMBLE). Private per-name browsers skip this — nothing to collide with.
     private_browser = env.pop(_PRIVATE_BROWSER_SENTINEL, None)  # always pop: never exported to the CLI
+    from tools.browser_use_compact import COMPACT_HELPERS_PREAMBLE
     if session and not private_browser:
-        code = _OWN_TAB_PREAMBLE + code
+        code = _OWN_TAB_PREAMBLE + COMPACT_HELPERS_PREAMBLE + code
+    else:
+        code = COMPACT_HELPERS_PREAMBLE + code  # compact perception helpers, once per script
     # Every backend: capture_screenshot() falls back to jpeg instead of hanging on a png a hidden tab never
     # renders; only on a cloud browser does it (and new_tab) bring the tab to the front (tools/browser_use_shot.py).
     from tools.browser_use_shot import ACTIVATE_NEVER, harness_command
@@ -971,9 +974,11 @@ _HELPERS_DIGEST = (
     "fill_input(selector, text), click_at_xy(x, y), capture_screenshot() saves and prints a path, and "
     "cdp('Domain.method', **kwargs) is raw CDP: cdp('Accessibility.getFullAXTree')['nodes'] lists every "
     "element's role/name/backendDOMNodeId (thousands of nodes — filter in Python before printing), then "
-    "cdp('DOM.getBoxModel', backendNodeId=n) gives click coordinates. ensure_real_tab() recovers a "
-    "stale/internal tab. Login walls: never guess credentials — use the vault note below if present, "
-    "otherwise stop and ask the user."
+    "cdp('DOM.getBoxModel', backendNodeId=n) gives click coordinates. inspect_compact() prints one "
+    "actionable line per element (refs e1..eN, optional scope_selector); by_role/by_label/by_text(...) "
+    "locators auto-wait on the live AX tree (click/fill/input_value/wait_for/count). ensure_real_tab() "
+    "recovers a stale/internal tab. Login walls: never guess credentials — use the vault note below if "
+    "present, otherwise stop and ask the user."
 )
 
 

@@ -183,6 +183,11 @@ def consume_skills_index_note(agent: Any) -> str:
     return _pop_turn_note(agent, "_skills_index_note")
 
 
+def consume_mcp_tools_note(agent: Any) -> str:
+    """Pop the frozen-window MCP/registry tools delta note; same trailing-note channel."""
+    return _pop_turn_note(agent, "_mcp_tools_note")
+
+
 def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
     """Record the ask of a multimodal turn before injected context is appended to its parts: the
     persisted row flattens parts into one string, so ``previous_message`` reads the ask from here.
@@ -618,11 +623,15 @@ def _refresh_mcp_tools_between_turns(agent: Any) -> None:
             from tools.connectors.mcp import adopt_late_connections
             adopt_late_connections(agent)
         # Import-cost gate: MCP tools are only registered by code that already imported
-        # ``tools.mcp_tool`` (~0.4s); not in sys.modules => nothing to do.
-        if not getattr(agent, "_skip_mcp_refresh", False) and "tools.mcp_tool" in sys.modules:
+        # ``tools.mcp_tool`` (~0.4s); not in sys.modules => nothing to do. A frozen
+        # compaction window also checks every turn: any newly registered tool (MCP or not) must
+        # reach the delta-note path instead of silently missing the frozen array.
+        if not getattr(agent, "_skip_mcp_refresh", False) and (
+            "tools.mcp_tool" in sys.modules or getattr(agent, "_window_tools_frozen", False)
+        ):
             from tools.mcp_tool_discovery import has_registered_mcp_tools
             from tools.mcp_tool_agent import refresh_agent_mcp_tools
-            if has_registered_mcp_tools():
+            if has_registered_mcp_tools() or getattr(agent, "_window_tools_frozen", False):
                 refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
     except Exception:
         logger.debug("between-turns MCP tool refresh skipped", exc_info=True)
@@ -979,7 +988,8 @@ def _merge_gateway_notes(
     _turn_notes = "\n\n".join(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent)) if part
+                          consume_skills_index_note(agent),
+                          consume_mcp_tools_note(agent)) if part
     )
     if not _turn_notes:
         return plugin_user_context
@@ -1292,6 +1302,9 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    # The authenticated user text of THIS turn, captured for dispatch-time child briefs and the
+    # post-turn constraint-ledger extractor (never re-read from the transcript later).
+    agent._current_turn_user_text = _memory_query_text(original_user_message)
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 

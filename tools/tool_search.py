@@ -54,14 +54,19 @@ _MAX_DESCRIBE_NAMES_PER_CALL = 10
 @dataclass(frozen=True)
 class ToolSearchConfig:
     """Resolved, validated tool-search configuration for a single assembly."""
-    enabled: str  # "auto" | "on" | "off" — "auto" is an alias of "on" today
+    enabled: str  # "auto" (budget-gated default) | "on" (always defer) | "off"
     # Listing budget as % of context; does NOT gate activation, only bounds how much
     # the embedded manifest may consume before it degrades (full -> names -> bare).
     threshold_pct: float  # 0..100
     search_default_limit: int
     max_search_limit: int
     listing: str = "auto"  # "auto"/"on" = embed the manifest when it fits; "off" = bare bridge
-    listing_max_tokens: int = 4000  # budget = min(this, threshold_pct% of context)
+    listing_max_tokens: int = 2000  # budget = min(this, threshold_pct% of context)
+    # Budget gate for enabled="auto": defer once the second-class set exceeds either leg
+    # (count > defer_max_tools, or estimated tokens > min(defer_max_tokens, ctx*ratio)).
+    defer_max_tools: int = 64
+    defer_max_tokens: int = 27_500
+    auto_context_ratio: float = 0.15
     # None = default policy; explicit lists replace their respective defaults wholesale.
     defer_tools: Optional[frozenset] = None
     first_class_tools: Optional[frozenset] = None
@@ -132,7 +137,10 @@ class ToolSearchConfig:
                 raw.get("search_default_limit"), 5, 1, max_search_limit),
             max_search_limit=max_search_limit,
             listing=_tri_state(raw.get("listing", "auto")),
-            listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
+            listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 2000, 200, 60000),
+            defer_max_tools=_clamped_int(raw.get("defer_max_tools"), 64, 0, 10000),
+            defer_max_tokens=_clamped_int(raw.get("defer_max_tokens"), 27_500, 200, 200_000),
+            auto_context_ratio=max(0.0, min(1.0, _safe_float(raw.get("auto_context_ratio"), 0.15))),
             defer_tools=defer_tools,
             first_class_tools=first_class_tools,
             require_search_first=_bool_setting(raw.get("require_search_first", True)),
@@ -249,15 +257,30 @@ def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
 
 
 def should_activate(config: ToolSearchConfig, deferrable_tokens: int,
-                    context_length: Optional[int], *, connections_granted: bool = False) -> bool:
-    """``"off"`` never activates; ``"on"``/``"auto"`` activate whenever any deferrable tool
-    exists ("auto" is reserved for a future budget-gated mode — do not distinguish them
-    without that design). ``context_length`` is kept for caller compatibility."""
+                    context_length: Optional[int], *, deferrable_count: int = 0,
+                    connections_granted: bool = False) -> bool:
+    """Whether the tool-search bridge replaces the deferrable tools.
+
+    ``"off"`` never activates. Connected-app connectors always activate the bridge (connector
+    search is its own path). ``"on"`` forces deferral whenever any deferrable tool exists (the
+    pre-budget P-076 behavior). ``"auto"`` is the budget-gated default: defer only once the
+    second-class set exceeds the count leg (``> defer_max_tools``) or the token leg
+    (``> min(defer_max_tokens, context_length * auto_context_ratio)``), so small toolsets stay
+    eager and pay no search round trip."""
     if config.enabled == "off":
         return False
-    if deferrable_tokens > 0:
+    if connections_granted:
         return True
-    return connections_granted
+    if deferrable_count <= 0 and deferrable_tokens <= 0:
+        return False
+    if config.enabled == "on":
+        return True
+    if config.defer_max_tools > 0 and deferrable_count > config.defer_max_tools:
+        return True
+    cap = config.defer_max_tokens
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0:
+        cap = min(cap, int(context_length * config.auto_context_ratio))
+    return deferrable_tokens > cap
 
 
 def listing_token_budget(config: ToolSearchConfig, context_length: Optional[int]) -> int:
@@ -414,7 +437,7 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
                                   activated=True, tier=2, first_class_count=len(visible))
         return AssemblyResult(tool_defs=incoming, activated=False, first_class_count=len(visible))
     deferrable_tokens = estimate_tokens_from_schemas(deferrable)
-    if not should_activate(config, deferrable_tokens, context_length):
+    if not should_activate(config, deferrable_tokens, context_length, deferrable_count=len(deferrable)):
         return AssemblyResult(
             tool_defs=incoming, activated=False, deferred_count=len(deferrable),
             deferred_tokens=deferrable_tokens,

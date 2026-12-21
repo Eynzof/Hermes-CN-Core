@@ -15,12 +15,14 @@ import logging
 import os
 from agent.re_compat import re
 import sys
+import tempfile
 import threading
 import uuid
-from collections import namedtuple
+from collections import OrderedDict, namedtuple
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from pathlib import Path
 from hermes_dir_acl import make_user_dir
 
 from agent.image_eviction_policy import image_dimensions_from_bytes
@@ -123,6 +125,109 @@ def _reset_screenshot_dedup(session_id: Optional[str] = None) -> None:
             _last_screenshot_state.clear()
         else:
             _last_screenshot_state.pop(session_id, None)
+
+# ── Semantic AX diff state (P-078, analyze.md §M5.2) ─────────────────────────
+# Bounded per-(session, pid, window_id) map of {ref: signature}, populated after every ax/som
+# capture and used to attach a compact before/after diff after mutating actions and batches.
+_AX_MAP_LOCK = threading.Lock()
+_LAST_AX_MAP: OrderedDict[tuple, dict[str, str]] = OrderedDict()
+_LAST_AX_MAP_MAX = 32
+# Latest full-resolution frame per scoped session, for action='zoom' (no extra capture needed).
+_LAST_FULL_FRAME: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_LAST_FULL_FRAME_MAX = 16
+
+
+def _cu_config_value(key: str, default: Any) -> Any:
+    with contextlib.suppress(Exception):
+        from hermes_cli.config import load_config
+        cfg = (load_config() or {}).get("computer_use") or {}
+        if isinstance(cfg, dict) and cfg.get(key) is not None:
+            return cfg[key]
+    return default
+
+
+def _semantic_diff_enabled() -> bool:
+    value = _cu_config_value("semantic_diff", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off", "none", "")
+    return bool(value)
+
+
+def _ax_diff_max_lines() -> int:
+    try:
+        return max(1, min(200, int(_cu_config_value("ax_diff_max_lines", 50))))
+    except (TypeError, ValueError):
+        return 50
+
+
+def _ax_max_elements_bound() -> int:
+    try:
+        return max(1, min(2000, int(_cu_config_value("ax_max_elements", 200))))
+    except (TypeError, ValueError):
+        return 200
+
+
+def _ax_target_key(session_id: Any, backend: Any, cap: Any = None) -> tuple:
+    pid = window_id = None
+    target = getattr(backend, "_last_target", None)
+    if isinstance(target, dict):
+        pid, window_id = target.get("pid"), target.get("window_id")
+    if (pid is None or window_id is None) and cap is not None:
+        for element in getattr(cap, "elements", None) or []:
+            p, w = getattr(element, "pid", None), getattr(element, "window_id", None)
+            if p is not None or w is not None:
+                pid = pid if pid is not None else p
+                window_id = window_id if window_id is not None else w
+                break
+    return (_scoped_sid(str(session_id or "")), pid, window_id)
+
+
+def _store_ax_map(key: tuple, mapping: dict[str, str]) -> None:
+    with _AX_MAP_LOCK:
+        _LAST_AX_MAP[key] = dict(mapping)
+        _LAST_AX_MAP.move_to_end(key)
+        while len(_LAST_AX_MAP) > _LAST_AX_MAP_MAX:
+            _LAST_AX_MAP.popitem(last=False)
+
+
+def _get_ax_map(key: tuple) -> dict[str, str]:
+    with _AX_MAP_LOCK:
+        return dict(_LAST_AX_MAP.get(key) or {})
+
+
+def _record_ax_map(cap: CaptureResult, session_id: Any, backend: Any) -> None:
+    if getattr(cap, "mode", "") not in ("ax", "som"):
+        return
+    from tools.computer_use import ax_diff
+    _store_ax_map(_ax_target_key(session_id, backend, cap), ax_diff.map_from_elements(cap.elements))
+
+
+def _record_full_frame(cap: CaptureResult, session_id: Any, backend: Any) -> None:
+    if not getattr(cap, "png_b64", None):
+        return
+    key = _scoped_sid(str(session_id or ""))
+    target = getattr(backend, "_last_target", None)
+    with _AX_MAP_LOCK:
+        _LAST_FULL_FRAME[key] = {
+            "cap": cap,
+            "pid": target.get("pid") if isinstance(target, dict) else None,
+            "window_id": target.get("window_id") if isinstance(target, dict) else None,
+        }
+        _LAST_FULL_FRAME.move_to_end(key)
+        while len(_LAST_FULL_FRAME) > _LAST_FULL_FRAME_MAX:
+            _LAST_FULL_FRAME.popitem(last=False)
+
+
+def _clear_session_ax_state(session_id: Optional[str] = None) -> None:
+    with _AX_MAP_LOCK:
+        if session_id is None:
+            _LAST_AX_MAP.clear()
+            _LAST_FULL_FRAME.clear()
+            return
+        key = _scoped_sid(str(session_id))
+        for k in [k for k in _LAST_AX_MAP if k and k[0] == key]:
+            _LAST_AX_MAP.pop(k, None)
+        _LAST_FULL_FRAME.pop(key, None)
 
 def reset_screenshot_dedup(session_id: str) -> None:
     """Compaction boundary hook (mirrors ``reset_file_dedup``): the summary may have dropped the frame an
@@ -259,6 +364,7 @@ def release_computer_use_session(session_id: str) -> bool:
     grants are not touched here: they live in the shared store and die with ``tools.approval.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
+    _clear_session_ax_state(session_id)
     with _backend_lock:
         backend, call_lock = _detach_locked(sid)
     if backend is None:
@@ -292,6 +398,7 @@ def _shutdown_backend_atexit() -> None:
 def reset_backend_for_tests() -> None:  # pragma: no cover — tear down the cached backend and per-session state
     _shutdown_backend_atexit()
     _reset_screenshot_dedup()
+    _clear_session_ax_state()
 
 def _noop_stub(name: str, *params: str, result: Any = None):
     # Recording stub: positional args are folded in under *params* (declared params default to None). ``result`` may
@@ -336,10 +443,30 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
     if (err := _reject_unsafe(action, args)) is not None:
         return err
-    scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
-        ["bring_to_front"] if args.get("bring_to_front") or (action == "focus_app" and args.get("raise_window")) else [])
-    for scope in scopes:
-        if (err := _request_approval(scope, args)) is not None:
+    batch_steps: list[dict[str, Any]] = []
+    if action == "batch":
+        err, batch_steps = _batch_plan(args)
+        if err is not None:
+            return err
+    approvals: list[tuple[str, dict[str, Any]]] = []
+    if action in _ACTIONS and _ACTIONS[action].destructive:
+        approvals.append((action, args))
+    if args.get("bring_to_front") or (action == "focus_app" and args.get("raise_window")):
+        approvals.append(("bring_to_front", args))
+    for step in batch_steps:
+        step_action = step["action"]
+        spec = _ACTIONS.get(step_action)
+        if spec is not None and spec.destructive:
+            approvals.append((step_action, step))
+        if step.get("bring_to_front") or (step_action == "focus_app" and step.get("raise_window")):
+            approvals.append(("bring_to_front", step))
+    seen_approvals: set[tuple[str, str]] = set()
+    for scope, approval_args in approvals:
+        mode = "foreground" if approval_args.get("delivery_mode") == "foreground" else "background"
+        if (scope, mode) in seen_approvals:
+            continue
+        seen_approvals.add((scope, mode))
+        if (err := _request_approval(scope, approval_args)) is not None:
             return err
     # Acquire separately so startup errors retain the install hint; the stack
     # releases the admitted call lock on every dispatch return or exception.
@@ -446,10 +573,287 @@ def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_)
     # pid/window_id forwarded only when given so older backends keep their defaults.
     cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
     fence()
+    _record_ax_map(cap, session_id, backend)
+    _record_full_frame(cap, session_id, backend)
     return _capture_response(cap, session_id=session_id)
+
+
+def _batch_max_steps() -> int:
+    try:
+        return max(1, min(50, int(_cu_config_value("batch_max_steps", 15))))
+    except (TypeError, ValueError):
+        return 15
+
+
+def _batch_plan(args: dict[str, Any]) -> tuple[Optional[str], list[dict[str, Any]]]:
+    """Validate every batch step up front (fail-closed) -> (error_json, merged steps)."""
+    raw = args.get("steps")
+    if not isinstance(raw, list) or not raw:
+        return orjson.dumps({"error": "batch requires a non-empty `steps` array"}).decode("utf-8"), []
+    limit = _batch_max_steps()
+    if len(raw) > limit:
+        return orjson.dumps({"error": f"batch has {len(raw)} steps; max {limit}"}).decode("utf-8"), []
+    defaults = {k: args.get(k) for k in ("mode", "app", "pid", "window_id", "delivery_mode", "bring_to_front")
+                if args.get(k) is not None}
+    steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(raw):
+        if not isinstance(step, dict):
+            return orjson.dumps({"error": f"step {idx}: must be an object"}).decode("utf-8"), []
+        step_action = str(step.get("action") or "").strip().lower()
+        if step_action == "batch":
+            return orjson.dumps({"error": f"step {idx}: nested batch is not allowed"}).decode("utf-8"), []
+        if step_action not in _ACTIONS:
+            return orjson.dumps({"error": f"step {idx}: unknown action {step_action!r}"}).decode("utf-8"), []
+        merged = {**defaults, **step}
+        merged["action"] = step_action
+        if step_action == "capture" and "mode" not in step and "mode" not in defaults:
+            merged["mode"] = "ax"  # keep a capture step cheap inside a batch
+        err = _reject_unsafe(step_action, merged)
+        if err is not None:
+            detail = err
+            with contextlib.suppress(Exception):
+                parsed = orjson.loads(err)
+                detail = parsed.get("error") if isinstance(parsed, dict) else err
+            return orjson.dumps({"error": f"step {idx}: {detail}", "step": idx}).decode("utf-8"), []
+        steps.append(merged)
+    return None, steps
+
+
+def _invoke_action_handler(backend, action: str, args: dict[str, Any], fence: Callable[[], None],
+                           session_id: Optional[str]) -> Any:
+    spec = _ACTIONS.get(action)
+    if spec is None:
+        return orjson.dumps({"error": f"unknown action {action!r}"}).decode('utf-8')
+    if action == "batch":
+        return orjson.dumps({"error": "nested batch is not allowed"}).decode('utf-8')
+    if spec.input and isinstance(requested_app := args.get("app"), str) and requested_app.strip():
+        if (mismatch := _input_target_mismatch(backend, requested_app)) is not None:
+            return orjson.dumps({"ok": False, "action": action, "code": "input_target_mismatch", "error": (
+                f"{action} would go to the current target {mismatch!r}, not {requested_app.strip()!r}")}).decode('utf-8')
+    if spec.input:
+        return spec.handler(backend, action, args, delivery_mode=args.get("delivery_mode"),
+                            bring_to_front=bool(args.get("bring_to_front")))
+    return spec.handler(backend, action, args, fence=fence, session_id=session_id)
+
+
+def _step_result_summary(result: Any) -> str:
+    if isinstance(result, ActionResult):
+        result = _text_response(result)
+    if isinstance(result, dict):
+        if result.get("_multimodal"):
+            return str(result.get("text_summary") or "")[:400]
+        text = json.dumps({k: v for k, v in result.items() if k not in ("content",)}, ensure_ascii=False)
+        return text[:400]
+    return str(result)[:400]
+
+
+def _step_failure_reason(result: Any) -> Optional[str]:
+    """First failed/unverified reason for a batch step result (None = step may continue)."""
+    if isinstance(result, ActionResult):
+        result = _text_response(result)
+    if isinstance(result, dict):
+        if result.get("_multimodal"):
+            return None
+        parsed = result
+    else:
+        try:
+            parsed = orjson.loads(result)
+        except (orjson.JSONDecodeError, TypeError):
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get("ok") is False:
+        return str(parsed.get("error") or parsed.get("message") or "step failed")
+    if parsed.get("error"):
+        return str(parsed["error"])
+    if parsed.get("verified") is False:
+        return str(parsed.get("message") or "step unverified")
+    verdict = parsed.get("verdict")
+    if isinstance(verdict, dict) and verdict.get("decision") == "escalate":
+        return str(verdict.get("hint") or parsed.get("message") or "step requires escalation")
+    return None
+
+
+def _do_batch(backend, action, args, fence=lambda: None, session_id=None, **_):
+    """Sequential multi-step action: validated/approved up front, stops at first failed step."""
+    err, steps = _batch_plan(args)
+    if err is not None:
+        return err
+    results: list[str] = []
+    completed = 0
+    failed_at: Optional[int] = None
+    reason: Optional[str] = None
+    for idx, step in enumerate(steps):
+        step_args = {k: v for k, v in step.items() if k != "action"}
+        step_args["capture_after"] = False
+        try:
+            res = _invoke_action_handler(backend, step["action"], step_args, fence, session_id)
+        except Exception as exc:  # health: allow BLE001 -- fails that step closed and reports it in the batch result
+            failed_at, reason = idx, f"{type(exc).__name__}: {exc}"
+            break
+        results.append(_step_result_summary(res))
+        why = _step_failure_reason(res)
+        if why:
+            failed_at, reason = idx, why
+            break
+        completed += 1
+    diff_text = _post_action_ax_diff(backend, session_id, fence)
+    out = {
+        "completed_steps": completed, "total_steps": len(steps), "failed_at": failed_at,
+        "reason": reason, "results": results, "diff": diff_text or None,
+    }
+    return orjson.dumps(out).decode("utf-8")
+
+
+def _encode_zoom_image(raw: bytes, width: int, height: int) -> tuple[bytes, str, int, int]:
+    """Downscale only when the crop exceeds the vision transport bound; returns bytes,mime,w,h."""
+    try:
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(raw)) as img:
+            if max(img.size) <= _MAX_VISION_DIM:
+                return raw, "image/png", img.size[0], img.size[1]
+            out = BytesIO()
+            img.thumbnail((_MAX_VISION_DIM, _MAX_VISION_DIM))
+            img.save(out, format="PNG")
+            return out.getvalue(), "image/png", img.size[0], img.size[1]
+    except Exception:  # health: allow BLE001 -- an undecodable crop falls back to the original bytes
+        return raw, "image/png", width, height
+
+
+def _do_zoom(backend, action, args, fence=lambda: None, session_id=None, **_):
+    """Crop the latest full-res frame to region=[x1,y1,x2,y2] and return the mapping transform."""
+    region = args.get("region")
+    if not (isinstance(region, (list, tuple)) and len(region) == 4
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in region)):
+        return orjson.dumps({"error": "zoom requires region=[x1, y1, x2, y2] as four numbers"}).decode("utf-8")
+    key = _scoped_sid(str(session_id or ""))
+    with _AX_MAP_LOCK:
+        entry = _LAST_FULL_FRAME.get(key)
+        entry = dict(entry) if isinstance(entry, dict) else None
+    if entry is None or not getattr(entry.get("cap"), "png_b64", None):
+        return orjson.dumps({"error": "capture first: action='zoom' needs a prior full capture in this session"}).decode("utf-8")
+    for field in ("pid", "window_id"):
+        wanted = args.get(field)
+        if wanted is not None and entry.get(field) is not None and wanted != entry.get(field):
+            return orjson.dumps({"error": "capture first: no prior capture for that window"}).decode("utf-8")
+    cap = entry["cap"]
+    try:
+        src_bytes = base64.b64decode(cap.png_b64, validate=False)
+    except Exception as exc:  # health: allow BLE001 -- reported to the model as a zoom error
+        return orjson.dumps({"error": f"zoom failed: {exc}"}).decode("utf-8")
+    window_w, window_h = int(getattr(cap, "width", 0) or 0), int(getattr(cap, "height", 0) or 0)
+    src_path = crop_path = None
+    try:
+        from io import BytesIO
+        from PIL import Image
+        from tools.vision_tools_image_prep import _crop_image_region
+        with Image.open(BytesIO(src_bytes)) as img:
+            img_w, img_h = img.size
+        window_w = window_w or img_w
+        window_h = window_h or img_h
+        sx, sy = img_w / float(window_w), img_h / float(window_h)
+        img_region = [float(region[0]) * sx, float(region[1]) * sy, float(region[2]) * sx, float(region[3]) * sy]
+        fd, src_path = tempfile.mkstemp(suffix=".png", prefix="hermes_zoom_src_")
+        os.close(fd)
+        with open(src_path, "wb") as fh:
+            fh.write(src_bytes)
+        offset: dict[str, Any] = {}
+        crop_path, _mime, crop_err = _crop_image_region(Path(src_path), img_region, offset_out=offset)
+        if crop_err or crop_path is None:
+            return orjson.dumps({"error": crop_err or "zoom crop failed"}).decode("utf-8")
+        crop_raw = Path(crop_path).read_bytes()
+        crop_w, crop_h = int(offset.get("width") or img_w), int(offset.get("height") or img_h)
+        raw_out, mime_out, new_w, new_h = _encode_zoom_image(crop_raw, crop_w, crop_h)
+        origin_x = float(offset.get("x") or 0) / sx if sx else float(offset.get("x") or 0)
+        origin_y = float(offset.get("y") or 0) / sy if sy else float(offset.get("y") or 0)
+        crop_win_w = crop_w / sx if sx else float(crop_w)
+        crop_win_h = crop_h / sy if sy else float(crop_h)
+        scale_x = (crop_win_w / new_w) if new_w else 1.0
+        scale_y = (crop_win_h / new_h) if new_h else 1.0
+    except Exception as exc:  # health: allow BLE001 -- reported to the model as a zoom error
+        return orjson.dumps({"error": f"zoom failed: {exc}"}).decode("utf-8")
+    finally:
+        for temp_path in (crop_path, src_path):
+            if temp_path:
+                with contextlib.suppress(Exception):
+                    os.unlink(str(temp_path))
+    summary = orjson.dumps({
+        "mode": "zoom", "region": list(region),
+        "crop_size": [crop_w, crop_h], "image_size": [new_w, new_h],
+        "origin_x": origin_x, "origin_y": origin_y, "scale_x": scale_x, "scale_y": scale_y,
+        "mapping": "window_x = origin_x + zoomed_x * scale_x; window_y = origin_y + zoomed_y * scale_y",
+    }).decode("utf-8")
+    img_b64 = base64.b64encode(raw_out).decode("ascii")
+    return {
+        "_multimodal": True,
+        "content": [{"type": "text", "text": summary},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_out};base64,{img_b64}"}}],
+        "text_summary": summary,
+        "meta": {"mode": "zoom", "origin_x": origin_x, "origin_y": origin_y,
+                 "scale_x": scale_x, "scale_y": scale_y, "crop_size": [crop_w, crop_h]},
+    }
 
 def _do_listing(backend, action, args, key, **_):
     return orjson.dumps({key: (items := getattr(backend, action)()), "count": len(items)}).decode('utf-8')
+
+
+_DIFF_SKIP_ACTIONS = frozenset({"capture", "zoom", "wait", "list_apps", "list_windows", "focus_app", "batch"})
+
+
+def _result_looks_like_error(result: Any) -> bool:
+    if isinstance(result, dict):
+        return bool(result.get("error")) or result.get("ok") is False
+    if isinstance(result, str):
+        with contextlib.suppress(Exception):
+            parsed = orjson.loads(result)
+            if isinstance(parsed, dict):
+                return bool(parsed.get("error")) or parsed.get("ok") is False
+    return False
+
+
+def _post_action_ax_diff(backend: Any, session_id: Any, fence: Callable[[], None]) -> str:
+    """Cheap mode='ax' recapture + semantic diff against the previous AX map ("" when skipped)."""
+    if not _semantic_diff_enabled():
+        return ""
+    key = _ax_target_key(session_id, backend)
+    prev = _get_ax_map(key)
+    if not prev or len(prev) > _ax_max_elements_bound():
+        return ""
+    try:
+        exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
+        cap = backend.capture(mode="ax", **(exact if None not in exact.values()
+                                             else {"app": getattr(backend, "_last_app", None)}))
+    except Exception:
+        logger.debug("computer_use semantic diff capture failed", exc_info=True)
+        return ""
+    fence()
+    from tools.computer_use import ax_diff
+    cur = ax_diff.map_from_elements(cap.elements)
+    _store_ax_map(key, cur)
+    return ax_diff.diff(prev, cur, max_lines=_ax_diff_max_lines())
+
+
+def _attach_diff(result: Any, diff: str) -> Any:
+    if not diff:
+        return result
+    if isinstance(result, dict):
+        result["diff"] = diff
+        if result.get("_multimodal"):
+            suffix = "\n\nAX diff:\n" + diff
+            if isinstance(result.get("content"), list) and result["content"] and isinstance(result["content"][0], dict):
+                result["content"][0]["text"] = str(result["content"][0].get("text") or "") + suffix
+            result["text_summary"] = str(result.get("text_summary") or "") + suffix
+        return result
+    if isinstance(result, str):
+        try:
+            parsed = orjson.loads(result)
+        except (orjson.JSONDecodeError, TypeError):
+            return result
+        if isinstance(parsed, dict):
+            parsed["diff"] = diff
+            return orjson.dumps(parsed).decode("utf-8")
+    return result
 
 def _summarize_click(action: str, args: dict[str, Any], fg: str) -> str:
     where = (f" element #{args['element']}" if args.get("element") is not None
@@ -483,6 +887,9 @@ _ACTIONS: dict[str, _ActionSpec] = {
         else backend.focus_app(args["app"], raise_window=bool(args.get("raise_window")))), destructive=True,
         summarize=lambda a, args, fg: f"focus {args.get('app', '')!r}" + (" (raise)" if args.get("raise_window") else "")),
     "capture": _ActionSpec(_do_capture),
+    "zoom": _ActionSpec(_do_zoom),
+    "batch": _ActionSpec(_do_batch, input=True, destructive=True,
+                         summarize=lambda a, args, fg: f"batch of {len(args.get('steps') or [])} step(s){fg}"),
     "wait": _ActionSpec(lambda backend, action, args, **_: _text_response(backend.wait(float(args.get("seconds", 1.0))))),
     "list_apps": _ActionSpec(partial(_do_listing, key="apps")),
     "list_windows": _ActionSpec(partial(_do_listing, key="windows")),
@@ -516,10 +923,20 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
     # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
     # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
-    res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
-                                                 if spec.input else dict(fence=fence, session_id=session_id)))
-    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
-                                                                         session_id=session_id)
+    delivery_kwargs = (dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
+                       if spec.input else dict(fence=fence, session_id=session_id))
+    if action == "batch":
+        res = spec.handler(backend, action, args, fence=fence, session_id=session_id, **delivery_kwargs)
+    else:
+        res = spec.handler(backend, action, args, **delivery_kwargs)
+    diff = ""
+    if action not in _DIFF_SKIP_ACTIONS and not _result_looks_like_error(res):
+        if not isinstance(res, ActionResult) or res.ok:
+            diff = _post_action_ax_diff(backend, session_id, fence)
+    if isinstance(res, (str, dict)):
+        return _attach_diff(res, diff)
+    out = _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence, session_id=session_id)
+    return _attach_diff(out, diff)
 
 # ── Response shaping ────────────────────────────────────────────────────────
 def _classify_action_result(res: ActionResult) -> dict[str, Any]:

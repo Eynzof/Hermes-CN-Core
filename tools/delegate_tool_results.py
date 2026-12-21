@@ -190,11 +190,12 @@ def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
     except Exception as exc:
         logger.debug("Failed to spill subagent summary to file: %s", exc)
         return None
-
-def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[str, Optional[str]]:
-    """``(model_text, spill_path)`` for one over-budget summary: a ~75% head / ~25% tail window snapped to line
-    boundaries (so the opening AND the closing outcomes/files-changed/issues both survive), the full text spilled
-    to disk, and a footer giving the exact ``read_file offset=`` for the omitted middle."""
+def _trim_summary_with_footer(summary: str, cap: int, task_index: int, *,
+                              head_ratio: float = 0.75, session_id: Optional[str] = None) -> tuple[str, Optional[str]]:
+    """``(model_text, spill_path)`` for one over-budget summary: a head/tail window (default ~75/25;
+    coordinator reports 50/50) snapped to line boundaries (so the opening AND the closing
+    outcomes/files-changed/issues both survive), the full text spilled to disk, and a footer
+    giving the exact ``read_file offset=`` for the omitted middle plus the child session id."""
     # ``summary`` is the parent's copy (scrubbed per the user's setting in _finalize_child_results), carrying the
     # forced projection of the COMPLETE output. The spill file and the forced (memory/hook/ledger) excerpt are cut
     # from that projection: trimming the opt-out copy first can drop a PEM BEGIN marker and leave an unrecognizable
@@ -205,12 +206,22 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
         # Agent-visible path: the parent's read_file runs inside the active backend (#81984, #77015).
         from tools.credential_files import to_agent_visible_cache_path
         spill_path = to_agent_visible_cache_path(spill_path)
-    model_text = _head_tail_with_footer(str(summary), cap, spill_path)
-    return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path)), spill_path
+        model_text = _head_tail_with_footer(str(summary), cap, spill_path, head_ratio=head_ratio, session_id=session_id)
+        return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path, head_ratio=head_ratio,
+                                                              session_id=session_id)), spill_path
+    return str(summary), None
 
-def _head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str]) -> str:
+
+def head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str] = None, *,
+                          head_ratio: float = 0.75, session_id: Optional[str] = None,
+                          artifact_path: Optional[str] = None) -> str:
+    """Head/tail trim with an explicit split ratio (default 0.75) and pointer footer.
+
+    Coordinator reports use ``head_ratio=0.5`` (50/50) and carry the exact child ``session_id``
+    and the spilled artifact path so the coordinator can page the middle without guessing."""
     original_len = len(summary)
-    head_budget = int(cap * 0.75)
+    ratio = max(0.1, min(0.9, float(head_ratio)))
+    head_budget = int(cap * ratio)
     tail_budget = cap - head_budget
     head, tail = summary[:head_budget], summary[-tail_budget:]
     nl = head.rfind("\n")
@@ -224,6 +235,8 @@ def _head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str]) ->
         f"Showing {len(head):,} chars (head) + {len(tail):,} chars (tail) "
         f"of {original_len:,} total — trimmed to protect the parent's context window.",
     ]
+    if session_id:
+        footer_lines.append(f"Child session id: {session_id}")
     if spill_path:
         # read_file is 1-indexed; +2 moves past the last head line shown.
         footer_lines.append(f"Full subagent output saved to: {spill_path}")
@@ -234,8 +247,15 @@ def _head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str]) ->
         )
     else:
         footer_lines.append("Full output could not be stored to disk; the head+tail above is all that was preserved.")
+    if artifact_path:
+        footer_lines.append(f"Artifact path: {artifact_path}")
     footer_lines.append("─" * 37)
     return head + "\n\n[... middle omitted — see footer ...]\n\n" + tail + "\n".join(footer_lines)
+
+
+def _head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str], *,
+                           head_ratio: float = 0.75, session_id: Optional[str] = None) -> str:
+    return head_tail_with_footer(summary, cap, spill_path, head_ratio=head_ratio, session_id=session_id)
 
 def _parent_prompt_size_tokens(parent_agent) -> Optional[int]:
     """The parent's current prompt size: the aggregator's own last ``prompt_tokens`` (pre-MoA-fold), else
@@ -278,31 +298,56 @@ def _parent_summary_char_budget(parent_agent, n_summaries: int) -> Optional[int]
         logger.debug("Summary budget computation failed", exc_info=True)
         return None
 
-def _apply_summary_budget(results: list[dict[str, Any]], parent_agent) -> None:
+def _apply_summary_budget(results: list[dict[str, Any]], parent_agent, children=None) -> None:
     """Trim subagent summaries in-place so a batch can't overflow the parent's context window (full text spilled to
-    disk). Per-summary cap = MIN(dynamic headroom budget, static ``delegation.max_summary_chars`` ceiling; 0 =
-    disabled); over-cap summaries become head+tail plus a pointer to the spill file."""
+    disk). Per-summary cap = MIN(dynamic headroom budget, static ``delegation.max_summary_chars`` ceiling,
+    and — for coordinator parents — delegation.coordinator_max_summary_tokens (~16,000 chars); 0 = disabled).
+    Coordinator reports trim head/tail 50/50 and carry the child session id + spill pointer."""
     from tools.delegate_tool import _load_config
+    from agent.coordinator_mode import is_coordinator_agent
     summaries = [r for r in results if isinstance(r, dict) and isinstance(r.get("summary"), str) and r["summary"]]
     if not summaries:
         return
+    cfg = _load_config()
     try:
-        static_ceiling = int(_load_config().get("max_summary_chars", DEFAULT_MAX_SUMMARY_CHARS))
+        static_ceiling = int(cfg.get("max_summary_chars", DEFAULT_MAX_SUMMARY_CHARS))
     except (TypeError, ValueError):
         static_ceiling = DEFAULT_MAX_SUMMARY_CHARS
-    candidates = [c for c in (static_ceiling, _parent_summary_char_budget(parent_agent, len(summaries))) if c and c > 0]
+    coordinator = is_coordinator_agent(parent_agent)
+    coordinator_ceiling = 0
+    head_ratio = 0.75
+    if coordinator:
+        try:
+            from tools.delegate_tool_config import _get_coordinator_max_summary_tokens, _get_report_head_tail_ratio
+            coord_tokens = int(_get_coordinator_max_summary_tokens())
+            coordinator_ceiling = coord_tokens * 4 if coord_tokens > 0 else 0
+            head_ratio = _get_report_head_tail_ratio()
+        except Exception:  # health: allow BLE001 -- the documented 4k-token / 50-50 defaults apply
+            coordinator_ceiling = 16_000
+            head_ratio = 0.5
+    candidates = [c for c in (static_ceiling, coordinator_ceiling,
+                              _parent_summary_char_budget(parent_agent, len(summaries))) if c and c > 0]
     if not candidates:
         return  # both disabled / unknown → leave summaries untouched
     cap = min(candidates)
+    child_by_index = {index: child for index, _task, child in (children or ())}
     for entry in summaries:
         summary = entry["summary"]
         if len(summary) <= cap:
             continue
-        model_text, spill_path = _trim_summary_with_footer(summary, cap, entry.get("task_index", -1))
+        child = child_by_index.get(entry.get("task_index"))
+        session_id = str(getattr(child, "session_id", "") or "") if child is not None else None
+        model_text, spill_path = _trim_summary_with_footer(
+            summary, cap, entry.get("task_index", -1),
+            head_ratio=head_ratio if coordinator else 0.75,
+            session_id=session_id if coordinator else None,
+        )
         entry["summary"] = model_text
         entry["summary_truncated"] = True
         if spill_path:
             entry["summary_full_path"] = spill_path
+        if coordinator and session_id:
+            entry["child_session_id"] = session_id
         logger.debug(
             "[subagent-%s] summary trimmed %d → ~%d chars (spill=%s)", entry.get("task_index", "?"), len(summary), cap,
             spill_path or "none",
@@ -423,7 +468,7 @@ def _finalize_child_results(
             entry.update(redact_child_result(entry, schema, force=False))
             if isinstance(summary, str) and isinstance(entry.get("summary"), str):
                 entry["summary"] = parent_copy(entry["summary"], forced)
-        _apply_summary_budget(results, parent_agent)
+        _apply_summary_budget(results, parent_agent, children)
         _notify_memory_manager(results, task_list, child_by_index, parent_agent)
         _rollup_children_cost(parent_agent, _fire_subagent_stop_hooks(results, child_by_index, parent_agent))
 

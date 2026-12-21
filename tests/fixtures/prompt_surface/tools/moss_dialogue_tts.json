@@ -1,0 +1,78 @@
+{
+  "description": "Moss multi-speaker dialogue TTS. Synthesize a script with multiple speakers (each mapped to a voice_id) into one audio file. Returns a MEDIA: path for platform delivery. Requires a configured Moss API key. Do not use the generic long-form splitter on this — segments must stay whole.",
+  "name": "moss_dialogue_tts",
+  "parameters": {
+    "properties": {
+      "async_mode": {
+        "description": "When true, start an async task and return its task_id instead of audio.",
+        "type": "boolean"
+      },
+      "model": {
+        "description": "Optional Moss model (default moss-ttsd).",
+        "type": "string"
+      },
+      "output_path": {
+        "description": "Optional absolute path for the output audio; defaults to the cache audio dir.",
+        "type": "string"
+      },
+      "response_format": {
+        "description": "Output format (ogg/opus/flac are transcoded from mp3 via ffmpeg when available).",
+        "enum": [
+          "mp3",
+          "wav",
+          "ogg",
+          "opus",
+          "flac"
+        ],
+        "type": "string"
+      },
+      "segments": {
+        "description": "Segments: [{speaker, text}, ...]. Every speaker must be declared; ≤20 segments.",
+        "items": {
+          "properties": {
+            "speaker": {
+              "description": "Must match a speaker id declared in speakers",
+              "type": "string"
+            },
+            "text": {
+              "description": "Text spoken by this speaker",
+              "type": "string"
+            }
+          },
+          "required": [
+            "speaker",
+            "text"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "speakers": {
+        "description": "Speakers: [{id, voice_id}, ...]. Voice ids come from moss_voice_list.",
+        "items": {
+          "properties": {
+            "id": {
+              "description": "Short speaker label used by segments, e.g. 'a'",
+              "type": "string"
+            },
+            "voice_id": {
+              "description": "Moss voice id (built-in voice_id or cloned id)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "voice_id"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "speakers",
+      "segments"
+    ],
+    "type": "object"
+  }
+}

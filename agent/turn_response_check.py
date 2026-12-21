@@ -148,6 +148,13 @@ def check_api_response(
             return _verdict(_iv.action, _iv.result)
 
     agent._turn_received_provider_response = True
+    # The tools[] array has now been sent and answered: freeze it for this compaction window so a
+    # mid-window MCP/registry change cannot move the cached request prefix.
+    try:
+        from agent.mcp_tools_delta import freeze_window_tools
+        freeze_window_tools(agent)
+    except Exception:
+        logger.debug("window tools freeze skipped", exc_info=True)
     # Every row this response becomes (truncation fragments and Codex incomplete interims are built
     # before record_response_usage runs) is stamped with THIS response's reasoning count, never a
     # previous response's.

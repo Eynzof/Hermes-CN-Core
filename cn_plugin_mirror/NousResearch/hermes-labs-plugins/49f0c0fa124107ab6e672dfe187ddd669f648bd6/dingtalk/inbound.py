@@ -105,6 +105,46 @@ def extract_text(message: Any) -> str:
     return fallback(message) if fallback else content
 
 
+_QUOTE_PLACEHOLDERS = {"picture": "[图片]", "image": "[图片]", "video": "[视频]", "audio": "[语音]"}
+_UNREADABLE_QUOTE = "[钉钉没有提供被引用消息的内容]"
+
+
+def _quoted_body(replied: dict) -> str:
+    """Text of a ``repliedMsg``; a media quote carries no text, so name its kind."""
+    content = replied.get("content")
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except ValueError:
+            return content.strip()
+    content = content if isinstance(content, dict) else {}
+    text = str(content.get("text") or content.get("content") or content.get("recognition") or "").strip()
+    items = content.get("richText") or content.get("rich_text")
+    if not text and isinstance(items, list):
+        text = " ".join(str(part) for part in map(_rich_item_text, items) if part).strip()
+    if not text and content.get("fileName"):
+        text = f"[文件] {content['fileName']}"
+    return text or _QUOTE_PLACEHOLDERS.get(str(replied.get("msgType") or ""), _UNREADABLE_QUOTE)
+
+
+def extract_quote(data: Any) -> dict[str, Any]:
+    """``MessageEvent`` reply fields from a raw callback payload, ``{}`` when it is not a quoted reply.
+
+    ``isReplyMsg`` / ``repliedMsg`` sit in ``text`` for plain messages and in ``content`` for every other type.
+    """
+    for key in ("text", "content"):
+        body = data.get(key) if isinstance(data, dict) else None
+        if not isinstance(body, dict) or not body.get("isReplyMsg"):
+            continue
+        replied = body.get("repliedMsg")
+        replied = replied if isinstance(replied, dict) else {}
+        author = str(replied.get("senderId") or "")
+        return {"reply_to_text": _quoted_body(replied), "reply_to_message_id": str(replied.get("msgId") or "") or None,
+                "reply_to_author_id": author or None,
+                "reply_to_is_own_message": bool(author) and author == str(data.get("chatbotUserId") or "")}
+    return {}
+
+
 def extract_media(message: Any) -> tuple[MessageType, list[str], list[str]]:
     """Return ``(MessageType, [download codes/urls], [mime types])`` for a message."""
     msg_type = MessageType.TEXT
@@ -142,15 +182,16 @@ def extract_media(message: Any) -> tuple[MessageType, list[str], list[str]]:
         # run.py's transcription enrichment overwrites it with a failed STT attempt.
         if msg_type == MessageType.TEXT:
             msg_type = MessageType.VOICE
-    elif msg_type_str in ("file", "image"):
+    elif msg_type_str in ("file", "image", "video"):
         ext_content = _ext_content(message) or {}
         if dl_code := ext_content.get("downloadCode") or "":
             fname = ext_content.get("fileName", "")
-            mime = EXT_MAP.get(fname.rsplit(".", 1)[-1].lower() if fname and "." in fname else "", "application/octet-stream")
+            mime = "video/mp4" if msg_type_str == "video" else EXT_MAP.get(fname.rsplit(".", 1)[-1].lower() if fname and "." in fname else "", "application/octet-stream")
             media_urls.append(dl_code)
             media_types.append(mime)
             if msg_type == MessageType.TEXT:  # image messages, and files with image MIME (a .png attachment) → PHOTO
-                msg_type = MessageType.PHOTO if (msg_type_str == "image" or mime.startswith("image/")) else MessageType.DOCUMENT
+                msg_type = (MessageType.VIDEO if msg_type_str == "video" else MessageType.PHOTO
+                            if (msg_type_str == "image" or mime.startswith("image/")) else MessageType.DOCUMENT)
     return msg_type, media_urls, media_types
 
 
@@ -164,7 +205,7 @@ def collect_download_codes(message: Any) -> list[tuple[Any, str]]:
     for item in (getattr(rich_text, "rich_text_list", []) or []) if rich_text else []:
         if isinstance(item, dict):
             codes.extend((item, key) for key in ("downloadCode", "pictureDownloadCode", "download_code") if item.get(key))
-    if (getattr(message, "message_type", "") or "") in ("file", "image"):
+    if (getattr(message, "message_type", "") or "") in ("file", "image", "video"):
         ext_content = _ext_content(message)
         if ext_content and ext_content.get("downloadCode"):
             codes.append((ext_content, "downloadCode"))

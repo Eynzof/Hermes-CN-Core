@@ -37,12 +37,14 @@ def _supported_entry_fields() -> set:
 
 
 def _standalone_send_kwargs(supported: set) -> dict[str, Any]:
-    """Text sends go straight to the robot webhook (``gateway.platforms.send_targets`` is core's
-    send-contract module for platform plugins; a core without the field gets the plain sender)."""
+    """Let live-gateway sends use the adapter (proactive text and native media); out-of-process
+    sends still fall back to the plugin's standalone sender."""
     if "standalone_send" not in supported:
         return {}
     from gateway.platforms.send_targets import StandaloneSendPolicy
-    return {"standalone_send": StandaloneSendPolicy(text_direct=True)}
+    fields = {field.name for field in dataclasses.fields(StandaloneSendPolicy)}
+    options = {"media_via_adapter": True} if "media_via_adapter" in fields else {}
+    return {"standalone_send": StandaloneSendPolicy(**options)}
 
 
 def platform_kwargs() -> dict[str, Any]:

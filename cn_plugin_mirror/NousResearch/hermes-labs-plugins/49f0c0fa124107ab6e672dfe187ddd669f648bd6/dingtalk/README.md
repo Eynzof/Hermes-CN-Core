@@ -81,6 +81,8 @@ DINGTALK_CLIENT_SECRET=your-app-secret
 # Who may talk to the bot (comma-separated; * = anyone)
 DINGTALK_ALLOWED_USERS=user-id-1,user-id-2
 # DINGTALK_ALLOW_ALL_USERS=true          # dev only
+# DINGTALK_DM_POLICY=pairing              # people not on the list may ask for a pairing code (default: ignored)
+# DINGTALK_REACTIONS=false                # no "Thinking" / "Done" reactions on messages
 
 # Group-chat gating
 # DINGTALK_REQUIRE_MENTION=true
@@ -91,11 +93,15 @@ DINGTALK_ALLOWED_USERS=user-id-1,user-id-2
 # Cron / notification delivery
 # DINGTALK_HOME_CHANNEL=cidXXXX==
 # DINGTALK_HOME_CHANNEL_NAME=Ops
+# DINGTALK_STAFF_ID=your-staff-id  # optional cold-start DM fallback
 # DINGTALK_WEBHOOK_URL=https://oapi.dingtalk.com/robot/send?access_token=...
 ```
 
-`DINGTALK_WEBHOOK_URL` is a static robot webhook used for out-of-process sends (cron jobs, `send_message`
-from another platform): session webhooks are only available while replying to an inbound message.
+When a session webhook is missing or expired, in-gateway sends fall back to the Robot OpenAPI: groups use
+`groupMessages/send` and DMs use `oToMessages/batchSend` with the staffId learned from an allowed inbound
+message (cached under the profile's `cache/`). `platforms.dingtalk.extra.staff_id` / `DINGTALK_STAFF_ID`
+provide an explicit DM fallback on cold starts before any inbound message. `DINGTALK_WEBHOOK_URL` remains the
+static text fallback for out-of-process sends when no robot target is available.
 
 ### 5. Config keys
 
@@ -117,12 +123,15 @@ platforms:
       client_id: your-app-key          # alternative to DINGTALK_CLIENT_ID
       client_secret: your-app-secret   # alternative to DINGTALK_CLIENT_SECRET
       robot_code: your-robot-code      # defaults to the client id
+      staff_id: your-staff-id          # optional cold-start DM fallback
       card_template_id: your-card-template-id   # enables AI Cards
       webhook_url: https://oapi.dingtalk.com/robot/send?access_token=...
 ```
 
 `allowed_users` may also sit at `gateway.platforms.dingtalk.extra.allowed_users`; it is bridged to
-`DINGTALK_ALLOWED_USERS`, which is what the gateway's authorization check reads.
+`DINGTALK_ALLOWED_USERS`, which is what the gateway's authorization check reads. Entries may be staffIds or
+encrypted senderIds. The QR setup adds the staffId of whoever scanned and, when the list was empty, sets
+`DINGTALK_DM_POLICY=pairing` so others can still ask for access.
 
 ### 6. Start the gateway
 
@@ -140,6 +149,10 @@ The bot connects within a few seconds. Message it in a DM, or @mention it in a g
 - **Emoji reactions**: 🤔Thinking while working, 🥳Done when finished (localized like core's strings).
 - **Inbound media**: images, audio, video, files and rich text are resolved so vision and file tools can
   use them.
+- **Proactive delivery**: cron, kanban and other gateway-originated sends fall back to the Robot OpenAPI
+  when the session webhook is missing or expired.
+- **Outbound media**: local images, documents (`xlsx`/`pdf`/`zip`/`rar`/`doc`/`docx`) and MP4 videos upload
+  through DingTalk media storage. Files are capped at 20 MB; videos need `ffmpeg` and `ffprobe`.
 - **Deduplication** of redelivered messages; replies are capped at 20,000 characters.
 
 Per-platform display settings work as before:
@@ -160,16 +173,18 @@ display:
 - **"DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET required"**: set both in `.env` (or `extra`).
 - **"dingtalk-stream cannot open its websocket"**: the installed `websockets` does not match
   `dingtalk-stream` 0.24.3; reinstall the plugin.
-- **"No session_webhook available"**: the reply came after the inbound message's webhook expired (or a
-  restart); send a new message.
+- **"No session_webhook available"**: proactive delivery could not resolve a target. Message the bot once
+  from the chat so its type and staffId are cached, or configure the home channel plus `staff_id` /
+  `DINGTALK_STAFF_ID` for cold-start DMs.
 
 ## Disclosure
 
 - Talks to DingTalk's endpoints only: the Stream Mode gateway, the session/robot webhooks
-  (`*.dingtalk.com`), the DingTalk OpenAPI (AI Cards, emoji reactions, media download) and, during QR setup,
+  (`*.dingtalk.com`), the DingTalk OpenAPI (AI Cards, emoji reactions, media upload/download, proactive robot
+  messages) and, during QR setup,
   the device-flow registration API (`https://oapi.dingtalk.com/app/registration/*`).
-- Received media is cached in the profile's Hermes media cache; QR setup writes the credentials to the
-  profile's `.env`.
+- Received media is cached in the profile's Hermes media cache; staffId/chat-type routing metadata is cached
+  under the profile's `cache/`; QR setup writes the credentials to the profile's `.env`.
 - No telemetry of its own.
 
 ## Tests

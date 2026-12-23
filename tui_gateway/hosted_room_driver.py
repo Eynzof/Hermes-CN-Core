@@ -884,8 +884,13 @@ class HostedRoomRuntime:
             if getattr(exc, "refused_before_submit", False):
                 # File preparation refused work that never started; no retry can change it.
                 self._settle_failure_if_current(attempt, exc)
-            elif (submit_attempted and not bool(getattr(exc, "ambiguous", False))
-                    and bool(getattr(exc, "not_admitted", False))):
+            elif ((submit_attempted and not bool(getattr(exc, "ambiguous", False))
+                    and bool(getattr(exc, "not_admitted", False)))
+                    or (not submit_attempted and getattr(exc, "reason", None) == "runtime_draining")):
+                # [CN-fork] P-143: a member profile still starting (hot-serve after the gateway
+                # (re)starts) refuses the room session with ``runtime_draining`` before anything was
+                # submitted: like a proven not-admitted submit, the turn goes back to the queue with the
+                # route backoff instead of settling as a permanent failure.
                 try:
                     state.requeue_not_admitted_task(self.store, attempt, placement=self.placement, clock=self.clock)
                 except (StaleLeaseError, StaleTaskError) as fence_exc:

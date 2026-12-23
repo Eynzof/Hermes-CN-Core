@@ -506,6 +506,26 @@ def _claim(conn: sqlite3.Connection, room_id: str, local_id: str, handoff_id: st
     conn.execute("INSERT OR IGNORE INTO state_meta(key, value) VALUES (?, ?)", (OWNER_PREFIX + room_id, owner))
 
 
+def _release_copied_tasks(conn: sqlite3.Connection, room_id: str, now: float) -> None:
+    """[CN-fork] P-145: re-run, under the new owner, a turn the fenced source was still running.
+
+    The copy carries the source driver's tasks as they were, but a run the standalone process had
+    started is that process's and this store cannot observe it: the driver used to hold the room for
+    the recovery deadline and then defer the turn behind a manual Retry. The source's own reply can
+    never land (its room is fenced: every write of the old authority is refused), so the copied
+    attempt goes back to the queue here and the member answers it exactly once, under the claimed
+    authority. A turn the user had already asked to stop is cancelled rather than re-run."""
+    if not table_exists(conn, "hosted_room_driver_tasks"):
+        return
+    conn.execute(
+        """UPDATE hosted_room_driver_tasks SET status='queued', run_gateway_id=NULL, run_process_generation=NULL,
+               run_lease_generation=NULL, started_at=NULL, indeterminate_at=NULL, updated_at=?
+           WHERE room_id=? AND status IN ('running', 'indeterminate')""", (now, room_id))
+    conn.execute(
+        """UPDATE hosted_room_driver_tasks SET status='cancelled', terminal_at=?, updated_at=?
+           WHERE room_id=? AND status='stopping'""", (now, now, room_id))
+
+
 def _import_fenced_rooms(conn: sqlite3.Connection, source: Path, *, epoch: int | None, room_ids: Collection[str],
                          owner: str, local_gateway_id: str, handoff_gateway_id: str, now: float) -> int:
     """Copy the fenced rooms this store has never known from ``source``, then claim them; returns rooms copied."""
@@ -518,6 +538,7 @@ def _import_fenced_rooms(conn: sqlite3.Connection, source: Path, *, epoch: int |
     copied = _copy_rows(conn, source, only=missing) if missing else 0
     for room_id in sorted(missing):
         _claim(conn, room_id, local_gateway_id, handoff_gateway_id, owner, now)
+        _release_copied_tasks(conn, room_id, now)
     return copied
 
 

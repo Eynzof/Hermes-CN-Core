@@ -421,6 +421,8 @@ class DingTalkAdapter(BasePlatformAdapter):
     @staticmethod
     def _create_http_client():
         from gateway.platforms._http_client_limits import platform_httpx_limits  # tighter keepalive: idle CLOSE_WAIT drains promptly
+        if httpx is None:
+            raise RuntimeError("httpx is not installed")
         return httpx.AsyncClient(timeout=30.0, limits=platform_httpx_limits())
 
     async def _recycle_http_client(self, failed_client: Any) -> Any:
@@ -436,6 +438,8 @@ class DingTalkAdapter(BasePlatformAdapter):
     async def _post(self, url: str, **kwargs) -> Any:
         """POST, once more on a fresh client when the connection itself failed (nothing was sent then)."""
         client = self._http_client
+        if client is None or httpx is None:
+            raise RuntimeError("DingTalk is not connected")
         try:
             return await client.post(url, **kwargs)
         except (httpx.ConnectError, httpx.ProxyError) as exc:

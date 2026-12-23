@@ -43,7 +43,7 @@ def _standalone_send_kwargs(supported: set) -> dict[str, Any]:
         return {}
     from gateway.platforms.send_targets import StandaloneSendPolicy
     fields = {field.name for field in dataclasses.fields(StandaloneSendPolicy)}
-    options = {"media_via_adapter": True} if "media_via_adapter" in fields else {}
+    options: dict[str, Any] = {"media_via_adapter": True} if "media_via_adapter" in fields else {}
     return {"standalone_send": StandaloneSendPolicy(**options)}
 
 

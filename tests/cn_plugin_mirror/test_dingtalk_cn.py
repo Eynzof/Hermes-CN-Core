@@ -11,6 +11,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource
 from tests.cn_plugin_mirror.conftest import load_mirror_plugin
+from tests.waiting import async_wait_until
 
 OWNER_STAFF, OWNER_SENDER = "staffOwner", "$:LWCP_v1:$owner"
 GUEST_STAFF, GUEST_SENDER = "staffGuest", "$:LWCP_v1:$guest"
@@ -197,12 +198,6 @@ def _response(status, body):
     return SimpleNamespace(status_code=status, json=lambda: body)
 
 
-async def _until(condition):
-    async with asyncio.timeout(5):
-        while not condition():
-            await asyncio.sleep(0.01)
-
-
 def test_connect_returns_only_once_the_socket_is_open_and_reopens_a_recycled_one(dt, stream, monkeypatch):
     websockets = pytest.importorskip("websockets")
 
@@ -222,9 +217,9 @@ def test_connect_returns_only_once_the_socket_is_open_and_reopens_a_recycled_one
             assert len(sockets) == 1 and adapter.send_path_degraded is False
             assert adapter.states[-1]["platform_state"] == "connected"
             client = adapter._stream_client
-            await _until(lambda: client.frames == [{"n": 1}])
+            await async_wait_until(lambda: client.frames == [{"n": 1}])
             await sockets[0].close()  # DingTalk recycles connections routinely
-            await _until(lambda: client.frames == [{"n": 1}, {"n": 2}])
+            await async_wait_until(lambda: client.frames == [{"n": 1}, {"n": 2}])
             assert all(state["platform_state"] == "connected" for state in adapter.states)
             hold.set()
             await adapter.disconnect()
@@ -263,7 +258,7 @@ def test_unreachable_dingtalk_reports_retrying_and_keeps_trying(dt, stream, monk
         assert adapter.send_path_degraded is True
         assert {s["platform_state"] for s in adapter.states} == {"retrying"}
         assert "network is down" in adapter.states[-1]["error_message"]
-        await _until(lambda: len(posts) >= 3)
+        await async_wait_until(lambda: len(posts) >= 3)
         await adapter.disconnect()
 
     asyncio.run(run())

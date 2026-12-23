@@ -13,7 +13,7 @@ it has served nobody and has nothing to do for ``gateway.unmanaged_idle_exit_sec
   process or async delegation, active heartbeat/loop, pending handoff or hosted-room task.
 
 Every probe fails CLOSED: an unreadable source counts as work, so the gateway stays up. A gateway with
-a supervisor (systemd/launchd/Desktop/external) or started without ``--idle-exit`` (installed services,
+a supervisor (systemd/launchd/external) or started without ``--idle-exit`` (installed services,
 ``hermes gateway run`` by hand, ``hermes gateway ensure`` from Desktop) never arms this. The exit
 publishes ``draining`` with ``drain_reason: idle_exit`` before anything else, so a client that races it
 waits for the process to go and starts a fresh one instead of failing.
@@ -283,7 +283,10 @@ def arm_unmanaged_idle_exit(runner) -> bool:
     """Start the watcher for an ``--idle-exit`` launch that no supervisor owns. Returns whether it armed."""
     from gateway.control_socket import _detect_supervisor
     supervisor = _detect_supervisor()
-    if supervisor != "manual":
+    # [CN-fork] P-147: "desktop" only says the CN Desktop's marker was inherited. The app never starts a
+    # gateway with ``--idle-exit`` nor restarts one that ended, so a kernel client started this one, and
+    # with nobody to end it, it would outlive an app that crashed.
+    if supervisor not in ("manual", "desktop"):
         logger.info("Auto-started gateway idle exit not armed: supervised by %s", supervisor)
         return False
     note_client_activity(runner)

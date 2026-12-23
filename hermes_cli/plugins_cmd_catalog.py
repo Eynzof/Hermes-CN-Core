@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from hermes_cli.plugin_catalog import (
-    CATALOG_TIERS, PluginCatalogEntry, RemovedEntry, cached_removed_entries, entry_capability_summary, entry_from_mapping,
+    CATALOG_TIERS, PluginCatalogEntry, RemovedEntry, browse_catalog, cached_removed_entries, entry_capability_summary, entry_from_mapping,
     filter_entries,
     find_catalog_entry_for_user, find_removed, get_live_catalog_entry, load_catalog_live, match_removed,
     resolved_removed_entries,
@@ -961,6 +961,7 @@ def cmd_validate(path: str, as_json: bool = False, install_deps: bool = False,
 
 # ── Dashboard / TUI payloads ─────────────────────────────────────────────────
 
+@browse_catalog()
 def installed_catalog_state(installed: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Catalog entries merged with local state for the dashboard. *installed* maps every alias (name
     and registry key) of a discovered plugin to ``{"dir", "runtime_status"}``. A catalog name rarely
@@ -1036,6 +1037,7 @@ def catalog_versions() -> dict[str, str]:
         return {}
 
 
+@browse_catalog()
 def catalog_rows_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """The pins/versions/titles maps from ONE live-catalog resolution. Listing callers (``_plugin_rows``)
     need all three; taking them via :func:`catalog_pins`/:func:`catalog_versions`/:func:`catalog_titles`

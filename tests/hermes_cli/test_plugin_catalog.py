@@ -509,3 +509,96 @@ def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypa
     os.utime(cache, (expired, expired))
     assert pc.load_catalog_cached() is None
     assert pc.live_cache_signature() is None
+
+
+def _slow_catalog(monkeypatch, tmp_path):
+    """No cached copy, and a published doc that arrives only when ``release`` is set."""
+    import threading
+    release, downloads = threading.Event(), []
+
+    def download(*_a, **_k):
+        downloads.append(1)
+        assert release.wait(30)
+        return json.dumps({"entries": [_entry("published")], "removed": [{"name": "pulled", "reason": "cve"}]}).encode()
+    monkeypatch.setattr(pc, "_download_live_catalog", download)
+    monkeypatch.setattr(pc, "_live_cache_path", lambda: tmp_path / "cache" / "plugin-catalog.json")
+    monkeypatch.setattr(pc, "_live_fetch_failed_until", 0.0)
+    return release, downloads
+
+
+def test_a_slow_download_ends_at_its_total_limit(monkeypatch):
+    """[CN-fork] P-149: every read arrives within the read timeout, so only a total limit ends it."""
+    import httpx
+    clock = [100.0]
+    monkeypatch.setattr(pc.time, "monotonic", lambda: clock[0])
+    served = []
+
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(1000):
+                clock[0] += 4.0
+                served.append(1)
+                yield b" "
+    _serve_with(monkeypatch, lambda _r: httpx.Response(200, stream=Trickle()))
+    with pytest.raises(TimeoutError):
+        pc._download_live_catalog(httpx, 100.0 + 20)
+    assert len(served) == 5
+
+
+def test_a_caller_waits_a_bounded_time_and_the_download_goes_on(tmp_path, monkeypatch):
+    from tests.waiting import wait_until
+    release, downloads = _slow_catalog(monkeypatch, tmp_path)
+    monkeypatch.setattr(pc, "LIVE_CATALOG_WAIT_SECONDS", 0.2)
+    try:
+        assert pc.fetch_live_catalog() is None
+        assert pc.live_fetch_recently_failed()
+        assert pc.fetch_live_catalog(force=True) is None  # joins it: no second download, no second wait
+    finally:
+        release.set()
+    wait_until(lambda: pc.load_catalog_cached(), timeout=10, what="the late copy")
+    assert [e["name"] for e in pc.fetch_live_catalog()["entries"]] == ["published"]
+    assert not pc.live_fetch_recently_failed()
+    assert downloads == [1]
+
+
+def test_concurrent_callers_share_one_download(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from tests.waiting import wait_until
+    release, downloads = _slow_catalog(monkeypatch, tmp_path)
+    with ThreadPoolExecutor(8) as pool:
+        answers = [pool.submit(pc.fetch_live_catalog) for _ in range(8)]
+        wait_until(lambda: downloads, timeout=10)
+        release.set()
+        assert {a.result()["entries"][0]["name"] for a in answers} == {"published"}
+    assert downloads == [1]
+
+
+def test_browsing_answers_from_the_checkout_at_once_and_an_install_check_waits(tmp_path, monkeypatch):
+    """A listing must not wait; the kill list of an install must, or a removal published since this
+    checkout shipped would not block it."""
+    import threading
+    release, downloads = _slow_catalog(monkeypatch, tmp_path)
+    in_tree = [e.name for e in pc.load_catalog()]
+    try:
+        with pc.browse_catalog():
+            assert [e.name for e in pc.load_catalog_live()] == in_tree
+            assert pc.live_removed_list() == []
+        assert not release.is_set()
+        threading.Timer(0.1, release.set).start()
+        assert pc.find_removed("pulled").reason == "cve"
+    finally:
+        release.set()
+    assert downloads == [1]
+    with pc.browse_catalog():
+        assert "published" in [e.name for e in pc.load_catalog_live()]
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"entries": 1}'])
+def test_a_failed_download_keeps_the_good_copy(tmp_path, monkeypatch, body):
+    import httpx
+    cache = _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("kept")], "removed": []}) or pc._live_cache_path()
+    before = cache.read_bytes()
+    _serve_with(monkeypatch, lambda _r: httpx.Response(200, content=body))
+    assert [e["name"] for e in pc.fetch_live_catalog(force=True)["entries"]] == ["kept"]
+    assert cache.read_bytes() == before
+

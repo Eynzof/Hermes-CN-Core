@@ -1913,7 +1913,8 @@ def _plugins_check(rid, params):
 
 def _plugins_onboarding(rid, params):
     """Catalog plugins curated for the onboarding card that this OS runs, each with its app state."""
-    return _ok(rid, {"onboarding": _tools_mod("hermes_cli.plugin_catalog_presence").onboarding_entries()})
+    with _tools_mod("hermes_cli.plugin_catalog").browse_catalog():
+        return _ok(rid, {"onboarding": _tools_mod("hermes_cli.plugin_catalog_presence").onboarding_entries()})
 
 
 def _plugins_presence(rid, params):

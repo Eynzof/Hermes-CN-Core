@@ -42,6 +42,9 @@ class _Claim:
     answered: float  # monotonic time of the owner's last answer
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
+    # [CN-fork] P-147: an owner has, or may have, the claim. From then on this worker only looks for a
+    # running gateway: one that was stopped on purpose (the desktop app quit) must stay stopped.
+    submitted: bool = False
 
     def silent_for(self):
         return time.monotonic() - self.answered
@@ -49,7 +52,8 @@ class _Claim:
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
+    from hermes_cli.gateway_client import (
+        connect_gateway, GatewayClientError, GatewayUnavailableError, outside_restart_wait)
     from hermes_cli.gateway_owner_restart import restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
@@ -67,7 +71,7 @@ async def run(params, board_db):
             # waits for the NEXT owner, and a worker polling its receipt inside the wait keeps the
             # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
             with outside_restart_wait():
-                async with connect_gateway() as client:
+                async with connect_gateway(**({"start": False} if claim.submitted else {})) as client:
                     # kanban.run subscribes this socket to the card's session, but only receipts
                     # matter here: discard the turn's events, or they fill the client's bounded
                     # queue and its reader stops, with the next receipt behind it.
@@ -79,7 +83,8 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            absent = claim.submitted and isinstance(exc, GatewayUnavailableError) and exc.state == 'absent'
+            if not (absent or restartable(exc)):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
@@ -112,7 +117,15 @@ async def _await_receipt(client, params, board_db, claim):
         # admission was left ``unknown``). The wait is still finite: once the marker commits,
         # ``enforce_max_runtime`` and TTL reclaim skip the run (``owner_reclaim_paused``), so an owner
         # that stalls after admitting is bounded by this wait and ``OWNER_WAIT_S``.
-        accepted = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
+        from hermes_cli.gateway_client import NOT_SENT, GatewayClientError, GatewayRPCError
+        already = claim.submitted
+        claim.submitted = True  # unless the answer is that this owner took nothing
+        try:
+            accepted = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
+        except GatewayClientError as exc:
+            if isinstance(exc, GatewayRPCError) or str(exc) == NOT_SENT:
+                claim.submitted = already
+            raise
         receipt = accepted['receipt']
         claim.session_id, claim.admission_id = accepted['session_id'], receipt['admission_id']
         print(f'Session: {claim.session_id}', file=sys.stderr)
@@ -187,6 +200,8 @@ def _submit() -> Optional[int]:
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
             return None
+        from hermes_cli.kanban_host_stop import stop_on_sigterm
+        stop_on_sigterm(board_db, params)
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.

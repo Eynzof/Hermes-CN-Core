@@ -93,3 +93,13 @@ async def test_pending_restart_never_drops_a_duty_nothing_would_restart(tmp_path
     assert not watcher.done() and stops == []
     assert runner.session_runtime_descriptor["state"] == "ready"
     watcher.cancel()
+
+
+@pytest.mark.parametrize(("supervisor", "armed"), [
+    ("manual", True), ("desktop", True), ("systemd", False), ("launchd", False), ("external", False)])
+def test_an_on_demand_gateway_of_the_cn_desktop_can_end_itself(monkeypatch, supervisor, armed):
+    """[CN-fork] P-147: a kanban worker keeps the app's marker, so a gateway it cold-starts carries it
+    too. The app restarts no such gateway: without the idle exit it would outlive an app that crashed."""
+    monkeypatch.setattr("gateway.control_socket._detect_supervisor", lambda: supervisor)
+    runner = SimpleNamespace(_spawn_supervised=lambda _factory, _name: None)
+    assert run_idle_exit.arm_unmanaged_idle_exit(runner) is armed

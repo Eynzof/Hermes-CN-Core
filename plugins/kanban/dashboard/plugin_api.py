@@ -1559,8 +1559,8 @@ def rename_board(slug: str, payload: RenameBoardBody):
 
 @router.delete("/boards/{slug}")
 def delete_board(slug: str, delete: bool = Query(False, description="Hard-delete instead of archive")):
-    """Archive (default) or hard-delete a board."""
-    with _value_error_400():
+    """Archive (default) or hard-delete a board; 409 (nothing changed) while its folder is in use."""
+    with _value_error_400(), _map_errors(409, kanban_db.BoardBusyError):
         res = kanban_db.remove_board(slug, archive=not delete)
     return {"result": res, "current": kanban_db.get_current_board()}
 
@@ -1814,32 +1814,43 @@ def _ws_board_live(normed: Optional[str]) -> Optional[str]:
     """
     if not normed or normed == kanban_db.DEFAULT_BOARD:
         return normed
-    return normed if kanban_db.board_exists(normed) else None
+    if not kanban_db.board_exists(normed) or kanban_db.read_board_metadata(normed).get("archived"):
+        return None  # an archived board leaves its board.json behind as a tombstone
+    return normed
 
 
 class _EventTail:
     """Per-socket ``task_events`` tailer. One SQLite connection, used/closed only on a
     dedicated single-thread executor (connections are thread-affine); reusing it avoids
-    churning WAL/SHM sidecars while an idle dashboard polls."""
+    churning WAL/SHM sidecars while an idle dashboard polls. It is given up while the board is being
+    removed ([CN-fork] P-146): the board on screen is the one being deleted, and on Windows this very
+    connection would keep its folder from being moved."""
 
     def __init__(self, board: Optional[str]) -> None:
         self._board = board
         self._conn: Optional[sqlite3.Connection] = None
         self._executor: Optional[ThreadPoolExecutor] = None
 
+    def _connection(self) -> sqlite3.Connection:
+        if self._conn is None:
+            if self._board is not None and _ws_board_live(self._board) is None:
+                raise FileNotFoundError(f"kanban board {self._board!r} is gone")
+            self._conn = kbc.connect(board=self._board)
+        return self._conn
+
     def _latest(self) -> int:
         """The board's current tail: the cursor a client without one starts from."""
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
+        rows = self._connection().execute(
             "SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()
         ).fetchall()
         return int(rows[0]["m"]) if rows else 0
 
     def _fetch(self, cursor: int) -> tuple[int, list[dict]]:
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
+        if kanban_db.board_being_removed(self._board or kanban_db.get_current_board()):
+            # Keep the stream: if the removal fails, the next poll simply reconnects.
+            self._close()
+            return cursor, []
+        rows = self._connection().execute(
             "SELECT id, task_id, run_id, kind, payload, created_at "
             "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
             (cursor,)).fetchall()

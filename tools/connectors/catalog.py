@@ -79,8 +79,9 @@ class HostInstaller:
     installer."""
 
     def plugin_entry(self, name: str) -> Any:
-        from hermes_cli.plugin_catalog import get_live_catalog_entry
+        from hermes_cli.plugins_cmd_catalog import get_live_catalog_entry, require_catalog
 
+        require_catalog()  # else a plugin the catalog is still bringing would read as not listed
         return get_live_catalog_entry(name)
 
     def refuse(self, entry: Any) -> None:

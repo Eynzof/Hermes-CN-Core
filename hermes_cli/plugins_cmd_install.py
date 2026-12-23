@@ -967,9 +967,10 @@ def _resolve_source(identifier: str, catalog_name: Optional[str]) -> tuple:
     warnings: list[str] = []
     entry = None
     if catalog_name:
-        entry = catalog.get_live_catalog_entry(catalog_name)
-        if entry is None:
-            return None, identifier, warnings, {"ok": False, "error": f"'{catalog_name}' is not in the Hermes plugin catalog."}
+        try:
+            entry = catalog.catalog_entry_to_install(catalog_name)
+        except _pc().PluginOperationError as exc:
+            return None, identifier, warnings, {"ok": False, "error": str(exc)}
         warnings.extend(_known_issue_warnings(entry))
         identifier = entry.install_identifier
     else:

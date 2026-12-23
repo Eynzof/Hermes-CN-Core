@@ -493,6 +493,29 @@ _EVENT_VALIDATORS = {
     router.ROUTED_EVENT_KIND: router.validate_routed_event, router.CONTINUED_EVENT_KIND: router.validate_continued_event}
 
 
+def _writing_authority(raw: Mapping[str, Any], kind: str, room: DiscussionRoom) -> DiscussionRoom:
+    """[CN-fork] P-142: the room as it stood when an earlier authority wrote ``raw``.
+
+    A room changes hands without rewriting its log: a WA-19 import (the standalone backend's room
+    claimed by the gateway), a RoomLink hand-off or a promoted replica raise the room's epoch, and
+    every event written before keeps its own. Such an event is checked against the authority that
+    wrote it: the epoch it carries and the gateway the policy loader names for that epoch from the
+    room's committed transfer history (``_historical_authority``). With no proven history (a legacy
+    adoption) the current gateway stands in, so gateway-authored history of another host is still
+    refused. Only an epoch newer than the room's, or a malformed one, is refused outright; every
+    event written now still carries the room's current epoch (``_owned_authority``)."""
+    epoch = raw.get("authority_epoch")
+    if type(epoch) is not int or not 0 < epoch < room.authority_epoch:
+        raise DiscussionValidationError(f"{kind} authority epoch does not match the room")
+    writer = raw.get("_historical_authority")
+    gateway_id = room.gateway_id
+    if isinstance(writer, Mapping) and writer.get("authority_epoch") == epoch:
+        if not isinstance(writer.get("gateway_id"), str) or not writer["gateway_id"]:
+            raise DiscussionValidationError(f"{kind} authority epoch does not match the room")
+        gateway_id = writer["gateway_id"]
+    return replace(room, authority_epoch=epoch, gateway_id=gateway_id)
+
+
 def _validate_event(raw: Any, *, room: DiscussionRoom, previous_seq: int) -> _ValidatedEvent:
     if not isinstance(raw, Mapping):
         raise DiscussionValidationError("room event must be an object")
@@ -508,7 +531,7 @@ def _validate_event(raw: Any, *, room: DiscussionRoom, previous_seq: int) -> _Va
         if not isinstance(value, expected):
             raise DiscussionValidationError(message)
     if kind in _EPOCH_STAMPED_KINDS and raw.get("authority_epoch") != room.authority_epoch:
-        raise DiscussionValidationError(f"{kind} authority epoch does not match the room")
+        room = _writing_authority(raw, kind, room)
     if (historical := raw.get("_historical_members")) is not None:
         # History may name a profile that has since been removed from the room and deleted.
         room = replace(room, members=validate_roster(historical, local_profiles={m["profile"] for m in historical}))

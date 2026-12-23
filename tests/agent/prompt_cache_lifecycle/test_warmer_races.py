@@ -273,7 +273,9 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
 
         worker = threading.Thread(target=traced, args=(warmer._refresh, worker_trace, run))
         worker.start()
-        assert paused.wait(5)
+        # The worker runs its whole refresh under sys.settrace before it reaches the add: on a busy
+        # runner that alone can take more than 5 s, so wait long enough for a slow scheduler.
+        assert paused.wait(30)
         reset = threading.Thread(target=traced, args=(AIAgent.reset_session_state, reset_trace, agent))
         reset.start()
         assert reached.wait(5)  # the reset reached the contested lock while the add is paused inside it

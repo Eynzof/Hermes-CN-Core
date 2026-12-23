@@ -50,6 +50,8 @@ _STOPPABLE_STATUSES = ("queued", "running", "indeterminate", "deferred", "stoppi
 _RETRYABLE_STATUSES = ("indeterminate", "deferred")
 # Continue and the router answer re-read the log when an event lands between their read and their write.
 _FENCED_APPEND_ATTEMPTS = 3
+#: ``room.activity`` reason of a discussion closed because its history cannot be planned (P-144).
+UNREADABLE_DISCUSSION_REASON = "history_unreadable"
 _APPROVABLE_STATUSES = ("running", "indeterminate", "deferred")
 _PEER_RUN_ENDED = frozenset({"completed", "failed", "interrupted", "cancelled"})
 # Owed grant revokes run on the room supervisor's cycle, so one short attempt per cycle, then backoff
@@ -806,11 +808,17 @@ class HostedRoomService:
             # The snapshot holds one active discussion; its latest user message opened it.
             source_seq = max(
                 (int(event["seq"]) for event in snapshot.events if event.get("kind") == "message.user"), default=None)
-            decision = discussion.plan_next_task(
-                room, list(snapshot.events), local_profiles=self.room_profiles(room),
-                initial_watermarks=snapshot.watermarks, freeze_input_context=True, limits=self.discussion_limits,
-                room_context=None if source_seq is None else room_context(
-                    self.store, placement=self.placement, room_id=binding.room_id, before_seq=source_seq))
+            try:
+                decision = discussion.plan_next_task(
+                    room, list(snapshot.events), local_profiles=self.room_profiles(room),
+                    initial_watermarks=snapshot.watermarks, freeze_input_context=True, limits=self.discussion_limits,
+                    room_context=None if source_seq is None else room_context(
+                        self.store, placement=self.placement, room_id=binding.room_id, before_seq=source_seq))
+            except discussion.DiscussionValidationError as exc:
+                if not self._close_unreadable_discussion(room, snapshot, exc):
+                    raise
+                self.runtime.wakeup()
+                return
             if decision.status == "task" and decision.task is not None:
                 existing = driver.get_task_for_turn(self.store, decision.task.identity, placement=self.placement)
                 legacy_payload = dict(decision.task.payload)
@@ -841,6 +849,44 @@ class HostedRoomService:
                 self._append_room_status(room, decision)
             elif decision.status == "route":
                 self._start_router(binding, room, snapshot, decision)
+
+    def _close_unreadable_discussion(
+            self, room: Mapping[str, Any], snapshot: PolicySnapshot, exc: Exception) -> bool:
+        """[CN-fork] P-144: settle the one discussion whose history fails validation, so the room goes on.
+
+        The policy snapshot holds only the room's oldest open discussion, so a discussion that can never
+        be planned (its stored history fails a deterministic check) used to block every later message of
+        the room until the user stopped it. It is closed instead with ``room.activity`` settled,
+        ``reason_code`` ``history_unreadable``; the next snapshot picks the next discussion. A room-wide
+        refusal (the room row or roster itself) is not one discussion's fault and stays a preparation
+        failure (``hosted_room_prepare_stall``). Returns whether the discussion was closed."""
+        try:
+            discussion.validate_room(room, local_profiles=self.room_profiles(room))
+        except discussion.DiscussionValidationError:
+            return False
+        # The snapshot's latest user message opened the discussion (its id is the discussion id).
+        source: Mapping[str, Any] | None = None
+        source_seq = 0
+        for event in snapshot.events:
+            seq = event.get("seq")
+            if event.get("kind") == "message.user" and isinstance(seq, int) and seq > source_seq:
+                source, source_seq = event, seq
+        payload = source.get("payload") if source is not None else None
+        thread_id = payload.get("thread_id") if isinstance(payload, Mapping) else None
+        if source is None or not isinstance(thread_id, str) or not thread_id:
+            return False
+        discussion_event_id = str(source["event_id"])
+        gateway_id, epoch = _authority(room)
+        logger.warning("room %s: discussion %s cannot be planned (%s); closing it so the room goes on",
+                       room["room_id"], discussion_event_id, exc)
+        hosted_rooms.append_event(
+            self.store, placement=self.placement, room_id=str(room["room_id"]),
+            event_id=f"dactivity:{discussion_event_id}:{UNREADABLE_DISCUSSION_REASON}",
+            kind="room.activity", actor={"kind": "gateway", "id": gateway_id},
+            payload={"status": "settled", "reason_code": UNREADABLE_DISCUSSION_REASON,
+                     "thread_id": thread_id, "discussion_event_id": discussion_event_id},
+            authority_gateway_id=gateway_id, authority_epoch=epoch)
+        return True
 
     def profile_homes(self) -> Mapping[str, Path]:
         """Profile name -> home, for the router's member roles (``profile.yaml`` descriptions)."""

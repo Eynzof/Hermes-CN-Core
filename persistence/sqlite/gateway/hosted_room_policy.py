@@ -210,6 +210,44 @@ def _with_historical_rosters(
     return result
 
 
+def _with_historical_authority(
+    conn: sqlite3.Connection, room_id: str, events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """[CN-fork] P-142: name, on each event an earlier authority wrote, the gateway that held its epoch.
+
+    The room's committed transfers (``authority.claimed`` / ``authority.lost``) are its authority
+    history; policy replay checks an older event against that writer instead of refusing the whole
+    discussion. A room with no verifiable history gets no annotation. Wire events stay unchanged."""
+    from persistence.gateway.hosted_rooms import AuthorityHistoryError
+    from ._hosted_work import read_history_locked
+
+    room = conn.execute(
+        "SELECT authority_gateway_id, authority_epoch FROM hosted_rooms WHERE room_id=?", (room_id,)).fetchone()
+    if room is None:
+        return events
+    current = int(room["authority_epoch"])
+    older = {int(event["authority_epoch"]) for event in events
+             if type(event.get("authority_epoch")) is int and 0 < event["authority_epoch"] < current}
+    if not older:
+        return events
+    try:
+        history = read_history_locked(conn, room_id, gateway_id=str(room["authority_gateway_id"]), epoch=current)
+    except AuthorityHistoryError:
+        return events
+    holders = {int(span["epoch"]): str(span["gateway_id"]) for span in history or ()}
+    return [
+        {**event, "_historical_authority": {
+            "authority_epoch": event["authority_epoch"], "gateway_id": holders[event["authority_epoch"]]}}
+        if type(event.get("authority_epoch")) is int and event["authority_epoch"] in older
+        and event["authority_epoch"] in holders else event
+        for event in events]
+
+
+def _with_history(conn: sqlite3.Connection, room_id: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The roster and the authority each event was written under (policy replay only)."""
+    return _with_historical_authority(conn, room_id, _with_historical_rosters(conn, room_id, events))
+
+
 def _discussion_events(
     conn: sqlite3.Connection, *, room_id: str, thread_id: str, discussion_event_id: str, bound_error: str,
     max_active_events: int,
@@ -238,7 +276,7 @@ def _discussion_events(
         for event in (*map(_event_from_room_row, rows), *(json.loads(row["event_json"]) for row in active_rows))}
     for event in _settled_source_users(conn, room_id=room_id, thread_id=thread_id, events=events_by_seq):
         events_by_seq[int(event["seq"])] = event
-    return _with_historical_rosters(conn, room_id, [events_by_seq[seq] for seq in sorted(events_by_seq)])
+    return _with_history(conn, room_id, [events_by_seq[seq] for seq in sorted(events_by_seq)])
 
 
 # -- per-kind projection handlers (dispatched by _apply_event) -----------
@@ -546,7 +584,7 @@ class SQLiteHostedRoomPolicyRepository:
                     events[int(latest["seq"])] = _event_from_room_row(latest)
                 for event in published:
                     events[int(event["seq"])] = event
-                return _with_historical_rosters(conn, room_id, [events[seq] for seq in sorted(events)])
+                return _with_history(conn, room_id, [events[seq] for seq in sorted(events)])
             row = conn.execute(
                 f"SELECT {_ROOM_EVENT_COLUMNS} FROM hosted_room_events WHERE room_id=? AND seq=?",
                 (room_id, source_event_seq)).fetchone()

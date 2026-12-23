@@ -342,13 +342,16 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES, sessions_only=None):
+async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES, sessions_only=None,
+                          start=True):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``sessions_only``: a gateway this call has to start serves sessions only (no messaging platform,
     no cron ticker, no platform plugin recovery: ``gateway.run_sessions_only``), for a one-shot run
     that answers one prompt and exits. A running gateway is attached to as it is. None: this process
     is such a run (the ``-q`` path's ``HERMES_SINGLE_QUERY_SESSION`` marker).
+    ``start`` False: attach to a running gateway only, and raise ``GatewayUnavailableError`` (``absent``)
+    when there is none.
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
     rather than the socket identity; only a peer the owner already trusts may name one.
     ``max_size``: the largest frame accepted; a ``session.resume`` answer carries the whole history.
@@ -357,8 +360,8 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
     owner also refuses the socket when the wait opens between discovery and the dial."""
     from websockets.asyncio.client import connect
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_runtime import (attachable, ensure_gateway_runtime, gateway_profile_home,
-                                           run_elsewhere_verdict)
+    from hermes_cli.gateway_runtime import (attachable, discover_gateway_endpoint, ensure_gateway_runtime,
+                                           gateway_profile_home, run_elsewhere_verdict)
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
 
     remote = "" if endpoint is not None else os.environ.get("HERMES_TUI_GATEWAY_URL", "").strip()
@@ -380,8 +383,12 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # cron/kanban work or admission), and the next client starts a fresh one.
         if sessions_only is None:
             sessions_only = os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
-        result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True,
-                                                    sessions_only=sessions_only)
+        if refused is not None:
+            result = refused
+        elif start:
+            result = await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True, sessions_only=sessions_only)
+        else:
+            result = await asyncio.to_thread(discover_gateway_endpoint, home)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:

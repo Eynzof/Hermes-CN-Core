@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from hermes_cli.plugin_catalog import (
-    CATALOG_TIERS, PluginCatalogEntry, RemovedEntry, cached_removed_entries, entry_capability_summary, entry_from_mapping,
+    CATALOG_TIERS, CatalogNotReadyError, PluginCatalogEntry, RemovedEntry, browse_catalog, cached_removed_entries,
+    entry_capability_summary, entry_from_mapping,
     filter_entries,
-    find_catalog_entry_for_user, find_removed, get_live_catalog_entry, load_catalog_live, match_removed,
+    find_catalog_entry_for_user, find_removed, get_live_catalog_entry, live_cache_signature, live_catalog_unsettled,
+    load_catalog_live, match_removed, require_settled_catalog,
     resolved_removed_entries,
     _NAME_RE, _normalize_repo,
 )
@@ -40,9 +42,30 @@ def looks_like_catalog_name(identifier: str) -> bool:
         and not identifier.startswith(_URL_SCHEMES) and bool(_NAME_RE.match(identifier))
 
 
-def raise_if_removed(*candidates: str) -> None:
-    """``PluginOperationError`` when any candidate (name or repo URL) is on the kill list."""
+def require_catalog() -> None:
+    """``PluginOperationError`` when the published catalog has not arrived whole ([CN-fork] P-149)."""
     from hermes_cli.plugins_cmd import PluginOperationError
+    try:
+        require_settled_catalog()
+    except CatalogNotReadyError as exc:
+        raise PluginOperationError(str(exc)) from exc
+
+
+def catalog_entry_to_install(name: str) -> PluginCatalogEntry:
+    """The catalog entry *name*, or ``PluginOperationError``: not in the catalog, or not known yet."""
+    from hermes_cli.plugins_cmd import PluginOperationError
+    require_catalog()
+    entry = get_live_catalog_entry(name)
+    if entry is None:
+        raise PluginOperationError(f"'{name}' is not in the Hermes plugin catalog.")
+    return entry
+
+
+def raise_if_removed(*candidates: str) -> None:
+    """``PluginOperationError`` when any candidate (name or repo URL) is on the kill list, or while the
+    published list is still on its way."""
+    from hermes_cli.plugins_cmd import PluginOperationError
+    require_catalog()
     for candidate in candidates:
         removed = find_removed(candidate)
         if removed is not None:
@@ -56,7 +79,13 @@ def raise_if_removed(*candidates: str) -> None:
 
 def resolve_catalog_name(identifier: str, console) -> PluginCatalogEntry:
     """Bare name → live catalog entry, or exit 1 with a pointer to ``search``."""
-    from hermes_cli.plugins_cmd import _fail
+    from hermes_cli.plugins_cmd import PluginOperationError, _fail
+    if live_cache_signature() is None:
+        console.print("[dim]Reading the plugin catalog (this can take a few minutes on a slow network)…[/dim]")
+    try:
+        require_catalog()
+    except PluginOperationError as exc:
+        _fail(console, f"[red]Error:[/red] {exc}")
     entry = find_catalog_entry_for_user(identifier)
     if entry is None:
         _fail(console, (
@@ -677,6 +706,7 @@ def repin_catalog_plugin(
     )
 
     catalog_name = str(sidecar["catalog_name"])
+    require_catalog()
     entry = get_live_catalog_entry(catalog_name)
     if entry is None:
         raise PluginOperationError(
@@ -862,10 +892,13 @@ def cmd_info(name: str) -> None:
     """Full catalog entry for *name*; falls back to installed-plugin details for non-catalog names."""
     from hermes_cli.plugins_cmd import _console, cmd_show
     entry = find_catalog_entry_for_user(name)
+    console = _console()
     if entry is None:
+        if live_catalog_unsettled():
+            console.print("[yellow]The plugin catalog has not finished downloading; it may still list this "
+                          "plugin.[/yellow]")
         cmd_show(name)
         return
-    console = _console()
     caps = entry.capabilities
     console.print()
     console.print(f"[bold]{entry.name}[/bold] [cyan]\\[{entry.tier}][/cyan]")
@@ -961,6 +994,7 @@ def cmd_validate(path: str, as_json: bool = False, install_deps: bool = False,
 
 # ── Dashboard / TUI payloads ─────────────────────────────────────────────────
 
+@browse_catalog()
 def installed_catalog_state(installed: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Catalog entries merged with local state for the dashboard. *installed* maps every alias (name
     and registry key) of a discovered plugin to ``{"dir", "runtime_status"}``. A catalog name rarely
@@ -1036,6 +1070,7 @@ def catalog_versions() -> dict[str, str]:
         return {}
 
 
+@browse_catalog()
 def catalog_rows_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """The pins/versions/titles maps from ONE live-catalog resolution. Listing callers (``_plugin_rows``)
     need all three; taking them via :func:`catalog_pins`/:func:`catalog_versions`/:func:`catalog_titles`

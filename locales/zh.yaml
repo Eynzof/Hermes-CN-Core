@@ -885,7 +885,7 @@ gateway:
   pairing:
     validity_hour: "{hours} 小时"
     validity_hours: "{hours} 小时"
-    code_reply: "你好！我还不认识你，需要运行此机器人的人批准后才能回复。\n\n你的配对码：`{code}`（有效期 {validity}）\n\n如果这个机器人是你运行的，请打开终端执行：`{approve_cmd}`。否则请把该命令发给机器人所有者。获批后，请重新发送你的消息。"
+    code_reply: "你好！我还不认识你，要等机器人的主人允许后才能回复。\n\n你的配对码：`{code}`（有效期 {validity}）\n\n请把配对码发给机器人的主人，由主人在 Hermes 桌面端允许。没有桌面端时，在终端执行：`{approve_cmd}`。允许后，请重新发送你的消息。"
     rate_limited: "当前配对请求过多。请等待几分钟后重新发送消息。"
   shutdown:
     action_shutting_down: "正在关闭"

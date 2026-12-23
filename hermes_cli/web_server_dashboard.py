@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import cfg_get, get_process_hermes_home
+from hermes_cli.plugin_catalog import browse_catalog
 from utils import env_var_enabled
 
 # Serve assets with explicit MIME types: the host's map (on Windows the
@@ -879,6 +880,7 @@ def _plugin_runtime_status(aliases: set, enabled_set: set, disabled_set: set) ->
     return "disabled" if aliases & disabled_set else "enabled" if aliases & enabled_set else "inactive"
 
 
+@browse_catalog()
 def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     """Agent discovery + dashboard manifests + provider picker metadata.
 

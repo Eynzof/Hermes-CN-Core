@@ -74,6 +74,10 @@ class InternalSessionRPC(Protocol):
 MemberTransportResolver = Callable[["HostedRoomBinding", Mapping[str, Any]], InternalSessionRPC]
 
 
+#: [CN-fork] P-143: how long a turn waits for its member's profile to finish starting (``runtime_draining``).
+PROFILE_START_WAIT_SECONDS = 120.0
+
+
 @dataclass(frozen=True)
 class HostedRoomBinding:
     """Current server-issued authority coordinate for one hosted room."""
@@ -177,6 +181,9 @@ class HostedRoomRuntime:
         self._inspected_indeterminate_attempts: set[tuple[str, str, int]] = set()
         self._ambiguous_rooms: dict[str, float] = {}
         self._unavailable_route_retries: dict[tuple[str, str], dict[str, float]] = {}
+        # [CN-fork] P-143: (room, task) -> first ``runtime_draining`` refusal; bounded by the attribute below.
+        self._profile_start_waits: dict[tuple[str, str], float] = {}
+        self.profile_start_wait_seconds = PROFILE_START_WAIT_SECONDS
         self._blocked_rooms: set[str] = set()
         self._status_lock, self._current_tasks = threading.Lock(), {}
         self._room_schedule_cursor, self._cycles = 0, 0
@@ -764,6 +771,16 @@ class HostedRoomRuntime:
             if current["status"] not in TERMINAL_STATUSES:
                 return
 
+    def _profile_start_overdue(self, task: Mapping[str, Any]) -> bool:
+        """[CN-fork] P-143: whether this turn has waited ``profile_start_wait_seconds`` for its member's
+        profile to finish starting, counted from the first ``runtime_draining`` refusal."""
+        key = (task["identity"].room_id, task["identity"].task_id)
+        since = self._profile_start_waits.setdefault(key, self.clock())
+        if self.clock() - since < self.profile_start_wait_seconds:
+            return False
+        self._profile_start_waits.pop(key, None)
+        return True
+
     def _defer_unavailable_route(self, task: Mapping[str, Any]) -> float:
         key = (task["identity"].room_id, _member_id(task))
         previous = self._unavailable_route_retries.get(key)
@@ -867,6 +884,7 @@ class HostedRoomRuntime:
                     on_terminal=lambda receipt: self._on_terminal(binding, attempt, receipt))
                 self._unavailable_route_retries.pop(
                     (task["identity"].room_id, _member_id(task)), None)
+                self._profile_start_waits.pop((task["identity"].room_id, task["identity"].task_id), None)
                 receipt = self._wait_for_terminal(
                     binding, profile=profile, session_id=session_id, attempt=attempt,
                     transport=transport, deadline_monotonic=deadline_monotonic)
@@ -884,8 +902,19 @@ class HostedRoomRuntime:
             if getattr(exc, "refused_before_submit", False):
                 # File preparation refused work that never started; no retry can change it.
                 self._settle_failure_if_current(attempt, exc)
-            elif (submit_attempted and not bool(getattr(exc, "ambiguous", False))
-                    and bool(getattr(exc, "not_admitted", False))):
+            elif (not submit_attempted and getattr(exc, "reason", None) == "runtime_draining"
+                    and self._profile_start_overdue(task)):
+                self._settle_failure_if_current(attempt, exc)
+                self._record_task_error(
+                    attempt, f"the member's profile was still starting after {self.profile_start_wait_seconds:g}s")
+            elif ((submit_attempted and not bool(getattr(exc, "ambiguous", False))
+                    and bool(getattr(exc, "not_admitted", False)))
+                    or (not submit_attempted and getattr(exc, "reason", None) == "runtime_draining")):
+                # [CN-fork] P-143: a member profile still starting (hot-serve after the gateway
+                # (re)starts) refuses the room session with ``runtime_draining`` before anything was
+                # submitted: like a proven not-admitted submit, the turn goes back to the queue with the
+                # route backoff instead of settling as a permanent failure -- for at most
+                # ``profile_start_wait_seconds``, after which it fails with that reason.
                 try:
                     state.requeue_not_admitted_task(self.store, attempt, placement=self.placement, clock=self.clock)
                 except (StaleLeaseError, StaleTaskError) as fence_exc:
@@ -996,7 +1025,11 @@ class HostedRoomRuntime:
             if time.monotonic() >= deadline_monotonic:
                 self._expire_attempt_deadline(binding, task, lease)
                 return None
-            lease = self._renew_lease_if_needed(lease)
+            try:
+                lease = self._renew_lease_if_needed(lease)
+            except (StaleLeaseError, RoomUnavailableError):
+                self._interrupt_if_handed_off(binding, transport, profile, session_id, attempt)
+                raise
             try:
                 receipt = self._terminal_from_history(transport, profile, session_id, task)
                 if receipt is not None:
@@ -1020,6 +1053,30 @@ class HostedRoomRuntime:
             self._wake.wait(min(wait_cap, remaining))
             self._wake.clear()
         return None
+
+    def _interrupt_if_handed_off(
+        self, binding: HostedRoomBinding, transport: InternalSessionRPC, profile: str, session_id: str,
+        attempt: TaskAttempt,
+    ) -> None:
+        """[CN-fork] P-145: stop this process's member turn once its room has changed hands.
+
+        A WA-19 import fences the standalone copy mid-turn: its reply can never be written here, and
+        the new owner offers the turn to the user as one whose outcome is unknown. Letting the member
+        run on would only keep its tools acting for nobody, so the exact turn is interrupted (best
+        effort). A lease lost under the same authority (another driver of this owner) is left alone."""
+        try:
+            from gateway import hosted_rooms
+
+            room = hosted_rooms.room_state(
+                self.store, placement=self.placement, room_id=binding.room_id, include_disbanded=True)
+        except Exception:  # health: allow BLE001 -- best effort; the room may be gone
+            return
+        if (room["authority_gateway_id"], room["authority_epoch"]) == (binding.gateway_id, binding.authority_epoch):
+            return
+        with suppress(RuntimeError, OSError, ValueError):
+            transport.interrupt(
+                **_session_kw(profile, session_id), expected_task_id=attempt.identity.task_id)
+        self._record_task_error(attempt, "interrupted: the room changed hands while the member was answering")
 
     def _complete_acknowledged_stop(
         self, binding: HostedRoomBinding, task: Mapping[str, Any], lease: DriverLease

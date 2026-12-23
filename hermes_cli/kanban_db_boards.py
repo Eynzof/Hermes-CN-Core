@@ -58,6 +58,14 @@ def board_being_removed(slug: Optional[str]) -> bool:
         return bool(slug) and slug in _removing
 
 
+def _current_pointer() -> Optional[str]:
+    """The slug in the current-board file as written, whether or not that board still exists."""
+    try:
+        return _kb._normalize_board_slug(_kb.current_board_path().read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _move_board_dir(slug: str, source: Path, target: Path) -> None:
     """Rename *source* to *target*, retrying while something holds it. The rename is atomic, so on
     :class:`BoardBusyError` the board is exactly where it was."""
@@ -239,7 +247,6 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")
 
-    was_current = _kb.get_current_board() == normed
     db_key = str((d / "kanban.db").resolve())
     # Capture display metadata before the move so the tombstone below keeps
     # the user's board name instead of falling back to a title-cased slug.
@@ -258,8 +265,9 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     _move_board_dir(normed, d, target)
     _kb._INITIALIZED_PATHS.discard(db_key)  # a connect() during the wait put it back
 
-    # If the user removed the currently-active board, revert to default.
-    if was_current:
+    # If the user removed the currently-active board, revert to default. Read only now: they may have
+    # switched to another board while the move was being retried.
+    if _current_pointer() == normed:
         _kb.clear_current_board()
 
     if archive:

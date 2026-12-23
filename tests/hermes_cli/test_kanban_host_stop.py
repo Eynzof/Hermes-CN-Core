@@ -115,6 +115,53 @@ def test_a_busy_board_never_holds_up_the_stop(conn, monkeypatch):
         assert kanban_host_stop.record_owner_stop(4242) == []
 
 
+def _stopped_run(conn, tid):
+    task = _claim(conn, tid)
+    assert kanban_host_stop.record_worker_stop(kb.kanban_db_path(), _params(task))
+    kbd.detect_crashed_workers(conn)
+
+
+def test_a_card_stopped_over_and_over_is_held_with_the_reason(conn):
+    """A card that itself runs `hermes gateway restart` used to be requeued forever."""
+    tid = kb.create_task(conn, title="card", assignee="default")
+    for _ in range(kanban_host_stop.HOST_STOP_LIMIT - 1):
+        _stopped_run(conn, tid)
+        assert _state(conn, tid) == ("ready", 0)
+    _stopped_run(conn, tid)
+    assert _state(conn, tid)[0] == "blocked"
+    assert kbd.detect_crashed_workers._last_auto_blocked == [tid]
+    kb.recompute_ready(conn)
+    assert _state(conn, tid)[0] == "blocked"  # not promoted back in the same tick
+    reason = conn.execute("SELECT last_failure_error FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    assert "stopped 10 times in a row" in reason and "gateway restart" in reason
+
+    assert kb.unblock_task(conn, tid)  # a person looked at it: the count starts again
+    _stopped_run(conn, tid)
+    assert _state(conn, tid) == ("ready", 0)
+
+
+@pytest.mark.parametrize(("ending", "restarts"), [
+    ("crash", True), ("desktop_quit", True), ("reassign", True), ("rate_limited", False), ("stale_claim", False)])
+def test_what_starts_the_count_again(conn, ending, restarts):
+    tid = kb.create_task(conn, title="card", assignee="default")
+    for _ in range(3):
+        _stopped_run(conn, tid)
+    assert kanban_host_stop.stop_streak(conn, tid) == 3
+    if ending == "crash":
+        _claim(conn, tid)
+        assert kbd.detect_crashed_workers(conn) == [tid]
+    elif ending == "desktop_quit":  # what the CN Desktop does with its running cards before it stops anything
+        _claim(conn, tid)
+        assert kb.reclaim_task(conn, tid, reason="desktop_exit")
+    elif ending == "reassign":
+        assert kb.assign_task(conn, tid, "other")
+    else:
+        kind = "rate_limited" if ending == "rate_limited" else "reclaimed"
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, kind, {"stale_lock": "x"})
+    assert kanban_host_stop.stop_streak(conn, tid) == (0 if restarts else 3)
+
+
 @pytest.mark.asyncio
 async def test_a_stopping_gateway_marks_its_cards_before_it_drains(conn):
     from types import SimpleNamespace

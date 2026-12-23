@@ -74,6 +74,25 @@ def test_a_brief_holder_is_waited_out(board, monkeypatch, archive):
     assert left == ([Path(result["new_path"])] if archive else [])
 
 
+@pytest.mark.parametrize("archive", [True, False])
+def test_a_board_picked_during_the_wait_stays_picked(board, monkeypatch, archive):
+    """The user moves on to another board while the removal is being retried."""
+    kb.create_board("next")
+    real = Path.rename
+    attempts = []
+
+    def rename(self, target):
+        if self == kb.board_dir("team"):
+            attempts.append(1)
+            if len(attempts) == 1:
+                kb.set_current_board("next")
+                raise PermissionError(errno.EACCES, "Access is denied", str(self))
+        return real(self, target)
+    monkeypatch.setattr(Path, "rename", rename)
+    kb.remove_board(board, archive=archive)
+    assert kb.get_current_board() == "next"
+
+
 def test_the_cli_reports_a_board_in_use(board, monkeypatch, capsys):
     from argparse import Namespace
     from hermes_cli import kanban_boards

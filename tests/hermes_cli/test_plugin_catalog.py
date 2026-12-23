@@ -602,3 +602,85 @@ def test_a_failed_download_keeps_the_good_copy(tmp_path, monkeypatch, body):
     assert [e["name"] for e in pc.fetch_live_catalog(force=True)["entries"]] == ["kept"]
     assert cache.read_bytes() == before
 
+
+def _breaks_off(monkeypatch, tmp_path):
+    """The catalog host answers, but the document never arrives whole."""
+    import httpx
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"entries": ['
+            raise httpx.ReadTimeout("stalled")
+    monkeypatch.setattr(pc, "_live_cache_path", lambda: tmp_path / "cache" / "plugin-catalog.json")
+    monkeypatch.setattr(pc, "_live_fetch_incomplete", False)
+    _serve_with(monkeypatch, lambda _r: httpx.Response(200, stream=Broken()))
+
+
+def test_an_install_waits_for_the_catalog_and_finds_a_plugin_only_it_lists(tmp_path, monkeypatch):
+    """A plugin published after this checkout was refused as "not in the catalog" on a slow network, and a
+    one-shot CLI then exited and killed the download, so the retry failed as well."""
+    import threading
+    from hermes_cli import plugins_cmd_catalog as cat
+    from hermes_cli.plugins_cmd import PluginOperationError
+    release, _downloads = _slow_catalog(monkeypatch, tmp_path)
+    monkeypatch.setattr(pc, "LIVE_CATALOG_WAIT_SECONDS", 0.0)
+    threading.Timer(0.2, release.set).start()
+    assert cat.catalog_entry_to_install("published").name == "published"
+    assert pc._live_cache_path().is_file()
+    with pytest.raises(PluginOperationError, match="removed from the Hermes plugin catalog"):
+        cat.raise_if_removed("pulled")
+
+
+@pytest.mark.parametrize("still_running", [True, False])
+def test_an_unfinished_catalog_is_neither_not_listed_nor_not_removed(tmp_path, monkeypatch, still_running):
+    from hermes_cli import plugins_cmd_catalog as cat
+    from hermes_cli.plugins_cmd import PluginOperationError
+    from hermes_cli.plugins_cmd_install import _resolve_source
+    release = None
+    if still_running:
+        release, _downloads = _slow_catalog(monkeypatch, tmp_path)
+        monkeypatch.setattr(pc, "_FULL_WAIT_SECONDS", 0.1)
+    else:
+        _breaks_off(monkeypatch, tmp_path)
+    in_tree = pc.load_catalog()[0].name
+    try:
+        for attempt in (lambda: cat.catalog_entry_to_install("published"), lambda: cat.raise_if_removed("anything"),
+                        lambda: cat.catalog_entry_to_install(in_tree)):
+            with pytest.raises(PluginOperationError, match="has not finished downloading"):
+                attempt()
+        with pc.refresh_catalog_once(), pytest.raises(PluginOperationError, match="has not finished downloading"):
+            cat.raise_if_removed("anything")
+        for name, identifier in (("published", ""), (None, "someone/plugin")):
+            answer = _resolve_source(identifier, name)[3]
+            assert answer["ok"] is False and "has not finished downloading" in answer["error"]
+    finally:
+        if release is not None:
+            release.set()
+
+
+def test_an_unreachable_catalog_host_still_allows_an_offline_install(tmp_path, monkeypatch):
+    import httpx
+    from hermes_cli import plugins_cmd_catalog as cat
+
+    def unreachable(_request):
+        raise httpx.ConnectTimeout("no route")
+    _breaks_off(monkeypatch, tmp_path)
+    _serve_with(monkeypatch, unreachable)
+    in_tree = pc.load_catalog()[0].name
+    assert cat.catalog_entry_to_install(in_tree).name == in_tree
+    cat.raise_if_removed("someone/plugin")
+
+
+def test_a_failed_refresh_of_a_fresh_copy_does_not_hold_up_an_install(tmp_path, monkeypatch):
+    from hermes_cli import plugins_cmd_catalog as cat
+    _breaks_off(monkeypatch, tmp_path)
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("kept")], "removed": []})
+    assert pc.fetch_live_catalog(force=True)["entries"]
+    assert cat.catalog_entry_to_install("kept").name == "kept"
+
+
+def test_an_install_link_is_not_answered_from_an_unfinished_catalog(tmp_path, monkeypatch):
+    from tui_gateway import server
+    _breaks_off(monkeypatch, tmp_path)
+    answer = server._methods["plugins.catalog.lookup"]("1", {"name": "published"})
+    assert answer["result"] == {"status": "unavailable"}

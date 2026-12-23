@@ -27,6 +27,16 @@ import sqlite3
 logger = logging.getLogger(__name__)
 
 HOST_STOPPED_EVENT = "host_stopped"
+# Stops in a row before the card waits for a person. An uncounted stop has to end somewhere: a card
+# whose own work restarts the gateway would otherwise run, and spend tokens, forever. Ten is far past
+# ordinary quits: the CN Desktop hands its running cards back before it stops anything, which does not
+# count here, and any other ending of a run starts the count again.
+HOST_STOP_LIMIT = 10
+# What starts the count again. Not listed, because they say nothing either way: a quota wall, a refused
+# spawn, a claim the dispatcher itself took back.
+_STREAK_ENDINGS = ("completed", "blocked", "unblocked", "gave_up", "crashed", "protocol_violation", "timed_out",
+                   "stale", "review_requested", "changes_requested", "review_reopened", "status", "assigned",
+                   "scheduled", "dependency_wait", "block_loop_detected")
 # A stop is on a deadline (launchd, systemd, the desktop's own force-kill), so never the board's
 # normal busy timeout (up to 120 s).
 _BUSY_TIMEOUT_SECONDS = 1.0
@@ -119,6 +129,38 @@ def host_stopped(conn, task_id: str, claim_lock) -> bool:
         "WHERE t.id=? AND e.task_id=t.id AND e.kind=? ORDER BY e.id DESC LIMIT 1",
         (task_id, HOST_STOPPED_EVENT)).fetchone()
     return bool(claim_lock) and row is not None and _payload(row["payload"]).get("claim_lock") == claim_lock
+
+
+def stop_streak(conn, task_id: str) -> int:
+    """How many times in a row the host has ended this card's run, since the card last got anywhere
+    (its run ended any other way) or a person last touched it (unblocked, moved, reassigned, reclaimed)."""
+    marks = ",".join("?" * len(_STREAK_ENDINGS))
+    streak = 0
+    for row in conn.execute(f"SELECT kind, payload FROM task_events WHERE task_id=? AND kind IN ('reclaimed', {marks}) "
+                            "ORDER BY id DESC", (task_id, *_STREAK_ENDINGS)):
+        payload = _payload(row["payload"])
+        if row["kind"] == "reclaimed" and payload.get("host_stopped"):
+            streak += 1
+            if streak >= HOST_STOP_LIMIT:
+                break
+        elif row["kind"] != "reclaimed" or payload.get("manual"):
+            break
+    return streak
+
+
+def hold_repeatedly_stopped(conn, task_ids) -> list[str]:
+    """Block each card the host has now stopped :data:`HOST_STOP_LIMIT` times in a row; returns them."""
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    held = []
+    for task_id in task_ids:
+        streak = stop_streak(conn, task_id)
+        if streak >= HOST_STOP_LIMIT and _record_task_failure(
+                conn, task_id, outcome="reclaimed", force_trip=True, event_payload_extra={"host_stops": streak},
+                error=f"The gateway was stopped {streak} times in a row while this card was running. The card's own "
+                      "work may be restarting it (for example `hermes gateway restart`). Check the card, then "
+                      "unblock it to try again."):
+            held.append(task_id)
+    return held
 
 
 def stop_on_sigterm(db, params) -> None:

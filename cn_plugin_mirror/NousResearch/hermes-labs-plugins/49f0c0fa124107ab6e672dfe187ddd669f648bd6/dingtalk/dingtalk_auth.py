@@ -54,14 +54,14 @@ def poll_registration(device_code: str) -> dict:
     data = _api_post("/app/registration/poll", {"device_code": device_code})
     status_raw = str(data.get("status", "")).strip().upper()
     result = {"status": status_raw if status_raw in _POLL_STATUSES else "UNKNOWN"}
-    result.update({key: str(data.get(key, "")).strip() or None for key in ("client_id", "client_secret", "fail_reason")})
+    result.update({key: str(data.get(key, "")).strip() or None for key in ("client_id", "client_secret", "user_id", "fail_reason")})
     return result
 
 
 def wait_for_registration_success(
     device_code: str, interval: int = 3, expires_in: int = 7200, on_waiting: Optional[callable] = None,
-) -> tuple[str, str]:
-    """Block until the registration succeeds or times out.
+) -> tuple[str, str, Optional[str]]:
+    """Block until the registration succeeds or times out; returns (client id, client secret, scanner's staffId).
 
     Transient errors and FAIL/EXPIRED/UNKNOWN statuses are retried for ``_RETRY_WINDOW`` seconds
     before being raised; a WAITING status resets that window.
@@ -92,7 +92,7 @@ def wait_for_registration_success(
             cid, csecret = result["client_id"], result["client_secret"]
             if not cid or not csecret:
                 raise RegistrationError("authorization succeeded but credentials are missing")
-            return cid, csecret
+            return cid, csecret, result["user_id"]
         elif not _within_retry_window():
             raise RegistrationError(f"authorization failed: {result.get('fail_reason') or status}")
     raise RegistrationError("authorization timed out, please retry")
@@ -126,7 +126,7 @@ def render_qr_to_terminal(url: str) -> bool:
     return True
 
 
-def dingtalk_qr_auth() -> Optional[tuple[str, str]]:
+def dingtalk_qr_auth() -> Optional[tuple[str, str, Optional[str]]]:
     """Run the interactive QR-code device-flow authorization (setup wizard entry point)."""
     from hermes_cli.cli_output import print_error, print_info, print_success, print_warning
     print()
@@ -160,7 +160,7 @@ def dingtalk_qr_auth() -> Optional[tuple[str, str]]:
             sys.stdout.flush()
 
     try:
-        client_id, client_secret = wait_for_registration_success(
+        client_id, client_secret, user_id = wait_for_registration_success(
             device_code=reg["device_code"], interval=reg["interval"], expires_in=reg["expires_in"],
             on_waiting=_on_waiting,
         )
@@ -172,4 +172,4 @@ def dingtalk_qr_auth() -> Optional[tuple[str, str]]:
     print_success("  QR scan authorization successful!")
     print_success(f"  Client ID:     {client_id}")
     print_success(f"  Client Secret: {client_secret[:8]}{'*' * (len(client_secret) - 8)}")
-    return client_id, client_secret
+    return client_id, client_secret, user_id

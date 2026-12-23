@@ -1,0 +1,654 @@
+diff --git a/dingtalk/README.md b/dingtalk/README.md
+index e48884a..695fb15 100644
+--- a/dingtalk/README.md
++++ b/dingtalk/README.md
+@@ -91,11 +91,15 @@ DINGTALK_ALLOWED_USERS=user-id-1,user-id-2
+ # Cron / notification delivery
+ # DINGTALK_HOME_CHANNEL=cidXXXX==
+ # DINGTALK_HOME_CHANNEL_NAME=Ops
++# DINGTALK_STAFF_ID=your-staff-id  # optional cold-start DM fallback
+ # DINGTALK_WEBHOOK_URL=https://oapi.dingtalk.com/robot/send?access_token=...
+ ```
+ 
+-`DINGTALK_WEBHOOK_URL` is a static robot webhook used for out-of-process sends (cron jobs, `send_message`
+-from another platform): session webhooks are only available while replying to an inbound message.
++When a session webhook is missing or expired, in-gateway sends fall back to the Robot OpenAPI: groups use
++`groupMessages/send` and DMs use `oToMessages/batchSend` with the staffId learned from an allowed inbound
++message (cached under the profile's `cache/`). `platforms.dingtalk.extra.staff_id` / `DINGTALK_STAFF_ID`
++provide an explicit DM fallback on cold starts before any inbound message. `DINGTALK_WEBHOOK_URL` remains the
++static text fallback for out-of-process sends when no robot target is available.
+ 
+ ### 5. Config keys
+ 
+@@ -117,6 +121,7 @@ platforms:
+       client_id: your-app-key          # alternative to DINGTALK_CLIENT_ID
+       client_secret: your-app-secret   # alternative to DINGTALK_CLIENT_SECRET
+       robot_code: your-robot-code      # defaults to the client id
++      staff_id: your-staff-id          # optional cold-start DM fallback
+       card_template_id: your-card-template-id   # enables AI Cards
+       webhook_url: https://oapi.dingtalk.com/robot/send?access_token=...
+ ```
+@@ -140,6 +145,10 @@ The bot connects within a few seconds. Message it in a DM, or @mention it in a g
+ - **Emoji reactions**: 🤔Thinking while working, 🥳Done when finished (localized like core's strings).
+ - **Inbound media**: images, audio, video, files and rich text are resolved so vision and file tools can
+   use them.
++- **Proactive delivery**: cron, kanban and other gateway-originated sends fall back to the Robot OpenAPI
++  when the session webhook is missing or expired.
++- **Outbound media**: local images, documents (`xlsx`/`pdf`/`zip`/`rar`/`doc`/`docx`) and MP4 videos upload
++  through DingTalk media storage. Files are capped at 20 MB; videos need `ffmpeg` and `ffprobe`.
+ - **Deduplication** of redelivered messages; replies are capped at 20,000 characters.
+ 
+ Per-platform display settings work as before:
+@@ -160,16 +169,18 @@ display:
+ - **"DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET required"**: set both in `.env` (or `extra`).
+ - **"dingtalk-stream cannot open its websocket"**: the installed `websockets` does not match
+   `dingtalk-stream` 0.24.3; reinstall the plugin.
+-- **"No session_webhook available"**: the reply came after the inbound message's webhook expired (or a
+-  restart); send a new message.
++- **"No session_webhook available"**: proactive delivery could not resolve a target. Message the bot once
++  from the chat so its type and staffId are cached, or configure the home channel plus `staff_id` /
++  `DINGTALK_STAFF_ID` for cold-start DMs.
+ 
+ ## Disclosure
+ 
+ - Talks to DingTalk's endpoints only: the Stream Mode gateway, the session/robot webhooks
+-  (`*.dingtalk.com`), the DingTalk OpenAPI (AI Cards, emoji reactions, media download) and, during QR setup,
++  (`*.dingtalk.com`), the DingTalk OpenAPI (AI Cards, emoji reactions, media upload/download, proactive robot
++  messages) and, during QR setup,
+   the device-flow registration API (`https://oapi.dingtalk.com/app/registration/*`).
+-- Received media is cached in the profile's Hermes media cache; QR setup writes the credentials to the
+-  profile's `.env`.
++- Received media is cached in the profile's Hermes media cache; staffId/chat-type routing metadata is cached
++  under the profile's `cache/`; QR setup writes the credentials to the profile's `.env`.
+ - No telemetry of its own.
+ 
+ ## Tests
+diff --git a/dingtalk/adapter.py b/dingtalk/adapter.py
+index b10bfd0..ddd1e40 100644
+--- a/dingtalk/adapter.py
++++ b/dingtalk/adapter.py
+@@ -4,10 +4,13 @@ The SDKs install with the plugin (its ``pyproject.toml``). config.yaml ``platfor
+ ``extra.client_id`` / ``extra.client_secret`` (or DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET)."""
+ 
+ import asyncio
++import inspect
+ import json
+ import logging
+ import os
+ import re
++import shutil
++import tempfile
+ import threading
+ import time
+ import traceback
+@@ -138,7 +141,8 @@ _EMOTION_BG = "im_bg_1"
+ _EMOTION_SDK = {recall: (f"Robot{v}EmotionRequestTextEmotion", f"Robot{v}EmotionRequest", f"Robot{v}EmotionHeaders", f"robot_{v.lower()}_emotion_with_options_async")
+                 for recall, v in ((True, "Recall"), (False, "Reply"))}
+ _NUMBERED_RE = re.compile(r"^\d+\.\s")
+-_NO_LOCAL_UPLOAD = "DingTalk session webhook replies do not support local %s. Only markdown/text replies are supported without OpenAPI %s."
++_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
++_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+ 
+ 
+ def _csv_set(raw: Any) -> set[str]:
+@@ -233,6 +237,8 @@ class DingTalkAdapter(BasePlatformAdapter):
+         self._dedup = MessageDeduplicator(max_size=1000)
+         self._session_webhooks: dict[str, tuple[str, int]] = {}  # chat_id -> (webhook, expired_time_ms)
+         self._message_contexts: dict[str, Any] = {}  # chat_id -> last inbound ChatbotMessage (per-chat: no clobber)
++        self._staff_ids: dict[str, str] = self._load_staff_ids()
++        self._chat_types: dict[str, str] = self._load_chat_types()
+         self._card_template_id: Optional[str] = extra.get("card_template_id")
+         self._done_emoji_fired: set[str] = set()  # chats whose Done reaction fired this turn; reset per inbound
+         # Open streaming cards: chat_id -> {out_track_id: last_content}. ``edit_message(finalize=False)``
+@@ -493,6 +499,7 @@ class DingTalkAdapter(BasePlatformAdapter):
+         if chat_id:
+             self._message_contexts[chat_id] = message
+             self._done_emoji_fired.discard(chat_id)
++            self._remember_staff_id(chat_id, sender_staff_id, is_group=is_group)
+         session_webhook = getattr(message, "session_webhook", None) or ""
+         if session_webhook and chat_id and _DINGTALK_WEBHOOK_RE.match(session_webhook):
+             if len(self._session_webhooks) >= _SESSION_WEBHOOKS_MAX:
+@@ -528,6 +535,11 @@ class DingTalkAdapter(BasePlatformAdapter):
+         logger.debug("[%s] send() chat_id=%s card_enabled=%s", self.name, chat_id, bool(self._card_template_id and self._card_sdk))
+         session_webhook = metadata.get("session_webhook") or (self._get_valid_webhook(chat_id) or ("",))[0]
+         if not session_webhook:
++            proactive = await self._proactive_push(chat_id, content, metadata=metadata)
++            if proactive is not None:
++                if not proactive.success:
++                    logger.warning("[%s] Proactive send failed for chat_id=%s: %s", self.name, chat_id, proactive.error)
++                return proactive
+             logger.warning("[%s] No valid session_webhook for chat_id=%s", self.name, chat_id)
+             return SendResult(success=False, error="No valid session_webhook available. Reply must follow an incoming message.")
+         if not self._http_client:
+@@ -572,17 +584,368 @@ class DingTalkAdapter(BasePlatformAdapter):
+         return await self.send(chat_id=chat_id, content=f"{caption}\n\n{image_block}" if caption else image_block, reply_to=reply_to, metadata=metadata)
+ 
+     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, metadata=None, **kwargs) -> SendResult:
+-        """Webhook replies cannot upload local images."""
+-        return SendResult(success=False, error=_NO_LOCAL_UPLOAD % ("image uploads", "media upload"))
++        """Upload to DingTalk media storage and send a native sampleImageMsg."""
++        return await self._send_media(chat_id, image_path, "image", caption=caption, reply_to=reply_to, metadata=metadata)
+ 
+     async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None, reply_to=None, metadata=None, **kwargs) -> SendResult:
+-        """Webhook replies cannot upload local files."""
+-        return SendResult(success=False, error=_NO_LOCAL_UPLOAD % ("file attachments", "message send"))
++        """Upload to DingTalk media storage and send a native sampleFile."""
++        return await self._send_media(
++            chat_id, file_path, "file", file_name=file_name, caption=caption, reply_to=reply_to, metadata=metadata)
++
++    async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, metadata=None, **kwargs) -> SendResult:
++        """Upload an MP4 and send a native sampleVideo with millisecond duration and cover."""
++        return await self._send_media(chat_id, video_path, "video", caption=caption, reply_to=reply_to, metadata=metadata)
+ 
+     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+         """Return basic info about a DingTalk conversation."""
+         return {"name": chat_id, "type": "group" if "group" in chat_id.lower() else "dm"}
+ 
++    # --- proactive push (no inbound session webhook) -------------------------------------------
++
++    @staticmethod
++    def _cache_file(name: str):
++        try:
++            from pathlib import Path
++            from hermes_constants import get_hermes_home
++            return Path(get_hermes_home()) / "cache" / name
++        except Exception:
++            return None
++
++    def _staff_ids_path(self):
++        return self._cache_file("dingtalk_staff_ids.json")
++
++    def _chat_types_path(self):
++        return self._cache_file("dingtalk_chat_types.json")
++
++    @staticmethod
++    def _load_json_map(path) -> dict[str, str]:
++        if not path:
++            return {}
++        try:
++            data = json.loads(path.read_text(encoding="utf-8"))
++        except Exception:
++            return {}
++        if not isinstance(data, dict):
++            return {}
++        return {str(k): str(v) for k, v in data.items() if v}
++
++    def _load_staff_ids(self) -> dict[str, str]:
++        return self._load_json_map(self._staff_ids_path())
++
++    def _load_chat_types(self) -> dict[str, str]:
++        return {k: v for k, v in self._load_json_map(self._chat_types_path()).items() if v in {"dm", "group"}}
++
++    @staticmethod
++    def _write_json_map(path, data: dict[str, str]) -> None:
++        if not path:
++            return
++        path.parent.mkdir(parents=True, exist_ok=True)
++        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
++        try:
++            with os.fdopen(fd, "w", encoding="utf-8") as handle:
++                json.dump(data, handle, ensure_ascii=False)
++                handle.flush()
++                os.fsync(handle.fileno())
++            os.replace(tmp, path)
++        except Exception:
++            try:
++                os.unlink(tmp)
++            except OSError:
++                pass
++            raise
++
++    def _remember_staff_id(self, chat_id: str, staff_id: str, *, is_group: Optional[bool] = None) -> None:
++        if not chat_id:
++            return
++        if staff_id and self._staff_ids.get(chat_id) != staff_id:
++            self._staff_ids[chat_id] = staff_id
++            try:
++                self._write_json_map(self._staff_ids_path(), self._staff_ids)
++            except Exception:
++                logger.debug("[%s] Could not persist staff id map", self.name, exc_info=True)
++        if is_group is None:
++            return
++        chat_type = "group" if is_group else "dm"
++        if self._chat_types.get(chat_id) != chat_type:
++            self._chat_types[chat_id] = chat_type
++            try:
++                self._write_json_map(self._chat_types_path(), self._chat_types)
++            except Exception:
++                logger.debug("[%s] Could not persist chat type map", self.name, exc_info=True)
++
++    @staticmethod
++    def _normalize_chat_type(raw: Any) -> Optional[str]:
++        value = str(raw or "").strip().lower()
++        if not value:
++            return None
++        if value in {"2", "group", "channel", "supergroup"} or value.startswith("group"):
++            return "group"
++        if value in {"1", "dm", "direct", "private", "user"} or value.startswith("dm"):
++            return "dm"
++        return None
++
++    def _chat_type_for(self, chat_id: str, metadata: Optional[dict] = None) -> Optional[str]:
++        metadata = metadata or {}
++        for key in ("chat_type", "conversation_type"):
++            kind = self._normalize_chat_type(metadata.get(key))
++            if kind:
++                return kind
++        context = self._message_contexts.get(chat_id)
++        if context is not None:
++            kind = self._normalize_chat_type(getattr(context, "conversation_type", None))
++            if kind:
++                return kind
++        return self._chat_types.get(chat_id)
++
++    def _configured_staff_id(self) -> str:
++        return str((self.config.extra or {}).get("staff_id") or _get_scoped_secret("DINGTALK_STAFF_ID", "") or "")
++
++    def _staff_id_for(self, chat_id: str) -> str:
++        """Resolve staffId: cached inbound sender -> per-chat cache -> extra / DINGTALK_STAFF_ID."""
++        staff_id = self._staff_ids.get(chat_id, "")
++        if not staff_id:
++            context = self._message_contexts.get(chat_id)
++            staff_id = (getattr(context, "sender_staff_id", "") or "") if context is not None else ""
++        return str(staff_id or self._configured_staff_id())
++
++    def _resolve_robot_target(self, chat_id: str, metadata: Optional[dict] = None):
++        """Return ``(kind, destination, error)`` for a robot API send.
++
++        A learned sender id is only used for chats known to be DMs. Never guess that an unknown
++        conversation is a DM: that could leak a group message into the last sender's DM.
++        """
++        kind = self._chat_type_for(chat_id, metadata)
++        if kind == "group":
++            return ("group", chat_id, None) if chat_id else (None, "", "DingTalk group chat id is missing")
++        staff_id = self._staff_id_for(chat_id)
++        if kind == "dm":
++            if staff_id:
++                return "dm", staff_id, None
++            return (None, "", "DingTalk DM delivery needs a staffId; message the bot once or configure "
++                               "extra.staff_id / DINGTALK_STAFF_ID")
++        configured = self._configured_staff_id()
++        if configured and not self._staff_ids.get(chat_id):
++            # Explicit operator configuration is a DM fallback on a cold start with no observed chat.
++            return "dm", configured, None
++        return (None, "", "DingTalk chat type is unknown; message the bot from this chat once or pass "
++                          "metadata['chat_type'] (dm/group)")
++
++    async def _proactive_push(
++        self, chat_id: str, content: str, metadata: Optional[dict] = None,
++    ) -> Optional[SendResult]:
++        """Deliver without a session webhook: groupMessages for groups, batchSend for DMs."""
++        text = self._normalize_markdown(content[: self.MAX_MESSAGE_LENGTH])
++        if not text.strip() or self._http_client is None:
++            return None
++        _, _, error = self._resolve_robot_target(chat_id, metadata)
++        if error:
++            return SendResult(success=False, error=error)
++        return await self._robot_message(
++            chat_id, "sampleMarkdown", {"title": "Hermes", "text": text}, metadata=metadata)
++
++    # --- local media: upload -> media_id -> robot message ---------------------------------------
++
++    MEDIA_LIMIT_BYTES = 20 * 1024 * 1024
++    FILE_TYPES = ("xlsx", "pdf", "zip", "rar", "doc", "docx")
++
++    async def _upload_media(self, path: str, kind: str) -> tuple[Optional[str], Optional[str]]:
++        """POST oapi /media/upload -> (media_id, error). ``kind`` is image, file or video."""
++        client = self._http_client
++        if client is None:
++            return None, "DingTalk HTTP client unavailable"
++        try:
++            if not os.path.isfile(path):
++                return None, f"cannot read {path}: not a regular file"
++            size = os.path.getsize(path)
++        except OSError as exc:
++            return None, f"cannot read {path}: {exc}"
++        if size > self.MEDIA_LIMIT_BYTES:
++            return None, f"{size / 1048576:.1f}MB exceeds DingTalk's 20MB limit"
++        token = await self._get_access_token()
++        if not token:
++            return None, "DingTalk access token unavailable; check credentials and network"
++        try:
++            with open(path, "rb") as handle:
++                resp = await client.post(
++                    "https://oapi.dingtalk.com/media/upload",
++                    params={"access_token": token, "type": kind},
++                    files={"media": (os.path.basename(path), handle, "application/octet-stream")},
++                    timeout=180.0)
++            data = resp.json() if resp.content else {}
++        except Exception as exc:
++            return None, f"upload failed: {_redact_access_token(str(exc))}"
++        if data.get("errcode") == 0 and data.get("media_id"):
++            return str(data["media_id"]), None
++        return None, f"upload rejected: errcode={data.get('errcode')} {data.get('errmsg')}"
++
++    async def _robot_message(
++        self, chat_id: str, msg_key: str, msg_param: dict, metadata: Optional[dict] = None,
++    ) -> SendResult:
++        """Send one robot message: group -> groupMessages/send, DM -> oToMessages/batchSend."""
++        client = self._http_client
++        if client is None:
++            return SendResult(success=False, error="DingTalk HTTP client unavailable")
++        kind, destination, error = self._resolve_robot_target(chat_id, metadata)
++        if error:
++            return SendResult(success=False, error=error)
++        token = await self._get_access_token()
++        if not token:
++            return SendResult(success=False, error="DingTalk access token unavailable; check credentials and network")
++        body = {
++            "robotCode": self._robot_code,
++            "msgKey": msg_key,
++            "msgParam": json.dumps(msg_param, ensure_ascii=False),
++        }
++        if kind == "group":
++            url = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
++            body["openConversationId"] = destination
++        else:
++            url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
++            body["userIds"] = [destination]
++        try:
++            resp = await client.post(
++                url, json=body, timeout=60.0,
++                headers={"x-acs-dingtalk-access-token": token, "Content-Type": "application/json"})
++            data = resp.json() if resp.content else {}
++            rejected = data.get("invalidStaffIdList") or data.get("filteredStaffIdList")
++            if resp.status_code < 300 and not rejected:
++                message_id = str(data.get("processQueryKey") or uuid.uuid4().hex[:12])
++                logger.info("[%s] Robot message %s delivered", self.name, msg_key)
++                return SendResult(success=True, message_id=message_id)
++            detail = f"HTTP {resp.status_code}: {resp.text[:200]}"
++            if rejected:
++                detail += f" rejected={rejected}"
++            logger.warning("[%s] Robot message %s rejected: %s", self.name, msg_key, detail)
++            return SendResult(success=False, error=f"{msg_key} rejected: {detail}")
++        except Exception as exc:
++            return SendResult(success=False, error=f"{msg_key} failed: {_redact_access_token(str(exc))}")
++
++    async def _probe_video(self, path: str) -> Optional[dict]:
++        """ffprobe duration (milliseconds), width and height; None when metadata is unusable."""
++        ffprobe = os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe")
++        if not ffprobe:
++            return None
++        try:
++            proc = await asyncio.create_subprocess_exec(
++                ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
++                "stream=width,height:format=duration", "-of", "json", path,
++                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
++            out, _ = await proc.communicate()
++            if proc.returncode != 0:
++                return None
++            info = json.loads(out or b"{}")
++            stream = (info.get("streams") or [{}])[0]
++            seconds = float((info.get("format") or {}).get("duration") or 0)
++            width = int(stream.get("width") or 0)
++            height = int(stream.get("height") or 0)
++            if seconds <= 0 or width <= 0 or height <= 0:
++                return None
++            # DingTalk expects milliseconds here; seconds makes the client render a broken 0s video.
++            return {"duration": str(round(seconds * 1000)), "width": str(width), "height": str(height)}
++        except Exception:
++            return None
++
++    async def _extract_cover(self, path: str, out_dir: Optional[str] = None) -> Optional[str]:
++        """Extract a JPEG cover at 1s with ffmpeg; sampleVideo needs picMediaId in practice."""
++        ffmpeg = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
++        if not ffmpeg:
++            return None
++        cover_dir = out_dir or tempfile.mkdtemp(prefix="dt-cover-")
++        cover = os.path.join(cover_dir, "cover.jpg")
++        try:
++            proc = await asyncio.create_subprocess_exec(
++                ffmpeg, "-y", "-ss", "1", "-i", path, "-frames:v", "1", "-q:v", "3", cover,
++                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
++            await proc.communicate()
++            if proc.returncode != 0:
++                return None
++            return cover if os.path.isfile(cover) and os.path.getsize(cover) > 0 else None
++        except Exception:
++            return None
++
++    async def _send_with_caption(
++        self, result: SendResult, chat_id: str, caption: Optional[str], *,
++        reply_to: Optional[str] = None, metadata: Optional[dict] = None,
++    ) -> SendResult:
++        caption = (caption or "").strip()
++        if not result.success or not caption:
++            return result
++        caption_result = await self.send(chat_id, caption, reply_to=reply_to, metadata=metadata)
++        raw = dict(result.raw_response) if isinstance(result.raw_response, dict) else {}
++        if caption_result.success:
++            raw["caption_message_id"] = caption_result.message_id
++        else:
++            raw["caption_error"] = caption_result.error
++            logger.warning("[%s] Media delivered, but caption failed: %s", self.name, caption_result.error)
++        result.raw_response = raw
++        return result
++
++    async def _send_media(
++        self, chat_id: str, path: str, kind: str, *, file_name: Optional[str] = None,
++        caption: Optional[str] = None, reply_to: Optional[str] = None, metadata: Optional[dict] = None,
++    ) -> SendResult:
++        """Upload local media and send it through the robot API; never silently alter files."""
++        try:
++            if not os.path.isfile(path):
++                return SendResult(success=False, error=f"cannot read {path}: not a regular file")
++            size = os.path.getsize(path)
++        except OSError as exc:
++            return SendResult(success=False, error=f"cannot read {path}: {exc}")
++        if size > self.MEDIA_LIMIT_BYTES:
++            return SendResult(
++                success=False,
++                error=f"{size / 1048576:.1f}MB exceeds DingTalk's 20MB limit ({kind}); compress it first")
++        _, _, target_error = self._resolve_robot_target(chat_id, metadata)
++        if target_error:
++            return SendResult(success=False, error=target_error)
++        if kind == "image":
++            media_id, error = await self._upload_media(path, "image")
++            if not media_id:
++                return SendResult(success=False, error=error or "image upload failed")
++            result = await self._robot_message(
++                chat_id, "sampleImageMsg", {"photoURL": media_id}, metadata=metadata)
++            return await self._send_with_caption(
++                result, chat_id, caption, reply_to=reply_to, metadata=metadata)
++        if kind == "video":
++            ext = os.path.splitext(path)[1].lstrip(".").lower()
++            if ext != "mp4":
++                return SendResult(success=False, error="DingTalk sampleVideo supports only .mp4 videos")
++            info = await self._probe_video(path)
++            if not info:
++                return SendResult(
++                    success=False,
++                    error="Cannot read video metadata: install ffprobe and use a video with a valid video stream")
++            with tempfile.TemporaryDirectory(prefix="dt-cover-") as cover_dir:
++                cover = await self._extract_cover(path, cover_dir)
++                if not cover:
++                    return SendResult(success=False, error="Cannot extract video cover: install ffmpeg")
++                media_id, error = await self._upload_media(path, "video")
++                if not media_id:
++                    return SendResult(success=False, error=error or "video upload failed")
++                cover_id, cover_error = await self._upload_media(cover, "image")
++                if not cover_id:
++                    return SendResult(success=False, error=cover_error or "cover image upload failed")
++                result = await self._robot_message(chat_id, "sampleVideo", {
++                    "duration": info["duration"], "videoMediaId": media_id, "videoType": "mp4",
++                    "picMediaId": cover_id, "height": info["height"], "width": info["width"]},
++                    metadata=metadata)
++            return await self._send_with_caption(
++                result, chat_id, caption, reply_to=reply_to, metadata=metadata)
++        name = file_name or os.path.basename(path)
++        ext = os.path.splitext(name)[1].lstrip(".").lower()
++        if ext not in self.FILE_TYPES:
++            return SendResult(
++                success=False,
++                error=f"DingTalk sampleFile supports only {'/'.join(self.FILE_TYPES)}; got .{ext or '?'}")
++        media_id, error = await self._upload_media(path, "file")
++        if not media_id:
++            return SendResult(success=False, error=error or "file upload failed")
++        result = await self._robot_message(
++            chat_id, "sampleFile", {"mediaId": media_id, "fileName": name, "fileType": ext},
++            metadata=metadata)
++        return await self._send_with_caption(
++            result, chat_id, caption, reply_to=reply_to, metadata=metadata)
++
+     def _get_valid_webhook(self, chat_id: str) -> Optional[tuple[str, int]]:
+         """Get a non-expired session webhook for chat_id (5-minute safety margin)."""
+         info = self._session_webhooks.get(chat_id)
+@@ -869,18 +1232,111 @@ class _IncomingHandler(dingtalk_stream.ChatbotHandler if DINGTALK_STREAM_AVAILAB
+             logger.exception("[%s] Error processing incoming message", self._adapter.name)
+ 
+ 
++def _standalone_robot_adapter(pconfig, httpx_module):
++    """Build a temporary adapter for out-of-process robot API sends, or None without app credentials."""
++    extra = getattr(pconfig, "extra", {}) or {}
++    if not DINGTALK_STREAM_AVAILABLE or dingtalk_stream is None:
++        return None
++    client_id, client_secret = _credentials(extra)
++    if not (client_id and client_secret):
++        return None
++    try:
++        cfg = pconfig if isinstance(pconfig, PlatformConfig) else PlatformConfig(enabled=True, extra=dict(extra))
++        adapter = DingTalkAdapter(cfg)
++        adapter._stream_client = dingtalk_stream.DingTalkStreamClient(
++            dingtalk_stream.Credential(client_id, client_secret))
++        adapter._http_client = httpx_module.AsyncClient(timeout=30.0)
++        return adapter
++    except Exception:
++        logger.debug("[DingTalk] Could not initialize standalone robot client", exc_info=True)
++        return None
++
++
++async def _standalone_send_via_robot(adapter, chat_id, message, media_files, force_document):
++    """Send media (then optional text) through a temporary live-adapter shape."""
++    last_result = None
++    total = len(media_files)
++    for index, entry in enumerate(media_files, 1):
++        if isinstance(entry, (tuple, list)):
++            path = str(entry[0]) if entry else ""
++            is_voice = bool(entry[1]) if len(entry) > 1 else False
++        else:
++            path, is_voice = str(entry), False
++        if not path or not os.path.isfile(path):
++            return send_error(f"DingTalk media file {index}/{total} not found: {path or '<empty>'}")
++        ext = os.path.splitext(path)[1].lower()
++        if force_document or is_voice:
++            result = await adapter.send_document(chat_id, path)
++        elif ext in _IMAGE_EXTS:
++            result = await adapter.send_image_file(chat_id, path)
++        elif ext in _VIDEO_EXTS:
++            result = await adapter.send_video(chat_id, path)
++        else:
++            result = await adapter.send_document(chat_id, path)
++        if not result.success:
++            return send_error(
++                f"DingTalk media send failed after {index - 1}/{total} files: {result.error or 'unknown error'}")
++        last_result = result
++    message_id = last_result.message_id if last_result is not None else None
++    warnings = []
++    if message and message.strip():
++        text_result = await adapter.send(chat_id, message)
++        if text_result.success:
++            message_id = text_result.message_id or message_id
++        else:
++            warnings.append(f"Media delivered, but accompanying text failed: {text_result.error or 'unknown error'}")
++    result = {
++        "success": True, "platform": "dingtalk", "chat_id": chat_id,
++        "message_id": message_id, "media_delivered": True,
++    }
++    if warnings:
++        result["warnings"] = warnings
++    return result
++
++
+ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
+-    """Out-of-process delivery (standalone_sender_fn) via the static robot webhook (DINGTALK_WEBHOOK_URL / extra
+-    ``webhook_url``) — per-session webhooks aren't available to cron jobs."""
++    """Out-of-process delivery (standalone_sender_fn, cron/send_message).
++
++    Prefer the Robot OpenAPI with the plugin's app credentials (media upload and/or proactive push);
++    keep the static robot webhook as the text-only fallback for DINGTALK_WEBHOOK_URL setups.
++    """
+     try:
+         import httpx
+     except ImportError:
+         return send_error("httpx not installed")
+     # Scoped: the webhook URL carries the robot's access_token and IS the delivery target — a raw
+     # environ read would post a secondary profile's cron output to the default profile's robot.
+-    webhook_url = (getattr(pconfig, "extra", {}) or {}).get("webhook_url") or _get_scoped_secret("DINGTALK_WEBHOOK_URL", "")
++    extra = getattr(pconfig, "extra", {}) or {}
++    webhook_url = extra.get("webhook_url") or _get_scoped_secret("DINGTALK_WEBHOOK_URL", "")
++    media_files = list(media_files or [])
++    adapter = _standalone_robot_adapter(pconfig, httpx)
++    if adapter is not None:
++        try:
++            if media_files:
++                return await _standalone_send_via_robot(adapter, chat_id, message, media_files, force_document)
++            if message and message.strip():
++                result = await adapter.send(chat_id, message)
++                if result.success:
++                    return {
++                        "success": True, "platform": "dingtalk", "chat_id": chat_id,
++                        "message_id": result.message_id,
++                    }
++                if not webhook_url:
++                    return send_error(result.error or "DingTalk proactive send failed")
++        finally:
++            client = getattr(adapter, "_http_client", None)
++            close = getattr(client, "aclose", None)
++            if callable(close):
++                maybe_awaitable = close()
++                if inspect.isawaitable(maybe_awaitable):
++                    await maybe_awaitable
++    if media_files:
++        return send_error(
++            "DingTalk media delivery needs DINGTALK_CLIENT_ID + DINGTALK_CLIENT_SECRET and a known chat/staff target")
+     if not webhook_url:
+-        return send_error("DingTalk not configured. Set DINGTALK_WEBHOOK_URL env var or webhook_url in dingtalk platform extra config.")
++        return send_error(
++            "DingTalk not configured. Set DINGTALK_CLIENT_ID + DINGTALK_CLIENT_SECRET with a known chat/staff target, "
++            "or DINGTALK_WEBHOOK_URL / platforms.dingtalk.extra.webhook_url.")
+     try:
+         async with httpx.AsyncClient(timeout=30.0) as client:
+             resp = await client.post(webhook_url, json={"msgtype": "text", "text": {"content": message}})
+diff --git a/dingtalk/plugin.yaml b/dingtalk/plugin.yaml
+index 9ce5bc5..d568874 100644
+--- a/dingtalk/plugin.yaml
++++ b/dingtalk/plugin.yaml
+@@ -8,7 +8,7 @@ description: >
+   (Stream Mode) and relays messages between DingTalk chats and the Hermes agent.
+   Supports text, images, audio, video, rich text, files, AI Cards streaming,
+   group @mention gating, free-response chats, per-user/per-chat allowlists, QR-code
+-  app setup and cron delivery through a robot webhook. Formerly built into Hermes core.
++  app setup, proactive Robot OpenAPI delivery and outbound local media. Formerly built into Hermes core.
+ author: NousResearch
+ homepage: https://github.com/NousResearch/hermes-labs-plugins/tree/main/dingtalk
+ requires_env:
+@@ -59,3 +59,7 @@ optional_env:
+     description: "Display name for the DingTalk home channel"
+     prompt: "Home channel display name"
+     password: false
++  - name: DINGTALK_STAFF_ID
++    description: "Optional operator staffId for cold-start proactive DMs before an inbound message"
++    prompt: "Operator staffId (optional)"
++    password: false
+diff --git a/dingtalk/register.py b/dingtalk/register.py
+index d242182..c02a04e 100644
+--- a/dingtalk/register.py
++++ b/dingtalk/register.py
+@@ -37,12 +37,14 @@ def _supported_entry_fields() -> set:
+ 
+ 
+ def _standalone_send_kwargs(supported: set) -> dict[str, Any]:
+-    """Text sends go straight to the robot webhook (``gateway.platforms.send_targets`` is core's
+-    send-contract module for platform plugins; a core without the field gets the plain sender)."""
++    """Let live-gateway sends use the adapter (proactive text and native media); out-of-process
++    sends still fall back to the plugin's standalone sender."""
+     if "standalone_send" not in supported:
+         return {}
+     from gateway.platforms.send_targets import StandaloneSendPolicy
+-    return {"standalone_send": StandaloneSendPolicy(text_direct=True)}
++    fields = {field.name for field in dataclasses.fields(StandaloneSendPolicy)}
++    options = {"media_via_adapter": True} if "media_via_adapter" in fields else {}
++    return {"standalone_send": StandaloneSendPolicy(**options)}
+ 
+ 
+ def platform_kwargs() -> dict[str, Any]:

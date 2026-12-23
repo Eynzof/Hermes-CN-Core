@@ -132,8 +132,8 @@ def test_config_flag_reaches_the_compressor_through_the_loader(tmp_path, monkeyp
     from hermes_cli.config import DEFAULT_CONFIG, load_config_readonly
 
     agent = SimpleNamespace(model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True)
-    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] is True
-    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is True
+    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] == "auto"
+    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead == "auto"
 
     home = tmp_path / "profile"
     home.mkdir()
@@ -717,3 +717,41 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
     assert len([m for m in result["messages"] if m.get(COMPRESSED_SUMMARY_METADATA_KEY)]) == 1
     assert pass_during_tool == [prepare_ahead, False]
     assert summaries == [prepare_ahead], "one summariser call: on the worker with the flag, inline without"
+
+
+# --------------------------------------------------------------------------- counters & worker cap
+
+
+def test_prepared_counters_track_started_completed_and_wasted():
+    cc = _compressor()
+    msgs = _messages(30)
+    entry = _prepare(cc, msgs)
+    state = cc.prepared_compaction
+    assert state.counters["started"] == 1
+    assert state.counters["completed"] == 1
+    assert state.counters["spliced"] == 0
+    # An unspliced candidate is counted once as wasted tokens using its call telemetry.
+    from dataclasses import replace
+    state._entry = replace(entry, telemetry={"aux_prompt_tokens": 120, "aux_output_reservation": 30})
+    state.discard("agent released", "agent_released")
+    assert state._entry is None
+    assert state.counters["wasted_tokens"] == 150
+    state.discard("again", "agent_released")
+    assert state.counters["wasted_tokens"] == 150
+
+
+def test_prepared_worker_caps_summary_budget_at_min_20pct_soft_25k():
+    cc = _compressor()
+    agent = _agent(cc)
+    soft = pc.effective_soft_tokens(agent, cc)
+    cc.max_summary_tokens = 50_000
+    worker = pc._worker_copy(cc, agent)
+    expected_cap = min(int(0.2 * soft), 25_000)
+    assert worker._prepared_summary_cap == expected_cap
+    turns = [{"role": "user", "content": "word " * 60_000}]
+    worker_budget = worker._compute_summary_budget(turns)
+    inline = _compressor()
+    inline.max_summary_tokens = 50_000
+    inline_budget = inline._compute_summary_budget(turns)
+    assert worker_budget <= expected_cap
+    assert inline_budget > worker_budget

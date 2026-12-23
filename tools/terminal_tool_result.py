@@ -228,7 +228,15 @@ def finalize_foreground_result(
     returncode = result.get("returncode", 0)
     output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type)
     output = _apply_output_transform_hook(command, output, returncode, effective_task_id, env_type)
-    output = _truncate_head_tail(output)
+    try:
+        from tools.tool_output_bound import executor_bounds_output
+        _executor_bounds = executor_bounds_output.get()
+    except Exception:  # health: allow BLE001 -- probe module optional; direct handler calls keep the legacy cap
+        _executor_bounds = False
+    if not _executor_bounds:
+        # Direct handler calls (no agent executor) keep the project-configured cap;
+        # inside the agent loop the executor owns the single bounded-output envelope.
+        output = _truncate_head_tail(output)
     # Strip ANSI so the model never copies escapes into file writes, then
     # redact secrets; redact_terminal_output is command-aware (env-dump
     # commands get the KEY=value pass, source/config dumps skip it).

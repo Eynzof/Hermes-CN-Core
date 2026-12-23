@@ -450,6 +450,11 @@ terminal:
   # Two process_manage wait/poll calls in a row with no new output on a running background process
   # turn on notify_on_complete for it and tell the agent to stop checking; false = poll as before.
   process_wait_auto_notify: true
+  # Opt-in RTK command rewriting + Python dedup (default: false). Independent paired testing
+  # measured RTK touching only ~20% of tool-result chars while raising cost +7.6% and turns
+  # +13.8% at low effort; the guaranteed bounded-output cap+spill bounds large output instead.
+  # Set true (or pass token_kill=true per call) to enable the P-049/P-054 pipeline.
+  token_kill: false
   # A `hermes` / `hermes --tui` session's local tools (terminal, background processes, execute_code)
   # start with the launching shell's toolchain: PATH, an activated venv and CONDA_* / NODE_* / NVM_* /
   # PYENV_* (plus GOPATH, GOROOT, CARGO_HOME, RUSTUP_HOME, JAVA_HOME), for that session only, when
@@ -742,11 +747,16 @@ compression:
   # cap above the window is a no-op. Survives model switches and fallback activations.
   # threshold_tokens: 200000
 
-  # Two-line async compaction (default prepare_ahead: true): a background summary starts at
+  # Two-line async compaction (default prepare_ahead: "auto"): a background summary starts at
   # soft_threshold of the effective input window (soft_threshold_no_retrieval when the session
   # has no session_search tool, clamped <= hard_threshold - 0.02) and the synchronous trigger
-  # blocks at hard_threshold. Set prepare_ahead: false to restore the legacy threshold: 0.50 path.
-  # prepare_ahead: true
+  # blocks at hard_threshold. "auto" additionally waits for min_prepare_growth_ratio x soft tokens
+  # of prompt growth since the last compaction and min_prepare_turns assistant turns, so a short
+  # session crossing 60% does not pay a summariser it never uses; true restores P-078's
+  # unconditional start at the soft line; false restores the legacy threshold: 0.50 path.
+  # prepare_ahead: "auto"
+  # min_prepare_turns: 2
+  # min_prepare_growth_ratio: 0.15
   # soft_threshold: 0.60
   # hard_threshold: 0.92
   # soft_threshold_no_retrieval: 0.85
@@ -879,17 +889,34 @@ compression:
   # auxiliary section below (auxiliary.compression.provider / model).
 
 # =============================================================================
-# Tool-result budget (optional)
+# Tool-result token budget (optional)
 # =============================================================================
-# Controls when a large tool result is spilled to disk (full output saved to
-# $HERMES_HOME/cache/spillover, preview + path kept in context). MCP tool
-# results (tools named mcp_*) spill at a tighter 50,000-char threshold than
-# the generic 100K default: MCP servers routinely return un-paginated 20-50K
-# payloads that bloat context and slow every subsequent turn. Nothing is
-# lost — the full result is on disk and readable with read_file.
+# All values are token budgets (chars/4 estimate); 0 disables that cap.
+# Oversized results spill to $HERMES_HOME/cache/spillover behind one
+# <persisted-output> envelope: original token/char/line counts, archive path,
+# a line-snapped head + tail preview and the omitted count. Nothing is lost —
+# read_file/search_files on the saved path recover the exact bytes.
+# Legacy keys still work and are converted to tokens: tool_output.max_bytes and
+# tool_budget.mcp_result_size_chars. Explicit token_budget.* values win.
 #
+# token_budget:
+#   result_tokens: 2000       # per tool result (window-scaled cap; 0 disables)
+#   turn_tokens: 8000         # aggregate tool-result text per request (0 disables)
+#   preview_head_tokens: 500  # envelope head
+#   preview_tail_tokens: 300  # envelope tail
+#   mcp_result_tokens: 2000   # per mcp_* tool
+#   capture_bytes: 5000000    # terminal collector safety ceiling
+#   window_result_pct: 0.01   # window scaling (clamped to result_tokens)
+#   window_turn_pct: 0.05     # window scaling (clamped to turn_tokens)
+#   per_tool: {}              # tool -> tokens (0 = pinned, never spill)
+#     # terminal: 2500
+#     # read_file: 0
+#
+# Legacy thresholds (chars; still honored when token_budget.* is unset):
 # tool_budget:
-#   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
+#   mcp_result_size_chars: 50000
+# tool_output:
+#   max_bytes: 50000   # read/terminal limits (max_lines/max_line_length are read pagination)
 
 # =============================================================================
 # Anthropic prompt caching TTL
@@ -1268,6 +1295,15 @@ skills:
 #     defer_max_tokens: 27500
 #     auto_context_ratio: 0.15
 #     listing_max_tokens: 2000
+#     # Whole-surface budget over the ENTIRE tools[] array (not just deferrable tools);
+#     # effective cap = min(surface_budget_tokens, surface_context_ratio x context window).
+#     surface_budget_tokens: 10000
+#     surface_context_ratio: 0.10
+#     # Per-source / per-tool exposure: direct | deferred | codemode | hidden.
+#     exposure:
+#       moss: deferred
+#     always_load: []   # names pinned direct (counted in the budget)
+#     hidden: []        # names removed from tools[], listing and dispatch
 #   # Freeze tools[] for each compaction window; mid-window MCP/registry changes
 #   # arrive as a cumulative trailing user-message note instead of rewriting the
 #   # cached request prefix (unfreezes on compaction, /reload-mcp, model/PTC switch).
@@ -1962,6 +1998,24 @@ code_execution:
   # scrubbing, tool whitelist, and output redaction are identical either way.
   # kernel_idle_timeout: 1800   # Reap kernels idle longer than this (seconds)
   # max_session_kernels: 4      # Process-wide LRU cap on live kernels
+  # Dynamic compact typed stubs generated from the live session tool definitions (activated
+  # deferred tools included, minus deny_tools); false restores the legacy static 7-tool stubs.
+  dynamic_stubs: true
+  deny_tools:
+    - clarify
+    - computer_use
+    - browser_*
+    - desktop_*
+    - kanban_*
+    - delegate_task
+    - cronjob_manage
+    - skill_manage
+    - skills_list
+    - skill_view
+    - memory
+    - todo_list
+    - session_search
+    - execute_code
 
 # =============================================================================
 # Subagent Delegation
@@ -1994,6 +2048,13 @@ delegation:
   #       - name: coder
   #         description: "Writes and refactors code; runs tests."
   max_iterations: 250                         # Max tool-calling turns per child (default: 250)
+  # Child request budgets (model API calls; 0 disables a leg; hard must exceed soft):
+  # soft injects one ephemeral wrap-up reminder, hard stops cleanly with
+  # exit_reason="budget_exhausted" and returns partial findings (clamped <= max_iterations).
+  child_soft_request_budget: 60
+  child_hard_request_budget: 120
+  child_token_budget: 0                       # own session token ceiling (0 = off)
+  child_budget_notice: true                   # inject the soft-budget wrap-up reminder
   # max_concurrent_children: 10               # Max parallel child agents per batch (default: 10, floor: 1, no ceiling).
                                               # WARNING: values above 10 multiply API cost linearly.
   # max_spawn_depth: 1                        # Delegation tree depth cap (range: 1-3, default: 1 = flat).

@@ -1,9 +1,0 @@
-{
-  "description": "List Moss voices: the 15 built-in voices plus any voices you have cloned. Each entry has an id (use as voice_id in text_to_speech config, moss_dialogue_tts speakers, etc.).",
-  "name": "moss_voice_list",
-  "parameters": {
-    "properties": {},
-    "required": [],
-    "type": "object"
-  }
-}

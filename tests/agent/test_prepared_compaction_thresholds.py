@@ -79,16 +79,23 @@ def test_identity_staleness_checks_still_discard_a_mismatched_prepared_summary()
     assert pc._mismatch(window, messages, "other-session", 0).code == "other_session"
 
 
-def test_prepared_worker_caps_summary_budget_at_min_20pct_soft_25k():
-    cc = _compressor()
+def test_auto_mode_requires_turn_and_growth_gates():
+    cc = _compressor(prepare_ahead="auto")
     agent = _agent(retrieval=True)
-    cc.max_summary_tokens = 50_000
+    state = pc.PreparedCompaction()
     soft = pc.effective_soft_tokens(agent, cc)
-    worker = pc._worker_copy(cc, agent)
-    assert worker._prepared_summary_cap == min(int(0.2 * soft), 25_000)
-    turns = [{"role": "user", "content": "word " * 200_000}]
-    assert worker._compute_summary_budget(turns) <= worker._prepared_summary_cap
-    inline = _compressor()
-    inline.max_summary_tokens = 50_000
-    assert inline._compute_summary_budget(turns) > worker._compute_summary_budget(turns) or \
-        worker._compute_summary_budget(turns) == worker._prepared_summary_cap
+    cc.last_prompt_tokens = soft
+    # turns gate: no completed assistant turn yet
+    assert state._blocked(agent, cc, "tool-batch") is True
+    cc._assistant_turns_since_compaction = 2
+    # growth gate: last compaction at the same prompt size -> below min growth
+    cc._last_compaction_prompt_tokens = soft
+    assert state._blocked(agent, cc, "tool-batch") is True
+    # once the prompt has grown by max(2000, 0.15 * soft) the pass is allowed
+    min_growth = max(2000, int(soft * 0.15))
+    cc._last_compaction_prompt_tokens = soft - min_growth
+    assert state._blocked(agent, cc, "tool-batch") is False
+    # explicit true stays unconditional at the soft line
+    legacy_true = _compressor(prepare_ahead=True)
+    legacy_true.last_prompt_tokens = pc.effective_soft_tokens(agent, legacy_true)
+    assert pc.PreparedCompaction()._blocked(agent, legacy_true, "tool-batch") is False

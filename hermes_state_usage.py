@@ -474,6 +474,121 @@ class SessionUsageMixin:
         )
         return {row["task"]: {k: row[k] for k in row.keys() if k != "task"} for row in rows}
 
+    _USAGE_SUM_COLS = """
+               COALESCE(SUM(api_call_count), 0) AS api_calls,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(CASE WHEN actual_cost_usd IS NOT NULL AND actual_cost_usd > 0
+                                 THEN actual_cost_usd ELSE COALESCE(estimated_cost_usd, 0) END), 0) AS cost_usd
+    """
+    _USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                     "reasoning_tokens", "api_calls", "cost_usd")
+
+    @classmethod
+    def _empty_usage(cls) -> dict[str, Any]:
+        return {field: 0 for field in cls._USAGE_FIELDS} | {"cost_usd": 0.0}
+
+    @classmethod
+    def _usage_dict(cls, row: Any) -> dict[str, Any]:
+        if row is None:
+            return cls._empty_usage()
+        data = dict(row) if not isinstance(row, dict) else row
+        out = {}
+        for field in cls._USAGE_FIELDS:
+            value = data.get(field, 0) or 0
+            out[field] = float(value) if field == "cost_usd" else int(value)
+        return out
+
+    def session_lineage_ids(self, session_id: str) -> list[str]:
+        """The session plus all descendant session ids (breadth-first, cycle-safe, depth cap 10)."""
+        if not session_id:
+            return []
+        rows = self._read_all(
+            """
+            WITH RECURSIVE lineage(id, depth) AS (
+                SELECT id, 0 FROM sessions WHERE id = ?
+                UNION
+                SELECT s.id, l.depth + 1
+                  FROM sessions s JOIN lineage l ON s.parent_session_id = l.id
+                 WHERE l.depth < 10
+            )
+            SELECT id FROM lineage ORDER BY depth, id
+            """,
+            [session_id],
+        )
+        ids = [row["id"] for row in rows] if rows else []
+        if not ids:
+            return [session_id]
+        # A compression lineage may have rotated the tip; include the requested id even if
+        # it was only referenced by usage rows (FK upserted placeholder).
+        if session_id not in ids:
+            ids.insert(0, session_id)
+        return ids
+
+    def session_usage_breakdown(self, session_id: str, *, include_children: bool = True) -> dict[str, Any]:
+        """Lineage-aware usage split: own main, own aux by task, each child's total and grand total."""
+        if not session_id:
+            return {"main": self._empty_usage(), "aux": {}, "children": {}, "total": self._empty_usage()}
+        main_row = self._read_one(
+            f"SELECT {self._USAGE_SUM_COLS} FROM session_model_usage "
+            "WHERE session_id = ? AND task = ''",
+            [session_id],
+        )
+        main = self._usage_dict(main_row)
+        if main["api_calls"] == 0 and not any(main[k] for k in self._USAGE_FIELDS if k != "cost_usd"):
+            # Legacy / absolute-cumulative sessions: fall back to the sessions aggregate row.
+            legacy = self._read_one(
+                """SELECT COALESCE(api_call_count, 0) AS api_calls,
+                          COALESCE(input_tokens, 0) AS input_tokens,
+                          COALESCE(output_tokens, 0) AS output_tokens,
+                          COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+                          COALESCE(cache_write_tokens, 0) AS cache_write_tokens,
+                          COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                          COALESCE(CASE WHEN actual_cost_usd IS NOT NULL AND actual_cost_usd > 0
+                                        THEN actual_cost_usd ELSE COALESCE(estimated_cost_usd, 0) END, 0) AS cost_usd
+                     FROM sessions WHERE id = ?""",
+                [session_id],
+            )
+            main = self._usage_dict(legacy)
+        aux_rows = self._read_all(
+            f"SELECT task, {self._USAGE_SUM_COLS} FROM session_model_usage "
+            "WHERE session_id = ? AND task != '' GROUP BY task ORDER BY task",
+            [session_id],
+        )
+        aux: dict[str, dict[str, Any]] = {}
+        for row in aux_rows:
+            data = dict(row)
+            aux[str(data.pop("task"))] = self._usage_dict(data)
+        children: dict[str, dict[str, Any]] = {}
+        if include_children:
+            lineage = self.session_lineage_ids(session_id)
+            child_ids = [sid for sid in lineage if sid != session_id]
+            if child_ids:
+                marks = ",".join("?" * len(child_ids))
+                child_rows = self._read_all(
+                    f"SELECT session_id, {self._USAGE_SUM_COLS} FROM session_model_usage "
+                    f"WHERE session_id IN ({marks}) GROUP BY session_id",
+                    child_ids,
+                )
+                for row in child_rows:
+                    data = dict(row)
+                    cid = data.pop("session_id")
+                    children[cid] = self._usage_dict(data)
+        total = self._empty_usage()
+        buckets = [main, *aux.values(), *children.values()]
+        for bucket in buckets:
+            for field in self._USAGE_FIELDS:
+                total[field] += bucket.get(field, 0)
+        total["cost_usd"] = round(float(total["cost_usd"]), 8)
+        return {"main": main, "aux": aux, "children": children, "total": total}
+
+    def session_lineage_usage(self, session_id: str) -> dict[str, Any]:
+        """Public thin wrapper over :meth:`session_usage_breakdown` (lineage total included)."""
+        return self.session_usage_breakdown(session_id, include_children=True)
+
     def usage_totals(self, *, min_message_count: int = 1, include_archived: bool = False) -> dict[str, float]:
         """Tokens and spend across the whole store (one scan), so the sidebar total does not
         shrink with paging. Spend prefers the billed figure over the estimate."""

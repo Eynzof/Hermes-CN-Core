@@ -28,6 +28,7 @@ lazy from agent.prompt_builder import (
 )
 lazy from agent import prompt_builder as _pb
 lazy from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
+lazy from agent.tool_search_activation import reachable_tool_names
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from utils import is_truthy_value
 
@@ -279,7 +280,7 @@ def _profile_name_for_home(home: Path) -> str:
 
 def _tool_guidance_block(agent: Any) -> Optional[str]:
     """Tool-aware behavioral guidance, injected only when the tools are loaded."""
-    names = agent.valid_tool_names
+    names = reachable_tool_names(agent)
     # With both memory stores disabled no store is built, so the full guidance
     # would steer the model at a tool that always answers "Memory is not
     # available"; with only USER.md enabled the narrower block is used.
@@ -307,16 +308,17 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
 def _skills_prompt(agent: Any) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
-    if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
+    names = reachable_tool_names(agent)
+    if not any(name in names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     import model_tools
-    avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
-    return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
+    return _pb.build_skills_system_prompt(available_tools=names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
 
@@ -329,7 +331,7 @@ def _auto_load_parts(agent: Any) -> list[str]:
     context files (delegate children, curator/review forks, gateway hygiene agents) — pinned skills are
     operator guidance for the user's session, not payload for every internal fork."""
     if getattr(agent, "skip_context_files", False) or not any(
-            name in agent.valid_tool_names for name in ("skills_list", "skill_view", "skill_manage")):
+            name in reachable_tool_names(agent) for name in ("skills_list", "skill_view", "skill_manage")):
         return []
     if not getattr(agent, "_auto_load_skills_resolved", False):
         result: tuple[str, list[str], list[str]] = ("", [], [])
@@ -456,7 +458,7 @@ def _cron_delivery_hint(agent: Any) -> str:
     if not deliver_key or deliver_key == "cron":
         return ""
     hint = _resolve_platform_hint(
-        agent, deliver_key, _default_platform_hint(deliver_key, getattr(agent, "valid_tool_names", ())))
+        agent, deliver_key, _default_platform_hint(deliver_key, reachable_tool_names(agent)))
     return f"Delivery destination ({deliver_key}): {hint}" if hint else ""
 
 
@@ -465,7 +467,7 @@ def platform_hint(agent: Any) -> str:
     override + desktop TUI clarifier; cron agents also carry their delivery channel's hint."""
     platform_key = (agent.platform or "").lower().strip()
     _effective_hint = _resolve_platform_hint(
-        agent, platform_key, _default_platform_hint(platform_key, getattr(agent, "valid_tool_names", ())))
+        agent, platform_key, _default_platform_hint(platform_key, reachable_tool_names(agent)))
     if platform_key == "tui" and _effective_hint:
         _effective_hint = _tui_embedded_pane_clarifier(_effective_hint)
     if platform_key == "cron":
@@ -596,7 +598,7 @@ def _guidance_parts(agent: Any) -> list[str]:
             parts.append(GOOGLE_MODEL_OPERATIONAL_GUIDANCE)
     if _model_gate(getattr(agent, "_execution_guidance", "auto"), agent.model, EXECUTION_GUIDANCE_MODELS):
         from agent.prompt_builder import execution_guidance_text
-        parts.append(execution_guidance_text(agent.valid_tool_names))
+        parts.append(execution_guidance_text(reachable_tool_names(agent)))
     return parts
 
 
@@ -701,7 +703,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
         # "" is a real pinned value (no workspace here) — only a cwd mismatch re-probes.
         replay = pinned[1] if pinned is not None and pinned[0] == cwd_key else None
         parts = coding_system_prompt_parts(platform=agent.platform, cwd=cwd, model=agent.model,
-                                           valid_tool_names=agent.valid_tool_names, workspace_block=replay)
+                                           valid_tool_names=reachable_tool_names(agent), workspace_block=replay)
         if replay is None:
             agent._frozen_workspace_snapshot = (cwd_key, parts[1][0] if parts[1] else "")
         return parts
@@ -782,7 +784,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     skills_prompt = _skills_prompt(agent)
     # Skill-pointer variant requires BOTH skill_view AND the hermes-agent skill
     # in the rendered index (pure string check — inherits the index's stability).
-    if "skill_view" in (agent.valid_tool_names or set()) and "- hermes-agent:" in skills_prompt:
+    if "skill_view" in reachable_tool_names(agent) and "- hermes-agent:" in skills_prompt:
         stable_parts[_help_guidance_slot] = HERMES_AGENT_HELP_GUIDANCE
     stable_parts.extend(_alibaba_identity_part(agent))
     # Pinned skills are per-agent constants (resolved once), so they live in the stable prefix.

@@ -501,6 +501,10 @@ _LEGACY_TOOLSET_MAP = {
 # reconnected without re-registering would stay hidden for the life of the process.
 _tool_defs_cache: dict[tuple, tuple[list[dict[str, Any]], list[str]]] = {}
 _tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
+# Second-class names the tool-search bridge deferred for the same key: capability gates (skills
+# index, kanban/session-search guidance) ask what the session can still reach, not just the
+# visible tools[] slice.
+_tool_defs_deferred: dict[tuple, frozenset[str]] = {}
 # Reentrant: _clear_tool_defs_cache() can be called by a thread that already holds
 # the lock (the CLI/gateway pre-warm the dispatch path from a background thread
 # while the main thread builds the first agent), which a plain Lock would deadlock.
@@ -519,6 +523,7 @@ def _clear_tool_defs_cache() -> None:
     with _tool_defs_cache_lock:
         _tool_defs_cache.clear()
         _tool_defs_expiry.clear()
+        _tool_defs_deferred.clear()
 
 
 def _live_tool_defs_entry(cache_key: tuple) -> Optional[tuple[list[dict[str, Any]], list[str]]]:
@@ -537,6 +542,9 @@ def _live_tool_defs_entry(cache_key: tuple) -> Optional[tuple[list[dict[str, Any
 # path from a background thread while the main thread may compute concurrently — a
 # process-global sink would cross the two calls' lines.
 _status_sink_local = threading.local()
+# Same thread-local pattern for the names the tool-search assembly deferred in this pass: the
+# uncached computation records them, get_tool_definitions() memoizes them with the entry.
+_assembly_deferred_local = threading.local()
 
 
 def _emit_status(line: str, quiet_mode: bool = False) -> None:
@@ -718,7 +726,7 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     # window records the earliest check_fn expiry this rebuild was filtered on, so the
     # entry can never outlive a verdict the registry already expired.
     with check_fn_verdict_window() as verdict_expiry:
-        result, status_lines = _compute_tool_definitions_with_status(
+        result, status_lines, deferred = _compute_tool_definitions_with_status(
             enabled_toolsets, disabled_toolsets, quiet_mode,
             skip_tool_search_assembly=skip_tool_search_assembly,
         )
@@ -744,9 +752,26 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
                 evicted = next(iter(_tool_defs_cache))
                 _tool_defs_cache.pop(evicted)
                 _tool_defs_expiry.pop(evicted, None)
+                _tool_defs_deferred.pop(evicted, None)
             _tool_defs_cache[store_key] = cached = (result, status_lines)
             _tool_defs_expiry[store_key] = verdict_expiry[0]
+            _tool_defs_deferred[store_key] = deferred
     return list(cached[0])
+
+
+def deferred_tool_names(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+                        quiet_mode: bool = True) -> frozenset[str]:
+    """Second-class tool names the tool-search bridge deferred for this selection.
+
+    Reads the memo entry :func:`get_tool_definitions` just filled (warming it when cold) so a
+    caller learns what the session can still reach through the bridge without a second build.
+    """
+    get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode=quiet_mode)
+    key = _tool_defs_cache_key(enabled_toolsets, disabled_toolsets, False)
+    if key is None:
+        return frozenset()
+    with _tool_defs_cache_lock:
+        return _tool_defs_deferred.get(key, frozenset())
 
 
 def _serve_cached_definitions(cached: tuple[list[dict[str, Any]], list[str]], quiet_mode: bool) -> list[dict[str, Any]]:
@@ -801,23 +826,29 @@ def _compute_tool_definitions_with_status(
     disabled_toolsets: Optional[list[str]] = None,
     quiet_mode: bool = False,
     skip_tool_search_assembly: bool = False,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], frozenset[str]]:
     """:func:`_compute_tool_definitions` plus the tool-selection status lines it
-    would have printed, captured instead of emitted.
+    would have printed and the deferred (second-class) names the bridge hid, captured
+    instead of emitted.
 
     ``_compute_tool_definitions`` keeps its upstream contract (it returns the
-    definitions and prints the status lines itself); the memo needs the pair so a
-    later non-quiet cache hit can replay the lines without recomputing.
+    definitions and prints the status lines itself); the memo needs the status pair so a
+    later non-quiet cache hit can replay the lines without recomputing, and the deferred
+    names so capability gates can ask what the session still reaches.
     """
     lines: list[str] = []
+    deferred: set[str] = set()
     previous = getattr(_status_sink_local, "lines", None)
+    previous_deferred = getattr(_assembly_deferred_local, "names", None)
     _status_sink_local.lines = lines
+    _assembly_deferred_local.names = deferred
     try:
         result = _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
                                           skip_tool_search_assembly=skip_tool_search_assembly)
     finally:
         _status_sink_local.lines = previous
-    return result, lines
+        _assembly_deferred_local.names = previous_deferred
+    return result, lines, frozenset(deferred)
 
 
 def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *, disable: bool) -> None:
@@ -1078,6 +1109,9 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
         ts_cfg = _load_ts_config()
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
+            sink = getattr(_assembly_deferred_local, "names", None)
+            if sink is not None:
+                sink.update(getattr(assembly, "deferred_names", ()) or ())
             if assembly.activated:
                 _emit_status(f"🔎 Tool Search (tier {assembly.tier}): {assembly.first_class_count} "
                              f"first-class tools kept, {assembly.deferred_count} tools deferred "
@@ -1576,7 +1610,9 @@ def _approval_observability(ids: _CallIds):
 
 
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: _CallIds,
-                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool) -> Any:
+                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
+                  enabled_toolsets: Optional[list[str]] = None,
+                  disabled_toolsets: Optional[list[str]] = None) -> Any:
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration."""
         # P-054: the dispatcher must carry tool_call_id (not just task_id/session_id) so
@@ -1590,6 +1626,8 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         # Prefer the caller's list so subagents can't overwrite the parent's
         # tool set via the process-global.
         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
+        dispatch_kwargs["enabled_toolsets"] = enabled_toolsets
+        dispatch_kwargs["disabled_toolsets"] = disabled_toolsets
     else:
         dispatch_kwargs["user_task"] = user_task
     from agent.plugin_session_fork import current_turn_origin
@@ -1722,19 +1760,14 @@ def handle_function_call(
     # MCP host, plugins): a deferred tool is not callable before tool_search/tool_describe
     # activates it in this session. Bridge calls were handled above and never gate here;
     # recursive tool_call dispatch arrives with the tool already activated.
-    try:
-        from tools.tool_search import is_bridge_tool as _ts_is_bridge, is_deferrable_tool_name as _ts_deferrable
-        from tools.tool_search import load_config_readonly as _ts_load_cfg
-        if not _ts_is_bridge(function_name):
-            gate_cfg = _ts_load_cfg()
-            if _ts_deferrable(function_name, gate_cfg):
-                from agent.tool_search_activation import second_class_gate
-                gate = second_class_gate(ids.session_id or ids.task_id or "", function_name, config=gate_cfg)
-                if gate:
-                    return _emit(tool_error(gate), status="blocked",
-                                 error_type="tool_search_gate", error_message=gate)
-    except Exception:
-        logger.debug("tool_search gate check failed", exc_info=True)
+    from agent.tool_search_activation import direct_call_gate
+    _gate_refusal = direct_call_gate(
+        function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
+    )
+    if _gate_refusal is not None:
+        _gate_message, _gate_error_type = _gate_refusal
+        return _emit(tool_error(_gate_message), status="blocked",
+                     error_type=_gate_error_type, error_message=_gate_message)
 
     original_args = dict(function_args)
     if not skip_tool_request_middleware:
@@ -1784,7 +1817,8 @@ def handle_function_call(
         # duration_ms (monotonic) is exposed to post_tool_call / transform_tool_result.
         start = time.monotonic()
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
+                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

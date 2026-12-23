@@ -59,7 +59,7 @@ def ensure_owned_private_dir(path: str | os.PathLike) -> str:
 
 
 def open_exclusive(path: Path, *, private: bool = True, overwrite: bool = False,
-                   encoding: str = "utf-8", errors: str = "strict") -> IO[str]:
+                   encoding: str = "utf-8", errors: str = "strict", newline: str | None = "") -> IO[str]:
     """Open ``path`` for writing via exclusive create; never follows a link. ``overwrite=True``
     first unlinks an existing path (``lstat``-checked, so only the link itself is removed and
     directories are refused), then creates exclusively — the overwrite path cannot be
@@ -84,7 +84,7 @@ def open_exclusive(path: Path, *, private: bool = True, overwrite: bool = False,
         raise OSError(f"refusing to write through an existing path: {path}")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
     try:
-        return os.fdopen(fd, "w", encoding=encoding, errors=errors)
+        return os.fdopen(fd, "w", encoding=encoding, errors=errors, newline=newline)
     except Exception:
         os.close(fd)
         raise

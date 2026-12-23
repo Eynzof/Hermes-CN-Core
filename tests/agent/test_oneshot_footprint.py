@@ -13,6 +13,26 @@ from agent import oneshot_footprint
 from agent.prompt_builder import build_skills_system_prompt
 
 
+@pytest.fixture(autouse=True)
+def _eager_tool_surface():
+    """Pin the tool-search deferral off: these tests read the tool list itself, not the
+    whole-surface budget (surface cap 0, connectors off, defer legs out of reach)."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "tools:\n"
+        "  connectors:\n"
+        "    enabled: false\n"
+        "  tool_search:\n"
+        "    enabled: auto\n"
+        "    surface_budget_tokens: 0\n"
+        "    defer_max_tools: 0\n"
+        "    defer_max_tokens: 200000\n"
+        "    auto_context_ratio: 1.0\n",
+        encoding="utf-8")
+
+
 @pytest.fixture
 def oneshot(monkeypatch):
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")

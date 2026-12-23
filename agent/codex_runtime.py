@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List
 
 from agent.display import redact_tool_args_for_display
 from agent.redact import redact_sensitive_text
+from agent.tool_search_activation import reachable_tool_names
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform

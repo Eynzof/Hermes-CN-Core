@@ -53,7 +53,7 @@ from tools.terminal_tool_config import (
     _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
     _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
     _in_sandbox_home, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
-    translate_mounted_host_path,
+    token_kill_config_enabled, translate_mounted_host_path,
 )
 from tools.terminal_tool_backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
@@ -1168,8 +1168,6 @@ from tools.terminal_sessions import (
 )
 
 
-
-
 def _error_json(error: str, *, exit_code: int = -1, status: Optional[str] = None, **extra) -> str:
     """The terminal error envelope: ``output``/``exit_code``/``error`` (+ ``status``, extras)."""
     body: dict[str, Any] = {"output": "", "exit_code": exit_code, "error": error}
@@ -1502,7 +1500,7 @@ def _run_foreground(
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
     metered: bool = True,
     promote_on_timeout: bool = False, wait_for_pattern: Optional[str] = None,
-    token_kill: bool = True, max_lines: Optional[int] = None,
+    token_kill: bool = False, max_lines: Optional[int] = None,
     tool_call_id: Optional[str] = None,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize.
@@ -1772,7 +1770,7 @@ def terminal_tool(
     _completion_output_chars: int = 0,
     heartbeat: int = 0,
     persist_on_release: bool = False,
-    token_kill: bool = True,
+    token_kill: Optional[bool] = None,
     max_lines: Optional[int] = None,
     tool_call_id: Optional[str] = None,
     mode: Optional[str] = None,
@@ -1829,6 +1827,7 @@ def terminal_tool(
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     plan = None
     try:
+        token_kill = token_kill_config_enabled() if token_kill is None else token_kill
         # [CN-fork] P-061: kimi-style mode aliases + interactive sessions.
         if mode:
             background, interactive = _normalize_terminal_mode(mode, interactive, background)
@@ -2144,7 +2143,7 @@ def _handle_terminal(args, **kw):
         watch_patterns=watch_patterns,
         heartbeat=heartbeat,
         persist_on_release=persist_on_release,
-        token_kill=args.get("token_kill", True),
+        token_kill=args.get("token_kill"),
         max_lines=args.get("max_lines"),
         tool_call_id=kw.get("tool_call_id"),
         promote_on_timeout=args.get("promote_on_timeout", False),

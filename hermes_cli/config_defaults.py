@@ -327,6 +327,11 @@ DEFAULT_CONFIG = {
         # disables.
         "oneshot_completion_wait_seconds": 600.0,
         "process_wait_auto_notify": True,  # 2 unchanged wait/poll -> notify_on_complete + stop; False = old polling
+        # Opt-in RTK command rewriting + Python dedup (P-049/P-054). Default false:
+        # the independent paired study found RTK touched ~20% of tool-result chars and
+        # raised cost +7.6% / turns +13.8% at low effort. The guaranteed bounded-output
+        # cap+spill is the mechanism; set true (or pass per-call token_kill=true) for RTK.
+        "token_kill": False,
         # Env vars passed into sandboxed terminal/execute_code (plus skill-declared required_environment_variables).
         "env_passthrough": [],
         "client_env_passthrough": [],  # Extra non-secret toolchain names a CLI/TUI client sends for its tools
@@ -557,6 +562,19 @@ DEFAULT_CONFIG = {
     # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
     # max_line_length: per-line cap in read_file's line-numbered view (chars).
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
+    # Token-budget authority for tool results (chars/4 estimation; 0 disables a cap).
+    # One <persisted-output> envelope carries head+tail previews and a recoverable archive path.
+    "token_budget": {
+        "result_tokens": 2000,       # per tool result (window-scaled cap on small models)
+        "turn_tokens": 8000,         # aggregate tool-result text per request
+        "preview_head_tokens": 500,  # inline envelope head
+        "preview_tail_tokens": 300,  # inline envelope tail
+        "mcp_result_tokens": 2000,   # per mcp_* tool
+        "capture_bytes": 5000000,    # terminal collector safety ceiling (not a model budget)
+        "window_result_pct": 0.01,   # window scaling for result cap (clamped to result_tokens)
+        "window_turn_pct": 0.05,     # window scaling for turn cap (clamped to turn_tokens)
+        "per_tool": {},              # tool name -> tokens (0 = pinned/never spill)
+    },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.
     "tool_loop_guardrails": {
@@ -696,13 +714,19 @@ DEFAULT_CONFIG = {
         # front, before the first reply. Time-based complement to `threshold`; skipped when already at/below
         # threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
         "idle_compact_after_seconds": 0,
-        # Two-line async compaction (MiniMax-Code M4): the background pass starts at the soft line
-        # (soft_threshold of the effective input window; soft_threshold_no_retrieval when the session
-        # has no session_search tool), and the synchronous trigger only blocks at the hard line
-        # (hard_threshold). Set prepare_ahead: false to restore the legacy threshold: 0.50 path.
-        "prepare_ahead": True,
-        # Fraction of the effective input window where the background prepared pass starts (0.05-0.98).
-        "soft_threshold": 0.60,
+    # Two-line async compaction (MiniMax-Code M4): the background pass starts at the soft line
+    # (soft_threshold of the effective input window; soft_threshold_no_retrieval when the session
+    # has no session_search tool), and the synchronous trigger only blocks at the hard line
+    # (hard_threshold). "auto" (default) additionally requires min_prepare_growth_ratio x soft
+    # tokens of growth since the last compaction and min_prepare_turns assistant turns; true
+    # restores P-078 (start at the soft line unconditionally); false restores the legacy 0.50 path.
+    "prepare_ahead": "auto",
+    # Auto-gate: minimum assistant turns completed since the last committed/prepared compaction.
+    "min_prepare_turns": 2,
+    # Auto-gate: minimum prompt growth since the last compaction as a fraction of the soft line.
+    "min_prepare_growth_ratio": 0.15,
+    # Fraction of the effective input window where the background prepared pass starts (0.05-0.98).
+    "soft_threshold": 0.60,
         # Fraction where a turn blocks synchronously if no prepared summary is ready (0.05-0.98).
         "hard_threshold": 0.92,
         # Soft line when on-demand retrieval (session_search) is unavailable; clamped <= hard - 0.02.
@@ -1372,6 +1396,14 @@ DEFAULT_CONFIG = {
         "inherit_mcp_toolsets": True,
         # Per-subagent iteration cap (own budget, independent of the parent's).
         "max_iterations": 250,
+        # Child request budgets (completed model API calls; mirrors OMP softRequestBudget).
+        # Soft: one ephemeral wrap-up reminder; hard: clean budget_exhausted stop returning
+        # partial findings. 0 disables a leg; hard must be > soft when both are set.
+        "child_soft_request_budget": 60,
+        "child_hard_request_budget": 120,
+        # Optional child token ceiling (own session prompt+completion tokens; 0 = off).
+        "child_token_budget": 0,
+        "child_budget_notice": True,
         # Hard per-summary char ceiling on subagent results, layered on the dynamic budget (each
         # summary is sized to the parent's remaining context headroom; trimmed text spills to
         # ~/.hermes/cache/delegation/ with a head+tail window + read_file offset footer, nothing
@@ -2023,6 +2055,15 @@ DEFAULT_CONFIG = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
+        # Generate hermes_tools.py stubs from the live session tool definitions (typed compact
+        # signatures for base sandbox tools + activated deferred tools); false = legacy static stubs.
+        "dynamic_stubs": True,
+        # Tool names/globs never exposed as dynamic code stubs (base sandbox tools stay available).
+        "deny_tools": [
+            "clarify", "computer_use", "browser_*", "desktop_*", "kanban_*", "delegate_task",
+            "cronjob_manage", "skill_manage", "skills_list", "skill_view", "memory",
+            "todo_list", "session_search", "execute_code",
+        ],
     },
     # Tool Search replaces second-class tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.
@@ -2074,6 +2115,19 @@ DEFAULT_CONFIG = {
             # tools stay eager; only this list + MCP/plugin tools defer). [] in legacy mode
             # keeps every core tool eager. The runtime default derives from this value.
             "defer": [],
+            # Whole-surface budget: applies to the WHOLE tools[] array (first-class + deferrable),
+            # not only the second-class subset. Effective cap = min(surface_budget_tokens,
+            # surface_context_ratio x context window); 0 disables this leg.
+            "surface_budget_tokens": 10000,
+            "surface_context_ratio": 0.10,
+            # Per-source / per-tool exposure overrides: direct | deferred | codemode | hidden.
+            # Source keys are toolset/plugin/MCP-server names (e.g. mcp-github, moss); an exact
+            # tool name wins over its source. Bundled niche plugin toolsets default deferred.
+            "exposure": {"moss": "deferred"},
+            # Names pinned direct even while the bridge is active (counted in the budget).
+            "always_load": [],
+            # Names removed from tools[], the listing and direct dispatch ("hidden in this session").
+            "hidden": [],
         },
         # Freeze the assembled tools[] array for the span between compaction windows: after the
         # first answered turn, MCP/plugin registry changes (server connect/disconnect, schema

@@ -9,6 +9,10 @@ stages one cumulative trailing user-message note behind the cached prefix, mirro
 ``agent/skills_index_delta.py``.  Unfreezing happens only at a compaction boundary, an explicit
 ``/reload-mcp``, a model switch, or a PTC-mode switch (``invalidate_system_prompt`` clears the
 window state; the next answered turn freezes a fresh snapshot).
+
+The note is mode-aware: with the tool-search bridge active it names tool_search/tool_call/
+tool_describe; in eager mode it carries compact signatures, never names bridge tools that do not
+exist in the session, and the listed direct calls are accepted by turn validation.
 """
 from __future__ import annotations
 
@@ -21,10 +25,13 @@ logger = logging.getLogger("run_agent")
 
 _NOTE_PREFIX = "[System: The available tools changed after this compaction window's tools[] was frozen."
 _ADDED_HEAD = "Newly available (search for them with tool_search, then call via tool_call):"
+_ADDED_HEAD_EAGER = "Newly available — call directly by name:"
 _REMOVED_HEAD = 'No longer available (calls return an "unavailable" error):'
-_CHANGED_HEAD = "Schema changed (retrieve the current schema with tool_describe):"
+_CHANGED_HEAD = "Schema changed (retrieve the current schema with tool_describe; invoke with tool_call):"
+_CHANGED_HEAD_EAGER = "Schema changed — call the new signature below:"
 _ACCURATE_AGAIN = " The tools listed in this conversation's tool array are accurate again; earlier tool-change notes are superseded."
 _TRAILER = "The tools listed above are the complete difference between your tool list and the live registry."
+_OVERFLOW_HINT = "; ask the user to reload tools"
 
 _FALSE_STRINGS = {"false", "0", "no", "off", "none", ""}
 
@@ -69,7 +76,29 @@ def is_window_frozen(agent: Any) -> bool:
     return bool(getattr(agent, "_window_tools_frozen", False))
 
 
-def freeze_window_tools(agent: Any) -> bool:
+def _agent_tool_names(agent: Any) -> set[str]:
+    names = set(getattr(agent, "valid_tool_names", None) or ())
+    names.update(n for n in map(_def_name, getattr(agent, "tools", None) or []) if n)
+    return names
+
+
+def _infer_bridge_active(agent: Any) -> bool:
+    try:
+        from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
+        return bool(_agent_tool_names(agent) & set(BRIDGE_TOOL_NAMES))
+    except Exception:  # health: allow BLE001 -- bridge inference is best-effort; an unknown mode renders the eager note
+        return False
+
+
+def _hidden_names_from_config() -> frozenset[str]:
+    try:
+        from tools.tool_search import hidden_tool_names
+        return frozenset(hidden_tool_names())
+    except Exception:  # health: allow BLE001 -- hidden-name lookup is best-effort; an unreadable config hides nothing
+        return frozenset()
+
+
+def freeze_window_tools(agent: Any, *, bridge_active: bool | None = None) -> bool:
     """Capture the tools[] snapshot for a compaction window (idempotent; no-op when disabled)."""
     if is_window_frozen(agent):
         return False
@@ -77,6 +106,9 @@ def freeze_window_tools(agent: Any) -> bool:
         return False
     agent._window_tools_frozen = True
     agent._window_tools_snapshot = snapshot_from_defs(getattr(agent, "tools", None) or [])
+    agent._window_bridge_active = _infer_bridge_active(agent) if bridge_active is None else bool(bridge_active)
+    agent._window_added_tools = frozenset()
+    agent._window_hidden_tools = _hidden_names_from_config()
     if not isinstance(getattr(agent, "_mcp_tools_told", None), tuple):
         agent._mcp_tools_told = None
     if not isinstance(getattr(agent, "_mcp_tools_note", None), str):
@@ -88,6 +120,9 @@ def unfreeze_window_tools(agent: Any) -> None:
     """Forget the frozen tools[] snapshot (compaction boundary, reload, model/PTC switch)."""
     agent._window_tools_frozen = False
     agent._window_tools_snapshot = {}
+    agent._window_bridge_active = False
+    agent._window_added_tools = frozenset()
+    agent._window_hidden_tools = frozenset()
     agent._mcp_tools_note = None
     agent._mcp_tools_told = None
 
@@ -100,9 +135,27 @@ def _diff(stored: dict[str, str], current: dict[str, str]) -> tuple[list[str], l
     return added, removed, changed
 
 
-def _render(added: list[str], removed: list[str], changed: list[str]) -> str:
-    if not added and not removed and not changed:
-        return f"{_NOTE_PREFIX}{_ACCURATE_AGAIN}]"
+def _bridge_active(agent: Any) -> bool:
+    active = getattr(agent, "_window_bridge_active", None)
+    if isinstance(active, bool):
+        return active
+    return _infer_bridge_active(agent)
+
+
+def _signature_budget_chars(agent: Any) -> int:
+    window = 0
+    for holder in (getattr(agent, "context_compressor", None), agent):
+        value = getattr(holder, "context_length", None) if holder is not None else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            window = value
+            break
+    tokens = 2000
+    if window > 0:
+        tokens = min(tokens, int(0.15 * window))
+    return max(200, tokens * 4)
+
+
+def _render_bridge(added: list[str], removed: list[str], changed: list[str]) -> str:
     parts = [_NOTE_PREFIX]
     if added:
         parts.append(f"{_ADDED_HEAD} {', '.join(added)}")
@@ -114,28 +167,82 @@ def _render(added: list[str], removed: list[str], changed: list[str]) -> str:
     return "\n".join(parts)
 
 
+def _render_eager(agent: Any, added: list[str], removed: list[str], changed: list[str],
+                  defs_by_name: dict[str, Any]) -> str:
+    from tools.tool_search_catalog import compact_tool_signature
+
+    parts = [_NOTE_PREFIX]
+    budget = _signature_budget_chars(agent)
+    used = 0
+
+    def _section(head: str, names: list[str]) -> None:
+        nonlocal used
+        if not names:
+            return
+        parts.append(head)
+        overflow_at = None
+        for idx, name in enumerate(names):
+            tool_def = defs_by_name.get(name)
+            line = f"- {compact_tool_signature(tool_def)}" if tool_def is not None else f"- {name}"
+            if used + len(line) + 1 > budget:
+                overflow_at = idx
+                break
+            parts.append(line)
+            used += len(line) + 1
+        if overflow_at is not None:
+            remaining = names[overflow_at:]
+            parts.append(", ".join(remaining))
+            parts.append(f"(+{len(remaining)} more{_OVERFLOW_HINT})")
+
+    _section(_ADDED_HEAD_EAGER, added)
+    if removed:
+        parts.append(f"{_REMOVED_HEAD} {', '.join(removed)}")
+    _section(_CHANGED_HEAD_EAGER, changed)
+    parts.append(_TRAILER + "]")
+    return "\n".join(parts)
+
+
+def _supported_by_bridge(names: list[str]) -> bool:
+    return any(n in ("tool_search", "tool_call") for n in names)
+
+
 def stage_tools_index_note(agent: Any, live_defs: Iterable[Any]) -> bool:
     """Stage a cumulative trailing note when the live registry changed under the frozen array.
 
     Returns whether a note was staged.  The system prompt and ``agent.tools`` bytes are never
     mutated; the note rides the per-turn user-message channel via ``consume_mcp_tools_note``.
     """
+    live_list = list(live_defs or [])
     stored = getattr(agent, "_window_tools_snapshot", None)
     if not isinstance(stored, dict):
         stored = {}
-    current = snapshot_from_defs(live_defs)
+    current = snapshot_from_defs(live_list)
+    hidden = set(getattr(agent, "_window_hidden_tools", None) or ()) | set(_hidden_names_from_config())
+    agent._window_hidden_tools = frozenset(hidden)
     added, removed, changed = _diff(stored, current)
+    added = [n for n in added if n not in hidden]
+    changed = [n for n in changed if n not in hidden]
     signature = (tuple(added), tuple(removed), tuple(changed))
     told = getattr(agent, "_mcp_tools_told", None)
     if told == signature or (told is None and not (added or removed or changed)):
         agent._mcp_tools_told = signature
         return False
     agent._mcp_tools_told = signature
-    agent._mcp_tools_note = _render(added, removed, changed)
+    bridge_active = _bridge_active(agent)
+    if not added and not removed and not changed:
+        agent._mcp_tools_note = f"{_NOTE_PREFIX}{_ACCURATE_AGAIN}]"
+        agent._window_added_tools = frozenset()
+    elif bridge_active:
+        agent._mcp_tools_note = _render_bridge(added, removed, changed)
+        agent._window_added_tools = frozenset()
+    else:
+        defs_by_name = {_def_name(d): d for d in live_list if _def_name(d)}
+        agent._mcp_tools_note = _render_eager(agent, added, removed, changed, defs_by_name)
+        agent._window_added_tools = frozenset(added + changed)
     logger.info(
-        "Session %s: tools changed inside the frozen window (+%d/-%d/~%d); delivering the "
+        "Session %s: tools changed inside the frozen window (+%d/-%d/~%d, bridge=%s); delivering the "
         "change as a turn note (prefix cache preserved).",
-        getattr(agent, "session_id", None), len(added), len(removed), len(changed),
+        getattr(agent, "session_id", None), len(added), len(removed), len(changed), bridge_active,
     )
     return True
 

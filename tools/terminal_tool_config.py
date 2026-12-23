@@ -334,3 +334,29 @@ def _tenv(name: str, default: str = "") -> str:
 def _tenv_bool(name: str, default: str) -> bool:
     """Scope-aware boolean ``TERMINAL_*`` read: true/1/yes (case-insensitive)."""
     return _tenv(name, default).lower() in {"true", "1", "yes"}
+
+
+def token_kill_config_enabled() -> bool:
+    """``terminal.token_kill`` opt-in (default false).
+
+    Read through the cached ``load_config_readonly()`` on every call: a process-global
+    memo keyed by HERMES_HOME would keep a stale verdict after the operator edits
+    config.yaml (the config loader already memoizes per file state).
+    """
+    value = False
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly() or {}
+        section = cfg.get("terminal") if isinstance(cfg, dict) else None
+        raw = section.get("token_kill", False) if isinstance(section, dict) else False
+        if isinstance(raw, str):
+            value = raw.strip().lower() not in {"false", "0", "no", "off", "none", ""}
+        else:
+            value = bool(raw)
+    except Exception:  # health: allow BLE001 -- unreadable config = opt-in off (the safe default)
+        value = False
+    return value
+
+
+def _reset_token_kill_cache() -> None:
+    """Compatibility hook (no process-local memo to drop any more)."""

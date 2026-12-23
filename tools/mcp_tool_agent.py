@@ -440,6 +440,11 @@ def _reinject_post_build_tools(agent, tools_list: list, name_set: set) -> set:
         name = schema.get("name", "") if isinstance(schema, dict) else ""
         if not name or name in name_set:
             return False
+        if name in (getattr(agent, "deferred_tool_names", None) or ()):
+            # Behind the tool-search bridge: the listing already advertises it, and appending
+            # the schema here would both break the surface budget and read as a mid-window
+            # registry change to the frozen tools[] delta note.
+            return False
         tools_list.append({"type": "function", "function": schema})
         name_set.add(name)
         return True

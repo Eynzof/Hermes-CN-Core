@@ -69,6 +69,8 @@ def _route_deferred_call(agent, tc) -> str:
 
     # A tool frozen into this window's tools[] that the live registry dropped is handled as a
     # non-strike blocked call (unavailable message), never the invalid-name path.
+    if _hidden_window_tool(agent, tc.function.name):
+        return "blocked"
     if _unavailable_window_tool(agent, tc.function.name):
         return "blocked"
     # A legacy alias (``process``) names a deferred tool too, and hints still spell it that way.
@@ -97,7 +99,9 @@ def _route_deferred_call(agent, tc) -> str:
 
 
 def _blocked_call_message(agent: Any, raw_name: str) -> str:
-    """Error text for a direct call ``_route_deferred_call`` blocked: unavailable-in-window first, else the gate hint."""
+    """Error text for a direct call ``_route_deferred_call`` blocked: hidden/unavailable first, else the gate hint."""
+    if hidden := _hidden_window_tool(agent, raw_name):
+        return f"Tool '{hidden}' is hidden in this session. Use the remaining tools."
     if gone := _unavailable_window_tool(agent, raw_name):
         return (f"Tool '{gone}' is currently unavailable (server disconnected or removed). "
                 "It was present when this compaction window's tools[] was frozen; the live "
@@ -133,6 +137,51 @@ def _unavailable_window_tool(agent: Any, raw_name: str) -> str:
     canonical = _canonical_tool_name(raw_name)
     return canonical if canonical and unavailable_in_window(agent, canonical) else ""
 
+
+def _hidden_window_tool(agent: Any, raw_name: str) -> str:
+    """Name of a tool hidden in this session (hidden list / exposure: hidden), else ""."""
+    hidden = set(getattr(agent, "_window_hidden_tools", None) or ())
+    if raw_name in hidden:
+        return raw_name
+    try:
+        from agent.tool_executor import _canonical_tool_name
+        canonical = _canonical_tool_name(raw_name)
+    except Exception:  # health: allow BLE001 -- canonical alias lookup is best-effort; the raw name is checked
+        canonical = raw_name
+    if canonical in hidden:
+        return canonical
+    try:
+        from tools.tool_search import is_hidden_tool_name
+        if is_hidden_tool_name(raw_name):
+            return raw_name
+        if canonical and is_hidden_tool_name(canonical):
+            return canonical
+    except Exception:  # health: allow BLE001, S110 -- hidden-name lookup failed; fall through to the normal routing
+        pass
+    return ""
+
+
+def _accepted_window_added(agent: Any) -> set[str]:
+    """Note-listed eager-mode tools that are still in the session's scoped live registry."""
+    added = set(getattr(agent, "_window_added_tools", None) or ())
+    if not added:
+        return set()
+    try:
+        import model_tools
+        from tools.tool_search import session_tool_names
+        raw_defs = model_tools.get_tool_definitions(
+            enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or []
+        scoped = session_tool_names(raw_defs)
+        from tools.registry import registry
+        from tools.tool_search import hidden_tool_names
+        live = set(registry.get_all_tool_names())
+        return (added & set(scoped) & live) - set(hidden_tool_names())
+    except Exception:  # health: allow BLE001 -- scoped registry unavailable; accept nothing (never wrongly accept)
+        return set()
+
 def validate_tool_calls(
     agent: Any, assistant_message: Any, finish_reason: str, *, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
@@ -145,7 +194,8 @@ def validate_tool_calls(
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     tool_calls = assistant_message.tool_calls
-    valid_names = agent.valid_tool_names
+    valid_names = set(agent.valid_tool_names)
+    valid_names |= _accepted_window_added(agent)
     blocked_gate: dict[int, str] = {}
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:

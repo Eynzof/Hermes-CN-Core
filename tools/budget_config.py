@@ -1,35 +1,59 @@
-"""Configurable budget constants for tool result persistence.
-Per-tool resolution: pinned > config overrides > registry > default."""
+"""Token-budget policy for tool results (single authority, pure data).
+
+All budgets are expressed in tokens (chars/4, the repo-wide CHARS_PER_TOKEN
+convention).  ``BudgetConfig.resolve_threshold`` keeps returning characters for
+older callers; new code uses ``resolve_token_budget`` / the token fields.
+
+Per-tool resolution: pinned > per_tool (tokens) > legacy tool_overrides (chars) >
+mcp_ prefix > registry > default.
+"""
 
 from dataclasses import dataclass, field
 from typing import Dict
 
 from agent.model_metadata import CHARS_PER_TOKEN
 
+# Legacy module alias: consumers/tests that pinned the shared estimator read it here.
+_CHARS_PER_TOKEN: int = CHARS_PER_TOKEN
+
 # Never overridden; read_file=inf prevents infinite persist->read->persist loops.
 PINNED_THRESHOLDS: dict[str, float] = {"read_file": float("inf")}
 
-# Single source of truth for the defaults; tool_result_storage.py imports these.
-DEFAULT_RESULT_SIZE_CHARS: int = 100_000
-DEFAULT_TURN_BUDGET_CHARS: int = 200_000
-DEFAULT_PREVIEW_SIZE_CHARS: int = 1_500
+# Token defaults (chars/4 estimation). 0 for a cap disables that cap.
+DEFAULT_RESULT_TOKENS: int = 2_000
+DEFAULT_TURN_TOKENS: int = 8_000
+DEFAULT_PREVIEW_HEAD_TOKENS: int = 500
+DEFAULT_PREVIEW_TAIL_TOKENS: int = 300
+DEFAULT_MCP_RESULT_TOKENS: int = 2_000
+DEFAULT_CAPTURE_BYTES: int = 5_000_000
+DEFAULT_WINDOW_RESULT_PCT: float = 0.01
+DEFAULT_WINDOW_TURN_PCT: float = 0.05
 
-# Tighter per-result default for ``mcp_`` tools: MCP servers routinely return
-# un-paginated 20-50K payloads that sail under the generic 100K threshold; spillover
-# keeps the full payload on disk. Config: ``tool_budget.mcp_result_size_chars``.
-DEFAULT_MCP_RESULT_SIZE_CHARS: int = 50_000
-# Same prefix the untrusted-content wrapper keys on (agent/tool_dispatch_helpers.py).
+_MIN_RESULT_TOKENS: int = 1_000
+_MIN_TURN_TOKENS: int = 4_000
+
+# Legacy char mirrors (kept for existing callers/tests; derived from the token defaults).
+DEFAULT_RESULT_SIZE_CHARS: int = DEFAULT_RESULT_TOKENS * CHARS_PER_TOKEN
+DEFAULT_TURN_BUDGET_CHARS: int = DEFAULT_TURN_TOKENS * CHARS_PER_TOKEN
+DEFAULT_PREVIEW_SIZE_CHARS: int = DEFAULT_PREVIEW_HEAD_TOKENS * CHARS_PER_TOKEN
+DEFAULT_MCP_RESULT_SIZE_CHARS: int = DEFAULT_MCP_RESULT_TOKENS * CHARS_PER_TOKEN
 MCP_TOOL_PREFIX: str = "mcp_"
+
+# Legacy window fractions (documented aliases for the old behaviour).
+_PER_RESULT_WINDOW_FRACTION: float = DEFAULT_WINDOW_RESULT_PCT
+_PER_TURN_WINDOW_FRACTION: float = DEFAULT_WINDOW_TURN_PCT
+_MIN_RESULT_SIZE_CHARS: int = _MIN_RESULT_TOKENS * CHARS_PER_TOKEN
+_MIN_TURN_BUDGET_CHARS: int = _MIN_TURN_TOKENS * CHARS_PER_TOKEN
 
 
 def _configured_mcp_result_size() -> int:
-    """Read ``tool_budget.mcp_result_size_chars`` via ``load_config_readonly`` (the
-    sanctioned path; raw config.yaml parsing outside owner modules is test-guarded).
-    Any error, missing key or non-positive value returns the built-in default.
+    """Legacy ``tool_budget.mcp_result_size_chars`` (chars), default when unset."""
+    raw = _configured_mcp_result_size_raw()
+    return raw if raw is not None else DEFAULT_MCP_RESULT_SIZE_CHARS
 
-    The ``tool_budget:`` block name is shared with the wider configurable-caps proposal (#80508) so the two
-    can merge without a key rename.
-    """
+
+def _configured_mcp_result_size_raw() -> int | None:
+    """Explicit positive legacy ``tool_budget.mcp_result_size_chars`` or None."""
     try:
         from hermes_cli.config import load_config_readonly
         data = load_config_readonly()
@@ -37,78 +61,149 @@ def _configured_mcp_result_size() -> int:
         raw = block.get("mcp_result_size_chars") if isinstance(block, dict) else None
         if raw is not None and int(raw) > 0:
             return int(raw)
-    except Exception:
+    except Exception:  # health: allow BLE001, S110 -- unreadable config means no legacy MCP override
         pass
-    return DEFAULT_MCP_RESULT_SIZE_CHARS
+    return None
+
+
+def _cap_zero_as_inf(value: float) -> float:
+    """0 (or a non-positive value) disables a cap: treat as pinned/uncapped."""
+    if value == float("inf"):
+        return float("inf")
+    try:
+        return float("inf") if float(value) <= 0 else value
+    except (TypeError, ValueError):
+        return float("inf")
 
 
 @dataclass(frozen=True)
 class BudgetConfig:
-    """Immutable budget constants: per-result threshold (``resolve_threshold``),
-    per-turn aggregate (``turn_budget``) and inline snippet size (``preview_size``)."""
+    """Immutable resolved token budgets for one turn/session.
 
-    default_result_size: int = DEFAULT_RESULT_SIZE_CHARS
-    turn_budget: int = DEFAULT_TURN_BUDGET_CHARS
-    preview_size: int = DEFAULT_PREVIEW_SIZE_CHARS
-    mcp_result_size: int = DEFAULT_MCP_RESULT_SIZE_CHARS
+    Token fields are authoritative.  Legacy char constructor arguments
+    (``default_result_size``, ``turn_budget``, ``preview_size``, ``mcp_result_size``,
+    ``tool_overrides``) are still accepted so existing callers/tests keep working.
+    """
+
+    result_tokens: int = DEFAULT_RESULT_TOKENS
+    turn_tokens: int = DEFAULT_TURN_TOKENS
+    preview_head_tokens: int = DEFAULT_PREVIEW_HEAD_TOKENS
+    preview_tail_tokens: int = DEFAULT_PREVIEW_TAIL_TOKENS
+    mcp_result_tokens: int = DEFAULT_MCP_RESULT_TOKENS
+    capture_bytes: int = DEFAULT_CAPTURE_BYTES
+    window_result_pct: float = DEFAULT_WINDOW_RESULT_PCT
+    window_turn_pct: float = DEFAULT_WINDOW_TURN_PCT
+    per_tool: dict[str, int] = field(default_factory=dict)
+    # Legacy char knobs (None = derive from the token fields).
+    default_result_size: int | None = None
+    turn_budget: int | None = None
+    preview_size: int | None = None
+    mcp_result_size: int | None = None
     tool_overrides: dict[str, int] = field(default_factory=dict)
+    # True when the MCP budget came from an explicit legacy/token override (not capped
+    # by the window-scaled result budget).
+    mcp_explicit: bool = False
 
-    def resolve_threshold(self, tool_name: str) -> int | float:
-        """Priority: pinned -> tool_overrides -> mcp_ prefix -> registry per-tool -> default.
-        MCP tools get ``mcp_result_size`` (no registry entry). MCP and registry values
-        are capped at ``default_result_size`` so a context-scaled budget for a small
-        model still constrains tools registering a fixed 100K ``max_result_size_chars``.
+    def __post_init__(self) -> None:
+        if self.default_result_size is not None:
+            object.__setattr__(self, "result_tokens", max(1, int(self.default_result_size) // CHARS_PER_TOKEN or 1))
+        elif self.default_result_size is None:
+            object.__setattr__(self, "default_result_size", int(self.result_tokens) * CHARS_PER_TOKEN)
+        if self.turn_budget is not None:
+            object.__setattr__(self, "turn_tokens", max(1, int(self.turn_budget) // CHARS_PER_TOKEN or 1))
+        elif self.turn_budget is None:
+            object.__setattr__(self, "turn_budget", int(self.turn_tokens) * CHARS_PER_TOKEN)
+        if self.preview_size is not None:
+            object.__setattr__(self, "preview_head_tokens", max(1, int(self.preview_size) // CHARS_PER_TOKEN or 1))
+            # The legacy ``preview_size`` was a head-only window: leaving the token-era
+            # tail default (300 tokens = 1200 chars) would make the envelope wider than
+            # the body it replaces, so a turn-budget spill would never shrink anything.
+            object.__setattr__(self, "preview_tail_tokens", 0)
+        elif self.preview_size is None:
+            object.__setattr__(self, "preview_size", int(self.preview_head_tokens) * CHARS_PER_TOKEN)
+        if self.mcp_result_size is not None:
+            object.__setattr__(self, "mcp_result_tokens", max(1, int(self.mcp_result_size) // CHARS_PER_TOKEN or 1))
+        elif self.mcp_result_size is None:
+            object.__setattr__(self, "mcp_result_size", int(self.mcp_result_tokens) * CHARS_PER_TOKEN)
 
-        For the default budget this is a no-op because both equal 100K; for a scaled-down budget it prevents
-        a per-tool registry value from re-inflating the cap past the model's window (#23767).
-        """
+    def resolve_token_budget(self, tool_name: str) -> int | float:
+        """Per-tool result budget in TOKENS (``inf`` for pinned/uncapped tools)."""
         if tool_name in PINNED_THRESHOLDS:
-            return PINNED_THRESHOLDS[tool_name]
+            v = PINNED_THRESHOLDS[tool_name]
+            return float("inf") if v == float("inf") else max(1, int(v) // CHARS_PER_TOKEN or 1)
+        if tool_name in self.per_tool:
+            return _cap_zero_as_inf(self.per_tool[tool_name])
         if tool_name in self.tool_overrides:
-            return self.tool_overrides[tool_name]
+            v = self.tool_overrides[tool_name]
+            if v == float("inf"):
+                return float("inf")
+            return float(_cap_zero_as_inf(v)) if float(v) <= 0 else max(1, int(v) // CHARS_PER_TOKEN or 1)
         if tool_name.startswith(MCP_TOOL_PREFIX):
-            return min(self.mcp_result_size, self.default_result_size)
+            tok = self.mcp_result_tokens
+            if not self.mcp_explicit and self.result_tokens > 0:
+                tok = min(tok, self.result_tokens)
+            return _cap_zero_as_inf(tok)
+        if self.result_tokens <= 0:
+            return float("inf")
         from tools.registry import registry
         registry_value = registry.get_max_result_size(tool_name, default=self.default_result_size)
         if registry_value == float("inf"):
-            return registry_value
-        return min(registry_value, self.default_result_size)
+            return float("inf")
+        reg_tokens = max(1, int(registry_value) // CHARS_PER_TOKEN or 1)
+        return min(reg_tokens, self.result_tokens)
+
+    def resolve_threshold(self, tool_name: str) -> int | float:
+        """Per-tool result budget in CHARACTERS (legacy callers; ``inf`` preserved)."""
+        if tool_name in PINNED_THRESHOLDS:
+            v = PINNED_THRESHOLDS[tool_name]
+            return float("inf") if v == float("inf") else int(v)
+        if tool_name in self.tool_overrides:
+            return self.tool_overrides[tool_name]
+        if tool_name.startswith(MCP_TOOL_PREFIX) and self.mcp_explicit and self.mcp_result_size is not None:
+            return int(self.mcp_result_size)
+        tok = self.resolve_token_budget(tool_name)
+        if tok == float("inf"):
+            return float("inf")
+        return int(tok) * CHARS_PER_TOKEN
 
 
-# Default config -- matches the historical hardcoded behavior exactly.
 DEFAULT_BUDGET = BudgetConfig()
 
-# Same rough chars-per-token the estimator uses; a smaller divisor would UNDER-protect small models.
-_CHARS_PER_TOKEN: int = CHARS_PER_TOKEN
-# Window fraction ONE result / the WHOLE turn's tool output may occupy — well
-# under 1.0 since system prompt, schemas, history and the reply all compete.
-_PER_RESULT_WINDOW_FRACTION: float = 0.15
-_PER_TURN_WINDOW_FRACTION: float = 0.30
-# Floors so a tiny model still gets a usable result, never a 0-char budget.
-_MIN_RESULT_SIZE_CHARS: int = 8_000
-_MIN_TURN_BUDGET_CHARS: int = 16_000
+
+def _scaled_budget(context_length: int | None) -> BudgetConfig:
+    """Pure window-scaled token budget (clamped to defaults as a CAP; floors kept)."""
+    if not context_length or context_length <= 0:
+        return DEFAULT_BUDGET
+    result_tokens = max(_MIN_RESULT_TOKENS, min(int(context_length * DEFAULT_WINDOW_RESULT_PCT), DEFAULT_RESULT_TOKENS))
+    turn_tokens = max(_MIN_TURN_TOKENS, min(int(context_length * DEFAULT_WINDOW_TURN_PCT), DEFAULT_TURN_TOKENS))
+    mcp_tokens = min(DEFAULT_MCP_RESULT_TOKENS, result_tokens)
+    return BudgetConfig(
+        result_tokens=result_tokens,
+        turn_tokens=turn_tokens,
+        mcp_result_tokens=mcp_tokens,
+        preview_head_tokens=DEFAULT_PREVIEW_HEAD_TOKENS,
+        preview_tail_tokens=DEFAULT_PREVIEW_TAIL_TOKENS,
+        capture_bytes=DEFAULT_CAPTURE_BYTES,
+        window_result_pct=DEFAULT_WINDOW_RESULT_PCT,
+        window_turn_pct=DEFAULT_WINDOW_TURN_PCT,
+    )
 
 
 def budget_for_context_window(context_length: int | None) -> BudgetConfig:
-    """Return a BudgetConfig scaled to the model's context window: the fixed
-    defaults suit 200K+ models but on 65K one result/turn can fill the window.
-    The proportional value is clamped to the defaults as a CAP (large models
-    stay byte-identical) and floored so a usable preview always survives.
-
-    The fixed defaults (100K result / 200K turn chars) are correct for large (200K+ token) models but blind
-    to small ones: on a 65K-token model a single tool result persisted at the 100K-char threshold, or a
-    200K-char turn budget (~50K tokens), can by itself approach or exceed the whole window and force an
-    oversized request (#23767).
-    """
-    mcp_result_size = _configured_mcp_result_size()
-    if not context_length or context_length <= 0:
-        if mcp_result_size == DEFAULT_MCP_RESULT_SIZE_CHARS:
-            return DEFAULT_BUDGET
-        return BudgetConfig(mcp_result_size=mcp_result_size)
-    window_chars = context_length * _CHARS_PER_TOKEN
+    """Budget scaled to the model's context window (legacy MCP config still honoured here)."""
+    base = _scaled_budget(context_length)
+    raw_mcp = _configured_mcp_result_size_raw()
+    if raw_mcp is None:
+        return base
+    tokens = max(1, (raw_mcp + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN)
     return BudgetConfig(
-        default_result_size=max(_MIN_RESULT_SIZE_CHARS, min(int(window_chars * _PER_RESULT_WINDOW_FRACTION), DEFAULT_RESULT_SIZE_CHARS)),
-        turn_budget=max(_MIN_TURN_BUDGET_CHARS, min(int(window_chars * _PER_TURN_WINDOW_FRACTION), DEFAULT_TURN_BUDGET_CHARS)),
-        preview_size=DEFAULT_PREVIEW_SIZE_CHARS,
-        mcp_result_size=mcp_result_size,
+        result_tokens=base.result_tokens,
+        turn_tokens=base.turn_tokens,
+        preview_head_tokens=base.preview_head_tokens,
+        preview_tail_tokens=base.preview_tail_tokens,
+        mcp_result_tokens=tokens,
+        capture_bytes=base.capture_bytes,
+        window_result_pct=base.window_result_pct,
+        window_turn_pct=base.window_turn_pct,
+        mcp_explicit=True,
     )

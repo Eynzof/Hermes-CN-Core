@@ -116,6 +116,70 @@ Response = Text | ToolCall | Error | Hang | DropMidStream | StallMidStream | Raw
 Responder = Callable[[dict[str, Any]], Response]
 
 
+def _chars_per_token() -> float:
+    """Repo-wide token estimator (agent.model_metadata.CHARS_PER_TOKEN), with a safe fallback."""
+    try:
+        from agent.model_metadata import CHARS_PER_TOKEN
+        return float(CHARS_PER_TOKEN)
+    except Exception:
+        return 4.0
+
+
+def _estimate_request_tokens(obj: Any) -> int:
+    """chars/4 estimate of a request body (same convention as prompt_surface/compaction)."""
+    blob = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    cpt = _chars_per_token() or 4.0
+    return max(1, int((len(blob) + cpt - 1) // cpt))
+
+
+def _canonical_part(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _request_prefix_parts(body: dict[str, Any]) -> list[str]:
+    """The ordered cacheable prefix of a request: tools, system, then each message."""
+    parts = [_canonical_part(body.get("tools")), _canonical_part(body.get("system"))]
+    parts.extend(_canonical_part(m) for m in (body.get("messages") or []))
+    return parts
+
+
+def _common_prefix_tokens(prev_body: dict[str, Any] | None, body: dict[str, Any]) -> int:
+    """Tokens in the longest element-wise prefix shared with the previous main request."""
+    if not prev_body:
+        return 0
+    prev_parts = _request_prefix_parts(prev_body)
+    cur_parts = _request_prefix_parts(body)
+    matched: list[str] = []
+    for a, b in zip(prev_parts, cur_parts):
+        if a != b:
+            break
+        matched.append(a)
+    if not matched:
+        return 0
+    return _common_prefix_token_sum(matched)
+
+
+def is_compression_request(body: dict[str, Any]) -> bool:
+    """True for a compaction summariser request (matches the summariser's own prompt text)."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        text = content if isinstance(content, str) else _canonical_part(content)
+        if "You are a summarization agent creating a context checkpoint" in text:
+            return True
+        if "TURNS TO SUMMARIZE:" in text or "PREVIOUS SUMMARY:" in text:
+            return True
+    return False
+
+
+def _common_prefix_token_sum(matched: list[str]) -> int:
+    blob = ",".join(matched)
+    cpt = _chars_per_token() or 4.0
+    return max(0, int((len(blob) + cpt - 1) // cpt))
+
+
 # Server ---------------------------------------------------------------------
 
 
@@ -131,7 +195,20 @@ class FakeLLMServer:
         api_key: str | list[str] | tuple[str, ...] | frozenset[str] | None = None,
         record_get: bool = False,
         prompt_tokens_fn: Callable[[dict[str, Any]], int] | None = None,
+        usage_mode: str = "fixed",
+        cache_sim: bool = False,
+        main_predicate: Callable[[dict[str, Any]], bool] | None = None,
+        label_aux: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
+        if usage_mode not in ("fixed", "estimate"):
+            raise ValueError(f"unknown usage_mode {usage_mode!r}")
+        if cache_sim:
+            usage_mode = "estimate"
+        self.usage_mode = usage_mode
+        self.cache_sim = cache_sim
+        self.main_predicate = main_predicate
+        self.label_aux = label_aux
+        self._last_main_body: dict[str, Any] | None = None
         self._script: list[Response] = list(script) if isinstance(script, list) else []
         self._responder: Responder | None = script if callable(script) else None
         self.default_text = default_text
@@ -209,6 +286,21 @@ class FakeLLMServer:
     def aux_requests(self) -> list[dict[str, Any]]:
         return [r["body"] for r in self.requests if r["kind"] == "aux"]
 
+    def requests_by_label(self, label: str) -> list[dict[str, Any]]:
+        """Bodies of requests tagged with *label* (``record['aux_label']``)."""
+        return [r["body"] for r in self.requests if r.get("aux_label") == label]
+
+    def _record_main_body(self, body: dict[str, Any]) -> tuple[int, int]:
+        """Update cache simulation state for one main request; returns (prompt_tokens, cached_tokens)."""
+        with self._lock:
+            prev = self._last_main_body
+            self._last_main_body = body
+        prompt_tokens = _estimate_request_tokens({
+            "tools": body.get("tools"), "messages": body.get("messages"), "system": body.get("system"),
+        })
+        cached = _common_prefix_tokens(prev, body) if self.cache_sim else 0
+        return prompt_tokens, min(cached, prompt_tokens)
+
     def wait_for_requests(self, n: int, timeout: float = 30.0, kind: str = "main") -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -262,7 +354,9 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": {"message": "invalid json"}})
                 return
             auth = self.headers.get("Authorization", "")
-            kind = "main" if body.get("tools") else "aux"
+            is_main = (server.main_predicate(body) if server.main_predicate is not None
+                       else bool(body.get("tools")))
+            kind = "main" if is_main else "aux"
             record = {
                 "path": self.path,
                 "kind": kind,
@@ -271,6 +365,8 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                 "body": body,
                 "t": time.time(),
             }
+            if kind == "aux" and server.label_aux is not None:
+                record["aux_label"] = server.label_aux(record)
             with server._lock:
                 server.requests.append(record)
             accepted = server.accepted_api_keys
@@ -283,11 +379,30 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
             resp = server._next_main(record) if kind == "main" else server._aux(record)
             record["response"] = type(resp).__name__
             prompt_tokens = server.prompt_tokens_fn(body) if server.prompt_tokens_fn else None
-            self._respond(resp, bool(body.get("stream")), prompt_tokens, record)
+            cached_tokens = None
+            if server.usage_mode == "estimate":
+                if kind == "main":
+                    est_prompt, cached = server._record_main_body(body)
+                    if prompt_tokens is None:
+                        prompt_tokens = est_prompt
+                    if server.cache_sim:
+                        cached_tokens = cached
+                else:
+                    if prompt_tokens is None:
+                        prompt_tokens = _estimate_request_tokens({"messages": body.get("messages")})
+                    if server.cache_sim:
+                        cached_tokens = 0
+            elif server.cache_sim:
+                if kind == "main":
+                    _, cached = server._record_main_body(body)
+                    cached_tokens = cached
+                else:
+                    cached_tokens = 0
+            self._respond(resp, bool(body.get("stream")), prompt_tokens, record, cached_tokens)
 
         # response rendering
         def _respond(self, resp: Response, stream: bool, prompt_tokens: int | None = None,
-                     record: dict[str, Any] | None = None) -> None:
+                     record: dict[str, Any] | None = None, cached_tokens: int | None = None) -> None:
             if isinstance(resp, Error):
                 headers = {"Retry-After": str(resp.retry_after)} if resp.retry_after is not None else {}
                 self._send_json(resp.status, {"error": {"message": resp.message, "type": "server_error"}}, headers)
@@ -320,7 +435,7 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                 self.wfile.flush()
                 self.close_connection = True
                 return
-            message, finish, usage = _message_for(resp, server, prompt_tokens)
+            message, finish, usage = _message_for(resp, server, prompt_tokens, cached_tokens)
             # What the provider billed for this request, so usage/cost accounting can be checked
             # against state.db (faulted requests never get a ``usage`` key).
             if record is not None:
@@ -389,17 +504,19 @@ def _chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
 
 def _message_for(
     resp: Text | ToolCall, server: FakeLLMServer, prompt_tokens: int | None = None,
+    cached_tokens: int | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     if isinstance(resp, Text):
         message: dict[str, Any] = {"role": "assistant", "content": resp.text}
         if resp.reasoning:
             message["reasoning_content"] = resp.reasoning
         pt = resp.prompt_tokens if prompt_tokens is None else prompt_tokens
+        cached = resp.cached_tokens if cached_tokens is None else cached_tokens
         usage = {
             "prompt_tokens": pt,
             "completion_tokens": resp.completion_tokens,
             "total_tokens": pt + resp.completion_tokens,
-            "prompt_tokens_details": {"cached_tokens": resp.cached_tokens},
+            "prompt_tokens_details": {"cached_tokens": cached},
         }
         return message, resp.finish_reason, usage
     calls = [(resp.name, resp.args), *resp.parallel]
@@ -411,6 +528,8 @@ def _message_for(
     message = {"role": "assistant", "content": resp.text, "tool_calls": tool_calls}
     pt = 100 if prompt_tokens is None else prompt_tokens
     usage = {"prompt_tokens": pt, "completion_tokens": 10, "total_tokens": pt + 10}
+    if cached_tokens is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
     return message, "tool_calls", usage
 
 
@@ -423,6 +542,7 @@ def write_hermes_home(
     *,
     api_key: str = "sk-fake-e2e",
     extra_config: str = "",
+    context_length: int = 128000,
 ) -> Path:
     """Write a minimal config.yaml + .env routing the main model to ``base_url``.
 
@@ -436,7 +556,7 @@ def write_hermes_home(
         "  provider: custom\n"
         f"  base_url: {base_url}\n"
         f"  default: {MODEL_ID}\n"
-        "  context_length: 128000\n"
+        f"  context_length: {int(context_length)}\n"
         "agent:\n"
         "  api_max_retries: 1\n"
         # Answered at the current offer version, so an interactive chat never stops on the

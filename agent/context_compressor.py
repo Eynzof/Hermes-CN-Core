@@ -2307,6 +2307,10 @@ class ContextCompressor(
         self._fallback_probe_at = 0.0
         # Armed at a completed boundary; consumed by the next real prompt count in update_from_response().
         self._verify_compaction_cleared_threshold = False
+        # Prepared-compaction auto gate state (D-06): provider prompt count at the last
+        # committed compaction (0 = unknown) and assistant turns completed since then.
+        self._last_compaction_prompt_tokens = 0
+        self._assistant_turns_since_compaction = 0
         # Lets the boundary wrapper tell a completed rewrite from a no-op without inferring from length.
         self._last_compression_made_progress = False
         # Transient summary errors must not block a fresh session.
@@ -2834,15 +2838,31 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None, prepare_ahead: bool = False,
+        custom_providers: list | None = None, prepare_ahead: bool | str = False,
         soft_threshold: float = 0.60, hard_threshold: float = 0.92,
         soft_threshold_no_retrieval: float = 0.85, ledger_max_tokens: int = 500,
         lean_user_messages_budget_chars: int = 8000,
+        min_prepare_turns: int = 2, min_prepare_growth_ratio: float = 0.15,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # Two-line async compaction thresholds (fractions of the effective input window). Standalone
         # compressors default to the legacy trigger; agent_init passes the config's prepare_ahead.
-        self._prepare_ahead = bool(prepare_ahead)
+        prepare_mode: bool | str
+        if isinstance(prepare_ahead, str):
+            norm = prepare_ahead.strip().lower()
+            if norm == "auto":
+                prepare_mode = "auto"
+            elif norm in {"false", "0", "no", "off", "none", ""}:
+                prepare_mode = False
+            else:
+                prepare_mode = True
+        else:
+            prepare_mode = bool(prepare_ahead)
+        self._prepare_ahead_mode: bool | str = prepare_mode
+        self._prepare_ahead = prepare_mode is not False
+        self._min_prepare_turns = max(0, int(min_prepare_turns if min_prepare_turns is not None else 2))
+        self._min_prepare_growth_ratio = max(0.0, min(1.0, float(
+            min_prepare_growth_ratio if min_prepare_growth_ratio is not None else 0.15)))
         self._soft_threshold_percent = max(0.05, min(0.98, float(soft_threshold or 0.60)))
         self._hard_threshold_percent = max(0.05, min(0.98, float(hard_threshold or 0.92)))
         self._soft_threshold_no_retrieval_percent = max(
@@ -2942,6 +2962,7 @@ class ContextCompressor(
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
+        self._assistant_turns_since_compaction = getattr(self, "_assistant_turns_since_compaction", 0) + 1
         self._apply_real_prompt_verdict()
         # Consume the flag once real usage arrives even without prompt_tokens, so it can't stay armed.
         self._verify_compaction_cleared_threshold = self.awaiting_real_usage_after_compression = False
@@ -5325,6 +5346,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         # supersede/defrag content it lacks; the next micro pass rehydrates from the batch marker.
         self._reset_micro_compact_cursor_state()
         self._reset_proactive_prune_rearm()
+        prompt_tokens = int(getattr(self, "last_prompt_tokens", 0) or 0)
+        if prompt_tokens > 0:
+            self._last_compaction_prompt_tokens = prompt_tokens
+        self._assistant_turns_since_compaction = 0
         return compressed
 
     def compress(

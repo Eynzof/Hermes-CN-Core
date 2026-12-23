@@ -58,6 +58,16 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     # Opt-in idle compaction: compact up front when a session resumes after this many
     # seconds idle (0 = disabled). Consumed by build_turn_context().
     idle_compact_after_seconds = max(0, int(cfg.get("idle_compact_after_seconds", 0)))
+    raw_prepare_ahead = cfg.get("prepare_ahead", "auto")
+    if isinstance(raw_prepare_ahead, str) and raw_prepare_ahead.strip().lower() == "auto":
+        prepare_ahead: Any = "auto"
+    elif raw_prepare_ahead is None:
+        prepare_ahead = "auto"
+    else:
+        prepare_ahead = is_truthy_value(raw_prepare_ahead, default=True)
+    min_prepare_turns = max(0, min(100, _parse_config_int(cfg.get("min_prepare_turns", 2), 2)))
+    min_prepare_growth_ratio = _clamped_config_float(
+        cfg.get("min_prepare_growth_ratio", 0.15), 0.15, 0.0, 1.0)
     return CompressionSettings(
         threshold=threshold,
         autoraise_notice_enabled=autoraise_notice_enabled,
@@ -105,7 +115,9 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_native=responses_native,
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
-        prepare_ahead=is_truthy_value(cfg.get("prepare_ahead"), default=True),
+        prepare_ahead=prepare_ahead,
+        min_prepare_turns=min_prepare_turns,
+        min_prepare_growth_ratio=min_prepare_growth_ratio,
         soft_threshold=soft_threshold,
         hard_threshold=hard_threshold,
         soft_threshold_no_retrieval=soft_no_retrieval,

@@ -120,3 +120,99 @@ def test_unfreeze_clears_window_state():
     assert agent._window_tools_snapshot == {}
     assert agent._mcp_tools_note is None
     assert agent._mcp_tools_told is None
+    assert agent._window_added_tools == frozenset()
+    assert agent._window_hidden_tools == frozenset()
+
+
+def _tool_full(name, description="v1", props=None, required=None):
+    td = _tool(name, description)
+    params = {"type": "object", "properties": props or {}}
+    if required:
+        params["required"] = required
+    td["function"]["parameters"] = params
+    return td
+
+
+def test_eager_midwindow_note_carries_signatures_without_bridge_names():
+    agent = _agent("read_file")
+    delta.freeze_window_tools(agent)
+    assert agent._window_bridge_active is False
+    added = _tool_full("mcp_sp_late", "Late capability.", {"q": {"type": "string"}}, ["q"])
+    assert delta.stage_tools_index_note(agent, [_tool("read_file"), added]) is True
+    note = agent._mcp_tools_note
+    assert "Newly available — call directly by name:" in note
+    assert "mcp_sp_late(q: str)" in note
+    assert "tool_search" not in note and "tool_call" not in note and "tool_describe" not in note
+    assert agent._window_added_tools == frozenset({"mcp_sp_late"})
+
+
+def test_eager_note_overflow_lists_names_and_reload_hint():
+    agent = _agent("read_file")
+    delta.freeze_window_tools(agent)
+    live = [_tool("read_file")]
+    for i in range(120):
+        live.append(_tool_full(f"ext_tool_{i:03d}", "capability " + ("word " * 40),
+                               {"arg_one": {"type": "string"}}, ["arg_one"]))
+    assert delta.stage_tools_index_note(agent, live) is True
+    note = agent._mcp_tools_note
+    assert "ask the user to reload tools" in note
+    assert len(note) < 20_000
+
+
+def test_bridge_mode_note_keeps_bridge_wording():
+    agent = _agent("read_file", "tool_search", "tool_call", "tool_describe")
+    delta.freeze_window_tools(agent)
+    assert agent._window_bridge_active is True
+    assert delta.stage_tools_index_note(agent, [_tool("read_file"), _tool("new_tool")]) is True
+    note = agent._mcp_tools_note
+    assert "search for them with tool_search" in note and "tool_call" in note
+    assert agent._window_added_tools == frozenset()
+
+
+def _validation_agent(valid_names, *, added=frozenset(), hidden=frozenset()):
+    from run_agent import AIAgent
+    agent = AIAgent.__new__(AIAgent)
+    agent.provider, agent.model, agent.session_id = "nous", "m", "s1"
+    agent.tools = [_tool(n) for n in valid_names]
+    agent.valid_tool_names = set(valid_names)
+    agent.log_prefix, agent._base_url, agent.api_mode = "", "https://api.example.invalid/v1", "chat_completions"
+    agent._invalid_tool_retries = agent._invalid_json_retries = 0
+    agent.enabled_toolsets, agent.disabled_toolsets = ["terminal"], None
+    agent._vprint = lambda *a, **k: None
+    agent._window_added_tools = frozenset(added)
+    agent._window_hidden_tools = frozenset(hidden)
+    return agent
+
+
+def test_eager_note_listed_tool_call_is_accepted(monkeypatch):
+    import json
+    from agent.turn_tool_validation import validate_tool_calls
+    from types import SimpleNamespace
+    import tools.tool_search as ts
+
+    monkeypatch.setattr(ts, "is_hidden_tool_name", lambda *_a, **_k: False)
+    agent = _validation_agent({"terminal", "read_file"}, added={"mcp_sp_late"})
+    monkeypatch.setattr("agent.turn_tool_validation._accepted_window_added", lambda _a: {"mcp_sp_late"})
+    tc = SimpleNamespace(id="call_1", type="function",
+                         function=SimpleNamespace(name="mcp_sp_late", arguments='{"q": "hi"}'))
+    message = SimpleNamespace(content="", tool_calls=[tc], provider_data=None)
+    verdict = validate_tool_calls(agent, message, "tool_calls", messages=[], conversation_history=[],
+                                  api_call_count=1, effective_task_id="t1")
+    assert verdict.action == "ok" and tc.function.name == "mcp_sp_late"
+
+
+def test_hidden_tool_call_is_non_strike_blocked():
+    from agent.turn_tool_validation import validate_tool_calls
+    from types import SimpleNamespace
+
+    agent = _validation_agent({"terminal", "read_file"}, hidden={"secret_tool"})
+    tc = SimpleNamespace(id="call_1", type="function",
+                         function=SimpleNamespace(name="secret_tool", arguments="{}"))
+    message = SimpleNamespace(content="", tool_calls=[tc], provider_data=None)
+    messages = []
+    verdict = validate_tool_calls(agent, message, "tool_calls", messages=messages, conversation_history=[],
+                                  api_call_count=1, effective_task_id="t1")
+    assert verdict.action == "continue"
+    assert verdict.blocked_results
+    assert "hidden in this session" in next(iter(verdict.blocked_results.values()))
+    assert agent._invalid_tool_retries == 0

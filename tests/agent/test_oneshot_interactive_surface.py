@@ -15,6 +15,27 @@ import pytest
 LIVE_CONTROL = {"action", "subagent_id", "message"}
 
 
+@pytest.fixture(autouse=True)
+def _eager_tool_surface():
+    """These tests compare the tool surface's schemas, not the whole-surface budget: pin the
+    tool-search deferral off (surface cap 0, connectors off, defer legs out of reach) so every
+    selected tool stays in tools[] instead of sitting behind the bridge."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "tools:\n"
+        "  connectors:\n"
+        "    enabled: false\n"
+        "  tool_search:\n"
+        "    enabled: auto\n"
+        "    surface_budget_tokens: 0\n"
+        "    defer_max_tools: 0\n"
+        "    defer_max_tokens: 200000\n"
+        "    auto_context_ratio: 1.0\n",
+        encoding="utf-8")
+
+
 def _built_agent(monkeypatch, oneshot: bool, disabled=None):
     from agent.agent_init import _load_tools
 

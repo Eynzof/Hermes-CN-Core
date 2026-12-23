@@ -311,6 +311,53 @@ def _listing_group_label(source_name: str) -> str:
     return label.removeprefix("mcp-")
 
 
+_TYPE_NAMES = {
+    "string": "str", "integer": "int", "number": "float", "boolean": "bool",
+    "array": "list", "object": "dict", "null": "None",
+}
+
+
+def _compact_schema_type(spec: Any) -> str:
+    if not isinstance(spec, dict):
+        return "any"
+    for union_key in ("anyOf", "oneOf"):
+        if isinstance(spec.get(union_key), list):
+            types = []
+            for item in spec[union_key]:
+                rendered = _compact_schema_type(item)
+                if rendered not in types:
+                    types.append(rendered)
+            if types:
+                return " | ".join(types)
+    typ = spec.get("type")
+    if isinstance(typ, list):
+        return " | ".join(_TYPE_NAMES.get(str(t), "any") for t in typ) or "any"
+    if typ == "array":
+        items = spec.get("items")
+        return f"list[{_compact_schema_type(items) if isinstance(items, dict) else 'any'}]"
+    if isinstance(typ, str):
+        return _TYPE_NAMES.get(typ, "any")
+    if spec.get("enum"):
+        return "str"
+    return "any"
+
+
+def compact_tool_signature(tool_def: dict[str, Any], *, max_desc_chars: int = 120) -> str:
+    """One-line ``name(param: type, optional?: type) — description`` for eager-mode notes."""
+    fn = _fn(tool_def)
+    name = str(fn.get("name") or "")
+    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    required = {str(r) for r in (params.get("required") or []) if isinstance(r, str)}
+    rendered = []
+    for pname, spec in props.items():
+        optional = "" if pname in required else "?"
+        rendered.append(f"{pname}{optional}: {_compact_schema_type(spec)}")
+    sig = f"{name}({', '.join(rendered)})"
+    desc = _short_desc(str(fn.get("description") or ""), max_chars=max_desc_chars)
+    return f"{sig} — {desc}" if desc else sig
+
+
 def hidden_declared_sources() -> list[dict[str, Any]]:
     """Return deterministic summaries for declared MCP servers hidden by their check."""
     from hermes_platform import declaration
@@ -342,7 +389,7 @@ def _is_builtin_tool_name(name: str) -> bool:
         from tools.tool_search_policy import core_tool_names
         if name in core_tool_names():
             return True
-    except Exception:
+    except Exception:  # health: allow BLE001, S110 -- core list unavailable; the handler-module check below still decides
         pass
     entry = _registry_entry(name)
     module = getattr(getattr(entry, "handler", None), "__module__", "") or ""

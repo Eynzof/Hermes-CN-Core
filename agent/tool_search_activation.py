@@ -25,7 +25,7 @@ from typing import Any, Iterable, Optional
 _MAX_SESSIONS = 512
 
 _lock = threading.Lock()
-_activated: "OrderedDict[str, set[str]]" = OrderedDict()
+_activated: OrderedDict[str, set[str]] = OrderedDict()
 
 
 def normalize_session_key(key: Any) -> str:
@@ -84,9 +84,23 @@ def clear_all() -> None:
         _activated.clear()
 
 
+def reachable_tool_names(agent: Any) -> set[str]:
+    """Every tool this session can still call: ``valid_tool_names`` plus the deferred
+    second-class names the tool-search bridge activates on demand.
+
+    Capability gates (skills index, tool guidance, kanban completion, session-search
+    retrieval) ask this instead of the visible ``tools[]`` slice: a deferred tool is one
+    ``tool_search`` call away, and the system prompt is never rebuilt mid-session, so gating
+    a block on the visible slice would delete it for the whole conversation.
+    """
+    names = set(getattr(agent, "valid_tool_names", None) or ())
+    names.update(getattr(agent, "deferred_tool_names", None) or ())
+    return names
+
+
 def gate_message(name: str) -> str:
     """Self-correcting refusal text: the exact tool_search call to run next."""
-    example = 'tool_search({"exact_name": %s})' % json.dumps(name, ensure_ascii=False)
+    example = f'tool_search({{"exact_name": {json.dumps(name, ensure_ascii=False)}}})'
     return (
         f"Call tool_search first: {example} loads its schema and activates it; "
         f"then call {name} directly by name. Deferred (second-class) tools cannot be "
@@ -115,13 +129,59 @@ def second_class_gate(session_key: Any, name: str, *, config: Any = None,
     return gate_message(name)
 
 
+
+def direct_call_gate(
+    function_name: str,
+    *,
+    session_key: Any,
+    enabled_tools: Optional[Iterable[str]],
+) -> Optional[tuple[str, str]]:
+    """Refusal ``(error_message, error_type)`` for a direct call this session may not make.
+
+    The dispatcher's gate for programmatic/external callers (execute_code RPC, session
+    kernel, MCP host, plugins): ``error_type`` is ``"tool_hidden"`` for a tool hidden by
+    config, or ``"tool_search_gate"`` for a second-class tool called before activation
+    while the bridge is the session's tool surface. ``enabled_tools`` carries the session's
+    declared tool names: a name declared inline (eager session, or a frozen window's note)
+    is callable directly, and the bridge is active only when one of ``BRIDGE_TOOL_NAMES``
+    is declared (``None`` = unknown, treat as bridged). Returns None when the call may
+    proceed. A lookup failure fails open: the allow-list / unknown-name paths still answer.
+    """
+    try:
+        from tools.tool_search import (
+            BRIDGE_TOOL_NAMES,
+            is_bridge_tool,
+            is_deferrable_tool_name,
+            is_hidden_tool_name,
+            load_config_readonly,
+        )
+        if is_bridge_tool(function_name):
+            return None
+        gate_cfg = load_config_readonly()
+        if is_hidden_tool_name(function_name, gate_cfg):
+            return (f"Tool '{function_name}' is hidden in this session. Use the remaining tools.",
+                    "tool_hidden")
+        declared_names = set(enabled_tools) if enabled_tools is not None else None
+        declared = declared_names is not None and function_name in declared_names
+        bridge_active = declared_names is None or bool(declared_names & set(BRIDGE_TOOL_NAMES))
+        if not declared and bridge_active and is_deferrable_tool_name(function_name, gate_cfg):
+            gate = second_class_gate(session_key, function_name, config=gate_cfg)
+            if gate:
+                return (gate, "tool_search_gate")
+    except Exception:  # health: allow BLE001 -- fail open: the allow-list/unknown-name paths still answer
+        return None
+    return None
+
+
 __all__ = [
     "activate",
     "activated_names",
     "clear_all",
+    "direct_call_gate",
     "gate_message",
     "is_activated",
     "normalize_session_key",
+    "reachable_tool_names",
     "reset_session_activation",
     "second_class_gate",
     "session_key_of",

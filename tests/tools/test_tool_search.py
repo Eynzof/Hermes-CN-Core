@@ -204,6 +204,18 @@ class TestClassification:
 
 
 
+    def test_compact_tool_signature(self):
+        from tools.tool_search_catalog import compact_tool_signature
+        td = _td("mcp_sp__issue", "Create a GitHub issue in a repository. More prose follows.",
+                 {"title": {"type": "string"}, "body": {"type": "string"},
+                  "repo": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}},
+                  "limit": {"type": "integer"}})
+        td["function"]["parameters"]["required"] = ["title", "repo"]
+        sig = compact_tool_signature(td)
+        assert sig.startswith("mcp_sp__issue(title: str, body?: str, repo: str, labels?: list[str], limit?: int) — ")
+        assert "Create a GitHub issue in a repository." in sig
+        assert len(sig.split(" — ", 1)[1]) <= 120
+
     def test_classify_keeps_unknown_in_visible(self):
         """A tool we can't classify stays visible — never silently dropped.
 

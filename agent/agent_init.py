@@ -1083,7 +1083,7 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     from tools.registry import registry as _snapshot_registry
     import model_tools
     from agent.oneshot_footprint import agent_is_oneshot
-    from toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key
+    from toolsets import agent_tool_drops, agent_tool_surface, session_disabled_toolsets, tool_selection_key
     agent._configured_disabled_toolsets, disabled_toolsets = disabled_toolsets, session_disabled_toolsets(
         disabled_toolsets, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))  # pin restore reads both
     agent.disabled_toolsets = disabled_toolsets  # so the tool_search bridge and delegate children drop them too
@@ -1097,13 +1097,22 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent.tools = agent_tool_surface(agent, model_tools.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
+    # Deferred second-class names the bridge can activate on demand: capability gates ask what the
+    # session can still reach (a deferred tool is one tool_search call away), never just what
+    # tools[] shows. One-shot/platform drops apply here too; hidden tools never classify as second-class.
+    _drops = agent_tool_drops(agent)
+    agent.deferred_tool_names = frozenset(
+        name for name in model_tools.deferred_tool_names(
+            enabled_toolsets, disabled_toolsets, quiet_mode=True)
+        if name not in _drops)
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.
     from agent.delegation_context import owned_kanban_task
     from agent.prompt_builder import KANBAN_GUIDANCE
+    from agent.tool_search_activation import reachable_tool_names
     agent._kanban_worker_guidance = (
-        KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in agent.valid_tool_names else ""
+        KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in reachable_tool_names(agent) else ""
     )
     if agent.quiet_mode:
         return
@@ -1917,6 +1926,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             soft_threshold_no_retrieval=cs.soft_threshold_no_retrieval,
             ledger_max_tokens=cs.ledger_max_tokens,
             lean_user_messages_budget_chars=cs.lean_user_messages_budget_chars,
+            min_prepare_turns=getattr(cs, "min_prepare_turns", 2),
+            min_prepare_growth_ratio=getattr(cs, "min_prepare_growth_ratio", 0.15),
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
@@ -1943,7 +1954,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             setattr(_cc, _attr, _value)
     agent._compression_ledger_extraction = bool(getattr(cs, "ledger_extraction", True))
     agent._compression_ledger_max_tokens = int(getattr(cs, "ledger_max_tokens", 500))
-    if cs.prepare_ahead and isinstance(_cc, ContextCompressor):
+    if cs.prepare_ahead is not False and cs.prepare_ahead is not None and isinstance(_cc, ContextCompressor):
         from agent.prepared_compaction import PreparedCompaction
         _cc.prepared_compaction = PreparedCompaction()
     agent.compression_checkpoint_required = cs.checkpoint_required
@@ -2066,8 +2077,9 @@ def _inject_context_engine_tools(agent):
                 )
                 continue
             _tname = _schema["name"]
-            if _tname in _existing_tool_names or _tname in agent._context_engine_tool_names:
-                continue  # already registered via registry/toolset
+            if (_tname in _existing_tool_names or _tname in agent._context_engine_tool_names
+                    or _tname in (getattr(agent, "deferred_tool_names", None) or ())):
+                continue  # already registered via registry/toolset, or deferred behind tool_search
             _wrapped = {"type": "function", "function": _schema}
             if agent.tools is not None:
                 agent.tools.append(_wrapped)

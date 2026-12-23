@@ -94,10 +94,39 @@ def _is_known_tool(name: str) -> bool:
     return name in core_tool_names() or _registry_entry(name) is not None
 
 
+def exposure_for_tool(name: str, config: Any = None) -> Optional[str]:
+    """Exposure override for one tool (exact tool name > source/toolset key), or None."""
+    exposure = getattr(config, "exposure", None)
+    if not isinstance(exposure, dict) or not exposure:
+        return None
+    if name in exposure:
+        return exposure[name]
+    toolset = _registry_toolset(name)
+    if toolset:
+        if toolset in exposure:
+            return exposure[toolset]
+        if toolset.startswith("mcp-") and toolset[4:] in exposure:
+            return exposure[toolset[4:]]
+    return None
+
+
 def classify_tool_name(name: str, config: Any = None) -> str:
-    """Return ``"bridge" | "first_class" | "second_class"`` for one tool name."""
+    """Return ``"bridge" | "first_class" | "second_class" | "hidden"`` for one tool name."""
     if not name or name in _BRIDGE_NAMES:
         return "bridge"
+    hidden = getattr(config, "hidden", None)
+    if hidden and name in hidden:
+        return "hidden"
+    exposure = exposure_for_tool(name, config)
+    if exposure == "hidden":
+        return "hidden"
+    if exposure == "direct":
+        return "first_class"
+    if exposure in ("deferred", "codemode"):
+        return "second_class"
+    always_load = getattr(config, "always_load", None)
+    if always_load and name in always_load:
+        return "first_class"
     first, defer, legacy = _config_parts(config)
     if defer is not None and name in defer:
         return "second_class"
@@ -155,7 +184,7 @@ def classify_tools(tool_defs: Iterable[dict[str, Any]], config: Any = None,
     for td in tool_defs:
         name = _fn(td).get("name", "")
         tier = classify_tool_name(name, config)
-        if tier == "bridge":
+        if tier in ("bridge", "hidden"):
             continue
         (deferrable if tier == "second_class" else visible).append(td)
     return visible, deferrable
@@ -168,6 +197,7 @@ __all__ = [
     "classify_tools",
     "core_tool_names",
     "default_first_class_names",
+    "exposure_for_tool",
     "is_bridge_tool",
     "is_deferrable_tool_name",
     "is_first_class_tool_name",

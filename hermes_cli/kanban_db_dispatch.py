@@ -1146,7 +1146,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_host_stop import host_stopped
+        from hermes_cli.kanban_host_stop import ended_by_host
         from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
@@ -1167,10 +1167,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            # The attempt's own recorded result outranks a stop that arrived while it was finishing.
-            if exit_code is None and host_stopped(conn, row["id"], row["claim_lock"]):
+            if ended_by_host(conn, row["id"], row["claim_lock"], exit_code):
                 dead = _DeadWorker(
-                    "host_stopped", None, "stopped by the host (gateway or app shut down); not counted as a failure",
+                    "host_stopped", exit_code, "stopped by the host (gateway or app shut down); not counted as a failure",
                     "reclaimed", {"pid": pid, "claimer": row["claim_lock"], "host_stopped": True}, host_stopped=True)
             else:
                 dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)

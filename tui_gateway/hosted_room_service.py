@@ -864,8 +864,13 @@ class HostedRoomService:
             discussion.validate_room(room, local_profiles=self.room_profiles(room))
         except discussion.DiscussionValidationError:
             return False
-        source = max((event for event in snapshot.events if event.get("kind") == "message.user"),
-                     key=lambda event: int(event["seq"]), default=None)
+        # The snapshot's latest user message opened the discussion (its id is the discussion id).
+        source: Mapping[str, Any] | None = None
+        source_seq = 0
+        for event in snapshot.events:
+            seq = event.get("seq")
+            if event.get("kind") == "message.user" and isinstance(seq, int) and seq > source_seq:
+                source, source_seq = event, seq
         payload = source.get("payload") if source is not None else None
         thread_id = payload.get("thread_id") if isinstance(payload, Mapping) else None
         if source is None or not isinstance(thread_id, str) or not thread_id:

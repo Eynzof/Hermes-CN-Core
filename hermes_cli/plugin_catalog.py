@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -48,6 +48,9 @@ LIVE_CATALOG_TTL_SECONDS = 6 * 60 * 60
 LIVE_CATALOG_MAX_STALE_SECONDS = 24 * 60 * 60
 LIVE_CATALOG_FAILURE_TTL_SECONDS = 60.0
 _REQUEST_TIMEOUT = 5.0
+LIVE_CATALOG_WAIT_SECONDS = 10.0  # the longest a caller waits for a download
+LIVE_CATALOG_DOWNLOAD_SECONDS = 180.0  # the longest a download runs
+_FULL_WAIT_SECONDS = LIVE_CATALOG_DOWNLOAD_SECONDS + 15.0  # until it has a result, a last stalled read included
 # The published doc passed 2 MiB on 2026-11-09 (2,109,306 bytes for 1,268 entries, about 1.7 KB each), and a
 # client that refuses it silently installs its own in-tree pins and misses newer removals. 16 MiB leaves
 # room for roughly 9,000 entries while still bounding a hostile or broken response.
@@ -465,11 +468,18 @@ def invalidate_live_cache_for_home(home: Path) -> None:
 # full request timeout PER CALL (the plugins hub and ``plugins list`` used to ask once per
 # installed plugin), so the dashboard event loop stalled for minutes.
 _live_fetch_failed_until = 0.0
+# Whether that fetch reached the catalog but broke off or ran out of time (:class:`CatalogNotReadyError`).
+_live_fetch_incomplete = False
 
 
 def live_fetch_recently_failed() -> bool:
-    """True when the most recent live catalog HTTP fetch failed within the failure-TTL window."""
-    return time.time() < _live_fetch_failed_until
+    """True when the most recent live catalog HTTP fetch failed within the failure-TTL window, or the
+    one still running has outlasted the time a caller waits for it."""
+    if time.time() < _live_fetch_failed_until:
+        return True
+    with _live_downloads_lock:
+        download = _live_downloads.get(_live_cache_path())
+    return download is not None and download.wait_left() <= 0
 
 
 def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
@@ -491,13 +501,27 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
         return None
 
 
-def _download_live_catalog(httpx: Any) -> bytes:
+class CatalogNotReadyError(TimeoutError):
+    """The published catalog was reached but has not (yet) arrived whole: a listed plugin may look
+    missing and a removed one may look fine. Unlike an unreachable host, never answered from the
+    in-tree copy on an install."""
+
+
+def _seconds_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise CatalogNotReadyError("live catalog: download took too long")
+    return left
+
+
+def _download_live_catalog(httpx: Any, deadline: float) -> bytes:
     """Body of :data:`LIVE_CATALOG_URL`, following redirects only onto :data:`_LIVE_CATALOG_HOSTS`
-    over HTTPS and refusing a decoded body past :data:`_MAX_LIVE_BYTES` (see :func:`_read_capped`)."""
+    over HTTPS and refusing a decoded body past :data:`_MAX_LIVE_BYTES` (see :func:`_read_capped`)
+    or a download still running at *deadline* (``time.monotonic()``)."""
     url = LIVE_CATALOG_URL
     for _hop in range(_MAX_LIVE_REDIRECTS + 1):
-        with httpx.stream("GET", url, headers={"Accept-Encoding": "gzip"}, timeout=_REQUEST_TIMEOUT,
-                          follow_redirects=False) as resp:
+        with httpx.stream("GET", url, headers={"Accept-Encoding": "gzip"},
+                          timeout=min(_REQUEST_TIMEOUT, _seconds_left(deadline)), follow_redirects=False) as resp:
             if resp.next_request is not None:
                 target = resp.next_request.url
                 if target.scheme != "https" or target.host not in _LIVE_CATALOG_HOSTS:
@@ -505,11 +529,14 @@ def _download_live_catalog(httpx: Any) -> bytes:
                 url = str(target)
                 continue
             resp.raise_for_status()
-            return _read_capped(resp)
+            try:
+                return _read_capped(resp, deadline)
+            except httpx.TransportError as exc:
+                raise CatalogNotReadyError(f"live catalog: the download broke off: {type(exc).__name__}") from exc
     raise ValueError("live catalog: too many redirects")
 
 
-def _read_capped(resp: Any) -> bytes:
+def _read_capped(resp: Any, deadline: float) -> bytes:
     """Read the body while holding at most :data:`_MAX_LIVE_BYTES` (+1) decoded bytes in memory.
 
     httpx's own decoder (``iter_bytes``) inflates each wire chunk whole and chains stacked
@@ -525,6 +552,7 @@ def _read_capped(resp: Any) -> bytes:
     body = bytearray()
     raw_len = 0
     for chunk in resp.iter_raw():
+        _seconds_left(deadline)
         raw_len += len(chunk)
         if inflate is None:
             body += chunk
@@ -534,16 +562,79 @@ def _read_capped(resp: Any) -> bytes:
         if len(body) > _MAX_LIVE_BYTES or raw_len > _MAX_LIVE_BYTES:
             raise ValueError("live catalog payload too large")
     if inflate is not None and not inflate.eof:
-        raise ValueError("live catalog: truncated gzip body")
+        raise CatalogNotReadyError("live catalog: truncated gzip body")
     return bytes(body)
 
 
-def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
+# [CN-fork] P-149: one download at a time per cache file, on its own thread. The HTTP timeouts bound a
+# single read, so a slow network that keeps trickling bytes held the first plugins page for two minutes.
+# Now the download has a total limit (generous: such a network does finish, and the copy is then cached),
+# and a caller waits for it only :data:`LIVE_CATALOG_WAIT_SECONDS`, counted from the download's start, so
+# several lookups in one request share one wait.
+@dataclass
+class _LiveDownload:
+    started: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+    data: Optional[dict[str, Any]] = None
+
+    def wait_left(self, limit: Optional[float] = None) -> float:
+        limit = LIVE_CATALOG_WAIT_SECONDS if limit is None else limit
+        return max(0.0, self.started + limit - time.monotonic())
+
+
+_live_downloads: dict[Path, _LiveDownload] = {}
+_live_downloads_lock = threading.Lock()
+
+
+def _start_live_download(cache: Path) -> _LiveDownload:
+    """The download already running for *cache*, else a new one."""
+    with _live_downloads_lock:
+        download = _live_downloads.get(cache)
+        if download is None:
+            download = _LiveDownload()
+            # The caller's context: the profile whose home the cache is under.
+            thread = threading.Thread(target=copy_context().run, args=(_run_live_download, cache, download),
+                                      name="plugin-catalog-download", daemon=True)
+            thread.start()
+            _live_downloads[cache] = download
+        return download
+
+
+def _run_live_download(cache: Path, download: _LiveDownload) -> None:
+    global _live_fetch_failed_until, _live_fetch_incomplete
+    try:
+        import httpx
+        from hermes_constants import mkdir_under_hermes_home
+        from utils import atomic_write_text
+
+        data = json.loads(_download_live_catalog(httpx, download.started + LIVE_CATALOG_DOWNLOAD_SECONDS))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise ValueError("unexpected live catalog payload")
+        mkdir_under_hermes_home(cache.parent)
+        # Atomic: a concurrent reader (gateway, TUI, a second CLI) must never see a half-written
+        # document, which would read as a fetch failure and start its own 60 s failure window.
+        atomic_write_text(cache, json.dumps(data), tmp_prefix=f"{cache.name}.tmp-")
+        download.data = data
+        _live_fetch_failed_until, _live_fetch_incomplete = 0.0, False
+    except Exception as exc:  # health: allow BLE001 -- any network, TLS or payload fault means "use the last copy"
+        logger.debug("Plugin catalog: live fetch failed: %s", exc)
+        _live_fetch_incomplete = isinstance(exc, CatalogNotReadyError)
+        _live_fetch_failed_until = time.time() + LIVE_CATALOG_FAILURE_TTL_SECONDS
+    finally:
+        with _live_downloads_lock:
+            # _start_live_download registers under this lock, so the entry is there to remove.
+            _live_downloads.pop(cache, None)
+        download.done.set()
+
+
+def fetch_live_catalog(*, force: bool = False, wait: Optional[float] = None) -> Optional[dict[str, Any]]:
     """The published ``plugin-catalog.json`` (``{"entries": [...], "removed": [...]}``), cached under
     ``HERMES_HOME/cache`` for :data:`LIVE_CATALOG_TTL_SECONDS`. ``None`` on ANY failure — callers fall
     back to the in-tree catalog. A failed network attempt is remembered for
     :data:`LIVE_CATALOG_FAILURE_TTL_SECONDS` so a dead host costs one timeout per TTL window, not one
-    per call (``force`` bypasses both caches)."""
+    per call (``force`` bypasses both caches). A download that outlasts the wait goes on in the
+    background and fills the cache; this call then answers as for a failure. ``wait``: seconds from the
+    download's start (default :data:`LIVE_CATALOG_WAIT_SECONDS`); 0 only starts it."""
     global _live_fetch_failed_until
     cache = _live_cache_path()
     try:
@@ -556,23 +647,37 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     if not force and time.time() < _live_fetch_failed_until:
         return _stale_live_cache(cache)
     try:
-        import httpx
-        from hermes_constants import mkdir_under_hermes_home
-        from utils import atomic_write_text
-
-        data = json.loads(_download_live_catalog(httpx))
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-            raise ValueError("unexpected live catalog payload")
-        mkdir_under_hermes_home(cache.parent)
-        # Atomic: a concurrent reader (gateway, TUI, a second CLI) must never see a half-written
-        # document, which would read as a fetch failure and start its own 60 s failure window.
-        atomic_write_text(cache, json.dumps(data), tmp_prefix=f"{cache.name}.tmp-")
-        _live_fetch_failed_until = 0.0
-        return data
-    except Exception as exc:
-        logger.debug("Plugin catalog: live fetch failed: %s", exc)
-        _live_fetch_failed_until = time.time() + LIVE_CATALOG_FAILURE_TTL_SECONDS
+        download = _start_live_download(cache)
+    except RuntimeError as exc:  # no thread to be had (interpreter shutdown)
+        logger.debug("Plugin catalog: could not start the live fetch: %s", exc)
         return _stale_live_cache(cache)
+    download.done.wait(download.wait_left(wait))
+    return download.data if download.data is not None else _stale_live_cache(cache)
+
+
+def live_catalog_unsettled() -> bool:
+    """True while the published catalog is still arriving, or when the last try did not get all of it:
+    "not in the catalog" and "not removed" are then not answers yet. A whole copy still within its TTL is
+    an answer, whatever a refresh of it came to."""
+    if live_cache_signature() is not None:
+        return False
+    with _live_downloads_lock:
+        running = _live_cache_path() in _live_downloads
+    return running or _live_fetch_incomplete
+
+
+def require_settled_catalog() -> None:
+    """Before an install or update relies on the catalog: wait until the download has a result, or raise
+    :class:`CatalogNotReadyError`. An unreachable host is a result: the last copy and the in-tree catalog
+    decide, so an offline or local install still works."""
+    if _update_catalog.get() is not None:
+        _catalog_payload()  # the batch's one fetch, already waited for in full
+    else:
+        fetch_live_catalog(force=live_catalog_unsettled(), wait=_FULL_WAIT_SECONDS)
+    if live_catalog_unsettled():
+        raise CatalogNotReadyError(
+            "The plugin catalog has not finished downloading, so this plugin cannot be checked against it yet. "
+            "Nothing was changed. Try again in a few minutes, or on a faster connection.")
 
 
 _in_tree_catalog_time: Optional[float] = -1.0  # -1 = not resolved yet; None = no usable in-tree time
@@ -713,7 +818,23 @@ def refresh_catalog_once() -> Iterator[None]:
     if _update_catalog.get() is not None:
         yield
         return
-    token = _update_catalog.set(cache(lambda: fetch_live_catalog(force=True)))
+    token = _update_catalog.set(cache(lambda: fetch_live_catalog(force=True, wait=_FULL_WAIT_SECONDS)))
+    try:
+        yield
+    finally:
+        _update_catalog.reset(token)
+
+
+@contextmanager
+def browse_catalog() -> Iterator[None]:
+    """[CN-fork] P-149: for a page that lists plugins. Answers from the last copy, else from the in-tree
+    catalog, without waiting for the network; a missing or expired copy is refreshed in the background
+    for the next read. Installs and updates never use it: they wait, so a removal published since this
+    checkout shipped still blocks them."""
+    if _update_catalog.get() is not None:
+        yield
+        return
+    token = _update_catalog.set(cache(lambda: fetch_live_catalog(wait=0)))
     try:
         yield
     finally:

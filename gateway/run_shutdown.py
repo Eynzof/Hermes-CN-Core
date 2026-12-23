@@ -1716,6 +1716,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._draining = True
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
+        # [CN-fork] P-148: before the drain, which a supervisor may cut short with SIGKILL.
+        from hermes_cli.kanban_host_stop import record_owner_stop
+        await asyncio.to_thread(record_owner_stop)
         self._mark_api_runs_shutdown_requested()
         # getattr-guards: shutdown-path test doubles may lack the room worker / systemd watchdog.
         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)

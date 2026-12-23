@@ -40,6 +40,7 @@ class _Owner:
         self.after = after
         self.calls = []
         self.dials = 0
+        self.started = []  # per dial: may it start a gateway?
 
     @staticmethod
     def _step(steps, default=None):
@@ -54,8 +55,9 @@ class _Owner:
         owner = self
 
         @asynccontextmanager
-        async def _connect():
+        async def _connect(start=True):
             owner.dials += 1
+            owner.started.append(start)
             owner._step(owner.connects, owner.after)
 
             class _Client:
@@ -256,3 +258,48 @@ async def test_a_refused_ticket_reads_like_a_refusing_owner(monkeypatch, _worker
         async with gateway_client.connect_gateway():
             pass
     assert (raised.value.state, raised.value.reason_code) == ("inaccessible", "invalid_control_response")
+
+
+@pytest.mark.asyncio
+async def test_a_submitted_worker_never_starts_a_gateway_again(monkeypatch, tmp_path, clock):
+    """[CN-fork] P-147: the desktop app quit and stopped its gateway. The worker it left behind used to
+    cold-start a full one; it now only waits for a gateway to be there again."""
+    absent = GUE("Gateway absent: not_ready", "absent")
+    owner = _Owner(connects=[None, absent, absent, None], receipts=[_disconnect(), "terminal"])
+    assert await _run(owner, monkeypatch, tmp_path) == 0
+    assert owner.started == [True, False, False, False]
+    assert owner.calls.count("kanban.run") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_submitted_worker_gives_up_when_no_gateway_comes_back(monkeypatch, tmp_path, clock):
+    owner = _Owner(connects=[None], receipts=[_disconnect()], after=GUE("Gateway absent: not_ready", "absent"))
+    with pytest.raises(gateway_client.GatewayClientError, match="silent"):
+        await _run(owner, monkeypatch, tmp_path)
+    assert set(owner.started[1:]) == {False}
+    assert kanban_worker_client.OWNER_WAIT_S <= clock.now < kanban_worker_client.OWNER_WAIT_S + 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lost", "may_start"), [
+    # The answer was lost: the owner may have the claim.
+    (_disconnect(), False),
+    # The owner said it took nothing: this worker still has to find an owner for its card.
+    (gateway_client.GatewayRPCError("runtime_draining"), True),
+    (gateway_client.GatewayClientError(gateway_client.NOT_SENT), True),
+])
+async def test_only_a_claim_an_owner_may_hold_counts_as_submitted(monkeypatch, tmp_path, clock, lost, may_start):
+    owner = _Owner(submits=[lost])
+    assert await _run(owner, monkeypatch, tmp_path) == 0
+    assert owner.started == [True, may_start]
+
+
+@pytest.mark.asyncio
+async def test_connect_without_start_only_looks_for_a_running_gateway(monkeypatch):
+    from hermes_cli import gateway_runtime
+    monkeypatch.setattr(gateway_runtime, "ensure_gateway_runtime",
+                        lambda *_a, **_k: pytest.fail("must not start a gateway"))
+    with pytest.raises(GUE) as caught:
+        async with gateway_client.connect_gateway(start=False):
+            pass
+    assert caught.value.state == "absent"

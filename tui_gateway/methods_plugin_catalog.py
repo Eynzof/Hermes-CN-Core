@@ -21,7 +21,8 @@ _profile_scoped = _registry.profile_scoped
 @method("plugins.catalog.lookup")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
-    from hermes_cli.plugin_catalog import load_catalog_live, match_removed, resolved_removed_entries
+    from hermes_cli.plugin_catalog import (
+        live_catalog_unsettled, load_catalog_live, match_removed, resolved_removed_entries)
     from hermes_cli.plugins_cmd_catalog import looks_like_catalog_name
 
     name = str(params.get("name") or "").strip()
@@ -30,7 +31,8 @@ def _(rid, params: dict) -> dict:
     # The loaders never raise: a dead host falls back to the cache, then to the in-tree catalog.
     # Nothing readable at all is "unavailable", never a guess.
     entries = load_catalog_live()
-    if not entries:
+    # Still arriving: a name it does not list yet is not "unknown", nor a found one known not to be removed.
+    if not entries or live_catalog_unsettled():
         return _ok(rid, {"status": "unavailable"})
     entry = next((e for e in entries if e.name == name), None)
     # A removed name or repo is never offered: install would refuse it anyway.

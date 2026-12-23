@@ -9,11 +9,80 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import logging
+import threading
 import time
+from collections import Counter
+from collections.abc import Iterator
 from typing import Any
 from typing import Optional
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
+
+# [CN-fork] P-146: Windows refuses to rename a directory while a process has a file open in it or runs
+# from inside it. Most such holders are brief (a request's own connection, a virus scanner), and this
+# process's event streams let go within one poll (``board_being_removed``), so ~2 s covers them.
+_REMOVE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.6, 0.8)
+_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EBUSY})
+
+_removing: Counter[str] = Counter()
+_removing_lock = threading.Lock()
+
+
+class BoardBusyError(RuntimeError):
+    """The board's folder could not be moved away; nothing on disk changed."""
+
+
+@contextlib.contextmanager
+def _removal_in_progress(slug: str) -> Iterator[None]:
+    with _removing_lock:
+        _removing[slug] += 1
+    try:
+        yield
+    finally:
+        with _removing_lock:
+            _removing[slug] -= 1
+            if not _removing[slug]:
+                del _removing[slug]
+
+
+def board_being_removed(slug: Optional[str]) -> bool:
+    """True while ``remove_board`` waits for *slug*'s folder in this process: whoever keeps a
+    connection to that board open must close it."""
+    with _removing_lock:
+        return bool(slug) and slug in _removing
+
+
+def _current_pointer() -> Optional[str]:
+    """The slug in the current-board file as written, whether or not that board still exists."""
+    try:
+        return _kb._normalize_board_slug(_kb.current_board_path().read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _move_board_dir(slug: str, source: Path, target: Path) -> None:
+    """Rename *source* to *target*, retrying while something holds it. The rename is atomic, so on
+    :class:`BoardBusyError` the board is exactly where it was."""
+    with _removal_in_progress(slug):
+        for delay in (*_REMOVE_RETRY_DELAYS, None):
+            try:
+                source.rename(target)
+                return
+            except OSError as exc:
+                if exc.errno in _BUSY_ERRNOS and delay is not None:
+                    time.sleep(delay)
+                    continue
+                reason = exc.strerror or type(exc).__name__
+                raise BoardBusyError(
+                    f"board {slug!r} was not removed and nothing was lost: its folder could not be moved "
+                    f"({reason}). A running task or another program is probably using it; stop the task "
+                    "or close the program, then try again.") from exc
 
 
 def _dir_holds_board(d: Path) -> bool:
@@ -165,7 +234,11 @@ def list_boards(*, include_archived: bool = True) -> list[dict]:
 
 def remove_board(slug: str, *, archive: bool = True) -> dict:
     """Archive (to ``boards/_archived/<slug>-<ts>/``) or delete a board;
-    ``default`` cannot be removed. Returns ``{"slug", "action", "new_path"}``."""
+    ``default`` cannot be removed. Returns ``{"slug", "action", "new_path"}``.
+
+    Both ways first move the folder away in one rename, and only then touch anything else, so a folder
+    in use raises :class:`BoardBusyError` with the board, and the current-board pointer, untouched. (A
+    recursive delete in place would stop halfway at the first file in use.)"""
     _kb._assert_not_delegated_child_mutation()
     normed = _kb._require_slug(slug)
     if normed == _kb.DEFAULT_BOARD:
@@ -174,27 +247,30 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")
 
-    # If the user removed the currently-active board, revert to default.
-    if _kb.get_current_board() == normed:
-        _kb.clear_current_board()
-
+    db_key = str((d / "kanban.db").resolve())
+    # Capture display metadata before the move so the tombstone below keeps
+    # the user's board name instead of falling back to a title-cased slug.
+    prior_meta = read_board_metadata(normed)
+    archive_root = _kb.boards_root() / "_archived"
+    archive_root.mkdir(parents=True, exist_ok=True)
+    stem = f"{normed}-{int(time.time())}" if archive else f".deleting-{normed}-{int(time.time())}"
+    target = archive_root / stem
+    suffix = 1
+    while target.exists():  # rapid double-archive
+        target = archive_root / f"{stem}-{suffix}"
+        suffix += 1
     # A concurrent connect() after the rename recreates an empty DB file; drop
     # the init cache first so the schema pass re-runs on it.
-    _kb._INITIALIZED_PATHS.discard(str((d / "kanban.db").resolve()))
+    _kb._INITIALIZED_PATHS.discard(db_key)
+    _move_board_dir(normed, d, target)
+    _kb._INITIALIZED_PATHS.discard(db_key)  # a connect() during the wait put it back
+
+    # If the user removed the currently-active board, revert to default. Read only now: they may have
+    # switched to another board while the move was being retried.
+    if _current_pointer() == normed:
+        _kb.clear_current_board()
 
     if archive:
-        # Capture display metadata before the move so the tombstone below keeps
-        # the user's board name instead of falling back to a title-cased slug.
-        prior_meta = read_board_metadata(normed)
-        archive_root = _kb.boards_root() / "_archived"
-        archive_root.mkdir(parents=True, exist_ok=True)
-        ts = int(time.time())
-        target = archive_root / f"{normed}-{ts}"
-        suffix = 1
-        while target.exists():  # rapid double-archive
-            target = archive_root / f"{normed}-{ts}-{suffix}"
-            suffix += 1
-        d.rename(target)
         # Leave an ``archived`` tombstone at the original slug. Stale dashboard
         # tabs / gateway pollers can keep calling connect(board=slug) after the
         # archive; without a marker the resurrect-guard cannot tell an archived
@@ -212,7 +288,11 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
         )
         return {"slug": normed, "action": "archived", "new_path": str(target)}
     import shutil
-    shutil.rmtree(d)
+    try:
+        shutil.rmtree(target)
+    except OSError as exc:
+        # The board is gone from the list; only files are left over, out of its way.
+        logger.warning("kanban: deleted board %r left files in %s: %s", normed, target, exc)
     return {"slug": normed, "action": "deleted", "new_path": ""}
 
 

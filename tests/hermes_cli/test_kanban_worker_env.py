@@ -40,3 +40,35 @@ def test_never_keeps_the_config_plane_credential(tmp_path, monkeypatch):
     assert credentials, "the remote backend names at least one credential"
     env = {"PATH": "/bin", "HERMES_CONFIG_BACKEND": "remote", **{name: "secret" for name in credentials}}
     assert worker_client_env(env, tmp_path / "assignee") == {"PATH": "/bin", "HERMES_CONFIG_BACKEND": "remote"}
+
+
+def test_a_named_profiles_worker_and_the_gateway_it_starts_keep_the_desktop_marker(tmp_path, monkeypatch):
+    """[CN-fork] P-147: the CN Desktop stops, on quit, the workers and gateways carrying its marker."""
+    import subprocess
+    from pathlib import Path
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    from terminal_backends.local import gateway_child_env
+
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "coder"
+    profile.mkdir(parents=True)
+    for home in (root, profile):
+        (home / "config.yaml").write_text("model:\n  default: test/model\n  provider: openrouter\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+    monkeypatch.setattr("hermes_cli.kanban_worker_preflight.refuse_unresolved_model", lambda *_a: None)
+    kb.init_db()
+    spawned = {}
+
+    class Proc:
+        pid = 4242
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd, **kw: spawned.update(kw["env"]) or Proc())
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect_closing() as conn:
+        task = kb.claim_task(conn, kb.create_task(conn, title="card", assignee="coder"))
+    kbd._default_spawn(task, str(tmp_path))
+    assert spawned["HERMES_DESKTOP_MANAGED"] == "1"
+    assert gateway_child_env(profile, base=dict(spawned))["HERMES_DESKTOP_MANAGED"] == "1"

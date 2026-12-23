@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 # Optional SDKs: catch broad Exception, not just ImportError — their transitive cryptography
 # dependency can raise AttributeError on version skew; a broken optional SDK must degrade gracefully.
@@ -80,7 +81,8 @@ RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 RECONNECT_CIRCUIT_BREAKER_TRIPS = 5  # identical errors escaping start() before the breaker trips
 RECONNECT_CIRCUIT_BREAKER_DELAY = 60  # seconds between attempts while tripped: a laptop back online must not stay deaf for 5 minutes
 CONNECT_WAIT_S = 15.0  # connect() waits this long for the first connection; a slower one finishes in the background
-_STABLE_CONNECTION_S = 5.0  # a connection that lived this long before a clean close reopens without backoff
+_STABLE_CONNECTION_S = 60.0  # only a connection that lived this long clears the backoff: a proxy may cut every socket right after the handshake
+_CREDENTIAL_REFUSALS_FATAL = 5  # refusals in a row before a bot that was already up gives up: one 401 may pass
 _SDK_LOG_REPEAT_WINDOW = 300.0  # identical dingtalk_stream.client records are collapsed within this window
 
 
@@ -280,12 +282,13 @@ class DingTalkAdapter(BasePlatformAdapter):
             self._stream_client.register_callback_handler(dingtalk_stream.ChatbotMessage.TOPIC, _IncomingHandler(self, asyncio.get_running_loop()))
             # Before the handshake: it subscribes to the topics registered by then.
             self._wire_plugin_handlers(self._stream_client)
-            self._running, self._stream_live = True, False
+            self._running, self._stream_live, self._credential_refusals = True, False, 0
             self._stream_settled.clear()
             self._stream_task = asyncio.create_task(self._run_stream())
             settled = asyncio.ensure_future(self._stream_settled.wait())
             await asyncio.wait({settled, self._stream_task}, timeout=CONNECT_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
             settled.cancel()
+            self._stream_settled.set()  # from here on a fatal error is ours to report, not connect()'s
             if self.has_fatal_error:
                 return False
             if self._stream_live:
@@ -303,19 +306,21 @@ class DingTalkAdapter(BasePlatformAdapter):
         return not self._stream_live
 
     def _on_stream_open(self) -> None:
-        self._stream_live, self._stream_opened_at = True, time.monotonic()
+        self._stream_live, self._stream_opened_at, self._credential_refusals = True, time.monotonic(), 0
         self._mark_connected()
         self._stream_settled.set()
 
     def _on_stream_failure(self, exc: BaseException) -> bool:
         """Publish why messages are not arriving; True when retrying cannot help (refused credentials)."""
         reason = _redact_access_token(describe_proxy_error(exc, env_proxy_for_redaction("https://api.dingtalk.com")) or str(exc) or type(exc).__name__)
-        if isinstance(exc, StreamRejected) and exc.credentials and not self._stream_settled.is_set():
-            # Only for a connection that never opened: a running bot rides out a passing 401.
+        refused = isinstance(exc, StreamRejected) and exc.credentials
+        self._credential_refusals = self._credential_refusals + 1 if refused else 0
+        self._stream_live = False
+        if refused and (not self._stream_settled.is_set() or self._credential_refusals >= _CREDENTIAL_REFUSALS_FATAL):
+            # At once while connect() is waiting; later only when it repeats, so a running bot rides out a passing 401.
             self._set_fatal_error("dingtalk_auth_failed", f"{reason}. Check the DingTalk Client ID and Client Secret.",
                                   retryable=False)
         else:
-            self._stream_live = False
             self.DEGRADED_STATUS_CODE = "dingtalk_stream_disconnected"
             self.DEGRADED_STATUS_MESSAGE = f"DingTalk is not receiving messages, retrying: {reason}"
             self._mark_degraded()
@@ -367,10 +372,15 @@ class DingTalkAdapter(BasePlatformAdapter):
                         await self._notify_fatal_error()
                     self._stream_settled.set()
                     return  # connect() is still waiting and reports it
-                if self._stream_opened_at is not None:  # it did connect: a new outage, not the last one again
+                if self._stream_opened_at is not None and time.monotonic() - self._stream_opened_at > _STABLE_CONNECTION_S:
+                    # It was up and stayed up: a new outage, not the last one again.
                     backoff_idx, consecutive_same_error, last_error_type = 0, 0, None
+                reported_by_connect = not self._stream_settled.is_set()
                 if self._on_stream_failure(e):
-                    return  # as above
+                    if not reported_by_connect:
+                        logger.error("[%s] Stopped: %s", self.name, self.fatal_error_message)
+                        await self._notify_fatal_error()
+                    return
                 error_type = type(e)
                 if error_type is last_error_type:
                     consecutive_same_error += 1
@@ -393,7 +403,7 @@ class DingTalkAdapter(BasePlatformAdapter):
                 logger.info("[%s] Stream connection recycled by DingTalk, reopening", self.name)
                 continue
             if opened_at is not None:
-                self._on_stream_failure(ConnectionError("the connection closed right after opening"))
+                self._on_stream_failure(ConnectionError("the connection closed soon after opening"))
             if consecutive_same_error > RECONNECT_CIRCUIT_BREAKER_TRIPS:
                 await asyncio.sleep(RECONNECT_CIRCUIT_BREAKER_DELAY)
             else:
@@ -1285,7 +1295,10 @@ class DingTalkAdapter(BasePlatformAdapter):
                     return cached.path, cached.media_type
                 logger.warning("[%s] Downloaded media failed validation (mtype=%s, bytes=%d)", self.name, mtype, len(data))
             except Exception as e:
-                logger.warning("[%s] Failed to cache inbound media locally: %s", self.name, e)
+                # Never the exception text: httpx puts the signed download URL in it.
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                logger.warning("[%s] Failed to cache inbound media locally: %s from %s", self.name,
+                               f"HTTP {status}" if status else type(e).__name__, urlsplit(url).hostname)
             return url, mtype
 
         padded_types = [media_types[i] if i < len(media_types) else "" for i in range(len(media_urls))]

@@ -1,5 +1,5 @@
 diff --git a/dingtalk/README.md b/dingtalk/README.md
-index f81f93c..3d0c871 100644
+index f81f93c..a607d62 100644
 --- a/dingtalk/README.md
 +++ b/dingtalk/README.md
 @@ -81,6 +81,8 @@ DINGTALK_CLIENT_SECRET=your-app-secret
@@ -22,8 +22,18 @@ index f81f93c..3d0c871 100644
  
  ### 6. Start the gateway
  
+@@ -140,7 +144,8 @@ The bot connects within a few seconds. Message it in a DM, or @mention it in a g
+ ## Features
+ 
+ - **Stream Mode**: no public URL; works behind NAT and firewalls. Reconnects with exponential backoff
+-  (2s → 5s → 10s → 30s → 60s), with a circuit breaker for a repeating error.
++  (2s → 5s → 10s → 30s → 60s), with a circuit breaker for a repeating error. Credentials refused 5 times
++  in a row stop the bot; fix them and restart the gateway.
+ - **AI Cards** (`card_template_id`): replies stream into a card instead of plain markdown.
+ - **Emoji reactions**: 🤔Thinking while working, 🥳Done when finished (localized like core's strings).
+ - **Inbound media**: images, audio, video, files and rich text are resolved so vision and file tools can
 diff --git a/dingtalk/adapter.py b/dingtalk/adapter.py
-index ddd1e40..ab01e3c 100644
+index ddd1e40..4d3749d 100644
 --- a/dingtalk/adapter.py
 +++ b/dingtalk/adapter.py
 @@ -1,7 +1,8 @@
@@ -36,7 +46,7 @@ index ddd1e40..ab01e3c 100644
  
  import asyncio
  import inspect
-@@ -11,11 +12,11 @@ import os
+@@ -11,12 +12,13 @@ import os
  import re
  import shutil
  import tempfile
@@ -47,9 +57,11 @@ index ddd1e40..ab01e3c 100644
  from datetime import datetime, UTC
 +from pathlib import Path
  from typing import Any, Optional
++from urllib.parse import urlsplit
  
  # Optional SDKs: catch broad Exception, not just ImportError — their transitive cryptography
-@@ -64,7 +65,8 @@ from gateway.platforms._shared import (
+ # dependency can raise AttributeError on version skew; a broken optional SDK must degrade gracefully.
+@@ -64,7 +66,8 @@ from gateway.platforms._shared import (
  )
  
  from ._i18n import t
@@ -59,18 +71,19 @@ index ddd1e40..ab01e3c 100644
  
  
  logger = logging.getLogger(__name__)
-@@ -76,7 +78,9 @@ PLATFORM_NAME = "dingtalk"
+@@ -76,7 +79,10 @@ PLATFORM_NAME = "dingtalk"
  MAX_MESSAGE_LENGTH = 20000
  RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
  RECONNECT_CIRCUIT_BREAKER_TRIPS = 5  # identical errors escaping start() before the breaker trips
 -RECONNECT_CIRCUIT_BREAKER_DELAY = 300  # seconds between attempts while tripped (matches the runner's cap)
 +RECONNECT_CIRCUIT_BREAKER_DELAY = 60  # seconds between attempts while tripped: a laptop back online must not stay deaf for 5 minutes
 +CONNECT_WAIT_S = 15.0  # connect() waits this long for the first connection; a slower one finishes in the background
-+_STABLE_CONNECTION_S = 5.0  # a connection that lived this long before a clean close reopens without backoff
++_STABLE_CONNECTION_S = 60.0  # only a connection that lived this long clears the backoff: a proxy may cut every socket right after the handshake
++_CREDENTIAL_REFUSALS_FATAL = 5  # refusals in a row before a bot that was already up gives up: one 401 may pass
  _SDK_LOG_REPEAT_WINDOW = 300.0  # identical dingtalk_stream.client records are collapsed within this window
  
  
-@@ -231,7 +235,11 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -231,7 +237,11 @@ class DingTalkAdapter(BasePlatformAdapter):
          self._client_id, self._client_secret = _credentials(extra)
          # Group-chat gating; mention state is the SDK's structured ``is_in_at_list``, not text parsing.
          self._mention_patterns: list[re.Pattern] = self._compile_mention_patterns()
@@ -83,7 +96,7 @@ index ddd1e40..ab01e3c 100644
          self._stream_client = self._stream_task = self._http_client = self._card_sdk = self._robot_sdk = None
          self._robot_code: str = extra.get("robot_code") or self._client_id
          self._dedup = MessageDeduplicator(max_size=1000)
-@@ -255,10 +263,10 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -255,10 +265,10 @@ class DingTalkAdapter(BasePlatformAdapter):
                  logger.warning("[%s] " + problem, self.name)
                  return False
          try:
@@ -97,13 +110,13 @@ index ddd1e40..ab01e3c 100644
              if CARD_SDK_AVAILABLE:
                  sdk_config = open_api_models.Config()
                  sdk_config.protocol, sdk_config.region_id = "https", "central"
-@@ -270,24 +278,57 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -270,24 +280,60 @@ class DingTalkAdapter(BasePlatformAdapter):
                  else:
                      logger.info("[%s] Robot SDK initialized (media download)", self.name)
              self._stream_client.register_callback_handler(dingtalk_stream.ChatbotMessage.TOPIC, _IncomingHandler(self, asyncio.get_running_loop()))
 +            # Before the handshake: it subscribes to the topics registered by then.
 +            self._wire_plugin_handlers(self._stream_client)
-+            self._running, self._stream_live = True, False
++            self._running, self._stream_live, self._credential_refusals = True, False, 0
 +            self._stream_settled.clear()
              self._stream_task = asyncio.create_task(self._run_stream())
 -            self._mark_connected()
@@ -112,6 +125,7 @@ index ddd1e40..ab01e3c 100644
 +            settled = asyncio.ensure_future(self._stream_settled.wait())
 +            await asyncio.wait({settled, self._stream_task}, timeout=CONNECT_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
 +            settled.cancel()
++            self._stream_settled.set()  # from here on a fatal error is ours to report, not connect()'s
 +            if self.has_fatal_error:
 +                return False
 +            if self._stream_live:
@@ -129,19 +143,21 @@ index ddd1e40..ab01e3c 100644
 +        return not self._stream_live
 +
 +    def _on_stream_open(self) -> None:
-+        self._stream_live, self._stream_opened_at = True, time.monotonic()
++        self._stream_live, self._stream_opened_at, self._credential_refusals = True, time.monotonic(), 0
 +        self._mark_connected()
 +        self._stream_settled.set()
 +
 +    def _on_stream_failure(self, exc: BaseException) -> bool:
 +        """Publish why messages are not arriving; True when retrying cannot help (refused credentials)."""
 +        reason = _redact_access_token(describe_proxy_error(exc, env_proxy_for_redaction("https://api.dingtalk.com")) or str(exc) or type(exc).__name__)
-+        if isinstance(exc, StreamRejected) and exc.credentials and not self._stream_settled.is_set():
-+            # Only for a connection that never opened: a running bot rides out a passing 401.
++        refused = isinstance(exc, StreamRejected) and exc.credentials
++        self._credential_refusals = self._credential_refusals + 1 if refused else 0
++        self._stream_live = False
++        if refused and (not self._stream_settled.is_set() or self._credential_refusals >= _CREDENTIAL_REFUSALS_FATAL):
++            # At once while connect() is waiting; later only when it repeats, so a running bot rides out a passing 401.
 +            self._set_fatal_error("dingtalk_auth_failed", f"{reason}. Check the DingTalk Client ID and Client Secret.",
 +                                  retryable=False)
 +        else:
-+            self._stream_live = False
 +            self.DEGRADED_STATUS_CODE = "dingtalk_stream_disconnected"
 +            self.DEGRADED_STATUS_MESSAGE = f"DingTalk is not receiving messages, retrying: {reason}"
 +            self._mark_degraded()
@@ -164,7 +180,7 @@ index ddd1e40..ab01e3c 100644
          RECONNECT_CIRCUIT_BREAKER_TRIPS identical errors in a row the breaker
          trips and stays tripped (silent, RECONNECT_CIRCUIT_BREAKER_DELAY between
          attempts) until the error type changes.
-@@ -308,9 +349,11 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -308,9 +354,11 @@ class DingTalkAdapter(BasePlatformAdapter):
          consecutive_same_error = 0
          last_error_type: type | None = None
          while self._running:
@@ -176,24 +192,27 @@ index ddd1e40..ab01e3c 100644
              except asyncio.CancelledError:
                  if getattr(self, "_fatal_error_code", None) == "dingtalk_stream_error":
                      await self._notify_fatal_error()
-@@ -320,8 +363,14 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -320,7 +368,18 @@ class DingTalkAdapter(BasePlatformAdapter):
                      return
                  if _is_sdk_incompat(e):
                      self._on_sdk_error(e, cancel=False)
 -                    await self._notify_fatal_error()
--                    return
 +                    if self._stream_settled.is_set():
 +                        await self._notify_fatal_error()
 +                    self._stream_settled.set()
 +                    return  # connect() is still waiting and reports it
-+                if self._stream_opened_at is not None:  # it did connect: a new outage, not the last one again
++                if self._stream_opened_at is not None and time.monotonic() - self._stream_opened_at > _STABLE_CONNECTION_S:
++                    # It was up and stayed up: a new outage, not the last one again.
 +                    backoff_idx, consecutive_same_error, last_error_type = 0, 0, None
++                reported_by_connect = not self._stream_settled.is_set()
 +                if self._on_stream_failure(e):
-+                    return  # as above
++                    if not reported_by_connect:
++                        logger.error("[%s] Stopped: %s", self.name, self.fatal_error_message)
++                        await self._notify_fatal_error()
+                     return
                  error_type = type(e)
                  if error_type is last_error_type:
-                     consecutive_same_error += 1
-@@ -329,15 +378,22 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -329,15 +388,22 @@ class DingTalkAdapter(BasePlatformAdapter):
                      consecutive_same_error = 1
                      last_error_type = error_type
                  if consecutive_same_error <= RECONNECT_CIRCUIT_BREAKER_TRIPS:
@@ -214,11 +233,11 @@ index ddd1e40..ab01e3c 100644
 +                logger.info("[%s] Stream connection recycled by DingTalk, reopening", self.name)
 +                continue
 +            if opened_at is not None:
-+                self._on_stream_failure(ConnectionError("the connection closed right after opening"))
++                self._on_stream_failure(ConnectionError("the connection closed soon after opening"))
              if consecutive_same_error > RECONNECT_CIRCUIT_BREAKER_TRIPS:
                  await asyncio.sleep(RECONNECT_CIRCUIT_BREAKER_DELAY)
              else:
-@@ -362,6 +418,38 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -362,6 +428,38 @@ class DingTalkAdapter(BasePlatformAdapter):
          if cancel and task is not None and not task.done():
              task.cancel()  # SDK's own retry loop never exits; lands on its next await
  
@@ -257,7 +276,7 @@ index ddd1e40..ab01e3c 100644
      async def _quiet(self, coro, debug_fmt: str = "", *args) -> None:
          """Await *coro*, swallowing any exception (logged at debug as ``debug_fmt % (name, *args, exc)`` when given)."""
          try:
-@@ -430,9 +518,23 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -430,9 +528,23 @@ class DingTalkAdapter(BasePlatformAdapter):
          return compile_mention_patterns(patterns, log_prefix=self.name, platform_label="dingtalk", display_label="DingTalk", logger_=logger)
  
      def _is_user_allowed(self, sender_id: str, sender_staff_id: str) -> bool:
@@ -283,7 +302,7 @@ index ddd1e40..ab01e3c 100644
  
      def _message_matches_mention_patterns(self, text: str) -> bool:
          return bool(text and self._mention_patterns) and any(p.search(text) for p in self._mention_patterns)
-@@ -491,6 +593,8 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -491,6 +603,8 @@ class DingTalkAdapter(BasePlatformAdapter):
          is_group = str(getattr(message, "conversation_type", "1")) == "2"
          sender_nick = sender_nick or sender_id
          chat_id = conversation_id or sender_id
@@ -292,7 +311,7 @@ index ddd1e40..ab01e3c 100644
          if not self._is_user_allowed(sender_id, sender_staff_id):
              return logger.debug("[%s] Dropping message from non-allowlisted user staff_id=%s sender_id=%s", self.name, sender_staff_id, sender_id)
          if not self._should_process_message(message, self._extract_text(message) or "", is_group, chat_id):  # wake-word gate needs text early
-@@ -500,14 +604,21 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -500,14 +614,21 @@ class DingTalkAdapter(BasePlatformAdapter):
              self._message_contexts[chat_id] = message
              self._done_emoji_fired.discard(chat_id)
              self._remember_staff_id(chat_id, sender_staff_id, is_group=is_group)
@@ -315,7 +334,7 @@ index ddd1e40..ab01e3c 100644
          if media_urls:
              media_urls, media_types = await self._cache_media_locally(media_urls, media_types, message)
          if not text and not media_urls:
-@@ -522,7 +633,8 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -522,7 +643,8 @@ class DingTalkAdapter(BasePlatformAdapter):
              timestamp = datetime.now(tz=UTC)
          logger.debug("[%s] Message from %s in %s: %s", self.name, sender_nick, chat_id[:20] if chat_id else "?", text[:80] if text else "(media)")
          await self.handle_message(MessageEvent(text=text, message_type=msg_type, source=source, message_id=msg_id, raw_message=message,
@@ -325,7 +344,7 @@ index ddd1e40..ab01e3c 100644
  
      _extract_text = staticmethod(extract_text)
  
-@@ -562,18 +674,27 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -562,18 +684,27 @@ class DingTalkAdapter(BasePlatformAdapter):
          logger.debug("[%s] Sending via webhook", self.name)
          payload = {"msgtype": "markdown", "markdown": {"title": "Hermes", "text": self._normalize_markdown(content[: self.MAX_MESSAGE_LENGTH])}}
          try:
@@ -359,7 +378,7 @@ index ddd1e40..ab01e3c 100644
  
      async def send_typing(self, chat_id: str, metadata=None) -> None:
          """DingTalk does not support typing indicators."""
-@@ -587,6 +708,24 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -587,6 +718,24 @@ class DingTalkAdapter(BasePlatformAdapter):
          """Upload to DingTalk media storage and send a native sampleImageMsg."""
          return await self._send_media(chat_id, image_path, "image", caption=caption, reply_to=reply_to, metadata=metadata)
  
@@ -384,7 +403,7 @@ index ddd1e40..ab01e3c 100644
      async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None, reply_to=None, metadata=None, **kwargs) -> SendResult:
          """Upload to DingTalk media storage and send a native sampleFile."""
          return await self._send_media(
-@@ -765,12 +904,12 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -765,12 +914,12 @@ class DingTalkAdapter(BasePlatformAdapter):
          if not token:
              return None, "DingTalk access token unavailable; check credentials and network"
          try:
@@ -403,7 +422,7 @@ index ddd1e40..ab01e3c 100644
              data = resp.json() if resp.content else {}
          except Exception as exc:
              return None, f"upload failed: {_redact_access_token(str(exc))}"
-@@ -803,11 +942,12 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -803,11 +952,12 @@ class DingTalkAdapter(BasePlatformAdapter):
              url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
              body["userIds"] = [destination]
          try:
@@ -418,7 +437,7 @@ index ddd1e40..ab01e3c 100644
              if resp.status_code < 300 and not rejected:
                  message_id = str(data.get("processQueryKey") or uuid.uuid4().hex[:12])
                  logger.info("[%s] Robot message %s delivered", self.name, msg_key)
-@@ -1034,7 +1174,7 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -1034,7 +1184,7 @@ class DingTalkAdapter(BasePlatformAdapter):
  
      async def _send_emotion(self, open_msg_id: str, open_conversation_id: str, emoji_name: str, *, recall: bool = False) -> None:
          """Add (or recall) an emoji reaction on a message."""
@@ -427,7 +446,19 @@ index ddd1e40..ab01e3c 100644
              return
          action = "recall" if recall else "reply"
          try:
-@@ -1165,34 +1305,6 @@ class DingTalkAdapter(BasePlatformAdapter):
+@@ -1145,7 +1295,10 @@ class DingTalkAdapter(BasePlatformAdapter):
+                     return cached.path, cached.media_type
+                 logger.warning("[%s] Downloaded media failed validation (mtype=%s, bytes=%d)", self.name, mtype, len(data))
+             except Exception as e:
+-                logger.warning("[%s] Failed to cache inbound media locally: %s", self.name, e)
++                # Never the exception text: httpx puts the signed download URL in it.
++                status = getattr(getattr(e, "response", None), "status_code", None)
++                logger.warning("[%s] Failed to cache inbound media locally: %s from %s", self.name,
++                               f"HTTP {status}" if status else type(e).__name__, urlsplit(url).hostname)
+             return url, mtype
+ 
+         padded_types = [media_types[i] if i < len(media_types) else "" for i in range(len(media_urls))]
+@@ -1165,34 +1318,6 @@ class DingTalkAdapter(BasePlatformAdapter):
          return "\n".join(out)
  
  
@@ -462,7 +493,7 @@ index ddd1e40..ab01e3c 100644
  class _IncomingHandler(dingtalk_stream.ChatbotHandler if DINGTALK_STREAM_AVAILABLE else object):
      """ChatbotHandler forwarding to the adapter (SDK >= 0.20: async ``process()`` gets a CallbackMessage ``.data`` dict)."""
  
-@@ -1216,9 +1328,7 @@ class _IncomingHandler(dingtalk_stream.ChatbotHandler if DINGTALK_STREAM_AVAILAB
+@@ -1216,9 +1341,7 @@ class _IncomingHandler(dingtalk_stream.ChatbotHandler if DINGTALK_STREAM_AVAILAB
                  chatbot_msg.session_webhook = webhook
              if not getattr(chatbot_msg, "is_in_at_list", False) and data.get("isInAtList"):
                  chatbot_msg.is_in_at_list = True
@@ -473,7 +504,7 @@ index ddd1e40..ab01e3c 100644
              asyncio.create_task(self._safe_on_message(chatbot_msg))  # surfaces exceptions in logs instead of losing them
          except Exception:
              logger.exception("[%s] Error preparing incoming message", self._adapter.name)
-@@ -1351,7 +1461,20 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
+@@ -1351,7 +1474,20 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
              f"DingTalk send failed: {describe_proxy_error(e, env_proxy_for_redaction(webhook_url)) or e}"))
  
  
@@ -495,7 +526,7 @@ index ddd1e40..ab01e3c 100644
  
  
  def _redact_access_token(text: str) -> str:
-@@ -1381,10 +1504,22 @@ def interactive_setup() -> None:
+@@ -1381,10 +1517,22 @@ def interactive_setup() -> None:
          if result is not None:
              for key, value in zip(("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"), result):
                  save_env_value(key, value)

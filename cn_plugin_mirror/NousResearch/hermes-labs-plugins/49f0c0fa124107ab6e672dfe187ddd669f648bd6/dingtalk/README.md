@@ -144,7 +144,8 @@ The bot connects within a few seconds. Message it in a DM, or @mention it in a g
 ## Features
 
 - **Stream Mode**: no public URL; works behind NAT and firewalls. Reconnects with exponential backoff
-  (2s → 5s → 10s → 30s → 60s), with a circuit breaker for a repeating error.
+  (2s → 5s → 10s → 30s → 60s), with a circuit breaker for a repeating error. Credentials refused 5 times
+  in a row stop the bot; fix them and restart the gateway.
 - **AI Cards** (`card_template_id`): replies stream into a card instead of plain markdown.
 - **Emoji reactions**: 🤔Thinking while working, 🥳Done when finished (localized like core's strings).
 - **Inbound media**: images, audio, video, files and rich text are resolved so vision and file tools can

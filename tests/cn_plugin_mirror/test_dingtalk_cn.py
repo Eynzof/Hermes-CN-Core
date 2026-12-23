@@ -243,6 +243,73 @@ def test_wrong_credentials_fail_connect_with_a_reason(dt, stream, monkeypatch):
     assert posts == [1]  # retrying a refused secret helps nobody
 
 
+def test_a_bot_that_was_up_stops_after_repeated_refusals_but_not_one(dt, stream, monkeypatch):
+    refusals = dt._CREDENTIAL_REFUSALS_FATAL
+    offline, refused = ConnectionError("network is down"), _response(401, {"code": "authFailed"})
+
+    async def run(replies, stop_after):
+        """Answer the handshakes with *replies*, then stay offline; returns once it stopped or *stop_after* tries."""
+        posts = []
+
+        def post(*_args, **_kwargs):
+            posts.append(1)
+            reply = replies[len(posts) - 1] if len(posts) <= len(replies) else offline
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        monkeypatch.setattr("requests.post", post)
+        adapter = _adapter(dt)
+        adapter.set_fatal_error_handler(AsyncMock())
+        assert await adapter.connect() is True
+        await async_wait_until(lambda: adapter._stream_task.done() or len(posts) >= stop_after)
+        stopped = adapter._stream_task.done()
+        await adapter.disconnect()
+        return adapter, stopped, len(posts)
+
+    # Offline at start, then the secret turns out to be refused every time.
+    adapter, stopped, tries = asyncio.run(run([offline] + [refused] * 50, 50))
+    assert stopped and tries == 1 + refusals
+    assert adapter._fatal_error_code == "dingtalk_auth_failed" and adapter._fatal_error_retryable is False
+    adapter._fatal_error_handler.assert_awaited_once()  # the gateway hears about it, so the page does too
+
+    # Refusals that do not follow each other are passing trouble.
+    adapter, stopped, _ = asyncio.run(run([offline] + ([refused] * (refusals - 1) + [offline]) * 2, 2 * refusals + 3))
+    assert not stopped and not adapter.has_fatal_error
+    adapter._fatal_error_handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("clean_close", [True, False])
+def test_sockets_cut_right_after_opening_back_off(dt, monkeypatch, clean_close):
+    """A proxy that lets the handshake through and then cuts the socket must not be retried every 2 seconds."""
+    async def run(lived):
+        clock, delays = [1000.0], []
+        monkeypatch.setattr(dt, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
+        adapter = _adapter(dt)
+        adapter._stream_settled.set()
+        adapter._running = True
+
+        async def start():
+            adapter._on_stream_open()
+            clock[0] += lived
+            if len(delays) >= 7 or clock[0] > 1000 + 20 * lived:
+                adapter._running = False
+            if not clean_close:
+                raise OSError("connection reset")
+
+        async def sleep(delay):
+            delays.append(delay)
+
+        adapter._stream_client = SimpleNamespace(start=start)
+        monkeypatch.setattr(dt.asyncio, "sleep", sleep)
+        await adapter._run_stream_loop()
+        return delays
+
+    assert asyncio.run(run(1.0))[:6] == [2, 5, 10, 30, 60, 60]
+    # One that lived is a new outage, or DingTalk's routine recycling: start over.
+    assert set(asyncio.run(run(dt._STABLE_CONNECTION_S + 1))) == (set() if clean_close else {2})
+
+
 def test_unreachable_dingtalk_reports_retrying_and_keeps_trying(dt, stream, monkeypatch):
     posts = []
 
@@ -386,3 +453,24 @@ def test_video_message_is_not_dropped(dt):
     [event] = asyncio.run(_receive(_adapter(dt), video))
     assert event.message_type == MessageType.VIDEO
     assert (event.media_urls, event.media_types) == (["v"], ["video/mp4"])
+
+
+def test_a_failed_download_never_logs_the_signed_url(dt, monkeypatch, caplog):
+    httpx = pytest.importorskip("httpx")
+    url = "https://files.dingtalk.example/a.png?Expires=1&Signature=TOPSECRET"
+
+    def run(answer):
+        caplog.clear()
+        monkeypatch.setattr("utils.url_safety.is_safe_url", lambda _url: True)
+        monkeypatch.setattr("utils.url_safety.create_ssrf_safe_async_client",
+                            lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+        asyncio.run(_adapter(dt)._cache_media_locally([url], ["image"], SimpleNamespace(extensions={})))
+        return "\n".join(record.getMessage() for record in caplog.records if record.name == dt.logger.name)
+
+    def broken(request):
+        raise httpx.ConnectError(f"cannot reach {request.url}")
+
+    refused = run(lambda _request: httpx.Response(403))
+    assert "HTTP 403 from files.dingtalk.example" in refused and "TOPSECRET" not in refused
+    offline = run(broken)
+    assert "ConnectError from files.dingtalk.example" in offline and "TOPSECRET" not in offline

@@ -19,7 +19,7 @@ import pytest
 from gateway import hosted_room_discussion as discussion
 from gateway import hosted_room_driver, hosted_rooms
 from gateway.hosted_room_policy_checkpoint import HostedRoomPolicyCheckpoint
-from gateway.hosted_rooms_gateway_import import handoff_gateway_id, import_standalone_rooms
+from gateway.hosted_rooms_gateway_import import import_standalone_rooms
 from persistence_assembly import open_persistence, profile_scope
 from tests.waiting import wait_until
 from tui_gateway.hosted_room_service import UNREADABLE_DISCUSSION_REASON, HostedRoomService
@@ -200,40 +200,141 @@ def test_a_discussion_whose_history_cannot_be_planned_is_closed_and_the_room_goe
 # -- P-145: a turn in flight when the room was imported ------------------------------------------------------
 
 
+class _SideEffects:
+    """Counts each time a member turn actually ran its (side-effecting) tool, across both processes."""
+
+    def __init__(self) -> None:
+        self.runs: list[str] = []
+
+
+class _HangingRPC(_RPC):
+    """The standalone member: it runs the tool at submit, then keeps answering until interrupted."""
+
+    def __init__(self, effects: _SideEffects) -> None:
+        super().__init__()
+        self.effects, self.interrupts = effects, []
+
+    def submit(self, **kwargs):
+        self.effects.runs.append("standalone")
+        self.submits.append(kwargs["profile"])
+        return {"accepted": True}
+
+    def info(self, **kwargs):
+        return {"active": not self.interrupts, "task_id": None}
+
+    def interrupt(self, **kwargs):
+        self.interrupts.append(kwargs["expected_task_id"])
+        return {"interrupted": True}
+
+
+class _CountingRPC(_RPC):
+    def __init__(self, effects: _SideEffects) -> None:
+        super().__init__()
+        self.effects = effects
+
+    def submit(self, **kwargs):
+        self.effects.runs.append("gateway")
+        return super().submit(**kwargs)
+
+
 def _fence_standalone_task(tmp_path, room_id: str, status: str) -> None:
     """What the standalone driver leaves when the import fences the room mid-turn."""
     with sqlite3.connect(tmp_path / "shared-state.db") as conn:
         conn.execute(
             """UPDATE hosted_room_driver_tasks SET status=?, run_gateway_id='install:standalone',
                    run_process_generation=1, run_lease_generation=1, started_at=1.0,
+                   execution_generation=execution_generation+1,
                    cancel_id=CASE WHEN ?='stopping' THEN 'cancel-1' ELSE cancel_id END,
                    cancel_generation=CASE WHEN ?='stopping' THEN cancel_generation+1 ELSE cancel_generation END
                WHERE room_id=?""", (status, status, status, room_id))
 
 
-def test_a_turn_running_when_the_room_was_imported_is_answered_once_by_the_gateway(tmp_path, store):
+def _pending_retries(service, room_id: str) -> list[dict]:
+    return [a for a in service.status(room_id)["pending_actions"]
+            if a["kind"] == "retry" and not a["task_id"].startswith("prepare:")]
+
+
+def test_a_turn_the_member_was_running_at_the_import_runs_its_tools_once_and_waits_for_the_user(tmp_path, store):
+    """The fence stops only the old reply: the member's tools may already have acted. The gateway never
+    re-runs that turn by itself; the standalone run is interrupted; only the user's Retry runs it again."""
+    effects = _SideEffects()
+    standalone, _ = _service(store, "shared")
+    standalone.rpc = standalone.runtime.rpc = old = _HangingRPC(effects)
+    standalone.runtime.lease_ttl_seconds = 0.4
+    standalone.create_room(room_id="room-desk", name="Desk", members=MEMBERS)
+    standalone.send(room_id="room-desk", event_id="user-1", payload={"text": "@ops send the report", "thread_id": "t"})
+    standalone.start()
+    try:
+        wait_until(lambda: effects.runs == ["standalone"], timeout=5, what="the standalone turn running")
+        _gateway_store(tmp_path)
+        assert import_standalone_rooms(tmp_path / "state.db") == 1
+        wait_until(lambda: old.interrupts, timeout=5, what="the standalone turn interrupted")
+    finally:
+        assert standalone.stop(timeout=5.0)
+
+    [task] = hosted_room_driver.list_tasks(store, placement="profile", room_id="room-desk")
+    assert task["status"] == "deferred" and task["result"]["reason"] == "handoff_interrupted"
+
+    gateway, _ = _service(store)
+    gateway.rpc = gateway.runtime.rpc = _CountingRPC(effects)
+    gateway.start()
+    try:
+        wait_until(lambda: "turn.deferred" in _kinds(store, "room-desk"), timeout=5, what="the uncertain turn shown")
+        wait_until(lambda: gateway.runtime.status()["cycles"] > 20, timeout=5, what="more driver passes")
+        # Shown at once as a turn whose outcome is unknown, and not run again.
+        assert effects.runs == ["standalone"]
+        [retry] = _pending_retries(gateway, "room-desk")
+        assert gateway.status("room-desk")["blocked"] is False
+        # The room goes on with later messages meanwhile.
+        gateway.send(room_id="room-desk", event_id="user-2", payload={"text": "@ops next", "thread_id": "t-2"})
+        wait_until(lambda: _replies(store, "room-desk") == 1, timeout=5, what="a later message answered")
+        assert effects.runs == ["standalone", "gateway"]
+        # Only the user's Retry runs the uncertain turn again.
+        gateway.retry_room_task("room-desk", task_id=retry["task_id"], member_id=retry["member_id"],
+                                execution_generation=retry["execution_generation"])
+        wait_until(lambda: _replies(store, "room-desk") == 2, timeout=5, what="the retried turn answered")
+    finally:
+        assert gateway.stop(timeout=5.0)
+    assert effects.runs == ["standalone", "gateway", "gateway"]
+    [deferred] = [e for e in _events(store, "room-desk") if e["kind"] == "turn.deferred"]
+    assert deferred["payload"]["reason"] == "handoff_interrupted"
+
+
+@pytest.mark.parametrize("status", ["running", "indeterminate"])
+def test_an_uncertain_turn_copied_by_the_import_is_never_rerun_automatically(tmp_path, store, status):
     standalone, _ = _service(store, "shared")
     standalone.create_room(room_id="room-desk", name="Desk", members=MEMBERS)
     standalone.send(room_id="room-desk", event_id="user-1", payload={"text": "@ops hi", "thread_id": "t"})
-    _fence_standalone_task(tmp_path, "room-desk", "running")
+    _fence_standalone_task(tmp_path, "room-desk", status)
 
     _gateway_store(tmp_path)
     assert import_standalone_rooms(tmp_path / "state.db") == 1
     [task] = hosted_room_driver.list_tasks(store, placement="profile", room_id="room-desk")
-    assert task["status"] == "queued"
-    # The source copy is fenced: the standalone process can never publish its own answer.
-    source = hosted_rooms.room_state(store, placement="shared", room_id="room-desk", include_disbanded=True)
-    assert source["authority_gateway_id"] == handoff_gateway_id()
+    assert task["status"] == "deferred"
 
     gateway, rpc = _service(store)
-    _answer(gateway, store, "room-desk", replies=1)
     gateway.start()
     try:
+        wait_until(lambda: "turn.deferred" in _kinds(store, "room-desk"), timeout=5, what="the uncertain turn shown")
         wait_until(lambda: gateway.runtime.status()["cycles"] > 20, timeout=5, what="more driver passes")
     finally:
         assert gateway.stop(timeout=5.0)
+    assert rpc.submits == [] and _replies(store, "room-desk") == 0
+    assert len(_pending_retries(gateway, "room-desk")) == 1
+
+
+def test_a_turn_not_yet_given_to_the_member_is_answered_after_the_import(tmp_path, store):
+    standalone, _ = _service(store, "shared")
+    standalone.create_room(room_id="room-desk", name="Desk", members=MEMBERS)
+    standalone.send(room_id="room-desk", event_id="user-1", payload={"text": "@ops hi", "thread_id": "t"})
+    [queued] = hosted_room_driver.list_tasks(store, placement="shared", room_id="room-desk")
+    assert queued["status"] == "queued"
+
+    _gateway_store(tmp_path)
+    assert import_standalone_rooms(tmp_path / "state.db") == 1
+    gateway, rpc = _service(store)
+    _answer(gateway, store, "room-desk", replies=1)
     assert rpc.submits == ["ops"]
-    assert _replies(store, "room-desk") == 1
     assert "turn.deferred" not in _kinds(store, "room-desk")
 
 

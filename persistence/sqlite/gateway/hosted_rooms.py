@@ -25,8 +25,8 @@ from session_rules.hosted_rooms import (
     IDENTIFIER_RE, MAX_ACTIVE_ROOMS, MAX_DISBANDED_ROOM_TOMBSTONES, MAX_EVENTS_PER_ROOM, MAX_GATEWAY_EVENT_BYTES,
     MAX_LOG_PAGE_BYTES, MAX_ROOM_EVENT_BYTES, _CONTEXT_ACTOR, _CONTROL_EVENT_KINDS, _EMPTY_CONTEXT, _actor_id,
     _actor_json, _claim_payload_json, _control_event, _legacy_members_match, _payload_json, _room_id,
-    _system_actor_json, _validate_members, _validate_room_name, check_member_edit, clock as _now, context_from_payload,
-    retry_fields,
+    _system_actor_json, _validate_members, _validate_room_name, check_member_edit, clock as _now, compact_json,
+    context_from_payload, retry_fields,
     utf8_len, validate_context,
 )
 from session_rules.legacy_local import same_owner
@@ -506,21 +506,28 @@ def _claim(conn: sqlite3.Connection, room_id: str, local_id: str, handoff_id: st
     conn.execute("INSERT OR IGNORE INTO state_meta(key, value) VALUES (?, ?)", (OWNER_PREFIX + room_id, owner))
 
 
-def _release_copied_tasks(conn: sqlite3.Connection, room_id: str, now: float) -> None:
-    """[CN-fork] P-145: re-run, under the new owner, a turn the fenced source was still running.
+#: ``turn.deferred`` reason of a turn the standalone backend had started when its room was imported (P-145).
+HANDOFF_INTERRUPTED_REASON = "handoff_interrupted"
 
-    The copy carries the source driver's tasks as they were, but a run the standalone process had
-    started is that process's and this store cannot observe it: the driver used to hold the room for
-    the recovery deadline and then defer the turn behind a manual Retry. The source's own reply can
-    never land (its room is fenced: every write of the old authority is refused), so the copied
-    attempt goes back to the queue here and the member answers it exactly once, under the claimed
-    authority. A turn the user had already asked to stop is cancelled rather than re-run."""
+
+def _release_copied_tasks(conn: sqlite3.Connection, room_id: str, now: float) -> None:
+    """[CN-fork] P-145: hand the claimed room's unfinished turns over without ever running one twice.
+
+    The copy carries the source driver's tasks as they were. A ``queued`` turn was never given to a
+    member, so the new owner runs it as usual. A ``running`` or ``indeterminate`` one may already
+    have reached the member's model and its tools (a message sent, a file written): the fence stops
+    only its reply from landing, so it is never re-run automatically. It is deferred here, in the
+    claim's transaction, with ``reason`` ``handoff_interrupted``: the room shows it at once as a turn
+    whose outcome is unknown and goes on with later messages, and only the user's Retry runs it again
+    (the source driver interrupts its own run once it sees the room gone). Before, the new owner held
+    the room for the recovery deadline (about 60 s) and then deferred it the same way. A turn the user
+    had already asked to stop is cancelled."""
     if not table_exists(conn, "hosted_room_driver_tasks"):
         return
     conn.execute(
-        """UPDATE hosted_room_driver_tasks SET status='queued', run_gateway_id=NULL, run_process_generation=NULL,
-               run_lease_generation=NULL, started_at=NULL, indeterminate_at=NULL, updated_at=?
-           WHERE room_id=? AND status IN ('running', 'indeterminate')""", (now, room_id))
+        """UPDATE hosted_room_driver_tasks SET status='deferred', result_json=?, terminal_at=?, updated_at=?
+           WHERE room_id=? AND status IN ('running', 'indeterminate')""",
+        (compact_json({"reason": HANDOFF_INTERRUPTED_REASON, "retryable": True}), now, now, room_id))
     conn.execute(
         """UPDATE hosted_room_driver_tasks SET status='cancelled', terminal_at=?, updated_at=?
            WHERE room_id=? AND status='stopping'""", (now, now, room_id))

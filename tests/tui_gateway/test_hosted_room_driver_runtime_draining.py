@@ -94,3 +94,24 @@ def test_any_other_refusal_before_submit_still_fails_the_turn(db: Path, store):
     runtime._run_cycle()
     assert state.get_task(store, identity, placement="profile")["status"] == "failed"
     assert rpc.submitted_generations == []
+
+
+def test_a_profile_that_never_finishes_starting_fails_the_turn_after_the_wait_bound(db: Path, store):
+    now = [100.0]
+    identity = _identity()
+    _admit(store, identity)
+    rpc = DrainingThenReadyRPC(refusals=1000)
+    runtime = _runtime(store, rpc, clock=lambda: now[0], lease_ttl_seconds=30,
+                       unavailable_retry_min_seconds=2, unavailable_retry_max_seconds=4)
+    runtime.profile_start_wait_seconds = 10
+
+    for _ in range(3):  # refused at 0 s, 4 s and 8 s: still waiting for the profile
+        runtime._run_cycle()
+        assert state.get_task(store, identity, placement="profile")["status"] == "queued"
+        now[0] += 4
+    runtime._run_cycle()  # 12 s: past the bound
+    task = state.get_task(store, identity, placement="profile")
+    assert task["status"] == "failed" and task["result"]["error"] == "runtime_draining"
+    assert rpc.submitted_generations == []
+    assert "still starting after 10s" in runtime.status()["last_error"]
+

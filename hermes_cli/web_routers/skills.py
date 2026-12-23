@@ -18,7 +18,7 @@ from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
 from hermes_cli.web_models import (
-    SkillContentUpdate, SkillCreate, SkillInstallRequest, SkillLock, SkillToggle,
+    BundledSkillsSwitch, SkillContentUpdate, SkillCreate, SkillInstallRequest, SkillLock, SkillToggle,
     SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
     _profile_scope, config_write_scope, http_failure, log as _log,
@@ -452,6 +452,29 @@ async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
                 disabled.add(body.name)
             save_disabled_skills(config, disabled)
         return {"ok": True, "name": body.name, "enabled": body.enabled}
+
+    return await asyncio.to_thread(_run)
+
+
+@router.get("/api/skills/bundled")
+async def get_bundled_skills_switch(profile: Optional[str] = None):
+    """[CN-fork] P-150: whether every built-in skill is switched off, and what "restore" goes back to."""
+    from hermes_cli.bundled_skills_switch import switch_status
+
+    return await scoped_to_thread(profile, lambda: switch_status(load_config()))
+
+
+@router.put("/api/skills/bundled")
+async def set_bundled_skills_switch(body: BundledSkillsSwitch, profile: Optional[str] = None):
+    """[CN-fork] P-150: switch all built-in skills, or one category's *names*, with a single config write."""
+    from hermes_cli.bundled_skills_switch import apply_switch
+
+    def _run():
+        with config_write_scope(body.profile or profile):
+            try:
+                return {"ok": True, **apply_switch(load_config(), body.action, body.names)}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return await asyncio.to_thread(_run)
 

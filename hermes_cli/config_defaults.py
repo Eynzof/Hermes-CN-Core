@@ -1430,6 +1430,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
+        # [CN-fork] P-150: set while all built-in skills are switched off (the names that were already
+        # disabled before, for "restore"); null = not switched off. Written by PUT /api/skills/bundled.
+        "bundled_off_restore": None,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
         # Pre-execute !`cmd` snippets in SKILL.md, inlining stdout (dates, git state...). Off:

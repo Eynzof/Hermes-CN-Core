@@ -194,6 +194,54 @@ async def context_breakdown(connection, ref, params) -> dict:
     return await asyncio.to_thread(gauge, payload) if agent is None else payload
 
 
+async def context_inventory(connection, ref, params) -> dict:
+    """[CN-fork] P-151: ``session.context_inventory`` on the owner: the resident agent's itemised window, else what
+    the session row froze (prompt and tools pin); ``empty`` before the first turn. ``item`` reads one text."""
+    from gateway.session_busy_controls import authorize
+    from persistence.core.errors import AuthorityRefusal
+    item = params.get('item')
+    if (set(params) - {'session_id', 'profile', 'item'} or not isinstance(ref.session_id, str) or not ref.session_id
+            or not (item is None or isinstance(item, str))):
+        raise AuthorityRefusal('invalid_params')
+    authorize(connection, ref, params, 'session:read')
+    authority = connection.authority
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        raise AuthorityRefusal('not_found')
+    agent = authority.agent(ref)
+    from gateway.session_authorities import owner_scope
+    from gateway.session_commands import _session_workspace
+
+    def build():
+        from agent import context_inventory as inventory
+        from agent.tool_snapshot import pinned_tool_defs
+        store = authority_persistence(authority)
+        with owner_scope(authority), _session_workspace(authority.runner, live.source):
+            tip = _context_id(authority, ref)
+            row = None if agent is not None else store.sessions.get(tip)
+            prompt = (row.system_prompt if row is not None else None) or ''
+            tools = pinned_tool_defs(row.tool_pin) if row is not None else []
+            if agent is None and not prompt:
+                return {'status': 'empty'}
+            if item:
+                text = inventory.agent_item_text(agent, item) if agent is not None else inventory.inventory_item_text(
+                    item, prompt=lambda: prompt, tools=tools)
+                return {'status': 'ready', 'item': text} if text else None
+            conversation = _model_history(store, tip)
+            if agent is not None:
+                return inventory.compute_context_inventory(agent, conversation)
+            return inventory.stored_context_inventory(prompt, tools, conversation)
+    payload = await asyncio.to_thread(build)
+    if payload is None:
+        raise AuthorityRefusal('not_found')
+    if agent is None and payload['status'] == 'ready' and not item:
+        # Occupancy of a session no agent holds is the breakdown's business; take its reading.
+        gauge = await context_breakdown(connection, ref, {k: v for k, v in params.items() if k != 'item'})
+        payload.update({k: gauge[k] for k in ('context_max', 'context_percent', 'context_used', 'context_estimated',
+                                              'context_source', 'model') if k in gauge})
+    return payload
+
+
 def _stored_breakdown(row, conversation, usage, *, tip, store) -> dict:
     """``stored_context_breakdown`` over the session row's frozen system prompt and tools[] pin (*row*, a
     ``SessionRecord`` or None), beside its stored usage and saved prompt-cache clock. Tools are measured as

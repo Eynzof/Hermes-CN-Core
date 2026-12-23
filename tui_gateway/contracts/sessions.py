@@ -617,6 +617,75 @@ method("session.context_breakdown", params=SessionContextBreakdownParams, result
        doc="Cursor-style split of the context window by category.")
 
 
+class SessionContextInventoryParams(SessionParams):
+    item: str | None = None  # an item id: answer with that item's injected text instead of the listing
+
+
+class ContextInventoryTool(Result):
+    id: str
+    name: str
+    tokens: int
+
+
+class ContextInventoryItem(Result):
+    """One row of ``agent.context_inventory``; which optional fields are set depends on ``kind``."""
+
+    id: str
+    kind: str
+    name: str
+    tokens: int
+    chars: int
+    has_text: bool
+    count: int | None = None  # messages
+    category: str | None = None  # skills
+    on_demand_tokens: int | None = None  # skills: the full SKILL.md, only loaded when the skill is opened
+    path: str | None = None  # memory and project files
+    status: str | None = None
+    tools: list[ContextInventoryTool] | None = None
+
+
+class ContextInventoryGroup(Result):
+    id: str
+    tokens: int
+    items: list[ContextInventoryItem]
+
+
+class ContextCompressionState(Result):
+    enabled: bool
+    threshold_tokens: int
+    min_threshold_percent: int  # lowest ratio this window honours (small windows are floored), 0 = none
+    count: int
+    last_at: float | None = None
+
+
+class ContextItemText(Result):
+    id: str
+    text: str
+    masked: bool  # credentials were replaced
+
+
+class SessionContextInventoryResult(Result):
+    """``agent.context_inventory``. ``status``: ready | building (ask again shortly) | empty (nothing was sent
+    yet and no agent is being built). With ``item`` only ``status`` and ``item`` are set."""
+
+    status: str
+    groups: list[ContextInventoryGroup] = []
+    deferred: list[ContextInventoryItem] = []
+    estimated_total: int = 0
+    context_max: int = 0
+    context_percent: int = 0
+    context_used: int = 0
+    context_estimated: bool = True
+    context_source: str = "local_estimate"
+    model: str = ""
+    compression: ContextCompressionState | None = None
+    item: ContextItemText | None = None
+
+
+method("session.context_inventory", params=SessionContextInventoryParams, result=SessionContextInventoryResult,
+       doc="Every item in the context window with its size, or one item's injected text (credentials masked).")
+
+
 # ── compression ───────────────────────────────────────────────────────────────────────────────
 
 

@@ -3409,6 +3409,24 @@
       }
     },
     {
+      "name": "session.context_inventory",
+      "summary": "Every item in the context window with its size, or one item's injected text (credentials masked).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionContextInventoryParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionContextInventoryResult"
+        }
+      }
+    },
+    {
       "name": "session.control",
       "summary": "Run one allowlisted goal / loop / subgoal / heartbeat action and return the exact resulting snapshot.",
       "params": [
@@ -16889,6 +16907,47 @@
         "title": "ContextCategory",
         "type": "object"
       },
+      "ContextCompressionState": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "threshold_tokens": {
+            "title": "Threshold Tokens",
+            "type": "integer"
+          },
+          "min_threshold_percent": {
+            "title": "Min Threshold Percent",
+            "type": "integer"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last At"
+          }
+        },
+        "required": [
+          "enabled",
+          "threshold_tokens",
+          "min_threshold_percent",
+          "count"
+        ],
+        "title": "ContextCompressionState",
+        "type": "object"
+      },
       "ContextFileSource": {
         "additionalProperties": false,
         "description": "One row of ``agent.context_file_sources.list_context_file_sources``.",
@@ -16927,6 +16986,196 @@
           "status"
         ],
         "title": "ContextFileSource",
+        "type": "object"
+      },
+      "ContextInventoryGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ContextInventoryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "tokens",
+          "items"
+        ],
+        "title": "ContextInventoryGroup",
+        "type": "object"
+      },
+      "ContextInventoryItem": {
+        "additionalProperties": false,
+        "description": "One row of ``agent.context_inventory``; which optional fields are set depends on ``kind``.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "chars": {
+            "title": "Chars",
+            "type": "integer"
+          },
+          "has_text": {
+            "title": "Has Text",
+            "type": "boolean"
+          },
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Count"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Category"
+          },
+          "on_demand_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "On Demand Tokens"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Path"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContextInventoryTool"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tools"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "tokens",
+          "chars",
+          "has_text"
+        ],
+        "title": "ContextInventoryItem",
+        "type": "object"
+      },
+      "ContextInventoryTool": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "tokens"
+        ],
+        "title": "ContextInventoryTool",
+        "type": "object"
+      },
+      "ContextItemText": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "masked": {
+            "title": "Masked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "masked"
+        ],
+        "title": "ContextItemText",
         "type": "object"
       },
       "CorrectionStatus": {
@@ -41018,6 +41267,132 @@
           "model"
         ],
         "title": "SessionContextBreakdownResult",
+        "type": "object"
+      },
+      "SessionContextInventoryParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "item": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Item"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionContextInventoryParams",
+        "type": "object"
+      },
+      "SessionContextInventoryResult": {
+        "additionalProperties": false,
+        "description": "``agent.context_inventory``. ``status``: ready | building (ask again shortly) | empty (nothing was sent\nyet and no agent is being built). With ``item`` only ``status`` and ``item`` are set.",
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContextInventoryGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "deferred": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContextInventoryItem"
+            },
+            "title": "Deferred",
+            "type": "array"
+          },
+          "estimated_total": {
+            "default": 0,
+            "title": "Estimated Total",
+            "type": "integer"
+          },
+          "context_max": {
+            "default": 0,
+            "title": "Context Max",
+            "type": "integer"
+          },
+          "context_percent": {
+            "default": 0,
+            "title": "Context Percent",
+            "type": "integer"
+          },
+          "context_used": {
+            "default": 0,
+            "title": "Context Used",
+            "type": "integer"
+          },
+          "context_estimated": {
+            "default": true,
+            "title": "Context Estimated",
+            "type": "boolean"
+          },
+          "context_source": {
+            "default": "local_estimate",
+            "title": "Context Source",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "title": "Model",
+            "type": "string"
+          },
+          "compression": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextCompressionState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "item": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextItemText"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "SessionContextInventoryResult",
         "type": "object"
       },
       "SessionControlArgs": {

@@ -2796,7 +2796,7 @@ class ContextCompressor(
         self._configured_threshold_percent = self.threshold_percent
         self._resolved_context_length: int | None = None
         self._threshold_tokens = self._tail_token_budget = self._max_summary_tokens = None
-        self.compression_count = 0
+        self.compression_count, self.last_compacted_at = 0, None  # [CN-fork] P-151: init for rollback snapshot
         # The init log reports resolved budgets; emit it on first resolution to keep construction non-blocking.
         # The "initialized" log reports resolved token budgets, which would force the deferred
         # get_model_context_length() probe to run inside __init__ and re-introduce the exact synchronous

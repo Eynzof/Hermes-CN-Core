@@ -1453,12 +1453,12 @@ def _(rid, params: dict, session: dict) -> dict:
     item = _str_param(params, "item")
     with session["history_lock"]:
         history = list(session.get("history", []))
-    # Same scopes as session.context_breakdown above, for the same reasons.
     tokens = _set_session_context(session["session_key"])  # ty: ignore[unresolved-reference]
     try:
         from agent.context_inventory import agent_item_text, compute_context_inventory
         with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]
             if not item:
+                _sync_agent_compression_with_config(params.get("session_id") or "", session, if_idle=True)  # ty: ignore[unresolved-reference]
                 return _ok(rid, compute_context_inventory(agent, history))  # ty: ignore[unresolved-reference]
             text = agent_item_text(agent, item)
         return _ok(rid, {"status": "ready", "item": text}) if text else _err(rid, 4004, "no such context item")  # ty: ignore[unresolved-reference]

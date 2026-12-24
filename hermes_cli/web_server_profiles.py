@@ -101,6 +101,21 @@ def _broadcast_gateway_session_info() -> None:
         _log.exception("session.info broadcast after config save failed")
 
 
+def _sync_gateway_compression_config(target_home: Path) -> None:
+    """[CN-fork] P-151: sync live idle sessions of *target_home* on the in-process gateway after
+    ``PUT /api/config`` updates compression settings (no-op when tui_gateway is not loaded)."""
+    server = sys.modules.get("tui_gateway.server")
+    if server is None:
+        return
+    sync = getattr(server, "sync_profile_compression_config", None)
+    if not callable(sync):
+        return
+    try:
+        sync(target_home)
+    except Exception:  # health: allow BLE001 -- best-effort post-save sync; traceback logged
+        _log.exception("live compression config sync after config save failed")
+
+
 _MODEL_ENTRY_METADATA = ("canonical_model", "reasoning_effort")
 
 

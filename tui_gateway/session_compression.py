@@ -165,13 +165,15 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     cc._threshold_tokens = cc._tail_token_budget = None
 
 
-def _sync_agent_compression_with_config(sid: str, session: dict) -> None:
+def _sync_agent_compression_with_config(sid: str, session: dict, *, if_idle: bool = False) -> None:
     """Adopt compression.* / model.context_length edits at turn start (messaging gateways rebuild the
     agent on these keys; Desktop/TUI keeps the live compressor, so it must be updated in place).
 
     Desktop/TUI only synced the model; the live compressor kept the threshold captured at agent creation
     (#95151).
     """
+    if if_idle and session.get("running"):
+        return
     agent = session.get("agent")
     if agent is None:
         return
@@ -185,6 +187,31 @@ def _sync_agent_compression_with_config(sid: str, session: dict) -> None:
         _apply_live_compression_config(agent, cfg)
     except Exception as e:
         logger.warning("Could not apply live compression config for %s: %s", sid, e)
+
+
+def sync_profile_compression_config(target_home) -> int:
+    """[CN-fork] P-151: sync live idle sessions belonging to *target_home* after ``PUT /api/config``
+    writes compression settings. Strictly scoped to *target_home* so other profiles stay isolated,
+    and never mutates prompt-cache state."""
+    from pathlib import Path
+    from hermes_constants import get_process_hermes_home
+
+    want = Path(target_home).resolve()
+    process_home = get_process_hermes_home().resolve()
+    with _sessions_lock:  # ty: ignore[unresolved-reference]
+        sessions = list(_sessions.items())  # ty: ignore[unresolved-reference]
+    synced = 0
+    for sid, sess in sessions:
+        if sess.get("agent") is None or sess.get("running"):
+            continue
+        raw_home = sess.get("profile_home")
+        sess_home = Path(raw_home).resolve() if raw_home else process_home
+        if sess_home != want:
+            continue
+        with _session_profile_runtime_scope(sess):  # ty: ignore[unresolved-reference]
+            _sync_agent_compression_with_config(sid, sess)
+        synced += 1
+    return synced
 
 
 def _apply_pending_model_switch(sid: str, session: dict) -> None:

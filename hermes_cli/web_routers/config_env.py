@@ -23,7 +23,9 @@ from hermes_cli.web_server_config import (
 )
 from hermes_cli.web_server_profiles import (
     _approval_mode_of, _broadcast_gateway_session_info, _is_other_profile, _parse_model_entries,
+    _sync_gateway_compression_config,
 )
+from hermes_constants import get_hermes_home
 from fastapi import HTTPException, Request
 from hermes_cli.config import DEFAULT_CONFIG, format_managed_message, is_managed, OPTIONAL_ENV_VARS, read_raw_config, require_readable_config_before_write, custom_endpoint_key_env, coerce_provider_id, find_provider_entry, get_compatible_custom_providers, _ENV_REF_RE, _deep_merge
 from hermes_cli.config_providers import (
@@ -185,6 +187,8 @@ async def update_config(
 ):
     def _run():
         approvals_mode_changed = False
+        compression_changed = False
+        target_home = None
         with _profile_scope(body.profile or profile):
             # save_config skips a package-managed config.yaml with only a stderr note; answering ok
             # would report a save (or a Delete) that never happened. 409, not 403: the Desktop
@@ -220,6 +224,12 @@ async def update_config(
                 # serve the pre-save cache on an (mtime_ns, size) collision.
                 # Only approvals.mode feeds session.info, so it is the trigger.
                 approvals_mode_changed = _approval_mode_of(merged) != _approval_mode_of(existing)
+                compression_changed = (
+                    merged.get("compression") != existing.get("compression")
+                    or (merged.get("model") or {}).get("context_length")
+                    != (existing.get("model") or {}).get("context_length")
+                )
+                target_home = get_hermes_home().resolve()
                 # Explicit English must survive default stripping: an absent
                 # language lets the desktop follow the OS on its next launch.
                 # Ordinary settings saves include merged defaults, not a choice.
@@ -232,6 +242,10 @@ async def update_config(
         # different HERMES_HOME than this process's gateway sessions.
         if approvals_mode_changed and not _is_other_profile(body.profile or profile):
             _broadcast_gateway_session_info()
+        # CN fork (P-151): sync live idle sessions of the target profile after compression
+        # threshold/window edits so context inventory and next-turn auto-compaction match disk.
+        if compression_changed and target_home is not None:
+            _sync_gateway_compression_config(target_home)
         return {"ok": True}
 
     with http_failure("PUT /api/config failed", 500, detail="Internal server error"):

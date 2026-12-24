@@ -119,6 +119,24 @@ def test_compaction_mid_turn_leaves_carried_rows_and_other_turns_alone(db):
     assert list(found) == [mine] and labelled not in found
 
 
+def test_a_prompt_queued_behind_the_turn_is_not_part_of_it(db):
+    from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+
+    db.create_session(session_id="k", source="desktop")
+    ask = db.append_message(session_id="k", role="user", content="ask")
+    queued = db.append_message(
+        session_id="k", role="user", content="next", display_metadata={QUEUED_PROMPT_METADATA_KEY: True})
+    reply = db.append_message(session_id="k", role="assistant", content="reply")
+    open_turn = {"turn_id": "t", "after_id": 0, "session_ids": ["k"]}
+    assert list(turns.open_turn_identities(db, ["k"], open_turn)) == [ask, reply]
+    turns.tag_turn_messages(db, ["k"], "t", after_id=0)
+    assert "turn_id" not in _meta_of(db, queued)
+
+
+def _meta_of(store, row_id):
+    return next(m for m in store.get_messages("k") if m["id"] == row_id).get("display_metadata") or {}
+
+
 def test_lookup_tolerates_a_store_without_sql():
     assert turns.open_turn_identities(object(), ["k"], {
         "turn_id": "t", "after_id": 0, "session_ids": ["k"]}) == {}

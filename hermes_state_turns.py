@@ -198,11 +198,14 @@ def _turn_row_labels(
         "AND _compressed_summary = 0 ORDER BY id",
         (*session_ids, int(after_id)),
     ).fetchall()
+    from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+
     asks = 0
     found = []
     for row in rows:
         meta = _decode_meta(row["display_metadata"])
-        if meta is None:
+        # A prompt queued behind this turn is stored at once but belongs to the next one (P-153).
+        if meta is None or meta.get(QUEUED_PROMPT_METADATA_KEY):
             continue
         if meta.get("turn_id"):
             if meta["turn_id"] == turn_id:

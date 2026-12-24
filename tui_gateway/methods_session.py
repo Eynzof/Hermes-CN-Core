@@ -1952,7 +1952,7 @@ def _(rid, params: dict, session: dict) -> dict:
         import hermes_state_turns
 
         def _read_turn_rows(holder):
-            identities = hermes_state_turns.identity_by_row_id(holder, [m.get("row_id") for m in messages])
+            identities = _turn_row_identities(holder, row_session, messages)  # ty: ignore[unresolved-reference]
             failures = (hermes_state_turns.get_turn_failures(holder, _turn_lineage(holder, row_session))
                         if include_failed_turns else [])
             return identities, failures

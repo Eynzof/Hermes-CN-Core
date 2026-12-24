@@ -18,9 +18,13 @@ import pytest
 import hermes_state_turns as turns
 import tui_gateway.server as srv
 from hermes_state import SessionDB
-from tests.test_turn_failures_p100 import _run_turn, turn_env, web_client  # noqa: F401 (fixtures)
+from tests import test_turn_failures_p100 as p100
 from tui_gateway import event_envelope, event_replay
 from tui_gateway.session_history import open_turn_for
+
+# Fixtures shared with the P-100 tests.
+turn_env = p100.turn_env
+web_client = p100.web_client
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +61,7 @@ def _running(key, **turn):
         srv._sessions.pop("p153", None)
 
 
-def test_rows_read_mid_turn_carry_the_ids_the_turn_end_stores(db, turn_env, monkeypatch):  # noqa: F811
+def test_rows_read_mid_turn_carry_the_ids_the_turn_end_stores(db, turn_env, monkeypatch):
     # ``turn_env`` runs threads inline, which deadlocks the macOS-only deleted-WAL scan (it starts one).
     monkeypatch.setattr("persistence.sqlite._state.dbfile.iter_deleted_sqlite_sidecar_holders", lambda _path: [])
     db.create_session(session_id="k", source="desktop")
@@ -75,7 +79,7 @@ def test_rows_read_mid_turn_carry_the_ids_the_turn_end_stores(db, turn_env, monk
         seen["stored"] = _stored_labels(db, "k")
         return {"final_response": "done"}
 
-    frames = _run_turn(db, "k", _run)
+    frames = p100._run_turn(db, "k", _run)
     assert seen.pop("stored") == [None] * 6, "a read must not write labels"
     assert open_turn_for(["k"]) is None
 
@@ -153,7 +157,7 @@ def _seed_open(store, key):
     return watermark
 
 
-def test_rest_history_names_the_running_turn(web_client):  # noqa: F811
+def test_rest_history_names_the_running_turn(web_client):
     store = SessionDB()
     try:
         watermark = _seed_open(store, "rest-open")

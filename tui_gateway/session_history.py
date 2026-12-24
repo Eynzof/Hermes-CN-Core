@@ -591,6 +591,16 @@ def open_turn_for(session_ids) -> dict | None:
     return None
 
 
+def _turn_row_identities(holder, session_id: str, messages: list[dict]) -> dict[int, dict]:
+    """Turn identity by row id: the stored labels, plus the running turn's rows (P-153)."""
+    import hermes_state_turns
+
+    # Asked before the stored labels are read: a turn that ends in between is then found stored.
+    open_turn = open_turn_for([session_id])
+    stored = hermes_state_turns.identity_by_row_id(holder, [m.get("row_id") for m in messages])
+    return {**hermes_state_turns.open_turn_identities(holder, [session_id], open_turn), **stored}
+
+
 def _record_turn_outcome(
     session: dict, *, sid: str = "", status: str, error: Any = None,
     error_surface: Optional[dict] = None, display_text: str = "",

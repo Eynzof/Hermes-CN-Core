@@ -11,14 +11,17 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 
 import psutil
 import pytest
 
+from gateway import session_kanban
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_host_stop
+from hermes_cli.turn_exit import turn_exit_code
 from tests.waiting import wait_until
 
 
@@ -97,13 +100,90 @@ def test_a_stop_says_nothing_about_a_later_attempt(conn):
     assert _state(conn, tid) == ("ready", 1)
 
 
-def test_the_attempts_own_result_outranks_a_stop(conn):
-    tid, task = _running(conn)
-    kanban_host_stop.record_worker_stop(kb.kanban_db_path(), _params(task))
+def _bind(conn, task):
+    """This process is the run's interpreter, as ``bind_worker_context`` records it."""
     with kb.write_txn(conn):
-        pid = conn.execute("SELECT worker_pid FROM tasks WHERE id=?", (tid,)).fetchone()[0]
-        kb._append_event(conn, tid, "worker_result", {"pid": pid, "claim_lock": task.claim_lock, "exit_code": 1},
+        kb._append_event(conn, task.id, "worker_bound", {"pid": os.getpid(), "claim_lock": task.claim_lock},
                          run_id=task.current_run_id)
+
+
+def _end_turn(task, result):
+    """The interpreter's own epilogue, for the turn result ``run_conversation`` returned."""
+    context = {**_params(task), "db": str(kb.kanban_db_path())}
+    session_kanban._record_worker_result(context, turn_exit_code(result, kanban_worker=True), "")
+
+
+_INTERRUPTED = {"interrupted": True, "completed": False}
+
+
+@pytest.fixture
+def owner_settled(monkeypatch):
+    """The receipts here name no ledger; whether the owner's ledger still holds a card is tested elsewhere."""
+    monkeypatch.setattr("hermes_cli.kanban_owner_recovery.owner_reclaim_blocked", lambda *_a, **_k: False)
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", threading.Event())
+
+
+@pytest.mark.parametrize("client_stopped_too", [False, True])
+def test_three_turns_the_stop_interrupted_are_not_counted(conn, owner_settled, client_stopped_too):
+    """The interpreter outlives the gateway's Stop long enough to record 130, after ``host_stopped``."""
+    tasks = [_running(conn, f"card {i}", owner_pid=4242)[1] for i in range(3)]
+    for task in tasks:
+        _bind(conn, task)
+    assert len(kanban_host_stop.record_owner_stop(4242)) == 3
+    for task in tasks:
+        _end_turn(task, _INTERRUPTED)
+        if client_stopped_too:  # quitting the app also ends the worker client, which writes its own event last
+            assert kanban_host_stop.record_worker_stop(kb.kanban_db_path(), _params(task))
+    assert kbd.detect_crashed_workers(conn) == []
+    assert kbd.detect_crashed_workers._last_auto_blocked == []
+    assert {_state(conn, task.id) for task in tasks} == {("ready", 0)}
+
+
+def test_interrupted_turns_still_reach_the_stop_limit(conn, owner_settled):
+    tid = kb.create_task(conn, title="card", assignee="default")
+    for stops in range(1, kanban_host_stop.HOST_STOP_LIMIT + 1):
+        task = _claim(conn, tid, owner_pid=4242)
+        _bind(conn, task)
+        kanban_host_stop.record_owner_stop(4242)
+        _end_turn(task, _INTERRUPTED)
+        kbd.detect_crashed_workers(conn)
+        assert _state(conn, tid)[0] == ("blocked" if stops == kanban_host_stop.HOST_STOP_LIMIT else "ready")
+
+
+@pytest.mark.parametrize(("result", "event", "failures"), [
+    ({"failed": True}, "crashed", 1),
+    (None, "crashed", 1),  # the turn raised
+    ({"completed": True}, "protocol_violation", 0),  # finished, but never closed its card
+    ({"failed": True, "failure_reason": "rate_limit"}, "rate_limited", 0),
+])
+def test_the_attempts_own_result_outranks_a_stop(conn, owner_settled, result, event, failures):
+    tid, task = _running(conn, owner_pid=4242)
+    _bind(conn, task)
+    assert kanban_host_stop.record_owner_stop(4242) == [tid]
+    _end_turn(task, result)
+    kbd.detect_crashed_workers(conn)
+    kinds = [row["kind"] for row in conn.execute("SELECT kind FROM task_events WHERE task_id=?", (tid,))]
+    assert event in kinds and "reclaimed" not in kinds
+    assert _state(conn, tid) == ("ready", failures)
+
+
+def test_a_card_completed_while_the_gateway_stops_stays_done(conn, owner_settled):
+    tid, task = _running(conn, owner_pid=4242)
+    _bind(conn, task)
+    kanban_host_stop.record_owner_stop(4242)
+    assert kb.complete_task(conn, tid, summary="done", expected_run_id=task.current_run_id)
+    _end_turn(task, {"completed": True})
+    assert kbd.detect_crashed_workers(conn) == []
+    assert _state(conn, tid) == ("done", 0)
+
+
+@pytest.mark.parametrize("stopped_later", [False, True])
+def test_an_interruption_the_stop_did_not_cause_still_counts(conn, owner_settled, stopped_later):
+    tid, task = _running(conn, owner_pid=4242)
+    _bind(conn, task)
+    _end_turn(task, _INTERRUPTED)
+    if stopped_later:
+        assert kanban_host_stop.record_owner_stop(4242) == [tid]
     assert kbd.detect_crashed_workers(conn) == [tid]
     assert _state(conn, tid) == ("ready", 1)
 

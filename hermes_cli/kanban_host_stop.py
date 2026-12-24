@@ -27,6 +27,9 @@ import sqlite3
 logger = logging.getLogger(__name__)
 
 HOST_STOPPED_EVENT = "host_stopped"
+# What an interpreter records for a turn that was interrupted (``turn_exit.turn_exit_code``). It is the only
+# recorded code a stop can cause: an interpreter ended by a signal or by ``TerminateProcess`` records nothing.
+INTERRUPTED_EXIT_CODE = 130
 # Stops in a row before the card waits for a person. An uncounted stop has to end somewhere: a card
 # whose own work restarts the gateway would otherwise run, and spend tokens, forever. Ten is far past
 # ordinary quits: the CN Desktop hands its running cards back before it stops anything, which does not
@@ -122,13 +125,31 @@ def _payload(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _claim_events(conn, task_id: str, kind: str, claim_lock) -> list[int]:
+    """The ids, oldest first, of the current run's ``kind`` events written under this claim."""
+    return [row["id"] for row in conn.execute(
+        "SELECT e.id, e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
+        "WHERE t.id=? AND e.task_id=t.id AND e.kind=? ORDER BY e.id", (task_id, kind))
+        if claim_lock and _payload(row["payload"]).get("claim_lock") == claim_lock]
+
+
 def host_stopped(conn, task_id: str, claim_lock) -> bool:
     """Whether the host said it stopped the task's CURRENT run, under this claim."""
-    row = conn.execute(
-        "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
-        "WHERE t.id=? AND e.task_id=t.id AND e.kind=? ORDER BY e.id DESC LIMIT 1",
-        (task_id, HOST_STOPPED_EVENT)).fetchone()
-    return bool(claim_lock) and row is not None and _payload(row["payload"]).get("claim_lock") == claim_lock
+    return bool(_claim_events(conn, task_id, HOST_STOPPED_EVENT, claim_lock))
+
+
+def ended_by_host(conn, task_id: str, claim_lock, exit_code) -> bool:
+    """Whether the current run ended because the host stopped it; ``exit_code`` is its recorded result, or None.
+
+    A run's own result outranks a stop that arrived while it was finishing, with one exception: a stopping
+    gateway interrupts the turn, and the interpreter lives long enough to record that interruption. So an
+    interrupted result written after the stop is the stop's doing; one written before it is not (the user
+    stopped the turn). The first stop counts: the worker client may add its own after the result."""
+    stops = _claim_events(conn, task_id, HOST_STOPPED_EVENT, claim_lock)
+    if exit_code is None or not stops:
+        return bool(stops)
+    results = _claim_events(conn, task_id, "worker_result", claim_lock)
+    return exit_code == INTERRUPTED_EXIT_CODE and bool(results) and stops[0] < results[-1]
 
 
 def stop_streak(conn, task_id: str) -> int:

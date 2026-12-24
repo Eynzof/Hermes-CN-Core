@@ -420,7 +420,7 @@ def describe_modes(probes: Optional[ShellProbes] = None) -> str:
         pieces.append(
             'Both modes work here: `shell="bash"` (POSIX via Git Bash, native commands '
             'auto-translated) and `shell="pwsh"` (PowerShell 7, else 5.1 with 7-syntax '
-            "auto-down-levelled)."
+            "down-levelled)."
         )
         pinned = configured_mode()
         if pinned in MODES:
@@ -431,25 +431,23 @@ def describe_modes(probes: Optional[ShellProbes] = None) -> str:
         else:
             pieces.append(
                 'Default (`shell` omitted or "auto"): ONE shell per command, chosen from its '
-                "syntax — POSIX/bash gets bash, a cmdlet or `$var`/`@{…}`/PS operators gets "
-                "PowerShell; a command that both shells run keeps bash."
+                "syntax — POSIX/bash gets bash, a cmdlet or `$var`/`@{…}` gets PowerShell; "
+                "a command that both run keeps bash."
             )
         return " ".join(pieces)
     if available == [MODE_BASH]:
         pieces.append(
-            'Only `shell="bash"` (POSIX) works on this host: '
-            f'{found[MODE_PWSH][1]}. PowerShell mode is disabled — `shell="pwsh"` returns '
-            'an error instead of running your command, so write POSIX bash syntax.'
+            'Only `shell="bash"` (POSIX) works here: '
+            f'{found[MODE_PWSH][1]}. PowerShell mode is disabled — `shell="pwsh"` returns an error.'
         )
-        pieces.append('Default (`shell` omitted or "auto"): bash — always, no detection.')
+        pieces.append('Default: bash — always, no detection.')
         return " ".join(pieces)
     if available == [MODE_PWSH]:
         pieces.append(
-            'Only `shell="pwsh"` (PowerShell) works on this host — bash mode is disabled: '
-            f'{found[MODE_BASH][1]}. `shell="bash"` returns an error instead of running '
-            'your command, so write PowerShell syntax.'
+            'Only `shell="pwsh"` (PowerShell) works here — bash mode is disabled: '
+            f'{found[MODE_BASH][1]}. `shell="bash"` returns an error; use PowerShell.'
         )
-        pieces.append('Default (`shell` omitted or "auto"): pwsh — always, no detection.')
+        pieces.append('Default: pwsh — always, no detection.')
         return " ".join(pieces)
     return (  # pragma: no cover - no host has zero shells; the guard keeps the text total
         "No shell mode could be resolved on this host; terminal calls will fail "

@@ -185,11 +185,10 @@ from tools.environments.base import EnvironmentConnectionError
 # rewrites to the shell the terminal actually runs (git-bash / pwsh / powershell); upstream's
 # "stated in your environment section" sentence is kept verbatim behind it. The pager hint is
 # the second anchor (PowerShell gets "Out-Host -Paging").
-TERMINAL_TOOL_DESCRIPTION = """Execute shell commands on a Linux environment. The host OS, shell, and terminal backend are stated in your environment section — write commands for THAT platform. The working directory, files and exported variables persist between calls: activate a virtualenv or export once, not before every command.
+TERMINAL_TOOL_DESCRIPTION = """Execute shell commands. The host OS, shell, and terminal backend are stated in your environment section — write for THAT platform. Each command starts from a clean env (pass env vars inline: FOO=1 cmd). Prefer workdir= over stateful cd (bare cd persists — watch cwd_changed).
 
-Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), sed/awk (use patch), or echo/heredoc file creation (use write_file). Reserve terminal for: builds, installs, git, processes, scripts, network, package managers — anything that needs a shell. Output is auto-truncated with the full text saved to a file — never pipe through tail/head to shorten it. Pipe git output to cat if it might page.
-Foreground (default) returns as soon as the command finishes, even with a high timeout — set timeout generously for long builds and fixed waits. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop.
-Background is only for commands that must keep running after this call returns: verify a server is up with a health check in a separate call, and manage jobs with process_manage. When a command changes directory, trust the result's "cwd" field instead of prefixing later commands with cd. pty, notify, heartbeat and persist_on_release apply only with background=true.
+Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), sed/awk (use patch), or echo/heredoc file creation (use write_file). Output auto-truncates to a file — never pipe through tail/head; prefer quiet flags (pytest -q, mvn.cmd -B -q). Pipe git output to cat if it might page.
+Foreground returns when done — set timeout generously; never background a sleep. Background outlives the call. pty/notify/heartbeat/persist_on_release need background=true.
 """
 
 
@@ -958,11 +957,13 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_port": _parse_env_var("TERMINAL_SSH_PORT", "22"),
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
         # Exported env carries across commands (cwd always does). SSH follows
-        # terminal.persistent_shell; local has its own knob. Both default on.
+        # terminal.persistent_shell (default on). Local defaults OFF: each command
+        # starts from the login snapshot so an `export` never poisons the next call
+        # (and .bashrc functions survive); opt in with terminal.local_persistent / true.
         "ssh_persistent": _tenv_bool(
             "TERMINAL_SSH_PERSISTENT", _tenv("TERMINAL_PERSISTENT_SHELL", "true"),
         ),
-        "local_persistent": _tenv_bool("TERMINAL_LOCAL_PERSISTENT", "true"),
+        "local_persistent": _tenv_bool("TERMINAL_LOCAL_PERSISTENT", "false"),
         # Container resources (MB); ignored for local/ssh.
         "container_cpu": container_cpu,
         "container_memory": container_memory,
@@ -1680,6 +1681,7 @@ def _run_foreground(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
+        workspace_root=str(plan.config.get("cwd") or plan.cwd or ""),
     )
     return _merge_result_metadata(
         finalized, plan=plan,
@@ -1983,7 +1985,7 @@ TERMINAL_SCHEMA = {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "The shell command to execute. Optional when mode='interactive' (defaults to a persistent shell session)."
+                "description": "Command to run (optional for mode='interactive')."
             },
             # --- [CN-fork] P-073: per-call shell mode (local backend) ---
             "shell": SHELL_PROPERTY,
@@ -1991,53 +1993,53 @@ TERMINAL_SCHEMA = {
             "mode": {
                 "type": "string",
                 "enum": ["run", "execute", "foreground", "background", "interactive"],
-                "description": "Execution mode: 'run'/'execute'/'foreground' (default, blocks until done), 'background' (== background=true, returns a session_id), 'interactive' (start a persistent shell/REPL session you continue later via process_id). Overrides `background` when set."
+                "description": "foreground (default) | background | interactive."
             },
             "interactive": {
                 "type": "boolean",
-                "description": "Start a persistent interactive shell/REPL (local backend, PTY). Equivalent to mode='interactive'. Continue it later with terminal(command=..., process_id=<session_id>).",
+                "description": "Interactive shell/REPL (local PTY); same as mode='interactive'.",
                 "default": False
             },
             "process_id": {
                 "type": "string",
-                "description": "Continue an existing background process (session_id from terminal background or process(action='list')): send `command` to its stdin and wait for its NEW output (kimi-style session continuation). Requires the process to accept stdin (PTY/pipe)."
+                "description": "Continue background session (session_id): send `command`, wait for new output."
             },
             "background": {
                 "type": "boolean",
-                "description": "Only for commands that must keep running after this call returns; returns a session_id.",
+                "description": "Keep running after this call returns; returns session_id.",
                 "default": False
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+                "description": f"Seconds (default 180; max {FOREGROUND_MAX_TIMEOUT}; beyond it runs in background).",
                 "minimum": 1
             },
             "workdir": {
                 "type": "string",
-                "description": "Absolute working directory for this command only."
+                "description": "Working directory for this command."
             },
             # --- [CN-fork] P-061: foreground timeout / pattern promotion ---
             "promote_on_timeout": {
                 "type": "boolean",
-                "description": "Foreground only (local backend): if the command exceeds `timeout`, DON'T kill it — keep it running and return a background session_id you can poll/wait/log/kill. Long work is never lost. Also enables wait_for_pattern early-return.",
+                "description": "Foreground: keep running past timeout, return a background session_id.",
                 "default": False
             },
             "wait_for_pattern": {
                 "type": "string",
-                "description": "Regex. With promote_on_timeout=true (foreground): return as soon as it appears in output; the process keeps running as a background session. With process_id (continuation): wait for new output matching this regex. Use for server-readiness signals instead of polling."
+                "description": "Regex: return early when matched (promote_on_timeout) or wait for it (process_id)."
             },
             "inactivity_timeout": {
                 "type": "integer",
-                "description": "Seconds of output silence before a wait returns early with partial output (process_id continuation waits; default 120 when wait_for_pattern is set).",
+                "description": "Silence seconds before a process_id wait returns early.",
                 "minimum": 1
             },
             "pty": {
                 "type": "boolean",
-                "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
+                "description": "With background=true: pseudo-terminal for interactive CLIs.",
                 "default": False
             },
             "notify": {
-                "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons.",
+                "description": "With background=true: true on exit; ['pattern'] on matching line.",
                 "anyOf": [
                     {"type": "boolean"},
                     {"type": "array", "items": {"type": "string"}}
@@ -2047,12 +2049,12 @@ TERMINAL_SCHEMA = {
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": "With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off.",
+                "description": "With background=true: notify every N seconds (min 60); implies notify=true."
             },
             "persist_on_release": {
                 "type": "boolean",
                 "default": False,
-                "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."
+                "description": "With background=true: survive session end (not host exit)."
             }
             # Legacy aliases (unadvertised, still accepted): notify_on_complete
             # (bool) and watch_patterns (list). notify=true|[...] maps onto
@@ -2154,6 +2156,26 @@ def _handle_terminal(args, **kw):
     )
 
 
+# [CN-fork] P-090: parameters that only matter in a long-lived interactive session; stripped
+# from the one-shot schema (still accepted through compat_args in _handle_terminal).
+_ONESHOT_STRIPPED_TERMINAL_PARAMS = frozenset({
+    "mode", "interactive", "process_id", "promote_on_timeout", "wait_for_pattern",
+    "inactivity_timeout", "pty", "notify", "heartbeat", "persist_on_release",
+})
+
+
+def oneshot_terminal_function(function: dict[str, Any]) -> dict[str, Any]:
+    """A built ``terminal`` definition minus daemon/PTY/interactive params, for a one-shot
+    session (agent/oneshot_footprint.py). Keeps the 5 core coding properties: command,
+    shell, workdir, timeout, background. The handler still accepts the stripped arguments."""
+    params = function.get("parameters") or {}
+    properties = params.get("properties") or {}
+    kept = {k: v for k, v in properties.items() if k not in _ONESHOT_STRIPPED_TERMINAL_PARAMS}
+    description = function.get("description") or ""
+    description = description.replace(" pty/notify/heartbeat/persist_on_release need background=true.", "")
+    return {**function, "description": description, "parameters": {**params, "properties": kept}}
+
+
 registry.register(
     name="terminal",
     toolset="terminal",
@@ -2165,5 +2187,11 @@ registry.register(
     # [CN-fork] P-058: the description follows the shell the terminal will run in.
     dynamic_schema_overrides=_build_dynamic_terminal_description,
     # ``code`` is the wrong-tool guard (points at execute_code); the other two are the legacy notify interface.
-    compat_args=("code", "notify_on_complete", "watch_patterns", "token_kill", "max_lines"),
+    compat_args=(
+        "code", "notify_on_complete", "watch_patterns", "token_kill", "max_lines",
+        # [CN-fork] P-090: long-lived/daemon params stripped from the one-shot schema
+        # but always accepted (oneshot_terminal_function / _handle_terminal).
+        "mode", "interactive", "process_id", "promote_on_timeout", "wait_for_pattern",
+        "inactivity_timeout", "pty", "notify", "heartbeat", "persist_on_release",
+    ),
 )

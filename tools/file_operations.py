@@ -36,7 +36,7 @@ from tools.file_operations_common import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
     _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
-    normalize_search_pagination)
+    normalize_search_pagination, summarize_unified_diff)
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
@@ -2202,8 +2202,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if verify_error is not None:
             return verify_error
         # write_file already ran the lint delta on these bytes (pre = the raw read).
+        diff = self._unified_diff(content, new_content, path)
+        changed_lines, _snippet = summarize_unified_diff(diff)
         return PatchResult(
-            success=True, diff=self._unified_diff(content, new_content, path), files_modified=[path],
+            success=True, diff=diff, changed_lines=changed_lines or None, files_modified=[path],
             lint=write_result.lint,
             note="\n".join(n for n in (*correction_notes, boundary_note([strategy])) if n) or None,
             # From the internal write_file call, whose baseline was the pre-patch content.

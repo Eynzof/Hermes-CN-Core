@@ -1373,6 +1373,9 @@ def _apply_agent_section(agent, _agent_cfg):
 
     # platform_hints: <platform>: {append|replace}, stored verbatim (agent/system_prompt.py).
     agent._platform_hint_overrides = _cfg_dict(_agent_cfg, "platform_hints")
+    # Optional forced response language ("", "auto" = match the user). Rendered by
+    # agent/system_prompt.py::_response_language_line.
+    agent._response_language = str(_agent_section.get("response_language") or "").strip()
 
     # App-level API retry count (wraps each model API call). Default 3; 1 = single attempt.
     try:

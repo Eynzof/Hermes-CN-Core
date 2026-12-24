@@ -1,18 +1,18 @@
 {
-  "description": "Invoke activated deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual. A tool must be activated by tool_search/tool_describe first; calling it before that is rejected.",
+  "description": "Invoke activated deferred tools: `calls` = [{name, arguments}].",
   "name": "tool_call",
   "parameters": {
     "properties": {
       "calls": {
-        "description": "One or more independent deferred tool invocations.",
+        "description": "Independent deferred tool calls.",
         "items": {
           "properties": {
             "arguments": {
-              "description": "Arguments matching the tool schema.",
+              "description": "Tool arguments.",
               "type": "object"
             },
             "name": {
-              "description": "Exact tool name to invoke.",
+              "description": "Exact tool name.",
               "type": "string"
             }
           },

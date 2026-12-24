@@ -281,11 +281,15 @@ def _profile_name_for_home(home: Path) -> str:
 def _tool_guidance_block(agent: Any) -> Optional[str]:
     """Tool-aware behavioral guidance, injected only when the tools are loaded."""
     names = reachable_tool_names(agent)
+    # A finite one-shot run has no cross-session memory loop and nobody to author skills
+    # or browse past transcripts for: skip that coaching (it still rides interactive builds).
+    from agent.oneshot_footprint import agent_is_oneshot
+    _oneshot = agent_is_oneshot(agent)
     # With both memory stores disabled no store is built, so the full guidance
     # would steer the model at a tool that always answers "Memory is not
     # available"; with only USER.md enabled the narrower block is used.
     memory_guidance = None
-    if "memory" in names:
+    if "memory" in names and not _oneshot:
         memory_guidance = _pb.build_memory_guidance(
             getattr(agent, "_memory_enabled", True),
             getattr(agent, "_user_profile_enabled", True),
@@ -298,8 +302,8 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
         _kanban_guidance = KANBAN_GUIDANCE
     tool_guidance = [
         memory_guidance,
-        SESSION_SEARCH_GUIDANCE if "session_search" in names else None,
-        SKILLS_GUIDANCE if "skill_manage" in names else None,
+        None if _oneshot else (SESSION_SEARCH_GUIDANCE if "session_search" in names else None),
+        None if _oneshot else (SKILLS_GUIDANCE if "skill_manage" in names else None),
         _kanban_guidance,
     ]
     return " ".join(g for g in tool_guidance if g) or None
@@ -307,7 +311,8 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
 
 def _skills_prompt(agent: Any) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
-    categories to names-only — never hidden, every name stays visible."""
+    categories to names-only — never hidden, every name stays visible. A one-shot
+    coding session also demotes the non-coding categories under ``auto``."""
     names = reachable_tool_names(agent)
     if not any(name in names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
@@ -318,6 +323,13 @@ def _skills_prompt(agent: Any) -> str:
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
+    try:
+        from agent.coding_context import _NON_CODING_SKILL_CATEGORIES, is_coding_context
+        from agent.oneshot_footprint import agent_is_oneshot
+        if agent_is_oneshot(agent) and is_coding_context(platform=agent.platform, cwd=resolve_context_cwd()):
+            _compact_cats = frozenset(_compact_cats) | frozenset(_NON_CODING_SKILL_CATEGORIES)
+    except Exception:  # health: allow BLE001 -- prompt assembly must never fail on the skills index
+        pass
     return _pb.build_skills_system_prompt(available_tools=names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
@@ -466,8 +478,17 @@ def platform_hint(agent: Any) -> str:
     """Built-in/plugin platform hint + Telegram rich-messages opt-in + config
     override + desktop TUI clarifier; cron agents also carry their delivery channel's hint."""
     platform_key = (agent.platform or "").lower().strip()
-    _effective_hint = _resolve_platform_hint(
-        agent, platform_key, _default_platform_hint(platform_key, reachable_tool_names(agent)))
+    _default_hint = _default_platform_hint(platform_key, reachable_tool_names(agent))
+    if platform_key == "cli":
+        # A one-shot CLI run needs no markdown/MEDIA boilerplate — a compact hint replaces it
+        # (a user platform_hints.cli override still wins through _resolve_platform_hint).
+        try:
+            from agent.oneshot_footprint import ONESHOT_CLI_PLATFORM_HINT, agent_is_oneshot
+            if agent_is_oneshot(agent):
+                _default_hint = ONESHOT_CLI_PLATFORM_HINT
+        except Exception:  # health: allow BLE001 -- hint fallback must never break prompt assembly
+            pass
+    _effective_hint = _resolve_platform_hint(agent, platform_key, _default_hint)
     if platform_key == "tui" and _effective_hint:
         _effective_hint = _tui_embedded_pane_clarifier(_effective_hint)
     if platform_key == "cron":
@@ -560,6 +581,38 @@ def _memory_parts(agent: Any) -> list[str]:
             if _ext_mem_block:
                 parts.append(_ext_mem_block)
     return parts
+
+
+_RESPONSE_LANGUAGE_ALIASES = {
+    "zh": "Chinese", "zh-cn": "Chinese", "zh-hans": "Chinese", "zh-hans-cn": "Chinese",
+    "zh-tw": "Traditional Chinese", "zh-hant": "Traditional Chinese",
+    "en": "English", "en-us": "English", "en-gb": "English",
+    "ja": "Japanese", "ko": "Korean", "fr": "French", "de": "German", "es": "Spanish",
+    "ru": "Russian", "pt": "Portuguese", "it": "Italian", "ar": "Arabic",
+}
+
+
+def _response_language_line(agent: Any) -> Optional[str]:
+    """Configured ``agent.response_language`` → 'Always respond in <Language>.'.
+
+    "" / "auto" emits nothing (models match the user's language naturally); short codes
+    are normalized ("zh" → Chinese, "zh-tw" → Traditional Chinese) and any custom string
+    ("French") passes through verbatim."""
+    raw = getattr(agent, "_response_language", None)
+    if raw is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            raw = ((load_config_readonly() or {}).get("agent") or {}).get("response_language", "")
+        except Exception:  # health: allow BLE001 -- prompt assembly must never fail on config
+            raw = ""
+    text = str(raw or "").strip()
+    if not text or text.lower() in ("auto", "default", "user"):
+        return None
+    key = text.lower().replace("_", "-")
+    lang = (_RESPONSE_LANGUAGE_ALIASES.get(key)
+            or _RESPONSE_LANGUAGE_ALIASES.get(key.split("-", 1)[0])
+            or text)
+    return f"Always respond in {lang}."
 
 
 def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool]:
@@ -775,16 +828,23 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None
     # ── Stable tier ────────────────────────────────────────────────
     stable_parts, _soul_loaded = _identity_parts(agent, _ctx_len)
+    _response_language = _response_language_line(agent)
+    if _response_language:
+        stable_parts.append(_response_language)
+    from agent.oneshot_footprint import agent_is_oneshot
+    _oneshot = agent_is_oneshot(agent)
     # The skill_view() pointer dangles without skill tools OR without the
     # hermes-agent skill installed, so the variant is chosen after the skills
-    # index is built; this slot holds its position.
+    # index is built; this slot holds its position. A one-shot run drops the
+    # Hermes self-help guidance entirely (hermes-agent skill stays discoverable).
     _help_guidance_slot = len(stable_parts)
-    stable_parts.append(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)
+    if not _oneshot:
+        stable_parts.append(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)
     stable_parts.extend(_guidance_parts(agent))
     skills_prompt = _skills_prompt(agent)
     # Skill-pointer variant requires BOTH skill_view AND the hermes-agent skill
     # in the rendered index (pure string check — inherits the index's stability).
-    if "skill_view" in reachable_tool_names(agent) and "- hermes-agent:" in skills_prompt:
+    if not _oneshot and "skill_view" in reachable_tool_names(agent) and "- hermes-agent:" in skills_prompt:
         stable_parts[_help_guidance_slot] = HERMES_AGENT_HELP_GUIDANCE
     stable_parts.extend(_alibaba_identity_part(agent))
     # Pinned skills are per-agent constants (resolved once), so they live in the stable prefix.
@@ -816,8 +876,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # a resumed process can reconstruct the stable prefix without re-running plugins.
     volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))
     # The profile line names this home's path, so it rides in the volatile tier: the stable
-    # prefix then stays byte-identical across every profile (and home) on the host.
-    volatile_parts.append(_active_profile_line(agent))
+    # prefix then stays byte-identical across every profile (and home) on the host. A finite
+    # one-shot run never switches profiles, so it drops the line (~240 chars).
+    if not _oneshot:
+        volatile_parts.append(_active_profile_line(agent))
     volatile_parts.append(_timestamp_line(agent))
     # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
     # host examples cannot shadow it during persisted-prompt validation.

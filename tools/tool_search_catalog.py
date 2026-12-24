@@ -397,7 +397,8 @@ def _is_builtin_tool_name(name: str) -> bool:
 
 
 def build_catalog_listing_with_form(
-    deferrable: list[dict[str, Any]], *, max_tokens: int = 2000) -> tuple[Optional[str], str]:
+    deferrable: list[dict[str, Any]], *, max_tokens: int = 2000,
+    compact: bool = False, include_describe: bool = True) -> tuple[Optional[str], str]:
     """Render the deferred-catalog manifest: ``- name: short desc`` lines grouped per source.
     Returns ``(text, form)``; form is ``"full"``, ``"names"``, ``"mixed"`` (oversized servers
     collapsed to a name + count line), ``"groups"`` (every server summarized) or ``"none"``
@@ -453,8 +454,11 @@ def build_catalog_listing_with_form(
         # A one-tool group's "<label> tools (1):" heading says nothing its single line does not.
         return "\n".join(lines if len(tools) == 1 else [f"{label} tools ({len(tools)}):", *lines])
 
-    header = ("Deferred tool catalog (call schemas via "
-              f"`{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
+    if compact or not include_describe:
+        header = f"Deferred tools (schemas: `{TOOL_SEARCH_NAME}` names=[...]; invoke: `{TOOL_CALL_NAME}`):"
+    else:
+        header = ("Deferred tool catalog (call schemas via "
+                  f"`{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
 
     def assemble_if_fits(modes: dict[str, str], builtin_mode: str = "names") -> Optional[str]:
         # Headless one-tool lines go first, straight under the catalog header: placed between
@@ -482,8 +486,8 @@ def build_catalog_listing_with_form(
         text = "\n".join(parts + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
-    for builtin_mode in ("full", "names"):
-        for mode in ("full", "names"):
+    for builtin_mode in (("names",) if compact else ("full", "names")):
+        for mode in (("names",) if compact else ("full", "names")):
             text = assemble_if_fits({lbl: mode for lbl in groups}, builtin_mode)
             if text is not None:
                 return text, "full" if builtin_mode == mode == "full" else "names"
@@ -492,8 +496,8 @@ def build_catalog_listing_with_form(
     summarized: set[str] = set()
     for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
         summarized.add(lbl)
-        for builtin_mode in ("full", "names"):
-            for rest in ("full", "names"):
+        for builtin_mode in (("names",) if compact else ("full", "names")):
+            for rest in (("names",) if compact else ("full", "names")):
                 text = assemble_if_fits(
                     {g: "summary" if g in summarized else rest for g in groups}, builtin_mode)
                 if text is not None:
@@ -506,3 +510,11 @@ def build_catalog_listing_with_form(
             return text, "groups" if groups else "names"
         return "\n".join([header, render_builtin("names")]), "groups" if groups else "names"
     return None, "none"
+
+
+def build_compact_catalog_listing(
+    deferrable: list[dict[str, Any]], *, max_tokens: int = 2000) -> tuple[Optional[str], str]:
+    """Names-only catalog listing for one-shot sessions (comma-separated names per group)
+    — skips the full one-line-per-tool form that doubles the bridge size in -z/-q runs."""
+    return build_catalog_listing_with_form(
+        deferrable, max_tokens=max_tokens, compact=True, include_describe=False)

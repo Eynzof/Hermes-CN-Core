@@ -403,3 +403,66 @@ def test_safe_getcwd_falls_back_to_home_when_no_terminal_cwd(monkeypatch):
     monkeypatch.delenv("TERMINAL_CWD", raising=False)
     monkeypatch.setattr(terminal_tool.os.path, "expanduser", lambda p: "/home/me")
     assert terminal_tool._safe_getcwd() == "/home/me"
+
+
+def _finalize_cwd_case(tmp_path, *, observed_cwd, command_cwd, workspace_root, workdir=None):
+    import json as _json
+    from types import SimpleNamespace
+    from tools.terminal_tool_result import finalize_foreground_result
+
+    env = SimpleNamespace(cwd=str(observed_cwd))
+    result = {
+        "output": "ok", "returncode": 0,
+        "cwd_observed": True, "cwd": str(observed_cwd),
+    }
+    return _json.loads(finalize_foreground_result(
+        command="cd x", result=result, env=env, env_type="local", effective_task_id="t",
+        task_id="t", session_id="s", session_key=_unique_key(), workdir=workdir,
+        command_cwd=str(command_cwd), approval_note=None, workspace_root=str(workspace_root),
+    ))
+
+
+def _unique_key():
+    import uuid
+    return f"cwd-drift-test-{uuid.uuid4().hex}"
+
+
+def test_cwd_subdir_change_emits_cwd_changed_and_previous_cwd_without_warning(tmp_path):
+    root = tmp_path / "workspace"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    out = _finalize_cwd_case(tmp_path, observed_cwd=sub, command_cwd=root, workspace_root=root)
+    assert out["cwd"] == str(sub)
+    assert out["cwd_changed"] is True
+    assert out["previous_cwd"] == str(root)
+    assert "cwd_warning" not in out
+
+
+def test_cwd_escape_outside_workspace_emits_warning(tmp_path):
+    root = tmp_path / "workspace"
+    nested = root / "a" / "b"
+    nested.mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    out = _finalize_cwd_case(tmp_path, observed_cwd=outside, command_cwd=nested, workspace_root=root)
+    assert out["cwd"] == str(outside)
+    assert out["cwd_changed"] is True
+    assert out["previous_cwd"] == str(nested)
+    assert "cwd_warning" in out and "OUTSIDE" in out["cwd_warning"]
+
+
+def test_cwd_unchanged_omits_drift_fields(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    out = _finalize_cwd_case(tmp_path, observed_cwd=root, command_cwd=root, workspace_root=root)
+    for key in ("cwd", "cwd_changed", "previous_cwd", "cwd_warning"):
+        assert key not in out
+
+
+def test_explicit_workdir_does_not_emit_drift_warning(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    out = _finalize_cwd_case(
+        tmp_path, observed_cwd=root, command_cwd=root, workspace_root=root, workdir=str(root))
+    assert "cwd_changed" not in out
+    assert "cwd_warning" not in out

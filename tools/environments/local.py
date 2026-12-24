@@ -965,6 +965,11 @@ def _apply_windows_msys_bash_env_defaults(env: dict) -> None:
     if _IS_WINDOWS:
         env.setdefault("MSYS_NO_PATHCONV", "1")
         env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
+        # Python children write UTF-8 instead of the ANSI code page (CP936/GBK).
+        # setdefault: callers/exports can still override; never inject JAVA_TOOL_OPTIONS
+        # (it prints "Picked up JAVA_TOOL_OPTIONS" on every JVM stderr).
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
 
 
 def _path_env_key(run_env: dict) -> str | None:

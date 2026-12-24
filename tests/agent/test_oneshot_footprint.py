@@ -108,3 +108,83 @@ def test_gateway_owned_oneshot_session_keeps_skill_manage_and_takes_its_prompt_f
                                              skills_dir_override=skills)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")  # inherited by a daemon a -q client auto-started
     assert shape("cli")[1] == interactive
+
+
+# ── WS-5: one-shot system prompt diet ─────────────────────────────────────────
+def _prompt_agent(**overrides):
+    from types import SimpleNamespace
+    base = dict(
+        load_soul_identity=False, skip_context_files=True,
+        valid_tool_names=["terminal", "memory", "session_search", "skill_manage"],
+        _task_completion_guidance=False, _tool_use_enforcement=False, _environment_probe=False,
+        _kanban_worker_guidance="", _memory_store=None, _memory_manager=None,
+        model="", provider="", platform="cli", pass_session_id=False, session_id="",
+        _emit_status=lambda *_a, **_k: None,
+        _memory_enabled=True, _user_profile_enabled=True,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_oneshot_prompt_drops_self_improvement_help_and_profile_blocks(monkeypatch):
+    from agent import system_prompt as sp
+    from agent.prompt_builder import build_memory_guidance
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    one = sp.build_system_prompt_parts(_prompt_agent())
+    full_one = "\n\n".join(p for p in one.values() if p)
+    assert sp.HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS not in full_one
+    assert sp.HERMES_AGENT_HELP_GUIDANCE not in full_one
+    assert sp.SESSION_SEARCH_GUIDANCE not in full_one
+    assert sp.SKILLS_GUIDANCE not in full_one
+    assert "Active Hermes profile:" not in full_one
+    mem = build_memory_guidance(True, True, skill_manage_available=True)
+    assert mem not in full_one
+
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    control = sp.build_system_prompt_parts(_prompt_agent())
+    full_ctl = "\n\n".join(p for p in control.values() if p)
+    assert sp.SESSION_SEARCH_GUIDANCE in full_ctl
+    assert sp.SKILLS_GUIDANCE in full_ctl
+    assert "Active Hermes profile:" in full_ctl
+    assert len(full_one) < len(full_ctl)
+
+
+def test_oneshot_cli_platform_hint_is_compact(monkeypatch):
+    from agent import system_prompt as sp
+    from agent.oneshot_footprint import ONESHOT_CLI_PLATFORM_HINT
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    agent = _prompt_agent(platform="cli")
+    hint = sp.platform_hint(agent)
+    assert hint == ONESHOT_CLI_PLATFORM_HINT
+    assert "MEDIA:" not in hint
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    assert sp.platform_hint(_prompt_agent(platform="cli")) != ONESHOT_CLI_PLATFORM_HINT
+
+
+def test_oneshot_coding_skills_prompt_demotes_non_coding_categories(monkeypatch, tmp_path):
+    from agent import system_prompt as sp
+
+    skills = tmp_path / "skills"
+    music = skills / "music" / "song-skill"
+    music.mkdir(parents=True)
+    (music / "SKILL.md").write_text(
+        "---\nname: song-skill\ndescription: MUSIC-SKILL-UNIQUE-DESC\n---\n# Song\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: skills)
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    on = sp._skills_prompt(_prompt_agent(valid_tool_names=["skills_list", "skill_view", "skill_manage"]))
+    assert "song-skill" in on
+    assert "MUSIC-SKILL-UNIQUE-DESC" not in on
+    assert "[names only]" in on
+
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    ctl = sp._skills_prompt(_prompt_agent(valid_tool_names=["skills_list", "skill_view", "skill_manage"]))
+    assert "MUSIC-SKILL-UNIQUE-DESC" in ctl

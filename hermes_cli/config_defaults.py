@@ -79,6 +79,10 @@ DEFAULT_CONFIG = {
         "storage": "hermes-home",
     },
     "agent": {
+        # Response language directive injected into the system prompt identity block.
+        # "" / "auto" = no forced language (match the user's language naturally). Accepts
+        # short codes ("zh", "zh-tw", "en", "ja", ...) or a name ("Chinese", "French").
+        "response_language": "",
         # Turn cap. null = unlimited (default; caps caused silent mid-task truncation). Positive int
         # caps; "none"/"unlimited"/"inf"/0/-1 also mean unlimited (resolve_turn_limit).
         "max_turns": None,
@@ -397,6 +401,11 @@ DEFAULT_CONFIG = {
         # SSH: carry exported env vars between commands (cwd always carries). false = every command
         # starts from the login env, profile functions included. Local: TERMINAL_LOCAL_PERSISTENT.
         "persistent_shell": True,
+        # Local backend: carry exported env vars between commands. Off by default — each local
+        # command starts from the login-time snapshot (exports from one command never poison
+        # the next; .bashrc functions survive; cwd still carries across calls and workdir=
+        # overrides per call). Set true / TERMINAL_LOCAL_PERSISTENT=true to opt in.
+        "local_persistent": False,
     },
 
     "web": {
@@ -562,6 +571,9 @@ DEFAULT_CONFIG = {
     # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
     # max_line_length: per-line cap in read_file's line-numbered view (chars).
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
+    # patch tool result verbosity: "compact" (default: changed line ranges, bounded/no diff),
+    # "full" (historical full unified diff), or "range" (line ranges only, no diff).
+    "file_tools": {"patch_diff_mode": "compact"},
     # Token-budget authority for tool results (chars/4 estimation; 0 disables a cap).
     # One <persisted-output> envelope carries head+tail previews and a recoverable archive path.
     "token_budget": {
@@ -2100,6 +2112,10 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
             # Range 200..60000.
             "listing_max_tokens": 2000,
+            # One-shot sessions (-z/-q) get a compact names-only listing and a
+            # tool_search+tool_call bridge (tool_describe omitted) by default. Set true to
+            # drop the bridge entirely there (first-class/visible tools only).
+            "oneshot_disable_bridge": False,
             # First-class whitelist: these tools are sent with full schemas on every call and
             # never defer. An explicit list replaces this default wholesale; every other
             # registered tool becomes second-class (discoverable via tool_search).

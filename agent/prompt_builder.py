@@ -847,21 +847,16 @@ def _windows_marketing_version() -> str:
 
 
 _WINDOWS_BASH_SHELL_HINT = (
-    "Shell: on this Windows host your `terminal` tool runs commands through bash (git-bash / MSYS), NOT PowerShell or "
-    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) inside terminal calls. "
-    "MSYS-style paths like `/c/Users/<user>/...` work alongside native `C:\\Users\\<user>\\...` paths. PowerShell "
-    "builtins (`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work — use their POSIX equivalents (`ls`, "
-    "`$FOO`, `grep`). Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS "
+    "Shell: on this Windows host your `terminal` tool runs commands through bash (Git Bash / MSYS), NOT PowerShell or "
+    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) — PowerShell builtins "
+    "(`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work. "
     # no-tmp: ok — illustrates the MSYS path that FAILS for native Windows tools
-    "path conversion is disabled here, so `git -C /c/Users/x` or `node /tmp/a.js` fails with 'cannot change to'/'not "
-    "found' even though `cd /c/Users/x` (a bash builtin) works. Pass `C:/Users/x`-style forward-slash native paths to "
+    "Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS path conversion "
     # no-tmp: ok — tells the model what NOT to use
-    "native tools, and prefer `$LOCALAPPDATA/Temp` (or `$TMPDIR`, which Hermes points at its own scratch dir) for scratch files a native tool must read — never a bare `/tmp`. When "
-    "answering prompts in a pty background process, use process(submit) — never process(write) with a bare trailing "
-    "newline: Enter on a Windows PTY is a carriage return, and a lone `\\n"
-    "` is not delivered as a line terminator, so the child's prompt silently never returns. When a CLI offers a "
-    "non-interactive path (flags, `--with-token`, config files, an OAuth device flow polled with curl), prefer it over "
-    "driving prompts."
+    "is disabled here, so pass `C:/Users/x`-style forward-slash native paths (never `/c/...` or a bare `/tmp`); use "
+    "`$TMPDIR` for scratch files a native tool must read. For Windows build tools that ship both an extensionless "
+    "POSIX script and a .cmd/.bat wrapper (mvn, gradle, npm, npx, yarn, pnpm), invoke the wrapper (`mvn.cmd`, "
+    "`npm.cmd`, `gradle.bat`) — the extensionless script passes MSYS POSIX paths to native java.exe/node.exe and fails."
 )
 
 
@@ -991,10 +986,16 @@ def _local_host_hints() -> list[str]:
         pass
     if not (sys.platform == "win32" and not is_wsl()):
         return ["\n".join(host_lines)]
-    host_lines.append(
-        "Note: on Windows, the machine hostname (e.g. from `hostname` or uname) is NOT the username. "
-        "Use the 'User home directory' above to construct paths under C:\\Users\\<user>\\, never the hostname."
-    )
+    try:
+        from agent.oneshot_footprint import is_single_query_session
+        _oneshot_session = is_single_query_session()
+    except Exception:  # health: allow BLE001 -- hint assembly must never break on the probe
+        _oneshot_session = False
+    if not _oneshot_session:
+        host_lines.append(
+            "Note: on Windows the machine hostname is NOT the username — build C:\\Users\\<user>\\ "
+            "paths from the 'User home directory' above, never from `hostname`."
+        )
     # Windows-local terminal shell hint. With `terminal.shell` unset (auto), the actual shell is
     # git-bash first (when a working install exists), else PowerShell 7 / Windows PowerShell 5.1 —
     # this block tells the model which syntax to expect.

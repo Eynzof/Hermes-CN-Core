@@ -91,12 +91,20 @@ def _snap_tail(text: str, max_chars: int) -> str:
     return slice_
 
 
-def _build_envelope(text: str, path: str | None, *, config: BudgetConfig, source: str = "tool") -> str:
+def _build_envelope(text: str, path: str | None, *, config: BudgetConfig, source: str = "tool",
+                    tool_name: str = "") -> str:
     original_chars = len(text)
     original_lines = _count_lines(text)
     original_tokens = _tokens_for_chars(original_chars)
     head_budget = int(config.preview_head_tokens) * int(CHARS_PER_TOKEN or 4)
     tail_budget = int(config.preview_tail_tokens) * int(CHARS_PER_TOKEN or 4)
+    # Terminal logs (Maven/pytest/cargo) put boilerplate in the head and the verdict
+    # (BUILD SUCCESS/FAILURE, test summary, traceback) in the tail: re-weight the SAME
+    # total preview budget ~30% head / ~70% tail. Legacy preview_size (tail=0) stays head-only.
+    if tool_name == "terminal" and head_budget > 0 and tail_budget > 0 and head_budget > tail_budget:
+        total_budget = head_budget + tail_budget
+        head_budget = int(total_budget * 0.3)
+        tail_budget = total_budget - head_budget
     parts = ["<persisted-output>"]
     parts.append(
         f"This tool result was too large ({original_tokens:,} tokens, {original_chars:,} characters, "
@@ -232,7 +240,8 @@ def bound_tool_output(
     except Exception as exc:  # health: allow BLE001 -- the envelope is still built when the spill failed
         logger.warning("bound_tool_output spill failed for %s: %s", tool_use_id, exc)
         spill_path = None
-    envelope = _build_envelope(persisted_text, spill_path, config=config, source=source)
+    envelope = _build_envelope(persisted_text, spill_path, config=config, source=source,
+                               tool_name=tool_name)
     return BoundResult(
         text=envelope,
         truncated=True,

@@ -30,6 +30,7 @@ _IS_LINUX = is_linux()
 # (git-bash → pwsh → powershell), so the shell-aware wrapper builders are imported here.
 from tools.environments.local_background import _build_bash_background_script, _build_powershell_background_script
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
+from tools.environments.output_decode import decode_windows_bytes, make_stream_decoder
 from tools.environments.local import (
     _append_dropped_path_entries,
     _find_shell,
@@ -1442,7 +1443,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         head_noise = True
         # A split multibyte UTF-8 char would become U+FFFD with stateless decoding; the
         # incremental decoder holds the partial sequence until the rest arrives.
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # (openclaw/openclaw#112325)
+        decoder = make_stream_decoder()  # (openclaw/openclaw#112325); Windows GBK-aware
 
         def _append_chunk(chunk: str):
             nonlocal head_noise
@@ -1595,7 +1596,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Same split-multibyte handling as _reader_loop.
         # PTY reads can split a multibyte UTF-8 character across chunks just like pipe reads — hold partial
         # sequences until the rest arrives. (Ported from openclaw/openclaw#112325.)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder = make_stream_decoder()
         # Programs in a PTY can block waiting for replies to device-status / window-size /
         # cursor-position / DEC private-mode queries. Answer the bounded set and strip the
         # queries from captured output. POSIX only: Windows ConPTY is a real console host that
@@ -2109,7 +2110,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                     with suppress(BlockingIOError, OSError, ValueError):
                         chunk = stdout.read()
                         if chunk:
-                            session.append_output(chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace"))
+                            session.append_output(
+                                chunk if isinstance(chunk, str) else decode_windows_bytes(chunk)
+                            )
                 finally:
                     with suppress(Exception):
                         fcntl.fcntl(fd, fcntl.F_SETFL, flags)

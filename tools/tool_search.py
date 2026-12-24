@@ -35,7 +35,8 @@ from tools.tool_search_policy import (
 from tools.tool_search_catalog import (
     BRIDGE_TOOL_NAMES, CHARS_PER_TOKEN, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
     CatalogEntry, _fn, _listing_group_label, _registry_entry, _registry_toolset,
-    build_catalog, build_catalog_listing_with_form, find_exact_entry, search_catalog)
+    build_catalog, build_catalog_listing_with_form, build_compact_catalog_listing,
+    find_exact_entry, search_catalog)
 from tools.tool_search_validation import (
     local_batch_error, normalize_tool_call_entries, not_deferrable_error, session_unavailable_error,
     unavailable_in_session_reason, validate_deferred_call_args)
@@ -64,6 +65,9 @@ class ToolSearchConfig:
     max_search_limit: int
     listing: str = "auto"  # "auto"/"on" = embed the manifest when it fits; "off" = bare bridge
     listing_max_tokens: int = 2000  # budget = min(this, threshold_pct% of context)
+    # One-shot sessions (-z/-q) get a compact names-only listing and a tool_search+tool_call
+    # bridge by default; true drops the bridge entirely (visible/first-class tools only).
+    oneshot_disable_bridge: bool = False
     # Budget gate for enabled="auto": defer once the second-class set exceeds either leg
     # (count > defer_max_tools, or estimated tokens > min(defer_max_tokens, ctx*ratio)).
     defer_max_tools: int = 64
@@ -163,6 +167,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=_tri_state(raw.get("listing", "auto")),
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 2000, 200, 60000),
+            oneshot_disable_bridge=_bool_setting(raw.get("oneshot_disable_bridge", False)),
             defer_max_tools=_clamped_int(raw.get("defer_max_tools"), 64, 0, 10000),
             defer_max_tokens=_clamped_int(raw.get("defer_max_tokens"), 27_500, 200, 200_000),
             auto_context_ratio=max(0.0, min(1.0, _safe_float(raw.get("auto_context_ratio"), 0.15))),
@@ -381,60 +386,71 @@ _CONNECTIONS_HINT = (
 
 
 def _search_description(deferred_count: int, listing: Optional[str], listing_form: str,
-                        connections_granted: bool = False) -> str:
+                        connections_granted: bool = False, include_describe: bool = True) -> str:
     """tool_search bridge description with the listing embedded (framing per ``listing_form``).
     ``connections_granted`` adds the one sentence that ties ``connectors__`` names to
     ``manage_connections``; without that tool in the session the sentence would name a tool
-    the model cannot call."""
-    desc = (
-        (f"Search {deferred_count} additional tools that are loaded on demand. "
-         if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). ")
-        + "Use `exact_name` to load one tool's full JSON schema directly "
-        "(e.g. exact_name=\"todo_list\"); or send one keyword `queries` entry per capability "
-        "to see matching tool names and descriptions. Every match is activated: call the tool "
-        f"directly by name afterwards (or through `{TOOL_CALL_NAME}`), and `{TOOL_DESCRIBE_NAME}` "
-        "loads complete schemas in batch. Tools already in your tool list need no search. "
-        "Calling a deferred tool directly before tool_search is rejected — search first, then "
-        "call it directly by name."
-        + (_CONNECTIONS_HINT if connections_granted else ""))
+    the model cannot call. ``include_describe=False`` (one-shot bridge) omits the
+    ``tool_describe`` pointer, since ``names`` covers batch schema loading there."""
+    head = (
+        f"Search {deferred_count} additional tools loaded on demand. "
+        if deferred_count else "Search remote connector tools. "
+    )
+    if include_describe:
+        body = (
+            "Use `exact_name` (one tool's full schema), `names` (several in batch), or keyword "
+            "`queries` (one per capability). Matches are activated: call them directly by name "
+            f"afterwards (or via `{TOOL_CALL_NAME}`); `{TOOL_DESCRIBE_NAME}` loads schemas in "
+            "batch. Tools already in your list need no search."
+        )
+    else:
+        body = (
+            "Use `exact_name` (one tool's full schema), `names` (several in batch), or keyword "
+            "`queries` (one per capability). Matches are activated — call them directly by name "
+            f"afterwards (or via `{TOOL_CALL_NAME}`)."
+        )
+    desc = head + body + (_CONNECTIONS_HINT if connections_granted else "")
     if not listing:
         return desc
     if listing_form == "groups":
         return desc + (
-            "\n\nThe servers below are connected and their tools ARE available "
-            "through this bridge. For any request in these domains, search "
-            "here FIRST — do not claim the capability is unavailable and do "
-            "not substitute a generic tool (terminal/browser) without "
-            "searching.\n\n" + listing)
-    desc += (
-        "\n\nEvery tool listed below exists: never call it unavailable, and go straight to "
-        f"`{TOOL_DESCRIBE_NAME}` when you see the exact name.")
+            "\n\nConnected servers below: their tools ARE available through this bridge — "
+            "search here first, never claim a capability is unavailable.\n\n" + listing)
+    desc += "\n\nEvery tool listed below exists — never call it unavailable.\n\n"
     if listing_form == "mixed":
         desc += (
-            " For servers marked 'names not listed', the tools exist "
-            f"too — find them with `{TOOL_SEARCH_NAME}` before "
-            "concluding anything is missing.")
-    return desc + "\n\n" + listing
+            "Servers marked 'names not listed' have tools too — find them via "
+            f"`{TOOL_SEARCH_NAME}`.\n\n")
+    return desc + listing
 
 
 def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
-                        listing_form: str = "", connections_granted: bool = False) -> list[dict[str, Any]]:
+                        listing_form: str = "", connections_granted: bool = False,
+                        include_describe: bool = True) -> list[dict[str, Any]]:
     """Bridge tool schemas injected in place of deferred tools; kept short — every byte is paid
     every turn. ``listing`` is embedded in the tool_search description; per-tool forms say
-    "skip search when you see the exact name", "groups" says search is mandatory."""
-    return [
+    "skip search when you see the exact name", "groups" says search is mandatory.
+    ``include_describe=False`` drops the ``tool_describe`` schema (one-shot compact bridge:
+    ``tool_search(names=[...])`` already loads schemas in batch)."""
+    schemas = [
         _bridge_schema(
             TOOL_SEARCH_NAME,
-            _search_description(deferred_count, listing, listing_form, connections_granted),
+            _search_description(deferred_count, listing, listing_form, connections_granted,
+                                include_describe=include_describe),
             {
                 "exact_name": {
                     "type": "string",
-                    "description": "Exact tool name to look up directly (case/separator insensitive; a bare MCP tool suffix is accepted when unique). Returns the complete JSON schema and activates the tool. Takes precedence over queries.",
+                    "description": "Exact tool name to load + activate (precedence over names/queries).",
+                },
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact tool names to load in batch (activates each).",
                 },
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "One query per capability: service + action + object keywords (e.g. ['gmail send email', 'github create issue']), never a question; every word must match tool text. Searched in parallel.",
+                    "description": "Keyword queries, one per capability (never a question).",
                 },
                 "limit": {
                     "type": "integer",
@@ -443,44 +459,41 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
             },
             [],
         ),
-        _bridge_schema(
+    ]
+    if include_describe:
+        schemas.append(_bridge_schema(
             TOOL_DESCRIBE_NAME,
-            f"Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}` and activate "
-            f"them for direct calls. Required before `{TOOL_CALL_NAME}` if a tool's parameters are "
-            "unknown. Batch every schema you need into one call.",
+            f"Load full JSON schemas for tools from `{TOOL_SEARCH_NAME}` and activate them for "
+            "direct calls. Batch every schema into one call.",
             {
                 "names": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Exact tool names (as returned by tool_search). A single string is accepted and treated as one name.",
+                    "description": "Exact tool names (as returned by tool_search); a single string is accepted.",
                 },
             },
             ["names"],
-        ),
-        _bridge_schema(
-            TOOL_CALL_NAME,
-            "Invoke activated deferred tools: `calls` is an array of {name, arguments}, one entry "
-            "per invocation (batch independent calls; results come back in order). Arguments match "
-            f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual. A tool "
-            "must be activated by tool_search/tool_describe first; calling it before that is "
-            "rejected.",
-            {
-                "calls": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "description": "Exact tool name to invoke."},
-                            "arguments": {"type": "object", "description": "Arguments matching the tool schema."},
-                        },
-                        "required": ["name", "arguments"],
+        ))
+    schemas.append(_bridge_schema(
+        TOOL_CALL_NAME,
+        "Invoke activated deferred tools: `calls` = [{name, arguments}].",
+        {
+            "calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Exact tool name."},
+                        "arguments": {"type": "object", "description": "Tool arguments."},
                     },
-                    "description": "One or more independent deferred tool invocations.",
+                    "required": ["name", "arguments"],
                 },
+                "description": "Independent deferred tool calls.",
             },
-            ["calls"],
-        ),
-    ]
+        },
+        ["calls"],
+    ))
+    return schemas
 
 
 @dataclass
@@ -520,10 +533,21 @@ def _assembly_split(tool_defs: list[dict[str, Any]], config: ToolSearchConfig,
     return visible, deferrable, hidden
 
 
+def _is_oneshot_session() -> bool:
+    """Whether the current scope is a finite one-shot session (-z/-q). Fail-open False."""
+    try:
+        from agent.oneshot_footprint import is_single_query_session
+        return bool(is_single_query_session())
+    except Exception:  # health: allow BLE001 -- assembly must never fail on the probe
+        return False
+
+
 def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optional[int] = None,
                        config: Optional[ToolSearchConfig] = None) -> AssemblyResult:
     """Tool-defs the model should see: passthrough when inactive, else second-class tools
-    replaced by the three bridge tools. Idempotent — existing bridge tools are stripped first."""
+    replaced by the three bridge tools. Idempotent — existing bridge tools are stripped first.
+    One-shot sessions get a compact names-only listing and a 2-tool bridge (tool_search +
+    tool_call), or with ``oneshot_disable_bridge`` no bridge at all (visible tools only)."""
     config = config or load_config()
     incoming = [td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
                 if name not in BRIDGE_TOOL_NAMES]
@@ -534,6 +558,17 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     surface_tokens = estimate_tokens_from_schemas(
         [td for td, name in zip(incoming, _tool_def_names(incoming)) if name not in hidden_set])
     surface_budget = effective_surface_budget(config, context_length)
+    oneshot = _is_oneshot_session()
+    if oneshot and config.oneshot_disable_bridge:
+        # Opt-in pure first-class surface for one-shot runs: no bridge, no deferred tools.
+        names = tuple(n for n in _tool_def_names(visible) if n)
+        return AssemblyResult(
+            tool_defs=visible, activated=False, deferred_count=len(deferrable),
+            deferred_tokens=deferrable_tokens,
+            threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0,
+            first_class_count=len(visible), surface_tokens=surface_tokens,
+            surface_budget=surface_budget, hidden_count=len(hidden_names),
+            visible_names=names, deferred_names=tuple(_tool_def_names(deferrable)), bridge_active=False)
     if not should_activate(
         config, deferrable_tokens, context_length, deferrable_count=len(deferrable),
         connections_granted=connections_granted, surface_tokens=surface_tokens,
@@ -569,10 +604,15 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     listing, listing_form = None, "none"
     listing_budget = listing_token_budget(config, context_length)
     if config.listing != "off":
-        listing, listing_form = build_catalog_listing_with_form(
-            deferrable, max_tokens=listing_budget)
+        if oneshot and config.listing != "on":
+            listing, listing_form = build_compact_catalog_listing(
+                deferrable, max_tokens=listing_budget)
+        else:
+            listing, listing_form = build_catalog_listing_with_form(
+                deferrable, max_tokens=listing_budget, include_describe=not oneshot)
     bridge = bridge_tool_schemas(len(deferrable), listing=listing, listing_form=listing_form,
-                                 connections_granted=connections_granted)
+                                 connections_granted=connections_granted,
+                                 include_describe=not oneshot)
     tier = 1 if listing_form in ("full", "names", "mixed") else 2
     logger.info(
         "tool_search activated (tier %d): %d core/visible tools kept, %d deferred "
@@ -720,7 +760,8 @@ def _dispatch_exact_search(exact_name: str, *, catalog: list[CatalogEntry],
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
                          connector_search: Optional[Any] = None, call: Optional[Any] = None,
-                         session_key: Optional[str] = None) -> str:
+                         session_key: Optional[str] = None,
+                         connector_describe: Optional[Any] = None) -> str:
     config = config or load_config()
     catalog = build_catalog(classify_tools(current_tool_defs, config)[1])
     exact_raw = args.get("exact_name")
@@ -729,12 +770,20 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
         return _dispatch_exact_search(exact_name, catalog=catalog,
                                       current_tool_defs=current_tool_defs,
                                       session_key=session_key, call=call)
+    raw_names = args.get("names")
+    if isinstance(raw_names, str):
+        raw_names = [raw_names] if raw_names.strip() else []
+    if isinstance(raw_names, list) and any(str(n or "").strip() for n in raw_names):
+        # Batch schema load — same behavior as tool_describe (activates every name).
+        return dispatch_tool_describe(
+            {"names": raw_names}, current_tool_defs=current_tool_defs, config=config,
+            connector_describe=connector_describe, call=call, session_key=session_key)
     queries, err = _string_list_arg(args, "queries", dedupe=False, max_items=_MAX_QUERIES_PER_CALL,
                                     retry_hint="Retry with fewer, more targeted queries.")
     if err:
         if args.get("queries") is None:
             err = tool_error(
-                "tool_search requires 'queries' or 'exact_name' (both were empty). "
+                "tool_search requires 'queries', 'names' or 'exact_name' (all were empty). "
                 "Try exact_name=\"<tool>\" or queries=[\"<keywords>\"].",)
         _record_search_metric(current_tool_defs, hits=0, outcome="error")
         return err

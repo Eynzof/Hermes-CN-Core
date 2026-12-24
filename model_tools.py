@@ -766,7 +766,9 @@ def deferred_tool_names(enabled_toolsets: Optional[list[str]] = None, disabled_t
     Reads the memo entry :func:`get_tool_definitions` just filled (warming it when cold) so a
     caller learns what the session can still reach through the bridge without a second build.
     """
-    get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode=quiet_mode)
+    # Keyword form matches the other callers and keeps test doubles that take **_kwargs working.
+    get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                         quiet_mode=quiet_mode)
     key = _tool_defs_cache_key(enabled_toolsets, disabled_toolsets, False)
     if key is None:
         return frozenset()
@@ -812,12 +814,19 @@ def _tool_defs_cache_key(
     except Exception:
         _shell_fp = "bash"
     from tools.environments.sandbox_scope import hosted_scope
+    # [CN-fork] P-090: the one-shot flag changes the tool_search bridge shape (compact listing,
+    # no tool_describe, slim terminal schema), so the memo must not leak across session kinds.
+    try:
+        from agent.oneshot_footprint import is_single_query_session
+        _oneshot_fp = bool(is_single_query_session())
+    except Exception:
+        _oneshot_fp = False
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
-        _shell_fp, hosted_scope() is not None,
+        _shell_fp, hosted_scope() is not None, _oneshot_fp,
     )
 
 

@@ -1,5 +1,6 @@
 """Tests for tools/terminal_hints.py — output-pattern failure hints."""
 
+import pytest
 from unittest.mock import patch as mock_patch
 
 
@@ -215,3 +216,72 @@ class TestMaskedSuccess:
             )
             is None
         )
+
+
+class TestMavenLaunchHints:
+    """Deterministic Maven recovery hints (classworlds / multiModuleProjectDirectory / -llr)."""
+
+    _GBK_ERROR = (
+        "错误: 找不到或无法加载主类 org.codehaus.plexus.classworlds.launcher.Launcher\n"
+        "java.lang.ClassNotFoundException: org.codehaus.plexus.classworlds.launcher.Launcher\n"
+    )
+    _EN_ERROR = (
+        "Error: Could not find or load main class "
+        "org.codehaus.plexus.classworlds.launcher.Launcher\n"
+    )
+
+    def test_windows_classworlds_hint_from_gbk_and_english(self):
+        from tools.terminal_hints import _maven_classworlds_hint
+
+        for out in (self._GBK_ERROR, self._EN_ERROR):
+            hint = _maven_classworlds_hint("mvn test", out, is_windows=True)
+            assert hint is not None and "mvn.cmd" in hint
+            assert "java -cp" in hint
+
+    def test_garbled_fffd_prefix_still_matches(self):
+        from tools.terminal_hints import _maven_classworlds_hint
+
+        out = "����: �Ҳ������޷��������� org.codehaus.plexus.classworlds.launcher.Launcher\n"
+        hint = _maven_classworlds_hint("mvn test", out, is_windows=True)
+        assert hint is not None and "mvn.cmd" in hint
+
+    def test_posix_classworlds_hint_mentions_maven_home(self):
+        from tools.terminal_hints import _maven_classworlds_hint
+
+        hint = _maven_classworlds_hint("mvn test", self._EN_ERROR, is_windows=False)
+        assert hint is not None and "M2_HOME" in hint
+        assert "mvn.cmd" not in hint
+
+    @pytest.mark.platforms("windows")
+    def test_windows_host_dispatch_returns_mvn_cmd_hint(self):
+        hint = annotate_failure("mvn test", 1, self._GBK_ERROR)
+        assert hint is not None and "mvn.cmd" in hint
+
+    def test_generic_classworlds_text_without_failure_does_not_fire(self):
+        from tools.terminal_hints import _maven_classworlds_hint
+
+        assert _maven_classworlds_hint(
+            "cat pom.xml", "see org.codehaus.plexus.classworlds.launcher.Launcher docs",
+            is_windows=True,
+        ) is None
+
+    def test_multi_module_project_directory_hint(self):
+        out = "-Dmaven.multiModuleProjectDirectory system property is not set\n"
+        hint = annotate_failure("java -cp boot.jar org.codehaus.plexus.classworlds.launcher.Launcher test", 1, out)
+        assert hint is not None and "java -cp" in hint and "mvn.cmd" in hint
+
+    def test_removed_llr_flag_hint(self):
+        out = "Unsupported options: Option '-llr' is not supported starting with Maven 3.9.1\n"
+        hint = annotate_failure("mvn -o -llr test", 1, out)
+        assert hint is not None and "3.9" in hint and "-llr" in hint
+
+    def test_success_never_annotated_for_maven_patterns(self):
+        assert annotate_failure("mvn.cmd test", 0, self._GBK_ERROR) is None
+
+
+def test_windows_bash_hint_names_cmd_wrappers():
+    from agent.prompt_builder import _WINDOWS_BASH_SHELL_HINT
+
+    assert "mvn.cmd" in _WINDOWS_BASH_SHELL_HINT
+    assert "npm.cmd" in _WINDOWS_BASH_SHELL_HINT
+    assert "gradle.bat" in _WINDOWS_BASH_SHELL_HINT

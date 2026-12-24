@@ -1,6 +1,6 @@
-"""TERMINAL_LOCAL_PERSISTENT end to end on a real local bash: on (the default) carries exported
-env vars between commands, off starts every command from the login-time env. cwd carries in
-both modes (file tools rely on it); plain shell vars never carry."""
+"""TERMINAL_LOCAL_PERSISTENT end to end on a real local bash: off (the default) starts every
+command from the login-time env, on (opt-in) carries exported env vars between commands. cwd
+carries in both modes (file tools rely on it); plain shell vars never carry."""
 
 import json
 
@@ -11,7 +11,7 @@ from tools.terminal_tool_lifecycle import cleanup_vm
 
 
 @pytest.mark.platforms("linux", "macos")
-@pytest.mark.parametrize("setting, exported", [(None, "yes"), ("true", "yes"), ("false", "none")])
+@pytest.mark.parametrize("setting, exported", [(None, "none"), ("true", "yes"), ("false", "none")])
 def test_local_persistent_controls_exports_but_cwd_always_carries(monkeypatch, tmp_path, setting, exported):
     monkeypatch.setenv("TERMINAL_ENV", "local")
     monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
@@ -33,19 +33,37 @@ def test_local_persistent_controls_exports_but_cwd_always_carries(monkeypatch, t
         cleanup_vm(_resolve_container_task_id(task_id))
 
 
-def test_local_persistent_defaults_on_and_reaches_the_environment(monkeypatch, tmp_path):
+def test_local_persistent_defaults_off_and_reaches_the_environment(monkeypatch, tmp_path):
     from tools.terminal_tool_lifecycle import _create_configured_env
 
     monkeypatch.delenv("TERMINAL_LOCAL_PERSISTENT", raising=False)
     config = _get_env_config()
-    assert config["local_persistent"] is True
-    for value, task in ((config["local_persistent"], "default"), (False, "off")):
+    assert config["local_persistent"] is False
+    for value, task in ((config["local_persistent"], "default"), (True, "on")):
         env = _create_configured_env({**config, "local_persistent": value}, "local", image="", cwd=str(tmp_path),
                                      timeout=30, task_id=f"local-persist-config-{task}", host_cwd=None)
         try:
             assert env._persist_env is value
         finally:
             env.cleanup()
+
+
+@pytest.mark.platforms("linux", "macos", "windows")
+def test_local_persistent_false_keeps_maven_opts_export_out_of_next_command(monkeypatch, tmp_path):
+    """Regression: an `export MAVEN_OPTS=...` in one command poisoned every later call (T24)."""
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    monkeypatch.setenv("TERMINAL_LOCAL_PERSISTENT", "false")
+    task_id = "local-persist-maven-opts"
+
+    def run(cmd):
+        return json.loads(terminal_tool(cmd, task_id=task_id))["output"].strip()
+
+    try:
+        run("export MAVEN_OPTS='-Xmx1g -Dfoo=bar' ; true")
+        assert run("echo ${MAVEN_OPTS:-unset}") == "unset"
+    finally:
+        cleanup_vm(_resolve_container_task_id(task_id))
 
 
 @pytest.mark.platforms("linux", "macos")

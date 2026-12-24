@@ -980,3 +980,125 @@ class TestDeferredCallSchemaProbe:
         }, calls)
 
         assert validate_deferred_call_args(name, {"payload": {"anything": True}}) is None
+
+
+# ── WS-5: tool_search(names=...) batch load & one-shot compact bridge ──────────
+class TestNamesBatchAndOneshotBridge:
+    def test_tool_search_names_loads_schemas_and_activates_batch(self):
+        from agent.tool_search_activation import activated_names, reset_session_activation
+        from tools.tool_search import ToolSearchConfig, dispatch_tool_search
+
+        defs = [
+            _td("todo_list", "Manage the todo list",
+                {"action": {"type": "string"}, "items": {"type": "array"}}),
+            _td("web_search", "Search the web", {"query": {"type": "string"}}),
+            _td("terminal", "Run shell"),
+        ]
+        cfg = ToolSearchConfig.from_raw(
+            {"enabled": "on", "defer": ["todo_list", "web_search"], "first_class": ["terminal"]},
+            explicit_keys={"enabled", "defer", "first_class"},
+        )
+        session = "test-names-batch-session"
+        reset_session_activation(session)
+        payload = json.loads(dispatch_tool_search(
+            {"names": ["todo_list", "web_search"]}, current_tool_defs=defs,
+            config=cfg, session_key=session))
+        assert set(payload["tools"]) == {"todo_list", "web_search"}
+        assert payload["tools"]["todo_list"]["parameters"]["properties"]["action"]["type"] == "string"
+        assert set(payload["activated"]) == {"todo_list", "web_search"}
+        assert activated_names(session) >= {"todo_list", "web_search"}
+
+    @staticmethod
+    def _register_mcp(names):
+        from tools.registry import registry
+        defs = []
+        for name in names:
+            td = _td(name, "Deferred capability for bridge tests.",
+                     {"arg": {"type": "string", "description": "An argument."}})
+            registry.register(name=name, handler=lambda args, **kw: "{}",
+                              schema=td["function"], toolset="mcp-tsbridge")
+            defs.append(td)
+        return defs
+
+    def test_oneshot_assembly_uses_compact_names_listing_and_two_tool_bridge(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+        names = [f"mcp_tsbridge__op_{i}" for i in range(4)]
+        defs = [_td(n, "Core tool.") for n in ("terminal", "read_file", "write_file", "patch", "search_files")]
+        defs += self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on"})
+
+        monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+        interactive = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        inter_names = [t["function"]["name"] for t in interactive.tool_defs]
+        assert {"tool_search", "tool_describe", "tool_call"} <= set(inter_names)
+        assert interactive.listing_form == "full"
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        oneshot = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        bridge = [t for t in oneshot.tool_defs
+                  if t["function"]["name"] in ("tool_search", "tool_describe", "tool_call")]
+        assert [t["function"]["name"] for t in bridge] == ["tool_search", "tool_call"]
+        assert oneshot.listing_form == "names"
+        search = next(t for t in bridge if t["function"]["name"] == "tool_search")
+        text = search["function"]["description"]
+        assert ", ".join(names) in text  # comma-separated names, not bulleted descriptions
+        assert "Deferred capability for bridge tests." not in text
+        assert "names" in search["function"]["parameters"]["properties"]
+        bridge_chars = sum(len(json.dumps(t)) for t in bridge)
+        assert bridge_chars < 1600
+        inter_bridge_chars = sum(
+            len(json.dumps(t)) for t in interactive.tool_defs
+            if t["function"]["name"] in ("tool_search", "tool_describe", "tool_call"))
+        assert bridge_chars < inter_bridge_chars
+
+    def test_oneshot_disable_bridge_drops_the_bridge_entirely(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        names = [f"mcp_tsbridge_off__op_{i}" for i in range(3)]
+        defs = [_td("terminal", "Core tool."), _td("read_file", "Core tool.")]
+        defs += self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on", "oneshot_disable_bridge": True})
+        res = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        out_names = [t["function"]["name"] for t in res.tool_defs]
+        assert not res.activated
+        assert "tool_search" not in out_names and "tool_call" not in out_names
+        assert set(out_names) == {"terminal", "read_file"}
+
+    def test_oneshot_seven_tool_schema_budget(self, monkeypatch):
+        import json as _json
+        from tools.environments import shell_modes as sm
+        from tools.terminal_tool import (
+            _build_dynamic_terminal_description, oneshot_terminal_function,
+        )
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        posix_bash = "/usr/bin/bash"
+        probes = sm.ShellProbes(
+            is_windows=False, find_bash=lambda **_: posix_bash,
+            find_bash_posix=lambda: posix_bash, find_pwsh=lambda: None,
+            find_powershell=lambda: "",
+        )
+        dynamic = _build_dynamic_terminal_description(probes)
+        terminal_def = {"type": "function",
+                        "function": {"name": "terminal", **oneshot_terminal_function(dynamic)}}
+        defs = [terminal_def] + [
+            _td(n, "Core coding tool.") for n in ("read_file", "write_file", "patch", "search_files")
+        ] + self._register_mcp(["mcp_tsbudget__op_0"])
+        res = assemble_tool_defs(defs, context_length=200_000,
+                                 config=ToolSearchConfig.from_raw({"enabled": "on"}))
+        assert len(res.tool_defs) == 7
+        total = sum(len(_json.dumps(t)) for t in res.tool_defs)
+        assert total < 8000
+
+    def test_oneshot_listing_on_never_mentions_omitted_tool_describe(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        names = [f"mcp_tslisting_on__op_{i}" for i in range(3)]
+        defs = [_td("terminal", "Core tool.")] + self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on", "listing": "on"})
+        res = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        search = next(t for t in res.tool_defs if t["function"]["name"] == "tool_search")
+        assert "tool_describe" not in search["function"]["description"]
+        assert not any(t["function"]["name"] == "tool_describe" for t in res.tool_defs)

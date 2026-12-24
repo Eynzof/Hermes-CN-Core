@@ -246,7 +246,7 @@ class TestShellFileOpsHelpers:
     def test_normalize_read_pagination_clamps_invalid_values(self):
         assert normalize_read_pagination(offset=0, limit=0) == (1, 1)
         assert normalize_read_pagination(offset=-10, limit=-5) == (1, 1)
-        assert normalize_read_pagination(offset="bad", limit="bad") == (1, 2000)
+        assert normalize_read_pagination(offset="bad", limit="bad") == (1, 400)
         assert normalize_read_pagination(offset=2, limit=999999) == (2, 2000)
 
 
@@ -299,7 +299,7 @@ class TestShellFileOpsHelpers:
             "then wc -c < '/c/Users/alice/notes.txt' 2>$null; "
         )
         assert "head -c 1000 '/c/Users/alice/notes.txt' 2>$null | base64" in probe
-        assert "sed -n '1,2000p' '/c/Users/alice/notes.txt' 2>$null | cut -b1-8001" in probe
+        assert "sed -n '1,400p' '/c/Users/alice/notes.txt' 2>$null | cut -b1-8001" in probe
         assert "wc -l < '/c/Users/alice/notes.txt'" in probe
         # The existence branch now also tests ``-L``: upstream widened it so a
         # DANGLING symlink reports "not a regular file" instead of "missing"

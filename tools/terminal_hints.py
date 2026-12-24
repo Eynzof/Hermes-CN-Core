@@ -10,9 +10,51 @@ from __future__ import annotations
 
 
 import re
+import sys
 from typing import Callable, Optional
 
 _SCAN_CHARS = 4000
+
+_MAVEN_CLASSWORLDS_RX = re.compile(
+    r"org\.codehaus\.plexus\.classworlds\.launcher\.Launcher"
+)
+_MAVEN_CLASSWORLDS_FAILURE_RX = re.compile(
+    r"ClassNotFoundException|Could not find or load main class|"
+    r"找不到或无法加载主类|\ufffd"
+)
+
+
+def _maven_classworlds_hint(
+    command: str, output: str, *, is_windows: bool | None = None
+) -> Optional[str]:
+    """Recovery hint for Maven's ``classworlds`` Launcher not being found.
+
+    Under Git Bash on Windows ``MSYS_NO_PATHCONV=1`` makes the extensionless
+    ``mvn`` POSIX script hand ``/c/...`` classpaths to native ``java.exe``,
+    which can never load them. ``is_windows`` is injectable for unit tests;
+    production reads ``sys.platform``.
+    """
+    if not _MAVEN_CLASSWORLDS_RX.search(output):
+        return None
+    if not _MAVEN_CLASSWORLDS_FAILURE_RX.search(output):
+        return None
+    windows = (sys.platform == "win32") if is_windows is None else is_windows
+    if windows:
+        return (
+            "Maven's POSIX `mvn` script passed MSYS `/c/...` classpaths to native java.exe. "
+            "Run `mvn.cmd` instead (e.g. `mvn.cmd test`, or the full "
+            "`C:/path/to/maven/bin/mvn.cmd`); do NOT hand-craft `java -cp ... Launcher` — "
+            "mvn.cmd uses native Windows paths and keeps MAVEN_ARGS/settings."
+        )
+    return (
+        "Maven could not load its classworlds launcher. Check `which mvn` and that "
+        "M2_HOME/MAVEN_HOME point at a complete Maven install; do not hand-craft "
+        "`java -cp ... Launcher`."
+    )
+
+
+def _maven_hint(command: str, output: str) -> Optional[str]:
+    return _maven_classworlds_hint(command, output)
 
 
 def _regex_hint(pattern: str, message: str | Callable[[str], str], flags: int = 0) -> Callable[[str, str], Optional[str]]:
@@ -53,6 +95,16 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
                 "Git merge conflict. Do not retry this command. Resolve the conflicted files "
                 "listed above (edit, then `git add`), then continue (`git rebase --continue` / "
                 "commit the merge) — or abort with `--abort`.", re.MULTILINE),
+    # Maven launch failures: hit on the first stderr lines well inside the scan window.
+    _maven_hint,
+    _regex_hint(r"maven\.multiModuleProjectDirectory\s+system property is not set",
+                "A raw `java -cp ... Launcher` start is missing Maven's launcher properties. "
+                "Do not hand-craft java -cp commands — run `mvn.cmd` (Windows) / `mvn` (POSIX) "
+                "so the script sets maven.multiModuleProjectDirectory and applies MAVEN_ARGS."),
+    _regex_hint(r"Option '-llr' is not supported starting with Maven",
+                "`-llr` was removed in Maven 3.9.1 — drop it. Point at the local repo with "
+                "`-Dmaven.repo.local=C:/path/to/m2` (forward slashes) and use `-o` only when "
+                "that repo is already populated."),
     _regex_hint(r"(?:bash: line \d+: |bash: |sh: \d*:? ?)?([\w.+-]+): command not found",
                 _missing_command_hint),
     # Almost always a venv-activation slip, not a missing dependency.

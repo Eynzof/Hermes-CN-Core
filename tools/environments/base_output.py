@@ -16,6 +16,7 @@ from typing import IO, Callable, Protocol
 
 from hermes_constants import get_hermes_home
 from tools.environments.fd_wait import open_fd_waiter
+from tools.environments.output_decode import make_stream_decoder
 from tools.tool_output_truncate import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -390,7 +391,7 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
     # baseline ``TextIOWrapper`` (which was constructed with ``encoding="utf-8", errors="replace"`` on
     # ``Popen``) so binary or mis-encoded output is preserved with U+FFFD substitution rather than
     # clobbering the whole buffer.
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder = make_stream_decoder()
     try:
         fd = stream.fileno()
     except Exception:  # mocks / in-memory adapters without a real descriptor

@@ -85,8 +85,8 @@ def _ssh_config_from_config(config: dict[str, Any]) -> dict:
 
 
 def _local_config_from_config(config: dict[str, Any]) -> dict:
-    """``local_config`` for :func:`_create_environment` (TERMINAL_LOCAL_PERSISTENT, default on)."""
-    return {"persistent": config.get("local_persistent", True)}
+    """``local_config`` for :func:`_create_environment` (TERMINAL_LOCAL_PERSISTENT, default off)."""
+    return {"persistent": config.get("local_persistent", False)}
 
 
 def _container_config_from_config(config: dict[str, Any]) -> dict:

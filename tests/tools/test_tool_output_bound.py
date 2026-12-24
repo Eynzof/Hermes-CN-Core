@@ -41,11 +41,12 @@ def test_oversize_builds_head_tail_envelope_with_recovery(tmp_path, monkeypatch)
     assert Path(path).read_text(encoding="utf-8") == content
     assert res.original_chars == len(content)
     assert res.original_tokens == (len(content) + 3) // 4
-    # Head/tail are snapped to line boundaries (no half-line previews).
+    # Head/tail are snapped to line boundaries (no half-line previews). Terminal is
+    # tail-weighted: 10+5 tokens of preview become ~30% head / ~70% tail (4/11 tokens).
     head_part = text.split("--- head (first ", 1)[1].split(") ---\n", 1)[1].split("\n--- tail", 1)[0]
-    assert head_part.endswith("\n") or len(head_part) <= 40
+    assert head_part.endswith("\n") or len(head_part) <= 18
     tail_part = text.split("--- tail (last ", 1)[1].split(") ---\n", 1)[1].split("\n--- ", 1)[0]
-    assert tail_part.endswith("\n") and len(tail_part) <= 20
+    assert tail_part.endswith("\n") and len(tail_part) <= 44
 
 
 def test_idempotent_on_existing_envelope():
@@ -115,3 +116,38 @@ def test_pageable_json_is_unwrapped_into_archive(tmp_path, monkeypatch):
     assert res.truncated
     spill = Path(res.spill_path).read_text(encoding="utf-8")
     assert raw in spill and "<tool-result-metadata>" in spill
+
+
+def test_terminal_preview_is_tail_weighted_while_others_keep_500_300(monkeypatch, tmp_path):
+    """Terminal logs carry their verdict at the tail (BUILD SUCCESS/FAILURE, test summary):
+    the same preview budget shifts ~30% head / ~70% tail; other tools keep the default split."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    lines = [f"[INFO] line {i:04d} " + ("x" * 80) for i in range(400)]
+    lines.append("BUILD SUCCESS - 12 tests passed, 0 failed")
+    content = "\n".join(lines) + "\n"
+    cfg = BudgetConfig(result_tokens=100, preview_head_tokens=500, preview_tail_tokens=300)
+
+    term = bound_tool_output(content, tool_name="terminal", tool_use_id="t-tail", config=cfg)
+    text = term.text
+    head_part = text.split("--- head (first ", 1)[1].split(") ---\n", 1)[1].split("\n--- tail", 1)[0]
+    tail_part = text.split("--- tail (last ", 1)[1].split(") ---\n", 1)[1].split("\n--- ", 1)[0]
+    # Total preview budget 800 tokens = 3200 chars -> head 960, tail 2240.
+    assert len(head_part) <= 960
+    assert len(tail_part) <= 2240
+    assert len(tail_part) > len(head_part) * 2
+    assert "BUILD SUCCESS" in tail_part
+
+    other = bound_tool_output(content, tool_name="generic_tool", tool_use_id="t-other", config=cfg)
+    otext = other.text
+    ohead = otext.split("--- head (first ", 1)[1].split(") ---\n", 1)[1].split("\n--- tail", 1)[0]
+    otail = otext.split("--- tail (last ", 1)[1].split(") ---\n", 1)[1].split("\n--- ", 1)[0]
+    assert len(ohead) > len(otail)  # 500/300 head-heavy default unchanged
+
+
+def test_legacy_preview_size_tail_zero_stays_head_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    content = "\n".join(f"line {i} " + ("x" * 60) for i in range(200)) + "\n"
+    cfg = BudgetConfig(result_tokens=100, preview_head_tokens=20, preview_tail_tokens=0)
+    res = bound_tool_output(content, tool_name="terminal", tool_use_id="t-legacy", config=cfg)
+    assert "--- head (first " in res.text
+    assert "--- tail (last " not in res.text

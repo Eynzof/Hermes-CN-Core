@@ -25,7 +25,8 @@ from tools.binary_extensions import has_binary_extension
 from tools.skill_provenance import is_background_review
 from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
-from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
+from tools.file_operations_common import (
+    DEFAULT_READ_LIMIT, MAX_SEARCH_CONTEXT, count_conflict_blocks, summarize_unified_diff)
 from tools import file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -961,6 +962,60 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+def _patch_diff_mode() -> str:
+    """``file_tools.patch_diff_mode``: "compact" (default) | "full" | "range"."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        section = (load_config_readonly() or {}).get("file_tools")
+        raw = section.get("patch_diff_mode", "compact") if isinstance(section, dict) else "compact"
+        mode = str(raw or "compact").strip().lower()
+        return mode if mode in ("compact", "full", "range") else "compact"
+    except Exception:  # health: allow BLE001 -- config read failure keeps the compact default
+        return "compact"
+
+
+def _compact_patch_payload(result_dict: dict, *, call_mode: str) -> None:
+    """Rewrite the serialized patch payload per ``file_tools.patch_diff_mode``.
+
+    ``full`` keeps the historical unified diff untouched. ``range`` drops it. ``compact``
+    (default) drops the redundant full diff when the edit was an exact clean replace
+    (``changed_lines`` already names the edited ranges), keeps a bounded <=400-char
+    snippet for fuzzy/non-exact matches so adjusted boundaries stay reviewable, and caps
+    a V4A multi-file diff at 400 chars."""
+    diff = result_dict.get("diff")
+    if not isinstance(diff, str) or not diff:
+        return
+    mode = _patch_diff_mode()
+    if mode == "full":
+        return
+    changed = result_dict.get("changed_lines")
+    if not isinstance(changed, str) or not changed:
+        summary, _ = summarize_unified_diff(diff)
+        if summary:
+            result_dict["changed_lines"] = summary
+            changed = summary
+    if mode == "range":
+        result_dict.pop("diff", None)
+        return
+    # compact
+    if call_mode == "patch":
+        if len(diff) > 400:
+            result_dict["diff"] = diff[:400].rstrip() + "\n… (diff truncated; see changed_lines)"
+        return
+    if result_dict.get("note"):
+        _summary, snippet = summarize_unified_diff(diff)
+        bounded = snippet or diff
+        if len(bounded) > 400:
+            bounded = bounded[:400].rstrip() + "…"
+        result_dict["diff"] = bounded
+        return
+    if changed:
+        result_dict.pop("diff", None)
+        return
+    if len(diff) > 400:
+        result_dict["diff"] = diff[:400].rstrip() + "…"
+
+
 def patch_tool(mode: str = "replace", path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,
@@ -1050,6 +1105,8 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
+        if not result_dict.get("error"):
+            _compact_patch_payload(result_dict, call_mode=mode)
         return orjson.dumps(result_dict).decode('utf-8')
     except Exception as e:
         return tool_error(str(e))
@@ -1063,6 +1120,13 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
     """Search for content or files."""
     try:
         offset, limit = normalize_search_pagination(offset, limit)
+        try:
+            _raw_context = int(context)
+        except (TypeError, ValueError):
+            _raw_context = 0
+        _raw_context = max(0, _raw_context)
+        _context_clamped = _raw_context > MAX_SEARCH_CONTEXT
+        context = min(_raw_context, MAX_SEARCH_CONTEXT)
 
         # Pagination args (and order) are part of the key so paging through truncated
         # results doesn't trip the repeated-search guard.
@@ -1116,6 +1180,12 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                     secret_file=_is_secret_file_arg(_resolved_match_path(m.path, task_id)))
         result_dict = result.to_dict(densify=True)
 
+        if _context_clamped:
+            result_dict["_note"] = (
+                f"context was clamped from {_raw_context} to {MAX_SEARCH_CONTEXT} lines. "
+                "For a larger block, read the file with read_file(offset=..., limit=...) at the matched line."
+            )
+
         if omitted:
             result_dict["_omitted"] = (
                 f"{omitted} result(s) omitted because they target credential, "
@@ -1134,10 +1204,15 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         # Structured like ``_warning`` above: text appended after the JSON
         # breaks every json.loads consumer (execute_code RPC, strict tool-message
         # providers) — #90322.
-        if result_dict.get("truncated"):
+        _total_count = result_dict.get("total_count", 0) or 0
+        if result_dict.get("truncated") or _total_count >= 50:
             result_dict["_hint"] = (
-                f"Results truncated. Use offset={offset + limit} to see more, "
-                "or narrow with a more specific pattern or file_glob."
+                f"Broad match ({_total_count}"
+                + ("+" if result_dict.get("truncated") else "")
+                + " results): narrow the regex, add file_glob, or use output_mode='files_only' "
+                "to locate files first"
+                + (f"; use offset={offset + limit} to see more." if result_dict.get("truncated")
+                   else "; then read the matched file at the line shown.")
             )
         return orjson.dumps(result_dict).decode('utf-8')
     except Exception as e:
@@ -1165,13 +1240,13 @@ READ_FILE_SCHEMA = {
     # route we trust (_read_file_schema_overrides). Scanned-page coverage
     # teaching lives in the response-time NEEDS-OCR warning
     # (read_extract.py); the schema doesn't pre-teach it.
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Do not re-read a file just edited with patch/write_file to confirm — those verify on disk themselves. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 2000, max: 2000). Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 400, max: 2000). Locate symbols with search_files first and read targeted offset/limit slices rather than re-reading whole files. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
         },
         "required": ["path"]
     }
@@ -1208,8 +1283,8 @@ PATCH_SCHEMA = {
     "description": (
         "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. "
         "Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. "
-        "Returns a unified diff. Auto-runs syntax checks after editing. "
-        "Finds a unique string and replaces it."
+        "Returns modified line ranges (and lint status); verified on disk — do not re-read just to confirm. "
+        "Auto-runs syntax checks after editing. Finds a unique string and replaces it."
     ),
     "parameters": {
         "type": "object",
@@ -1312,7 +1387,7 @@ SEARCH_FILES_SCHEMA = {
             "offset": {"type": "integer", "description": "Skip first N results for pagination.", "default": 0},
             "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
             "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.", "default": "content"},
-            "context": {"type": "integer", "description": "Content search only: lines of context before and after each match.", "default": 0}
+            "context": {"type": "integer", "description": "Content search only: lines of context before and after each match (default: 0, max: 5; use read_file for larger blocks).", "default": 0, "maximum": 5}
         },
         "required": ["pattern"]
     }

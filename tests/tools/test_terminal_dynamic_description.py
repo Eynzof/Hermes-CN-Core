@@ -199,7 +199,7 @@ def test_static_description_contains_phrases_the_dynamic_path_rewrites():
     # The dynamic build is a set of str.replace() calls; if the static text drifts
     # they become silent no-ops and the model sees the Linux phrasing on Windows.
     for phrase in (
-        "Execute shell commands on a Linux environment.",
+        "Execute shell commands.",
         "The host OS, shell, and terminal backend are stated in your environment section",
         "Do NOT use cat/head/tail (use read_file)",
         "grep/rg/find/ls (use search_files)",
@@ -208,6 +208,8 @@ def test_static_description_contains_phrases_the_dynamic_path_rewrites():
         "Pipe git output to cat if it might page.",
     ):
         assert phrase in TERMINAL_TOOL_DESCRIPTION
+    # The static fallback must never claim a platform; the dynamic path states the real one.
+    assert "Linux environment" not in TERMINAL_TOOL_DESCRIPTION
 
 
 def test_build_keeps_the_schema_serializable_for_api_calls():

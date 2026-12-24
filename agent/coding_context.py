@@ -91,12 +91,17 @@ CODING_AGENT_GUIDANCE = (
     "Change via tools, not chat: edit with `patch`/`write_file` — never print code blocks as a "
     "substitute; apply, then summarise. Match project style (AGENTS.md/CLAUDE.md/.cursorrules win); "
     "no drive-by refactors; add the imports/deps your code requires. If an edit fails, re-read for "
-    "current exact contents; after two failed patches, rewrite the function/file with `write_file`.\n"
+    "current exact contents; after two failed patches, rewrite the function/file with `write_file`. "
+    "Prefer standard library parsers/utilities (e.g. urllib.parse, json, pathlib) over hand-rolled "
+    "string splitting for standard formats.\n"
     "\n"
     "Verify and stop: use `terminal` for git/builds/tests; confirm tests/linter/build pass before "
-    "claiming done. Terminal state persists across calls: cwd and exported env vars carry forward. "
-    "Activate a virtualenv or export setup vars once, then reuse instead of re-sourcing it before "
-    "every test command. Fix root-cause classes — check sibling call paths. Stop after ~3 linter "
+    "claiming done. Pass per-command env vars inline and prefer terminal(workdir=...) for "
+    "subdirectory builds/tests instead of stateful cd. For stateful classes/objects (stacks, queues, "
+    "caches, buffers, counters), test repeated and interleaved calls on the same instance and assert "
+    "observable internal state invariants (never rely on print-only checks or return values alone); "
+    "ensure per-operation buffers reset cleanly rather than accumulating stale state across calls. "
+    "Fix root-cause classes — check sibling call paths. Stop after ~3 linter "
     "attempts on a file, then ask. Track multi-step work with `todo_list`; reference code as `path:line`.\n"
     "\n"
     "Respect the repo: no commit/push unless asked; never read, print, or commit secrets — leave "
@@ -245,6 +250,16 @@ def _detect_profile(mode: str, platform: str, cwd: Path) -> ContextProfile:
         return CODING_PROFILE
     git_root = _git_root(cwd)
     if git_root is not None and git_root != _home() and _has_code_files(git_root):
+        return CODING_PROFILE
+    # Standalone (non-git, manifest-less) code workspace, e.g. a ClassEval task folder holding
+    # solution.py + smoke_check.py. $HOME itself, the shared temp root itself and filesystem
+    # roots never qualify; prose-only dirs have no _CODE_EXTENSIONS files and stay general.
+    resolved = cwd.resolve()
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except Exception:
+        temp_root = None
+    if resolved not in (_home(), temp_root) and resolved.parent != resolved and _has_code_files(resolved):
         return CODING_PROFILE
     return GENERAL_PROFILE
 

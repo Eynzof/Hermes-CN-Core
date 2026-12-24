@@ -59,6 +59,12 @@ ONESHOT_SKILLS_LOAD_GUIDANCE = (
     "(testing, debugging, review methodology) for work you already know how to do.\n"
 )
 
+# Replaces PLATFORM_HINTS["cli"] (~350 chars of plain-text/MEDIA boilerplate) in a one-shot CLI run.
+ONESHOT_CLI_PLATFORM_HINT = (
+    "You are running in non-interactive one-shot CLI mode. Write concise, direct output; "
+    "state file paths in plain text."
+)
+
 
 def agent_is_oneshot(agent: Any) -> bool:
     """:func:`is_single_query_session`, frozen on *agent* at its first tool build so a later MCP refresh or
@@ -70,11 +76,24 @@ def agent_is_oneshot(agent: Any) -> bool:
     return cached
 
 
-def oneshot_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """*tools* with ``delegate_task`` swapped for its one-shot variant (no live-control parameters)."""
+def joined_delegate_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*tools* with ``delegate_task`` swapped for its joined variant (no live-control parameters).
+    Used by one-shot sessions AND gateway sessions that join their delegations in-turn."""
     from tools.delegate_tool import oneshot_delegate_function
     return [
         {**tool, "function": oneshot_delegate_function(tool["function"])}
         if (tool.get("function") or {}).get("name") == "delegate_task" else tool
+        for tool in tools
+    ]
+
+
+def oneshot_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*tools* as a one-shot session carries them: joined ``delegate_task`` plus the slim
+    ``terminal`` schema (core coding params only — daemon/PTY params stay accepted via compat_args)."""
+    from tools.terminal_tool import oneshot_terminal_function
+    tools = joined_delegate_tool_schemas(tools)
+    return [
+        {**tool, "function": oneshot_terminal_function(tool["function"])}
+        if (tool.get("function") or {}).get("name") == "terminal" else tool
         for tool in tools
     ]

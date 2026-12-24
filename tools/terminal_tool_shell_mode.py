@@ -154,7 +154,7 @@ def build_dynamic_description(probes=None) -> dict:
         platform_env = "Execute shell commands on a Linux environment"
 
     description = TERMINAL_TOOL_DESCRIPTION.replace(
-        "Execute shell commands on a Linux environment.", platform_env + "."
+        "Execute shell commands.", platform_env + ".", 1
     )
     # Name the available modes, the default, and — when one is missing — that
     # asking for it is an error rather than a silent switch.
@@ -212,9 +212,8 @@ def _narrow_shell_enum(shell_spec: dict, available) -> None:
     if not missing:
         return
     shell_spec["description"] = (
-        f"Shell for THIS command. 'auto' (the default) always runs {runnable[0]} here — "
-        f"this host cannot run {' and '.join(missing)}, so nothing is detected and "
-        f"{' and '.join(missing)} returns an error instead of running another shell. "
+        f"Shell: 'auto' runs {runnable[0]}; "
+        f"{' and '.join(missing)} disabled (nothing detected, asking errors). "
         f"Available: {', '.join(shell_spec['enum'])}."
     )
 
@@ -323,9 +322,7 @@ SHELL_PROPERTY = {
     "enum": list(SCHEMA_MODES),
     "default": MODE_AUTO,
     "description": (
-        "Shell for THIS command (local backend). 'auto' (default) picks bash or PowerShell "
-        "from the command's syntax when this host runs both; 'bash' (POSIX/Git Bash) and "
-        "'pwsh' (PowerShell 7, else 5.1 with 7-syntax down-levelled) force one. A mode "
-        "this host cannot run errors instead of running the other shell."
+        "Shell for THIS command: 'auto' (default) picks from syntax when both run; "
+        "'bash'/'pwsh' force one; unavailable errors."
     ),
 }

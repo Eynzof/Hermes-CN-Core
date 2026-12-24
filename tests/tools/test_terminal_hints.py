@@ -1,5 +1,6 @@
 """Tests for tools/terminal_hints.py — output-pattern failure hints."""
 
+import json
 import shlex
 import subprocess
 from unittest.mock import patch as mock_patch
@@ -7,7 +8,12 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from terminal_backends.environment_session_env import _wrap_command_script
-from tools.terminal_hints import annotate_failure, annotate_masked_success
+from tools.terminal_hints import (
+    _maven_classworlds_hint,
+    annotate_failure,
+    annotate_masked_success,
+    precheck_command,
+)
 
 
 class TestAnnotateFailureBasics:
@@ -245,4 +251,143 @@ class TestMaskedSuccess:
                 "error: could not compile x\n",
             )
             is None
+        )
+
+
+class TestExtendedBuildAndRuntimeHints:
+    """P-157: build/test failure hints (Maven, pytest, jest, Node, exit 137)."""
+
+    @pytest.mark.parametrize("failure_line", [
+        "Error: Could not find or load main class org.codehaus.plexus.classworlds.launcher.Launcher",
+        "错误: 找不到或无法加载主类 org.codehaus.plexus.classworlds.launcher.Launcher",
+        "java.lang.ClassNotFoundException: org.codehaus.plexus.classworlds.launcher.Launcher",
+        "\ufffd\ufffd: org.codehaus.plexus.classworlds.launcher.Launcher",
+    ])
+    def test_maven_classworlds_hint_handles_windows_and_posix_explicitly(self, failure_line):
+        win_hint = _maven_classworlds_hint("mvn test", failure_line, is_windows=True)
+        posix_hint = _maven_classworlds_hint("mvn test", failure_line, is_windows=False)
+        assert win_hint and "mvn.cmd" in win_hint and "java -cp" in win_hint
+        assert posix_hint and "which mvn" in posix_hint and "mvn.cmd" not in posix_hint
+
+    def test_maven_multimodule_and_llr_hints(self):
+        mm = annotate_failure(
+            "java -cp x Launcher", 1,
+            "Error: -Dmaven.multiModuleProjectDirectory system property is not set.",
+        )
+        assert mm and "mvn.cmd" in mm
+        llr = annotate_failure(
+            "mvn -llr test", 1,
+            "Option '-llr' is not supported starting with Maven 3.9.1",
+        )
+        assert llr and "-Dmaven.repo.local" in llr
+
+    def test_pytest_not_importable_hint_is_accurate_and_does_not_steal_other_modules(self):
+        hint = annotate_failure("python -m pytest", 1, "No module named 'pytest'")
+        assert hint and "venv" in hint and "PYTHONPATH=src" in hint
+        assert "Only `pip install pytest` if it is genuinely absent" in hint
+
+        other = annotate_failure(
+            "python -m pytest", 1,
+            "ModuleNotFoundError: No module named 'pytest_cov'",
+        )
+        assert other and "pytest_cov" in other and "PYTHONPATH=src" not in other
+
+    def test_jest_node_and_exit_137_hints(self):
+        jest_hint = annotate_failure("npx jest a.test.js", 1, "No tests found, exiting with code 1")
+        assert jest_hint and "--testRegex" in jest_hint
+
+        node_hint = annotate_failure(
+            "node index.js", 1, "Error: Cannot find module './missing-helper'",
+        )
+        assert node_hint and "./missing-helper" in node_hint
+
+        oom_hint = annotate_failure("python train.py", 137, "")
+        assert oom_hint and "137" in oom_hint and "SIGKILL" in oom_hint
+
+
+class TestPrecheckCommand:
+    """P-157: deterministic command precheck refuses broken syntax without rewriting."""
+
+    @pytest.mark.parametrize("command", [
+        "PYTHONPATH=src;lib/extra python -m pytest",
+        "cd app && CLASSPATH=a.jar;lib/b.jar java Main",
+        "NODE_PATH=a;b/c node app.js",
+    ])
+    def test_rejects_unquoted_semicolon_path_list(self, command):
+        problem = precheck_command(command)
+        assert problem is not None
+        assert "Quote" in problem or "export" in problem
+
+    @pytest.mark.parametrize("command", [
+        "",
+        "   ",
+        "PYTHONPATH='src;lib/extra' python -m pytest",
+        'PYTHONPATH="src;lib/extra" python -m pytest',
+        "PYTHONPATH=src python -m pytest",
+        "PYTHONPATH=src;./run.sh",
+        "PYTHONPATH=src;/usr/bin/python3 test.py",
+        "PYTHONPATH=src;python3 -m pytest",
+        "FOO=a;b/c echo ok",
+    ])
+    def test_allows_valid_assignments_and_commands(self, command):
+        assert precheck_command(command) is None
+
+    @pytest.mark.parametrize(("command", "expected_snippet"), [
+        ("mvn -llr test", "-Dmaven.repo.local"),
+        ("cd repo && mvn.cmd --legacy-local-repository package", "-Dmaven.repo.local"),
+        ("mvn test -Dmaven.repo.local /work/m2", "-Dmaven.repo.local=/work/m2"),
+        ("mvnw test -Dtest FooTest", "-Dtest=FooTest"),
+    ])
+    def test_rejects_removed_maven_flags_and_split_define(self, command, expected_snippet):
+        problem = precheck_command(command)
+        assert problem is not None and expected_snippet in problem
+
+    @pytest.mark.parametrize("command", [
+        "mvn test -DskipTests",
+        "mvn -DskipTests test",
+        "mvn -DskipTests surefire:test",
+        "mvn test -Dmaven.repo.local=/work/m2 -o",
+        "mvn test -DskipTests && echo done",
+        "mvn package -DskipTests | tail -20",
+        "mvn test -DskipTests > build.log 2>&1",
+        "mvn test -DskipTests 2>&1",
+        "mvn test && gcc -DDEBUG main.c",
+        "echo mvn -llr",
+        "git branch -D old-branch",
+    ])
+    def test_allows_valid_maven_compound_commands_and_redirections(self, command):
+        assert precheck_command(command) is None
+
+    def test_terminal_tool_pre_exec_block_wires_precheck(self, tmp_path):
+        from tools.terminal_tool import _Rejected, _pre_exec_block
+        from tools.terminal_tool_guards import command_precheck_block
+
+        raw = command_precheck_block("mvn -llr test")
+        assert raw is not None
+        parsed = json.loads(raw)
+        assert parsed["status"] == "error"
+        assert parsed["exit_code"] == -1
+        assert "-Dmaven.repo.local" in parsed["error"]
+
+        with pytest.raises(_Rejected) as exc_info:
+            _pre_exec_block(
+                "mvn -llr test",
+                env=object(),
+                env_type="docker",
+                cwd=str(tmp_path),
+                workdir=None,
+                session_key="sess-precheck",
+            )
+        rejected = json.loads(exc_info.value.result_json)
+        assert rejected["status"] == "error"
+        assert "-Dmaven.repo.local" in rejected["error"]
+
+        # Valid command passes through _pre_exec_block untouched.
+        _pre_exec_block(
+            "mvn test -DskipTests && echo ok",
+            env=object(),
+            env_type="docker",
+            cwd=str(tmp_path),
+            workdir=None,
+            session_key="sess-precheck",
         )

@@ -4,7 +4,6 @@ checkpoint for crash recovery, session-scoped tracking for gateway reset protect
 Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their sandbox.
 """
 
-import codecs
 from contextlib import suppress
 import logging
 import os
@@ -21,6 +20,7 @@ from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
+from terminal_backends.output_decode import make_stream_decoder
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from terminal_backends.process_registry_windows_shell import _git_bash_background_command, _windows_powershell_bg_argv  # [CN-fork] P-016/P-019, P-131
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -934,9 +934,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # reader can wake between them; strip leading noise from every chunk until the
         # process has produced real output, not just from the first read.
         head_noise = True
-        # A split multibyte UTF-8 char would become U+FFFD with stateless decoding; the
-        # incremental decoder holds the partial sequence until the rest arrives.
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # (openclaw/openclaw#112325)
+        # A split multibyte char would become U+FFFD with stateless decoding; on Windows
+        # mixed UTF-8 / CP936 (GBK) lines also need line-aware fallback decoding (P-155).
+        decoder = make_stream_decoder()  # (openclaw/openclaw#112325)
 
         def _append_chunk(chunk: str):
             nonlocal head_noise
@@ -1082,10 +1082,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _pty_reader_loop(self, session: ProcessSession):
         """Background thread: read output from a PTY process."""
         pty = session._pty
-        # Same split-multibyte handling as _reader_loop.
-        # PTY reads can split a multibyte UTF-8 character across chunks just like pipe reads — hold partial
-        # sequences until the rest arrives. (Ported from openclaw/openclaw#112325.)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        # Same split-multibyte / Windows GBK line-aware handling as _reader_loop (P-155).
+        decoder = make_stream_decoder()
         # Programs in a PTY can block waiting for replies to device-status / window-size /
         # cursor-position / DEC private-mode queries. Answer the bounded set and strip the
         # queries from captured output. POSIX only: Windows ConPTY is a real console host that

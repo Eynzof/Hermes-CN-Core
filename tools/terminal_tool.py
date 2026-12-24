@@ -1140,7 +1140,8 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
-    gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+    command_precheck_block, gateway_lifecycle_block, locked_skill_block, self_repo_block,
+    trailing_amp_background_command,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
@@ -1711,26 +1712,25 @@ def _pre_exec_block(
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
-    Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
+    Order matters: gateway lifecycle, dangerous-workdir check, local self-repo/skill
+    guards, then deterministic command precheck (never rewrites, never relaxes approval).
     """
-    blocked = gateway_lifecycle_block(
+    if blocked := gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
-    )
-    if blocked:
+    ):
         raise _Rejected(blocked)
     if workdir:
-        workdir_error = _validate_workdir(workdir)
-        if workdir_error:
+        if workdir_error := _validate_workdir(workdir):
             logger.warning("Blocked dangerous workdir: %s (command: %s)",
                            workdir[:200], _safe_command_preview(command))
             raise _Rejected(_error_json(workdir_error, status="blocked"))
         _refuse_missing_local_workdir(workdir, env)
-    if env_type == "local":
-        blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
-                   or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
-        if blocked:
-            raise _Rejected(blocked)
+    if blocked := (
+        (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
+         or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
+        if env_type == "local" else None
+    ) or command_precheck_block(command):
+        raise _Rejected(blocked)
 
 
 _PTY_DISABLED_REASON = (

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from tools.terminal_hints import precheck_command
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -693,3 +694,16 @@ def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], sessio
         return None
     logger.warning("Blocked write to a locked skill (command: %s)", _safe_command_preview(command))
     return _blocked_json(f"Blocked: {reason}", "blocked")
+
+
+def command_precheck_block(command: str) -> Optional[str]:
+    """Refuse commands deterministically broken before the shell runs them (P-157).
+
+    Never rewrites the command and never relaxes approval. Returns the JSON error
+    string when rejected, else None.
+    """
+    problem = precheck_command(command)
+    if not problem:
+        return None
+    logger.info("Terminal command precheck rejected: %s", _safe_command_preview(command))
+    return json.dumps({"output": "", "exit_code": -1, "error": problem, "status": "error"}, ensure_ascii=False)

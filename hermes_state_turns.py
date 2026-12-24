@@ -11,6 +11,8 @@ text:
   already decodes and the model-facing copy already strips, so no column,
   migration or model-context change is involved. History reads return them
   at the top level of every row (:func:`promote_turn_identity`).
+* :func:`open_turn_identities` gives a history read the same labels for the
+  turn that is still running (P-153), without writing anything.
 * :func:`record_turn_failure` stores a failed turn in the ``turn_failures``
   table. It is deliberately NOT a ``messages`` row: model context,
   compression, FTS, message counts and exports never see it, and older
@@ -172,6 +174,58 @@ def max_message_id(db: Any, session_id: str) -> int:
     return int(row[0] or 0) if row is not None else 0
 
 
+def _turn_row_labels(
+    db: Any,
+    conn: sqlite3.Connection,
+    session_ids: list[str],
+    turn_id: str,
+    after_id: int,
+    min_timestamp: Optional[float],
+    client_message_id: Optional[str],
+) -> list[tuple[int, dict[str, Any], dict[str, Any]]]:
+    """``(row id, stored metadata, identity)`` of the rows ``turn_id`` wrote.
+
+    The one place that decides which rows a turn owns and what they are called:
+    :func:`tag_turn_messages` stores the answer when the turn ends and
+    :func:`open_turn_identities` returns the same answer while it runs. A row
+    another turn labelled is left out; one this turn already labelled is
+    returned with its stored identity.
+    """
+    placeholders = ",".join("?" for _ in session_ids)
+    rows = conn.execute(
+        "SELECT id, role, content, display_kind, display_metadata, timestamp "
+        f"FROM messages WHERE session_id IN ({placeholders}) AND id > ? "
+        "AND _compressed_summary = 0 ORDER BY id",
+        (*session_ids, int(after_id)),
+    ).fetchall()
+    asks = 0
+    found = []
+    for row in rows:
+        meta = _decode_meta(row["display_metadata"])
+        if meta is None:
+            continue
+        if meta.get("turn_id"):
+            if meta["turn_id"] == turn_id:
+                found.append((int(row["id"]), meta, {
+                    k: meta[k] for k in ROW_IDENTITY_KEYS if meta.get(k) not in (None, "")}))
+            continue
+        if min_timestamp is not None and float(row["timestamp"] or 0) < min_timestamp:
+            continue
+        role = str(row["role"] or "")
+        identity: dict[str, Any] = {"turn_id": turn_id}
+        if _is_user_ask(role, _decode_text(db, row["content"]), row["display_kind"], meta):
+            identity["message_id"] = user_message_id(turn_id, asks)
+            if asks == 0 and client_message_id:
+                identity["client_message_id"] = client_message_id
+            asks += 1
+        elif role in ("assistant", "tool"):
+            identity["message_id"] = assistant_message_id(turn_id)
+        else:
+            identity["message_id"] = f"{turn_id}:{role or 'row'}:{row['id']}"
+        found.append((int(row["id"]), meta, identity))
+    return found
+
+
 def tag_turn_messages(
     db: Any,
     session_ids: Iterable[str],
@@ -203,40 +257,20 @@ def tag_turn_messages(
     ids = [sid for sid in dict.fromkeys(session_ids) if sid]
     if not ids or not turn_id:
         return 0
-    placeholders = ",".join("?" for _ in ids)
+    seq_fields = _seq_fields(seq)
 
     def _do(conn: sqlite3.Connection) -> int:
-        rows = conn.execute(
-            "SELECT id, role, content, display_kind, display_metadata, timestamp "
-            f"FROM messages WHERE session_id IN ({placeholders}) AND id > ? "
-            "AND _compressed_summary = 0 ORDER BY id",
-            (*ids, int(after_id)),
-        ).fetchall()
-        asks = 0
         labelled = 0
-        seq_fields = _seq_fields(seq)
-        for row in rows:
-            meta = _decode_meta(row["display_metadata"])
-            if meta is None or meta.get("turn_id"):
+        for row_id, meta, identity in _turn_row_labels(
+            db, conn, ids, turn_id, after_id, min_timestamp, client_message_id
+        ):
+            if meta.get("turn_id"):
                 continue
-            if min_timestamp is not None and float(row["timestamp"] or 0) < min_timestamp:
-                continue
-            role = str(row["role"] or "")
-            if _is_user_ask(role, _decode_text(db, row["content"]), row["display_kind"], meta):
-                message_id = user_message_id(turn_id, asks)
-                if asks == 0 and client_message_id:
-                    meta["client_message_id"] = client_message_id
-                asks += 1
-            elif role in ("assistant", "tool"):
-                message_id = assistant_message_id(turn_id)
-            else:
-                message_id = f"{turn_id}:{role or 'row'}:{row['id']}"
-            meta["turn_id"] = turn_id
-            meta["message_id"] = message_id
+            meta.update(identity)
             meta.update(seq_fields)
             conn.execute(
                 "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                (json.dumps(meta), row["id"]),
+                (json.dumps(meta), row_id),
             )
             labelled += 1
         return labelled
@@ -449,6 +483,32 @@ def identity_by_row_id(db: Any, row_ids: Iterable[Any]) -> dict[int, dict[str, A
     except (sqlite3.Error, AttributeError, TypeError):  # TypeError: no SQLite holder
         logger.debug("turn identity lookup skipped", exc_info=True)
     return found
+
+
+def open_turn_identities(
+    db: Any, session_ids: Iterable[str], open_turn: Optional[dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """CN fork (P-153): identity of the rows a still-running turn has written so far.
+
+    Rows get their stored label only when the turn ends, so a history read in
+    the middle of a turn used to return its rows without a ``turn_id`` and the
+    client had to guess which live reply they belong to. ``open_turn`` is
+    ``tui_gateway.session_history.open_turn_for``'s answer. Read-only: nothing
+    is written, and the ids are the ones the end of the turn will store.
+    ``turn_open`` tells the client the rows are not the whole turn yet.
+    """
+    if not open_turn:
+        return {}
+    ids = [sid for sid in dict.fromkeys([*open_turn["session_ids"], *session_ids]) if sid]
+    try:
+        with _holder(db)._read_ctx() as conn:
+            labels = _turn_row_labels(
+                db, conn, ids, open_turn["turn_id"], open_turn["after_id"],
+                open_turn.get("min_timestamp"), open_turn.get("client_message_id"))
+    except (sqlite3.Error, AttributeError, TypeError):  # TypeError: no SQLite holder
+        logger.debug("open turn identity skipped", exc_info=True)
+        return {}
+    return {row_id: {**identity, "turn_open": True} for row_id, _meta, identity in labels}
 
 
 def merge_turn_failures(

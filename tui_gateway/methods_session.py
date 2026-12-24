@@ -1950,9 +1950,13 @@ def _(rid, params: dict, session: dict) -> dict:
     include_failed_turns = _flag(params, "include_failed_turns")
     if row_session:
         import hermes_state_turns
+        from tui_gateway.session_history import open_turn_for
+        open_turn = open_turn_for([row_session])  # P-153: a running turn's rows are labelled on read
 
         def _read_turn_rows(holder):
             identities = hermes_state_turns.identity_by_row_id(holder, [m.get("row_id") for m in messages])
+            for row_id, identity in hermes_state_turns.open_turn_identities(holder, [row_session], open_turn).items():
+                identities.setdefault(row_id, identity)
             failures = (hermes_state_turns.get_turn_failures(holder, _turn_lineage(holder, row_session))
                         if include_failed_turns else [])
             return identities, failures

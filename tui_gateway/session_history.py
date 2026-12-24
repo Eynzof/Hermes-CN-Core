@@ -559,6 +559,38 @@ def _note_turn_db_watermark(session: dict) -> None:
         turn["db_session_key"] = key
 
 
+def open_turn_for(session_ids) -> dict | None:
+    """CN fork (P-153): the running turn of a stored session, for a history read in this process.
+
+    ``{turn_id, client_message_id, after_id, min_timestamp, session_ids}`` (the arguments
+    ``_record_turn_outcome`` will label the rows with), or None when no turn of these sessions is
+    running here. Reads the live table only; never builds or resumes a session."""
+    wanted = {str(s) for s in session_ids if s}
+    from tui_gateway import server
+    for session in list(server._sessions.values()):  # no lock: a history read never waits on a session
+        turn = session.get("inflight_turn")
+        if not isinstance(turn, dict) or not session.get("running") or turn.get("outcome_recorded"):
+            continue
+        key = str(session.get("session_key") or "")
+        start_key = str(turn.get("db_session_key") or key)
+        turn_id = turn.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id or not wanted & {key, start_key}:
+            continue
+        after_id = turn.get("db_watermark")
+        if not isinstance(after_id, int):
+            # The prompt's row is stored at submit, before the turn thread notes the watermark.
+            staged = (session.get("_submit_user_row") or {}).get("_row_id")
+            if not isinstance(staged, int):
+                continue
+            after_id = staged - 1
+        started_at = turn.get("started_at")
+        return {
+            "turn_id": turn_id, "client_message_id": turn.get("client_message_id") or None,
+            "after_id": after_id, "min_timestamp": (float(started_at) - 5.0) if started_at else None,
+            "session_ids": [k for k in dict.fromkeys((start_key, key)) if k]}
+    return None
+
+
 def _record_turn_outcome(
     session: dict, *, sid: str = "", status: str, error: Any = None,
     error_surface: Optional[dict] = None, display_text: str = "",

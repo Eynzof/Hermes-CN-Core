@@ -59,6 +59,61 @@ ONESHOT_SKILLS_LOAD_GUIDANCE = (
     "(testing, debugging, review methodology) for work you already know how to do.\n"
 )
 
+# One-shot CODING sessions list skill NAMES only: the measured trajectory never loaded a skill, and the
+# ~2 kB of descriptions is re-paid on the first request of a run that ends minutes later. skill_view
+# still returns the full description for any name, so nothing is lost — only the index shrinks.
+ONESHOT_SKILLS_NAMES_ONLY_GUIDANCE = (
+    "## Skills\n"
+    "Names only — call skill_view(name) to load one that adds knowledge you lack.\n"
+)
+
+# ── One-shot prompt diet (hermes_defection.md H-5) ────────────────────────────────────────────────
+# The measured one-shot coding system prompt was 7,472 chars vs 1,724 for the control client: a
+# fixed instruction tax paid on the first (uncached, most expensive) request of a run that ends in
+# minutes. These are the same rules as the interactive blocks, with the examples and justification
+# cut; the interactive prompt keeps the long forms byte-for-byte (prompt-cache prefix).
+ONESHOT_TASK_COMPLETION_GUIDANCE = (
+    "# Finishing the job\n"
+    "Building, running or verifying ends with a working artifact backed by real tool output, not a "
+    "description. Keep going past a stub or a first failure; if a tool fails, try an alternative. "
+    "NEVER fabricate output you could not produce."
+)
+
+ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE = (
+    "# Parallel tool calls\n"
+    "Batch independent reads, searches and commands into ONE response — each extra round trip "
+    "resends the whole conversation. Serialise only when a call needs an earlier result."
+)
+
+ONESHOT_CODING_GUIDANCE = (
+    "You are a coding agent in this repository. Work through tools, never chat.\n"
+    "\n"
+    "Converge: locate with one search_files, read the hit with read_file, then edit it with patch "
+    "(or write_file for a new file). After ~6 lookups without an edit, stop searching and act; a "
+    "paused search means edit first. Send every needed edit in as few patches as possible, then "
+    "run the narrowest test or build and read its output.\n"
+    "\n"
+    "Prefer stdlib parsers (urllib.parse, json, pathlib) over hand-rolled string splitting. For "
+    "stateful classes (stacks, queues, caches), re-call the same instance and assert its internal "
+    "state resets. Maven: scope each run (`-Dtest=Class#method` or `-pl module`). Pass env vars "
+    "inline and prefer terminal(workdir=...) over `cd`. No commit/push unless asked; never print "
+    "secrets. Reference code as `path:line`."
+)
+
+# Short shell rules for the one-shot runtime block. Same facts as the long Windows hints in
+# agent/prompt_builder.py — keep them in sync when either changes.
+ONESHOT_WINDOWS_BASH_SHELL_HINT = (
+    "Shell: `terminal` runs Git Bash (POSIX syntax, not PowerShell/cmd). Native tools (git, python, "
+    "mvn, npm) need `C:/...` paths — MSYS-style `/c/...` paths and the MSYS temp root fail; call the "
+    "`.cmd`/`.bat` wrappers (mvn.cmd, npm.cmd, gradle.bat)."
+)
+ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT = (
+    "Shell: `terminal` runs PowerShell (`$env:VAR`, `Get-ChildItem`, `Select-String`, `-eq`, "
+    "`@{}` splatting, `$LASTEXITCODE` for native exit codes)."
+)
+ONESHOT_POSIX_SHELL_HINT = "Shell: `terminal` runs bash (POSIX)."
+
+
 # Replaces PLATFORM_HINTS["cli"] (~350 chars of plain-text/MEDIA boilerplate) in a one-shot CLI run.
 ONESHOT_CLI_PLATFORM_HINT = (
     "You are running in non-interactive one-shot CLI mode. Write concise, direct output; "

@@ -1,0 +1,181 @@
+"""Exploration-budget contract: converge from read/search to edit-and-test.
+
+hermes_defection.md H-1/H-3: 40% of one client's tool calls were read_file/search_files and the
+tasks it lost were the ones that spent 15+ exploration calls before the first edit. The tracker
+counts exploration calls since the last edit, warns once at the soft line, refuses further
+``search_files`` at the hard line, and resets on every patch/write_file.
+"""
+import json
+
+import pytest
+
+from agent.exploration_budget import (
+    ExplorationBudget,
+    ExplorationTracker,
+    build_tracker,
+)
+
+
+def _tracker(**budget):
+    """Tracker with the per-target limits parked out of the way unless the test sets them."""
+    base = dict(enabled=True, soft_calls=3, hard_calls=5, search_repeat_limit=99,
+                reads_per_dir_limit=99, hard_gate=True)
+    base.update(budget)
+    return ExplorationTracker(ExplorationBudget(**base))
+
+
+def test_soft_notice_fires_once_then_an_edit_resets_the_budget():
+    tracker = _tracker()
+    assert tracker.observe("read_file", {"path": "pkg/a.py"}).notice == ""
+    assert tracker.observe("read_file", {"path": "pkg/b.py"}).notice == ""
+    notice = tracker.observe("read_file", {"path": "pkg/c.py"}).notice
+    assert "[exploration budget]" in notice and "edit" in notice and "3 read/search calls" in notice
+    # once per soft line: the next exploration call adds nothing on its own
+    assert tracker.observe("read_file", {"path": "pkg/d.py"}).notice == ""
+    assert tracker.snapshot()["calls_since_edit"] == 4
+
+    tracker.observe("patch", {"path": "pkg/a.py"})
+    snap = tracker.snapshot()
+    assert snap["calls_since_edit"] == 0 and snap["edits"] == 1
+    # the slate is clean: the soft line fires again only after a fresh 3-call run
+    assert tracker.observe("read_file", {"path": "pkg/a.py"}).notice == ""
+    assert tracker.observe("read_file", {"path": "pkg/b.py"}).notice == ""
+    assert "[exploration budget]" in tracker.observe("read_file", {"path": "pkg/c.py"}).notice
+
+
+def test_hard_line_refuses_search_files_but_never_read_file():
+    tracker = _tracker(soft_calls=2, hard_calls=3)
+    tracker.observe("read_file", {"path": "pkg/a.py"})
+    tracker.observe("read_file", {"path": "pkg/b.py"})
+    assert tracker.observe("read_file", {"path": "pkg/c.py"}).blocked is False
+
+    blocked = tracker.observe("search_files", {"pattern": "foo", "path": "pkg"})
+    assert blocked.blocked is True and blocked.calls_since_edit == 3
+    # a refused search does not spend another unit, so the model cannot walk past the line
+    assert tracker.observe("search_files", {"pattern": "bar", "path": "pkg"}).blocked is True
+    assert tracker.snapshot()["calls_since_edit"] == 3
+    # read_file stays available: patch context must remain reachable
+    assert tracker.observe("read_file", {"path": "pkg/c.py"}).blocked is False
+
+    tracker.observe("write_file", {"path": "pkg/new.py"})
+    assert tracker.observe("search_files", {"pattern": "foo", "path": "pkg"}).blocked is False
+
+
+def test_hard_gate_off_keeps_searching():
+    tracker = _tracker(soft_calls=1, hard_calls=2, hard_gate=False)
+    for _ in range(4):
+        assert tracker.observe("search_files", {"pattern": "x", "path": "pkg"}).blocked is False
+    assert tracker.snapshot()["calls_since_edit"] == 4
+
+
+def test_repeated_search_target_and_directory_reads_raise_their_own_notice():
+    tracker = _tracker(soft_calls=99, hard_calls=100, search_repeat_limit=2, reads_per_dir_limit=2)
+    assert tracker.observe("search_files", {"pattern": "a", "path": "pkg/sub"}).notice == ""
+    repeat = tracker.observe("search_files", {"pattern": "b", "path": "pkg/sub"}).notice
+    assert "search #2" in repeat and "pkg/sub" in repeat
+
+    assert tracker.observe("read_file", {"path": "pkg/sub/x.py"}).notice == ""
+    reads = tracker.observe("read_file", {"path": "pkg/sub/y.py"}).notice
+    assert "2 read_file calls in pkg/sub" in reads
+
+
+def test_disabled_budget_never_notices_or_blocks():
+    tracker = _tracker(enabled=False, soft_calls=1, hard_calls=1)
+    for _ in range(3):
+        outcome = tracker.observe("search_files", {"pattern": "x", "path": "."})
+        assert outcome.notice == "" and outcome.blocked is False
+    assert tracker.snapshot()["calls_since_edit"] == 0
+
+
+def test_hard_calls_cannot_undercut_soft_calls_and_bad_values_fall_back():
+    budget = ExplorationBudget.from_mapping(
+        {"soft_calls": 6, "hard_calls": 2, "search_repeat_limit": "x", "enabled": "yes"})
+    assert budget.soft_calls == 6 and budget.hard_calls == 6
+    assert budget.search_repeat_limit == ExplorationBudget().search_repeat_limit
+    assert budget.enabled is True  # a non-bool string keeps the default
+    assert ExplorationBudget.from_mapping(None) == ExplorationBudget()
+
+
+def test_tracker_is_built_from_the_config_section(monkeypatch):
+    assert build_tracker({}).budget == ExplorationBudget()
+    assert build_tracker({"exploration_budget": {"soft_calls": 4}}).budget.soft_calls == 4
+    assert build_tracker({"exploration_budget": {"enabled": False}}).budget.enabled is False
+    # an unreadable config keeps the defaults (never raises)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: (_ for _ in ()).throw(OSError("boom")))
+    assert build_tracker(None).budget == ExplorationBudget()
+
+
+# ── executor seam ──────────────────────────────────────────────────────────
+
+def _agent(tracker):
+    from types import SimpleNamespace
+    return SimpleNamespace(_exploration_tracker=tracker)
+
+
+def test_executor_gate_appends_the_notice_to_the_live_result():
+    from agent.exploration_budget import exploration_gate as _exploration_gate
+
+    agent = _agent(_tracker(soft_calls=1, hard_calls=3))
+    first = _exploration_gate(agent, "read_file", {"path": "pkg/a.py"}, '{"content": "x"}')
+    assert first.startswith('{"content": "x"}')
+    assert first.endswith(
+        "[exploration budget] 1 read/search calls since the last edit. Stop exploring: edit the file "
+        "you already found (patch/write_file), then run the narrowest test. The budget resets after an "
+        "edit — search_files pauses at 3 calls."
+    )
+
+
+def test_executor_gate_blocks_search_at_the_hard_line_as_a_guardrail_refusal():
+    from agent.exploration_budget import exploration_gate as _exploration_gate
+    from agent.tool_guardrails import classify_tool_failure
+    from agent.tool_result_classification import is_guardrail_refusal
+
+    agent = _agent(_tracker(soft_calls=1, hard_calls=1))
+    _exploration_gate(agent, "read_file", {"path": "pkg/a.py"}, '{"content": "x"}')
+    blocked = _exploration_gate(agent, "search_files", {"pattern": "x", "path": "."}, '{"matches": []}')
+    payload = json.loads(blocked)
+    assert payload["success"] is False and payload["guardrail_refusal"] is True
+    assert payload["exploration_budget"]["calls_since_edit"] == 1
+    assert "patch/write_file" in payload["error"]
+    assert is_guardrail_refusal(blocked)
+    # a refusal is not a tool failure: it must not feed the repeated-failure streak
+    assert classify_tool_failure("search_files", blocked) == (False, "")
+
+
+def test_executor_gate_passes_through_stub_agents_and_non_strings():
+    from types import SimpleNamespace
+
+    from agent.exploration_budget import exploration_gate as _exploration_gate
+
+    assert _exploration_gate(SimpleNamespace(), "read_file", {}, "x") == "x"
+    agent = _agent(_tracker(soft_calls=1, hard_calls=2))
+    multimodal = {"_multimodal": True, "content": [{"type": "text", "text": "x"}]}
+    assert _exploration_gate(agent, "read_file", {"path": "a.py"}, multimodal) is multimodal
+    assert agent._exploration_tracker.snapshot()["calls_since_edit"] == 0
+
+
+def test_executor_gate_leaves_an_existing_guardrail_refusal_alone():
+    from agent.exploration_budget import exploration_gate as _exploration_gate
+
+    refusal = json.dumps({"success": False, "error": "BLOCKED: already read", "guardrail_refusal": True})
+    agent = _agent(_tracker(soft_calls=1, hard_calls=1))
+    assert _exploration_gate(agent, "read_file", {"path": "pkg/a.py"}, refusal) == refusal
+    assert agent._exploration_tracker.snapshot()["calls_since_edit"] == 0
+
+
+@pytest.mark.parametrize("tool", ["terminal", "todo_list", "memory"])
+def test_non_exploration_tools_do_not_spend_the_budget(tool):
+    tracker = _tracker(soft_calls=1, hard_calls=1)
+    outcome = tracker.observe(tool, {"command": "ls"})
+    assert outcome.notice == "" and outcome.blocked is False
+    assert tracker.snapshot()["calls_since_edit"] == 0
+    assert tracker.snapshot()["edits"] == 0
+
+
+@pytest.mark.parametrize("tool", ["patch", "write_file"])
+def test_edit_tools_reset_the_budget(tool):
+    tracker = _tracker(soft_calls=1, hard_calls=1)
+    tracker.observe("read_file", {"path": "pkg/a.py"})
+    tracker.observe(tool, {"path": "pkg/a.py"})
+    assert tracker.snapshot()["calls_since_edit"] == 0
+    assert tracker.snapshot()["edits"] == 1

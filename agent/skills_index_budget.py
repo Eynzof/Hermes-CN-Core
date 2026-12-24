@@ -162,6 +162,22 @@ def _normalize_categories(skills_by_category: Mapping[str, Iterable[Any]]) -> di
     return categories
 
 
+def _names_only_note(unloadable: Iterable[str]) -> str:
+    """Trailing note for a one-shot names-only index: only the unloadable-copy caveat survives."""
+    unloadable = list(unloadable or ())
+    if not unloadable:
+        return ""
+    return (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
+            "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
+            "so skill_view cannot load it — rename one.)")
+
+
+def _render_all_names(categories: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Every skill on ONE ``[names only]:`` row — the row shape ``skills_index_delta`` parses."""
+    names = sorted({name for rows in categories.values() for name in rows})
+    return [f"  [names only]: {', '.join(names)}"] if names else []
+
+
 def _hidden_note(demoted: frozenset[str], unloadable: Iterable[str], *, compact_categories: Any) -> str:
     note = (
         "\n(Categories marked [names only] are outside the current coding "
@@ -176,8 +192,17 @@ def _hidden_note(demoted: frozenset[str], unloadable: Iterable[str], *, compact_
     return note
 
 
-def _compose(index_lines: list[str], available_tools: Optional[set[str]], hidden_note: str) -> str:
-    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
+def _compose(index_lines: list[str], available_tools: Optional[set[str]], hidden_note: str,
+             *, names_only: bool = False) -> str:
+    from agent.oneshot_footprint import (
+        ONESHOT_SKILLS_LOAD_GUIDANCE, ONESHOT_SKILLS_NAMES_ONLY_GUIDANCE, is_single_query_session,
+    )
+    if names_only:
+        return (
+            ONESHOT_SKILLS_NAMES_ONLY_GUIDANCE
+            + "<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
+            + hidden_note
+        )
     if is_single_query_session():
         return (
             ONESHOT_SKILLS_LOAD_GUIDANCE
@@ -257,14 +282,20 @@ def render_skills_index(
     weights: Optional[Mapping[str, float]] = None,
     budget_tokens: int = 0,
     desc_max_chars: int = _DEFAULT_DESC_MAX_CHARS,
+    names_only: bool = False,
 ) -> str:
     """Render the ``## Skills`` block (same return contract as the legacy renderer).
 
     ``budget_tokens <= 0`` reproduces the legacy alphabetical render byte-for-byte.
+    ``names_only`` demotes EVERY category to a names line (one-shot coding index): the same
+    ``[names only]:`` rows ``skills_index_delta`` already parses, without any description.
     """
     if not skills_by_category:
         return ""
     categories = _normalize_categories(skills_by_category)
+    if names_only:
+        return _compose(_render_all_names(categories), available_tools,
+                        _names_only_note(unloadable), names_only=True)
     demoted = frozenset(cat for cat in categories if cat.split("/", 1)[0] in (compact_categories or frozenset()))
     hidden_note = _hidden_note(demoted, unloadable, compact_categories=compact_categories)
     if not budget_tokens or budget_tokens <= 0:

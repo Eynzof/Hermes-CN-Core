@@ -188,3 +188,158 @@ def test_oneshot_coding_skills_prompt_demotes_non_coding_categories(monkeypatch,
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
     ctl = sp._skills_prompt(_prompt_agent(valid_tool_names=["skills_list", "skill_view", "skill_manage"]))
     assert "MUSIC-SKILL-UNIQUE-DESC" in ctl
+
+
+# ── P-096: one-shot system-prompt diet (hermes_defection.md H-5) ───────────────────────────────
+# Measured: the one-shot coding system prompt was 7,472 chars vs 1,724 for the control client —
+# a fixed instruction tax on the first (uncached) request of a finite run. The one-shot prompt now
+# carries the same rules in compact form and stays under 4,000 chars.
+
+def _many_skills(tmp_path, count=24):
+    """A skills tree shaped like the bundled catalog: described skills in several categories."""
+    skills = tmp_path / "skills"
+    for index in range(count):
+        category = ("autonomous-ai-agents", "software-development", "research", "productivity")[index % 4]
+        skill = skills / category / f"demo-skill-{index:02d}"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: demo-skill-{index:02d}\ndescription: DEMO-DESCRIPTION-{index:02d} that is long enough to matter\n---\n# Demo\n",
+            encoding="utf-8",
+        )
+    return skills
+
+
+def _code_workspace(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    return workspace
+
+
+def test_oneshot_guidance_blocks_stay_compact():
+    from agent.oneshot_footprint import (
+        ONESHOT_CODING_GUIDANCE, ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE,
+        ONESHOT_TASK_COMPLETION_GUIDANCE, ONESHOT_WINDOWS_BASH_SHELL_HINT,
+    )
+    from agent.coding_context import CODING_AGENT_GUIDANCE
+    from agent.prompt_builder import PARALLEL_TOOL_CALL_GUIDANCE, TASK_COMPLETION_GUIDANCE
+
+    assert len(ONESHOT_TASK_COMPLETION_GUIDANCE) <= 300 < len(TASK_COMPLETION_GUIDANCE)
+    assert len(ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE) <= 230 < len(PARALLEL_TOOL_CALL_GUIDANCE)
+    assert len(ONESHOT_CODING_GUIDANCE) <= 850 < len(CODING_AGENT_GUIDANCE)
+    assert len(ONESHOT_WINDOWS_BASH_SHELL_HINT) <= 260
+    # the rules that carried the measured wins survive the diet
+    assert "patch" in ONESHOT_CODING_GUIDANCE and "Converge" in ONESHOT_CODING_GUIDANCE
+    assert "stateful" in ONESHOT_CODING_GUIDANCE and "Maven" in ONESHOT_CODING_GUIDANCE
+    assert "Parallel" in ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE
+
+
+def test_oneshot_coding_prompt_uses_the_compact_brief_and_one_line_workspace(monkeypatch, tmp_path):
+    from agent import coding_context as cc
+    from agent import system_prompt as sp
+    from agent.oneshot_footprint import ONESHOT_CODING_GUIDANCE
+
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    agent = _prompt_agent(valid_tool_names=["terminal", "read_file", "patch", "write_file", "search_files"])
+
+    parts = sp.build_system_prompt_parts(agent)
+    full = "\n\n".join(p for p in parts.values() if p)
+    assert ONESHOT_CODING_GUIDANCE in full
+    assert cc.CODING_AGENT_GUIDANCE not in full
+    assert "Workspace: " in full and cc.WORKSPACE_BLOCK_HEADER not in full
+    assert len(parts["context"]) < 400  # the workspace snapshot is one line
+
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    control = sp.build_system_prompt_parts(_prompt_agent(
+        valid_tool_names=["terminal", "read_file", "patch", "write_file", "search_files"]))
+    control_full = "\n\n".join(p for p in control.values() if p)
+    # the interactive brief keeps its long form (its todo_list sentence is swapped, not the block)
+    assert "You are a coding agent pairing with the user inside their codebase." in control_full
+    assert cc.WORKSPACE_BLOCK_HEADER in control_full
+
+
+def test_compact_workspace_block_is_one_line_and_keeps_the_facts(tmp_path):
+    from agent.coding_context import build_coding_workspace_block
+
+    workspace = _code_workspace(tmp_path)
+    compact = build_coding_workspace_block(workspace, compact=True)
+    assert compact.startswith(f"Workspace: {workspace}")
+    assert "Project: pyproject.toml" in compact
+    assert "\n" not in compact
+    full = build_coding_workspace_block(workspace)
+    assert len(compact) < len(full) and "- Root:" in full
+
+
+def test_oneshot_coding_skills_index_is_names_only_and_still_parseable(monkeypatch, tmp_path):
+    from agent import skills_index_budget as budget
+    from agent import system_prompt as sp
+    from agent.skills_index_delta import index_entries
+
+    skills = _many_skills(tmp_path)
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: skills)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+
+    prompt = sp._skills_prompt(_prompt_agent(valid_tool_names=["skills_list", "skill_view", "skill_manage"]))
+    assert "DEMO-DESCRIPTION-00" not in prompt
+    assert "demo-skill-00" in prompt
+    assert "\n  [names only]: " in prompt
+    # every name is on the parsable names-only row, so a mid-run skill change is diffed, not blasted
+    entries = index_entries(f"<available_skills>\n{prompt.split('<available_skills>', 1)[1]}")
+    assert len(entries) == 24
+    assert all(row == "" for row in entries.values())
+
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    control = sp._skills_prompt(_prompt_agent(valid_tool_names=["skills_list", "skill_view", "skill_manage"]))
+    assert "DEMO-DESCRIPTION-00" in control
+    assert len(prompt) < len(control) / 2
+
+    # the renderer's own contract: budget 0 (legacy) + names_only still emits the single row
+    index = budget.render_skills_index({"cat": [("a", "short a", "long a"), ("b", "short b", "long b")]},
+                                       names_only=True)
+    assert "[names only]: a, b" in index and "long a" not in index
+
+
+def test_oneshot_runtime_block_is_compact(monkeypatch):
+    from agent import prompt_builder as pb
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    hints = pb.build_environment_hints()
+    assert hints.startswith("Host: ")
+    assert "Scratch: " in hints and "TMPDIR" in hints
+    assert "Shell: " in hints
+    assert len(hints) <= 700
+    # one-shot drops the interactive-only notes
+    assert "Bot Screen" not in hints
+    assert "the machine hostname is NOT the username" not in hints
+
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    control = pb.build_environment_hints()
+    assert len(hints) < len(control)
+
+
+def test_oneshot_coding_system_prompt_fits_the_4000_char_budget(monkeypatch, tmp_path):
+    """The measured bug: 7,472 chars. The one-shot coding prompt must stay under 4,000."""
+    from agent import prompt_builder as pb
+    from agent import system_prompt as sp
+
+    skills = _many_skills(tmp_path)
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: skills)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    agent = _prompt_agent(
+        platform="cli", model="ds_flash", provider="custom", _environment_probe=False,
+        valid_tool_names=["terminal", "read_file", "write_file", "patch", "search_files", "todo_list",
+                          "skills_list", "skill_view", "skill_manage"],
+    )
+    parts = sp.build_system_prompt_parts(agent)
+    full = "\n\n".join(p for p in parts.values() if p)
+    env_block = f"{pb.RUNTIME_ENVIRONMENT_HEADING}\n\n{pb.build_environment_hints()}\n\n{pb.RUNTIME_ENVIRONMENT_END}"
+    assert len(env_block) < 800
+    assert len(full) <= 4_000, f"one-shot coding prompt is {len(full)} chars:\n{full}"

@@ -1708,7 +1708,8 @@ def _pre_exec_block(
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
+    then the dangerous-workdir check, then the self-repo guard (local only),
+    then the argument precheck (a command that cannot work as written).
     """
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
@@ -1726,6 +1727,13 @@ def _pre_exec_block(
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
+    # Argument precheck (P-095): refuse commands that are broken before the shell runs them and
+    # name the corrected form, instead of spending a round trip on a predictable failure.
+    from tools.terminal_precheck import precheck_command
+    problem = precheck_command(command, workdir=workdir, cwd=cwd, env_type=env_type)
+    if problem:
+        logger.info("Terminal command precheck rejected: %s", _safe_command_preview(command))
+        raise _Rejected(_error_json(problem, status="error"))
 
 
 _PTY_DISABLED_REASON = (

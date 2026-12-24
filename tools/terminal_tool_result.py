@@ -253,6 +253,16 @@ def finalize_foreground_result(
 
     exit_note = _interpret_exit_code(command, returncode)
     failure_hint = _failure_hint(command, returncode, output, exit_note)
+    # Maven: compress the [INFO] scaffolding (full log kept in the spillover store) and name the
+    # scoped command when the run built the whole reactor (hermes_defection.md H-2).
+    with _quiet("maven output digest"):
+        from tools.maven_output import digest_terminal_output, maven_scope_hint
+        digested = digest_terminal_output(command, output)
+        if digested is not None:
+            output = digested
+        scope_hint = maven_scope_hint(command)
+        if scope_hint:
+            failure_hint = f"{failure_hint} {scope_hint}" if failure_hint else scope_hint
     # cwd echo when the command changed directory (gated on the observation
     # flag so an interrupted command can't echo another session's cwd).
     changed_cwd = None

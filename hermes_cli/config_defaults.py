@@ -541,9 +541,11 @@ DEFAULT_CONFIG = {
     # Seconds to wait for a single context file read before skipping it with a warning. Guards startup
     # against network-backed filesystems (iCloud Drive, OneDrive, NFS) that can block a cold read.
     "context_file_read_timeout": 5.0,
-    # Max chars per read_file call; larger reads are rejected with offset+limit guidance. 100K chars
-    # ≈ 25–35K tokens.
-    "file_read_max_chars": 100_000,
+    # Max chars one read_file result may return (~6K tokens at 24K). A larger read is trimmed to the
+    # last complete line with a next_offset continuation instead of landing whole in the context.
+    # hermes_defection.md H-7: single reads of 25K+ chars pushed peak prompts above the control
+    # client's on the tasks that read big generated files.
+    "file_read_max_chars": 24_000,
     # Seconds the first agent build waits for background MCP discovery before snapshotting its tool
     # list. Returns the instant discovery completes (no MCP servers → ~0s); the bound only bites
     # when a server is still connecting. Turn-1 latency knob only: a server that misses it is picked
@@ -586,6 +588,19 @@ DEFAULT_CONFIG = {
         "window_result_pct": 0.01,   # window scaling for result cap (clamped to result_tokens)
         "window_turn_pct": 0.05,     # window scaling for turn cap (clamped to turn_tokens)
         "per_tool": {},              # tool name -> tokens (0 = pinned/never spill)
+    },
+    # Exploration budget: read_file/search_files calls since the last edit (patch/write_file) are
+    # counted per session. At soft_calls one notice is appended to the newest tool result ("edit the
+    # file you already found, then test"); at hard_calls search_files is refused (hard_gate) until an
+    # edit resets the budget; read_file is never refused. search_repeat_limit / reads_per_dir_limit
+    # fire earlier notices on a repeated search target or a directory read too many times.
+    "exploration_budget": {
+        "enabled": True,
+        "soft_calls": 8,
+        "hard_calls": 16,
+        "search_repeat_limit": 3,
+        "reads_per_dir_limit": 8,
+        "hard_gate": True,
     },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.

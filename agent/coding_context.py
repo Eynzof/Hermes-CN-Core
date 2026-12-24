@@ -320,7 +320,8 @@ class RuntimeMode:
             return None
         return _posture_toolsets(config)  # the focus decision is this mode's own config_mode
 
-    def system_prompt_parts(self, valid_tool_names=None, workspace_block: Optional[str] = None) -> tuple[list[str], list[str], list[str]]:
+    def system_prompt_parts(self, valid_tool_names=None, workspace_block: Optional[str] = None,
+                            oneshot: bool = False) -> tuple[list[str], list[str], list[str]]:
         """Return (prefix, workspace, trailing) posture blocks in the historical flat order —
         brief, snapshot, operator instructions — so prompt assembly can put a cache boundary
         before the snapshot without changing persisted bytes. The brief carries the model-family
@@ -328,19 +329,27 @@ class RuntimeMode:
         sentence when that tool isn't loaded; operator instructions ride their own block so
         the brief stays byte-stable. ``workspace_block`` replays a snapshot the caller already
         pinned at session start (``""`` = no workspace) instead of re-running the git probe;
-        ``None`` probes."""
+        ``None`` probes. ``oneshot`` swaps in the compact brief + one-line workspace snapshot
+        (hermes_defection.md H-5: the measured one-shot prompt was 7,472 chars vs 1,724)."""
         if not self.is_coding:
             return [], [], []
         prefix: list[str] = []
-        if self.profile.guidance:
-            brief = self.profile.guidance
-            if valid_tool_names is not None and "todo_list" not in valid_tool_names:
+        guidance = self.profile.guidance
+        if oneshot:
+            from agent.oneshot_footprint import ONESHOT_CODING_GUIDANCE
+            guidance = ONESHOT_CODING_GUIDANCE
+        if guidance:
+            brief = guidance
+            if not oneshot and valid_tool_names is not None and "todo_list" not in valid_tool_names:
                 brief = brief.replace(_TODO_SENTENCE, _NO_TODO_SENTENCE)
-            family = _model_family(self.model)
+            # The family nudge only steers which patch dialect to emit; a one-shot session's
+            # tools[] already carries the V4A schema for the families that need it.
+            family = None if oneshot else _model_family(self.model)
             if family is not None:
                 brief = f"{brief}\n{_EDIT_FORMAT_GUIDANCE[family][1]}"
             prefix.append(brief)
-        workspace = build_coding_workspace_block(self.cwd) if workspace_block is None else workspace_block
+        workspace = (build_coding_workspace_block(self.cwd, compact=oneshot)
+                     if workspace_block is None else workspace_block)
         trailing = [f"Operator instructions (from config):\n{self.instructions}"] if self.instructions else []
         return prefix, [workspace] if workspace else [], trailing
 
@@ -404,11 +413,14 @@ def coding_selection(*, platform: Optional[str] = None, cwd: Optional[str | Path
 def coding_system_prompt_parts(
     *, platform: Optional[str] = None, cwd: Optional[str | Path] = None, config: Optional[dict[str, Any]] = None,
     model: Optional[str] = None, valid_tool_names=None, workspace_block: Optional[str] = None,
+    oneshot: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
     """Return coding prefix, workspace snapshot, and trailing guidance.  ``workspace_block``
-    replays the caller's pinned session-start snapshot instead of probing git again."""
+    replays the caller's pinned session-start snapshot instead of probing git again; ``oneshot``
+    selects the compact brief and one-line snapshot for a finite one-shot run."""
     mode = resolve_runtime_mode(platform=platform, cwd=cwd, config=config, model=model)
-    return mode.system_prompt_parts(valid_tool_names=valid_tool_names, workspace_block=workspace_block)
+    return mode.system_prompt_parts(valid_tool_names=valid_tool_names, workspace_block=workspace_block,
+                                    oneshot=oneshot)
 
 
 def coding_compact_skill_categories(*, platform: Optional[str] = None, cwd: Optional[str | Path] = None, config: Optional[dict[str, Any]] = None) -> frozenset[str]:
@@ -522,15 +534,35 @@ def project_facts_for(cwd: Optional[str | Path] = None) -> Optional[dict[str, An
 WORKSPACE_BLOCK_HEADER = "Workspace (snapshot at session start — re-check with `git` before acting on it):"
 
 
-def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
+def _compact_workspace_line(root: Path, git_root: Optional[Path]) -> str:
+    """One-line workspace fact for a one-shot prompt: root, project, verify.
+
+    No extra git subprocess: the full snapshot's branch/status/commit lines cost three probes and
+    a one-shot session re-checks with git itself when it needs state.
+    """
+    facts = detect_project_facts(root)
+    bits = [f"Workspace: {root}"]
+    if git_root is not None:
+        bits.append("git repo")
+    if facts.manifests:
+        bits.append(f"Project: {', '.join(facts.manifests[:4])}")
+    if facts.verify_commands:
+        bits.append(f"Verify: {'; '.join(facts.verify_commands[:3])}")
+    return " · ".join(bits)
+
+
+def build_coding_workspace_block(cwd: Optional[str | Path] = None, *, compact: bool = False) -> str:
     """Workspace snapshot for the system prompt (empty outside a workspace): git state when
-    in a repo, plus project facts — so marker-only (non-git) projects still get one."""
+    in a repo, plus project facts — so marker-only (non-git) projects still get one.
+    ``compact`` renders one line (one-shot runs; hermes_defection.md H-5)."""
     from tools.hosted_tool_policy import host_feature_enabled
     if not host_feature_enabled("workspace_snapshot"):
         return ""  # the agent's workspace is in its sandbox; this host's cwd says nothing about it
     git_root, root = _workspace_roots(cwd)
     if root is None:
         return ""
+    if compact:
+        return _compact_workspace_line(root, git_root)
     lines = [
         WORKSPACE_BLOCK_HEADER,
         f"- Root: {root}",

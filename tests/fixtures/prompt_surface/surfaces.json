@@ -5,7 +5,7 @@
       "stable": 1499,
       "volatile": 1134
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -24,7 +24,7 @@
       "stable": 1096,
       "volatile": 1134
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -43,7 +43,7 @@
       "stable": 1518,
       "volatile": 1132
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -62,7 +62,7 @@
       "stable": 2291,
       "volatile": 1130
     },
-    "tool_tokens": 3853,
+    "tool_tokens": 3852,
     "tools": [
       "clarify",
       "patch",
@@ -81,7 +81,7 @@
       "stable": 1096,
       "volatile": 1134
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -100,7 +100,7 @@
       "stable": 1083,
       "volatile": 1134
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -119,7 +119,7 @@
       "stable": 1366,
       "volatile": 1135
     },
-    "tool_tokens": 3758,
+    "tool_tokens": 3757,
     "tools": [
       "clarify",
       "patch",
@@ -138,7 +138,7 @@
       "stable": 1115,
       "volatile": 1135
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",
@@ -157,7 +157,7 @@
       "stable": 1202,
       "volatile": 1135
     },
-    "tool_tokens": 3717,
+    "tool_tokens": 3716,
     "tools": [
       "clarify",
       "patch",

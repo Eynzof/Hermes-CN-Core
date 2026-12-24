@@ -50,9 +50,11 @@ logger = logging.getLogger(__name__)
 
 _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 
-# Read-size guard. Model-agnostic, so characters proxy tokens: 100K chars is
-# ~25-35K tokens across typical tokenisers. Configurable: file_read_max_chars.
-_DEFAULT_MAX_READ_CHARS = 100_000
+# Read-size guard. Model-agnostic, so characters proxy tokens: 24K chars is ~6K tokens — one
+# read_file result that can't dominate a small window (hermes_defection.md H-7; the widest single
+# read in the measured run was 25,324 chars). Larger reads are trimmed at a line boundary with a
+# next_offset continuation, never rejected. Configurable: file_read_max_chars.
+_DEFAULT_MAX_READ_CHARS = 24_000
 def _get_max_read_chars() -> int:
     """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid). No module
     cache: ``load_config_readonly`` is already mtime+path cached, and a process-lifetime slot
@@ -1240,7 +1242,7 @@ READ_FILE_SCHEMA = {
     # route we trust (_read_file_schema_overrides). Scanned-page coverage
     # teaching lives in the response-time NEEDS-OCR warning
     # (read_extract.py); the schema doesn't pre-teach it.
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Do not re-read a file just edited with patch/write_file to confirm — those verify on disk themselves. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~24K characters are trimmed on a line boundary and return a next_offset; continue with offset to read the rest. Do not re-read a file just edited with patch/write_file to confirm — those verify on disk themselves. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {

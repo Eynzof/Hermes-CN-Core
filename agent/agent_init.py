@@ -643,6 +643,11 @@ def _init_turn_state(agent, run_budget_seconds):
     from agent.tool_dedup import ToolDedupTracker
 
     agent._tool_dedup_tracker = ToolDedupTracker()
+    # Exploration budget — counts read/search calls since the last edit and converges the
+    # session at the configured lines (``_apply_agent_section`` swaps in the configured budget).
+    from agent.exploration_budget import ExplorationTracker
+
+    agent._exploration_tracker = ExplorationTracker()
     # Wall-clock run budget per turn: constructor arg wins, else agent.run_budget_seconds
     # (in _apply_agent_section). None = fully off (no clock reads, injection, or capping).
     agent.run_budget_seconds = _normalize_run_budget_seconds(run_budget_seconds)
@@ -1237,6 +1242,11 @@ def _apply_display_config(agent, _agent_cfg, platform):
         )
     except Exception as _tlg_err:
         _ra().logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
+    try:
+        from agent.exploration_budget import build_tracker
+        agent._exploration_tracker = build_tracker(_agent_cfg)
+    except Exception as _eb_err:  # health: allow BLE001 -- a bad section keeps the default tracker
+        _ra().logger.warning("Exploration budget config ignored: %s", _eb_err)
 
 
 def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):

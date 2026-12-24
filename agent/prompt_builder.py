@@ -999,41 +999,97 @@ def _local_host_hints() -> list[str]:
     # Windows-local terminal shell hint. With `terminal.shell` unset (auto), the actual shell is
     # git-bash first (when a working install exists), else PowerShell 7 / Windows PowerShell 5.1 —
     # this block tells the model which syntax to expect.
-    shell = "auto"
+    if _windows_shell_kind() == "bash":
+        shell_hint = _WINDOWS_BASH_SHELL_HINT
+    elif _windows_shell_kind() == "powershell":
+        shell_hint = (
+            _WINDOWS_POWERSHELL_SHELL_HINT if _terminal_shell_setting() == "powershell"
+            else _WINDOWS_PWSH_SHELL_HINT if shutil.which("pwsh") or shutil.which("pwsh.exe")
+            else _WINDOWS_POWERSHELL_SHELL_HINT
+        )
+    return ["\n".join(host_lines), shell_hint]
+
+
+def _terminal_shell_setting() -> str:
+    """``terminal.shell`` (``auto`` | ``bash`` | ``powershell``), lower-cased; ``auto`` on any error."""
     try:
         from hermes_cli.config import load_config
 
-        shell = (
-            str((load_config().get("terminal", {}) or {}).get("shell", "auto"))
-            .strip()
-            .lower()
-        )
-    except Exception as e:
+        return str((load_config().get("terminal", {}) or {}).get("shell", "auto")).strip().lower()
+    except Exception as e:  # health: allow BLE001 -- a config read failure keeps the auto default
         logger.debug("Could not read terminal.shell from config: %s", e)
+        return "auto"
 
+
+def _windows_shell_kind() -> str:
+    """Which shell the Windows-local terminal actually uses: ``bash`` (Git Bash) or ``powershell``.
+
+    Auto (or any unknown value) prefers git-bash when a working install exists, else PowerShell.
+    Gate on local._IS_WINDOWS (not just sys.platform) so the probe means "Git Bash" specifically —
+    on non-Windows the discovery returns any POSIX bash, which is irrelevant here and would make CI
+    results host-dependent.
+    """
+    shell = _terminal_shell_setting()
     if shell == "bash":
-        shell_hint = _WINDOWS_BASH_SHELL_HINT
-    elif shell == "powershell":
-        shell_hint = _WINDOWS_POWERSHELL_SHELL_HINT
-    else:
-        # auto (or any unknown value): prefer the hint matching the new default —
-        # git-bash (if a working one exists), else pwsh, else Windows PowerShell 5.1.
-        try:
-            from tools.environments.local import _IS_WINDOWS, _find_bash
+        return "bash"
+    if shell == "powershell":
+        return "powershell"
+    try:
+        from tools.environments.local import _IS_WINDOWS, _find_bash
 
-            # Gate on local._IS_WINDOWS (not just sys.platform) so the probe means
-            # "Git Bash" specifically — on non-Windows the discovery returns any POSIX
-            # bash, which is irrelevant here and would make CI results host-dependent.
-            has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
-        except Exception:
-            has_git_bash = False
-        if has_git_bash:
-            shell_hint = _WINDOWS_BASH_SHELL_HINT
-        elif shutil.which("pwsh") or shutil.which("pwsh.exe"):
-            shell_hint = _WINDOWS_PWSH_SHELL_HINT
-        else:
-            shell_hint = _WINDOWS_POWERSHELL_SHELL_HINT
-    return ["\n".join(host_lines), shell_hint]
+        has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
+    except Exception:  # health: allow BLE001 -- an import/probe failure keeps the PowerShell default
+        has_git_bash = False
+    return "bash" if has_git_bash else "powershell"
+
+
+def _hint_field(label: str, probe) -> str:
+    """One runtime-hint field, or ``""`` when the probe fails (a missing field never breaks the block)."""
+    try:
+        return str(probe() or "")
+    except Exception as exc:  # health: allow BLE001 -- hint assembly must never break prompt build
+        logger.debug("one-shot hint field %s unavailable: %s", label, exc)
+        return ""
+
+
+def _oneshot_local_hints() -> str:
+    """The one-shot runtime block: host · home · cwd, the scratch dir, one shell sentence.
+
+    Same facts as ``_local_host_hints`` (Windows hostname note, Bot Screen, WSL note and the long
+    shell essays are interactive niceties) in ~450 chars instead of ~1,300
+    (hermes_defection.md H-5: 7,472-char one-shot prompt vs 1,724 for the control client).
+    """
+    import platform
+
+    from agent.oneshot_footprint import (
+        ONESHOT_POSIX_SHELL_HINT, ONESHOT_WINDOWS_BASH_SHELL_HINT, ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT,
+    )
+    from platform_utils import windows_release
+
+    _oneshot_release = windows_release() if sys.platform == "win32" else None
+    host = (
+        "WSL" if is_wsl()
+        else (f"Windows ({_oneshot_release})" if _oneshot_release else "Windows") if sys.platform == "win32"
+        else f"macOS ({platform.mac_ver()[0] or platform.release()})" if sys.platform == "darwin"
+        else f"{platform.system()} ({platform.release()})"
+    )
+    bits = [f"Host: {host}"]
+    home = _hint_field("home", lambda: os.path.expanduser("~"))
+    if home:
+        bits.append(f"Home: {home}")
+    cwd = _hint_field("cwd", resolve_agent_cwd)
+    if cwd:
+        bits.append(f"CWD: {cwd}")
+    line = " · ".join(bits)
+    scratch = _hint_field("scratch dir", get_scratch_dir)
+    if scratch:
+        line += f"\nScratch: {scratch} (TMPDIR; temp files here, never the system temp dir)"
+    if sys.platform == "win32" and not is_wsl():
+        shell_hint = (ONESHOT_WINDOWS_BASH_SHELL_HINT if _windows_shell_kind() == "bash"
+                      else ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT)
+    else:
+        shell_hint = ONESHOT_POSIX_SHELL_HINT
+    return f"{line}\n{shell_hint}"
 
 
 def bot_screen_note(running: bool, display: str | None, holder: str) -> str:
@@ -1119,6 +1175,15 @@ def build_environment_hints() -> str:
     WSL and embedder hints are appended."""
     backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
     is_remote_backend = backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend)
+    if not is_remote_backend:
+        # One-shot runs get the compact block: no Bot Screen, no Windows hostname essay, one shell
+        # sentence (hermes_defection.md H-5). WSL keeps its note (it changes real path semantics).
+        from agent.oneshot_footprint import is_single_query_session
+        if is_single_query_session():
+            hints = [_oneshot_local_hints()]
+            if is_wsl():
+                hints.append(WSL_ENVIRONMENT_HINT)
+            return "\n\n".join(h for h in (*hints, _embedder_environment_hint()) if h)
     hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints()
     # A host-placed Bot Screen is only reachable from a local backend (a sandboxed terminal cannot
     # open windows on the gateway host), and a sandbox-placed one is the sandbox probe's business.
@@ -1340,6 +1405,7 @@ def _current_session_platform_hint() -> str:
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, skills_dir_override: Path | None = None,
+    names_only: bool = False,
 ) -> str:
     """Compact skill index for the system prompt.
 
@@ -1367,7 +1433,8 @@ def build_skills_system_prompt(
         if not skills_dir.exists() and not extra_roots:
             return ""
         return _build_skills_system_prompt_inner(
-            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories)
+            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories,
+            names_only=names_only)
     finally:
         if _home_token is not None:
             reset_hermes_home_override(_home_token)
@@ -1422,6 +1489,7 @@ def _oneshot_prompt_variant() -> bool:
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
+    *, names_only: bool = False,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
@@ -1459,7 +1527,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        _oneshot_prompt_variant(), tuple(plugin_rows),
+        names_only, _oneshot_prompt_variant(), tuple(plugin_rows),
         _budget_tokens, _catalog_cfg.desc_max_chars, tuple(sorted(_pinned_names)),
     )
     snapshot = _load_skills_snapshot(skills_dir, manifest)
@@ -1539,6 +1607,7 @@ def _build_skills_system_prompt_inner(
         skills_by_category, compact_categories=compact_categories, available_tools=available_tools,
         unloadable=unloadable, pinned_names=_pinned_names, weights=weights,
         budget_tokens=_budget_tokens, desc_max_chars=_catalog_cfg.desc_max_chars,
+        names_only=names_only,
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result

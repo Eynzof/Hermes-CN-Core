@@ -651,6 +651,21 @@ browser:
   # auto_local_for_private_urls: true
 
 # =============================================================================
+# Exploration Budget (converge from search/read to edit-and-test)
+# =============================================================================
+# read_file/search_files calls since the last edit (patch/write_file) are counted per
+# session. At soft_calls one notice is appended to the newest tool result; at hard_calls
+# search_files is refused until an edit resets the budget (read_file is never refused).
+# search_repeat_limit / reads_per_dir_limit fire their own notices earlier.
+exploration_budget:
+  enabled: true
+  soft_calls: 8
+  hard_calls: 16
+  search_repeat_limit: 3
+  reads_per_dir_limit: 8
+  hard_gate: true
+
+# =============================================================================
 # Tool Loop Guardrails
 # =============================================================================
 # Soft warnings are enabled by default. They append guidance to repeated failed

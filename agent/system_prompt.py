@@ -312,12 +312,14 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
 def _skills_prompt(agent: Any) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible. A one-shot
-    coding session also demotes the non-coding categories under ``auto``."""
+    coding session demotes the non-coding categories under ``auto`` and renders the
+    whole index names-only (``names_only``; hermes_defection.md H-5)."""
     names = reachable_tool_names(agent)
     if not any(name in names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     import model_tools
     avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in names} - {None, ""}
+    _names_only = False
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
@@ -328,10 +330,14 @@ def _skills_prompt(agent: Any) -> str:
         from agent.oneshot_footprint import agent_is_oneshot
         if agent_is_oneshot(agent) and is_coding_context(platform=agent.platform, cwd=resolve_context_cwd()):
             _compact_cats = frozenset(_compact_cats) | frozenset(_NON_CODING_SKILL_CATEGORIES)
+            # A one-shot coding run lists NAMES only: no skill was ever loaded in the measured
+            # trajectories and the descriptions were ~2 kB of the 7.5 kB prompt (P-096).
+            _names_only = True
     except Exception:  # health: allow BLE001 -- prompt assembly must never fail on the skills index
         pass
     return _pb.build_skills_system_prompt(available_tools=names, available_toolsets=avail_toolsets,
-                                         compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
+                                         compact_categories=_compact_cats or None,
+                                         skills_dir_override=_agent_skills_dir(agent), names_only=_names_only)
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
@@ -550,6 +556,14 @@ def _timestamp_line(agent: Any) -> str:
                            "— trust this over the start date for what day it is now; query tools for exact time.")
     if getattr(agent, "_bot_chat_timeless_prompt", False):
         timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
+    from agent.oneshot_footprint import agent_is_oneshot
+    if not getattr(agent, "_bot_chat_timeless_prompt", False) and agent_is_oneshot(agent):
+        # One-shot: a finite run has one day and no compaction rebuild, so the short date + UTC
+        # offset says everything the long line did (~half the bytes; hermes_defection.md H-5).
+        _offset = next((b for b in _bits if b.startswith("UTC")), "")
+        timestamp_line = f"Date: {safe_strftime(_start, '%Y-%m-%d')}" + (f" ({_offset})" if _offset else "")
+        timestamp_line += (f"\nToday: {safe_strftime(now, '%Y-%m-%d')}"
+                           if now.strftime("%Y%m%d") != _start.strftime("%Y%m%d") else "")
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
                ("Provider", agent.provider), ("Platform", agent.platform))
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
@@ -627,19 +641,26 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
 def _guidance_parts(agent: Any) -> list[str]:
     """Universal + tool-aware + model-gated guidance blocks, each gated by its config.yaml key."""
     parts: list[str] = []
+    # A one-shot run pays for the prompt once and ends: it gets the compact forms of the two
+    # universal blocks (same rules, no examples) — the interactive prompt keeps the long ones.
+    from agent.oneshot_footprint import (
+        ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE, agent_is_oneshot,
+    )
+    _oneshot = agent_is_oneshot(agent)
     if agent.valid_tool_names:
         parts += [
             text for flag, text in (
-                ("_task_completion_guidance", TASK_COMPLETION_GUIDANCE),
-                ("_parallel_tool_call_guidance", PARALLEL_TOOL_CALL_GUIDANCE),
+                ("_task_completion_guidance",
+                 ONESHOT_TASK_COMPLETION_GUIDANCE if _oneshot else TASK_COMPLETION_GUIDANCE),
+                ("_parallel_tool_call_guidance",
+                 ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE if _oneshot else PARALLEL_TOOL_CALL_GUIDANCE),
             ) if getattr(agent, flag, True)
         ]
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier
     if not agent.valid_tool_names:
         return parts
     # Steering only lands inside tool results, so only reachable with tools; a one-shot has nobody to steer it.
-    from agent.oneshot_footprint import agent_is_oneshot
-    if not agent_is_oneshot(agent):
+    if not _oneshot:
         parts.append(STEER_CHANNEL_NOTE)
     # agent.tool_use_enforcement / agent.execution_guidance: "auto" (default)
     # matches the hardcoded model lists; true/false force; a list gives custom
@@ -746,6 +767,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
     """
     try:
         from agent.coding_context import coding_system_prompt_parts
+        from agent.oneshot_footprint import agent_is_oneshot
         if not agent.valid_tool_names:
             return [], [], []
         cwd = resolve_context_cwd()
@@ -756,7 +778,8 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
         # "" is a real pinned value (no workspace here) — only a cwd mismatch re-probes.
         replay = pinned[1] if pinned is not None and pinned[0] == cwd_key else None
         parts = coding_system_prompt_parts(platform=agent.platform, cwd=cwd, model=agent.model,
-                                           valid_tool_names=reachable_tool_names(agent), workspace_block=replay)
+                                           valid_tool_names=reachable_tool_names(agent), workspace_block=replay,
+                                           oneshot=agent_is_oneshot(agent))
         if replay is None:
             agent._frozen_workspace_snapshot = (cwd_key, parts[1][0] if parts[1] else "")
         return parts

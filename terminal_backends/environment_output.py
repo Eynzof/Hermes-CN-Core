@@ -5,7 +5,6 @@ duck type, the SDK adapter ``_ThreadedProcessHandle``, stdin piping, and the
 stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 """
 
-import codecs
 import os
 import re
 import subprocess
@@ -19,6 +18,7 @@ from typing import IO, Callable, Protocol
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 from hermes_constants import get_hermes_home
 from terminal_backends.fd_wait import open_fd_waiter
+from terminal_backends.output_decode import make_stream_decoder
 from tools.results import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import unlink_files_older_than
@@ -558,7 +558,7 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
     # baseline ``TextIOWrapper`` (which was constructed with ``encoding="utf-8", errors="replace"`` on
     # ``Popen``) so binary or mis-encoded output is preserved with U+FFFD substitution rather than
     # clobbering the whole buffer.
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder = make_stream_decoder()
     try:
         fd = stream.fileno()
     except Exception:  # mocks / in-memory adapters without a real descriptor

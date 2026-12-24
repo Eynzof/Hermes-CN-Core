@@ -250,6 +250,81 @@ class TestRetrieval:
         assert len(hits) <= 1
 
 
+class TestCjkAndCamelCaseTokenization:
+    """P-156: CJK bigram tokenization and English camelCase splitting in tool search."""
+
+    def _zh_catalog(self):
+        from tools.deferral import build_catalog
+        return build_catalog([
+            _td("feishu_send_msg", "发送飞书群消息或私聊通知", {"chat_id": {"type": "string"}}),
+            _td("web_search_cn", "联网搜索网页内容并返回摘要", {"query": {"type": "string"}}),
+            _td("calendar_create", "创建日程事件并邀请参会人", {"title": {"type": "string"}}),
+            _td("doc_read", "查看云文档正文和评论列表", {"doc_id": {"type": "string"}}),
+            _td("single_hanzi_tool", "查 key 对应记录", {}),
+        ])
+
+    @pytest.mark.parametrize(("query", "expected"), [
+        ("发送飞书", "feishu_send_msg"),
+        ("搜索网页", "web_search_cn"),
+        ("创建日程", "calendar_create"),
+        ("查看云文档", "doc_read"),
+    ])
+    def test_chinese_queries_hit_matching_tools(self, query, expected):
+        from tools.deferral import search_catalog
+        hits = search_catalog(self._zh_catalog(), query, limit=3)
+        assert hits and hits[0].name == expected
+
+    def test_single_char_empty_punctuation_and_mixed_cjk_tokenization(self):
+        from tools.tool_search_catalog import _tokenize
+        from tools.deferral import search_catalog
+
+        assert _tokenize("") == []
+        assert _tokenize("   ，。！？---   ") == []
+        assert _tokenize("查") == ["查"]
+        # Punctuation separates runs so adjacent runs do not form cross-punctuation bigrams.
+        assert _tokenize("飞书，消息") == ["飞书", "消息"]
+        assert set(_tokenize("发送GitHub消息")) == {"发送", "消息", "git", "hub"}
+        hits = search_catalog(self._zh_catalog(), "查", limit=5)
+        assert any(h.name == "single_hanzi_tool" for h in hits)
+
+    def test_camel_case_and_acronym_splitting(self):
+        from tools.deferral import build_catalog, search_catalog
+        from tools.tool_search_catalog import _tokenize
+
+        assert _tokenize("createGitHubIssue") == ["creat", "git", "hub", "issu"]
+        assert _tokenize("getHTTPResponse") == ["get", "http", "respons"]
+        assert _tokenize("v2APIClient") == ["v2", "api", "client"]
+
+        catalog = build_catalog([
+            _td("createGitHubIssue", "Open an item", {}),
+            _td("getHTTPResponse", "Fetch endpoint payload", {}),
+            _td("v2APIClient", "Invoke versioned service", {}),
+        ])
+        assert search_catalog(catalog, "issue", limit=3)[0].name == "createGitHubIssue"
+        assert search_catalog(catalog, "http response", limit=3)[0].name == "getHTTPResponse"
+        assert search_catalog(catalog, "api client", limit=3)[0].name == "v2APIClient"
+
+    def test_chinese_tool_search_end_to_end_via_handle_function_call(self):
+        from tools import calls as call_path
+        from tools.registry import registry
+
+        name = "mcp_zh_feishu_send"
+        toolset = "mcp-zh-feishu-test"
+        registry.register(
+            name=name,
+            handler=lambda args, **kw: "{}",
+            schema=_td(name, "发送飞书消息到指定群聊")["function"],
+            toolset=toolset,
+        )
+        result = json.loads(call_path.handle_function_call(
+            function_name="tool_search",
+            function_args={"queries": ["飞书消息"], "limit": 5},
+            enabled_toolsets=[toolset],
+        ))
+        assert name in result["tools"]
+        assert name in result["results"][0]["matches"]
+
+
 class TestRelevanceFloor:
     """Coverage floor layered on the rarest-token gate.
 

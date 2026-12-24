@@ -36,6 +36,8 @@ class CatalogEntry:
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _thread_local = threading.local()
 
 
@@ -50,9 +52,22 @@ def _stem(token: str) -> str:
 
 
 def _tokenize(text: str) -> list[str]:
-    """Lowercase alphanumeric tokens, Snowball-stemmed (English); shared by the index and
-    query paths so "issues" matches ``create_issue``."""
-    return [_stem(token.lower()) for token in _TOKEN_RE.findall(text)] if text else []
+    """Lowercase tokens shared by index and query paths: ASCII words are camelCase-split
+    and Snowball-stemmed (English); CJK runs become overlapping bigrams (single characters
+    kept) so Chinese queries match mixed Chinese/English tool descriptions."""
+    if not text:
+        return []
+    tokens: list[str] = []
+    for run in _CJK_RE.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+    for raw in _TOKEN_RE.findall(text):
+        for part in _CAMEL_RE.split(raw):
+            if part:
+                tokens.append(_stem(part.lower()))
+    return tokens
 
 
 def _fn(td: dict[str, Any]) -> dict[str, Any]:

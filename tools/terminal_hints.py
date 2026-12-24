@@ -10,10 +10,85 @@ wrapper's own failed ``cd``, reads the last line of the final ``_SCAN_CHARS``); 
 from __future__ import annotations
 
 
+import os
 import re
+import sys
 from typing import Callable, Optional
 
 _SCAN_CHARS = 4000
+
+_MAVEN_CLASSWORLDS_RX = re.compile(
+    r"org\.codehaus\.plexus\.classworlds\.launcher\.Launcher"
+)
+_MAVEN_CLASSWORLDS_FAILURE_RX = re.compile(
+    r"ClassNotFoundException|Could not find or load main class|"
+    r"找不到或无法加载主类|\ufffd"
+)
+_PYTEST_NOT_IMPORTABLE_RX = re.compile(r"No module named '?pytest'?(?![\w.])")
+_JEST_NO_TESTS_RX = re.compile(r"No tests found, exiting with code 1")
+_NODE_CANNOT_FIND_MODULE_RX = re.compile(r"Cannot find module '([^']+)'")
+
+
+def _maven_classworlds_hint(
+    command: str, output: str, *, is_windows: bool | None = None
+) -> Optional[str]:
+    """Recovery hint for Maven's ``classworlds`` Launcher not being found."""
+    if not _MAVEN_CLASSWORLDS_RX.search(output):
+        return None
+    if not _MAVEN_CLASSWORLDS_FAILURE_RX.search(output):
+        return None
+    windows = (sys.platform == "win32") if is_windows is None else is_windows
+    if windows:
+        return (
+            "Maven's POSIX `mvn` script passed MSYS `/c/...` classpaths to native java.exe. "
+            "Run `mvn.cmd` instead (e.g. `mvn.cmd test`, or the full "
+            "`C:/path/to/maven/bin/mvn.cmd`); do NOT hand-craft `java -cp ... Launcher` — "
+            "mvn.cmd uses native Windows paths and keeps MAVEN_ARGS/settings."
+        )
+    return (
+        "Maven could not load its classworlds launcher. Check `which mvn` and that "
+        "M2_HOME/MAVEN_HOME point at a complete Maven install; do not hand-craft "
+        "`java -cp ... Launcher`."
+    )
+
+
+def _maven_hint(command: str, output: str) -> Optional[str]:
+    return _maven_classworlds_hint(command, output)
+
+
+def _pytest_not_importable_hint(command: str, output: str) -> Optional[str]:
+    if not _PYTEST_NOT_IMPORTABLE_RX.search(output):
+        return None
+    return (
+        "pytest is not importable from this interpreter. Activate the project venv "
+        "(e.g. `source .venv/bin/activate` or `.venv/bin/python -m pytest`), or if this "
+        "is a src-layout project (or pytest itself) put `src` on PYTHONPATH "
+        "(`PYTHONPATH=src <python> -m pytest ...`). Only `pip install pytest` if it is "
+        "genuinely absent from the target venv."
+    )
+
+
+def _jest_no_tests_hint(command: str, output: str) -> Optional[str]:
+    if not _JEST_NO_TESTS_RX.search(output):
+        return None
+    return (
+        "jest ran but its testMatch/roots/ignore patterns selected no file (a test written outside "
+        "__tests__ or under an ignored directory is skipped). Target it explicitly with "
+        "`--testRegex` / `--testPathIgnorePatterns` (e.g. `npx jest --testRegex "
+        "'verify[.]test[.]js$'`), or move the file where jest looks: __tests__/<name>.test.js."
+    )
+
+
+def _node_cannot_find_module_hint(command: str, output: str) -> Optional[str]:
+    m = _NODE_CANNOT_FIND_MODULE_RX.search(output)
+    if not m:
+        return None
+    return (
+        f"Node could not resolve '{m.group(1)}'. A relative specifier needs ./ (or ../), a workspace "
+        "package needs its package name, and under jest a CommonJS `require` of an ESM-only module "
+        "(or the reverse) fails exactly this way — map it in moduleNameMapper, pass "
+        "`--experimental-vm-modules`, or run the file with node directly instead of retrying."
+    )
 
 
 def _regex_hint(pattern: str, message: str | Callable[[str], str], flags: int = 0) -> Callable[[str, str], Optional[str]]:
@@ -54,8 +129,21 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
                 "Git merge conflict. Do not retry this command. Resolve the conflicted files "
                 "listed above (edit, then `git add`), then continue (`git rebase --continue` / "
                 "commit the merge) — or abort with `--abort`.", re.MULTILINE),
+    # Maven launch failures: hit on the first stderr lines well inside the scan window.
+    _maven_hint,
+    _regex_hint(r"maven\.multiModuleProjectDirectory\s+system property is not set",
+                "A raw `java -cp ... Launcher` start is missing Maven's launcher properties. "
+                "Do not hand-craft java -cp commands — run `mvn.cmd` (Windows) / `mvn` (POSIX) "
+                "so the script sets maven.multiModuleProjectDirectory and applies MAVEN_ARGS."),
+    _regex_hint(r"Option '-llr' is not supported starting with Maven",
+                "`-llr` was removed in Maven 3.9.1 — drop it. Point at the local repo with "
+                "`-Dmaven.repo.local=<path>` (forward slashes) and use `-o` only when "
+                "that repo is already populated."),
     _regex_hint(r"(?:bash: line \d+: |bash: |sh: \d*:? ?)?([\w.+-]+): command not found",
                 _missing_command_hint),
+    _pytest_not_importable_hint,
+    _jest_no_tests_hint,
+    _node_cannot_find_module_hint,
     # Almost always a venv-activation slip, not a missing dependency.
     _regex_hint(r"(?:ModuleNotFoundError|ImportError): No module named '?([\w.]+)",
                 "Python cannot import '{0}'. Most often the wrong interpreter is running: "
@@ -76,6 +164,7 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
 # cover per-command. Checked after output patterns.
 _EXIT_CODE_HINTS: dict[int, str] = {
     126: "Exit 126: the file was found but is not executable — `chmod +x` it or invoke it via its interpreter (e.g. `bash script.sh`).",
+    137: "Exit 137: the process was SIGKILLed — usually out-of-memory or an external kill. Reduce memory use or check `dmesg | tail` before retrying.",
     124: "Exit 124: the command hit its timeout. Raise timeout= (foreground max 600s) or run it with background=true and notify_on_complete=true.",
 }
 
@@ -177,3 +266,96 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
         except Exception:
             continue
     return _EXIT_CODE_HINTS.get(exit_code)
+
+
+# --- Pre-execution validation for deterministically broken commands (P-157) ---
+# Refuses commands that cannot work as written (never rewrites, never relaxes approval).
+_PATH_LIST_VARS = frozenset({
+    "PATH", "PYTHONPATH", "CLASSPATH", "NODE_PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "MANPATH",
+})
+_GLUED_SEMICOLON_ASSIGNMENT_RX = re.compile(
+    r"(?:^|[;&|]\s*)([A-Za-z_][A-Za-z0-9_]*)=([^;\s'\"]*);([^\s;|&'\"`]+)"
+)
+_PATH_SEGMENT_RX = re.compile(r"[./\\]")
+_COMMAND_PATH_PREFIXES = ("/", "./", "../", "~/", ".\\", "..\\", "~\\")
+
+_MAVEN_PROGRAM_NAMES = frozenset({"mvn", "mvn.cmd", "mvn.bat", "mvnw", "mvnw.cmd", "mvnw.bat"})
+_SEGMENT_SPLIT_RX = re.compile(r"(?:\|\||&&|[;|()\n])")
+_SHELL_REDIRECT_RX = re.compile(r"^(?:\d*[<>]|&>)")
+_MAVEN_REMOVED_FLAGS = {
+    "-llr": "`-llr` (legacy local repository) was removed in Maven 3.9.1",
+    "--legacy-local-repository": "`--legacy-local-repository` was removed in Maven 3.9.1",
+}
+_MAVEN_DEFINE_FLAG = "-D"
+_MAVEN_PHASES = frozenset({
+    "validate", "initialize", "generate-sources", "process-sources", "generate-resources",
+    "process-resources", "compile", "process-classes", "generate-test-sources", "process-test-sources",
+    "generate-test-resources", "process-test-resources", "test-compile", "process-test-classes", "test",
+    "prepare-package", "package", "pre-integration-test", "integration-test", "post-integration-test",
+    "verify", "install", "deploy", "site", "site-deploy", "clean", "resources", "testResources",
+})
+
+
+def _maven_segment_args(segment: str) -> Optional[list[str]]:
+    """Return argv after the Maven program token when *segment* invokes Maven, else None."""
+    tokens = segment.strip().split()
+    for idx, tok in enumerate(tokens):
+        bare = tok.strip("'\"")
+        if "=" in bare and not bare.startswith(("=", "./", "/", ".\\", "\\")):
+            continue
+        prog = bare.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return tokens[idx + 1 :] if prog in _MAVEN_PROGRAM_NAMES else None
+    return None
+
+
+def _maven_precheck_problem(command: str) -> Optional[str]:
+    for seg in _SEGMENT_SPLIT_RX.split(command or ""):
+        args = _maven_segment_args(seg)
+        if not args:
+            continue
+        for index, token in enumerate(args):
+            bare = token.strip("'\"")
+            for flag, why in _MAVEN_REMOVED_FLAGS.items():
+                if bare == flag or bare.startswith(flag + "="):
+                    return (
+                        f"{why}. Drop it and point Maven at the local repository with "
+                        "`-Dmaven.repo.local=<path>` (forward slashes) plus `-o`."
+                    )
+            if bare.startswith(_MAVEN_DEFINE_FLAG) and bare not in (_MAVEN_DEFINE_FLAG, _MAVEN_DEFINE_FLAG * 2):
+                if "=" in bare or index + 1 >= len(args):
+                    continue
+                nxt = args[index + 1].strip("'\"")
+                is_goal = nxt in _MAVEN_PHASES or ":" in nxt
+                if not nxt.startswith("-") and not is_goal and not _SHELL_REDIRECT_RX.match(nxt):
+                    return (
+                        f"Maven only accepts `-Dkey=value` as one token — `{bare} {nxt}` defines "
+                        f"`{bare[2:]}` as empty and then fails on the unknown lifecycle phase `{nxt}`. "
+                        f"Write `{bare}={nxt}`."
+                    )
+    return None
+
+
+def _glued_path_list_problem(text: str) -> Optional[str]:
+    """A path-list assignment glued to ``;continuation``, which the shell reads as two commands."""
+    for match in _GLUED_SEMICOLON_ASSIGNMENT_RX.finditer(text):
+        name, value, next_word = match.group(1), match.group(2), match.group(3)
+        if name.upper() not in _PATH_LIST_VARS or not _PATH_SEGMENT_RX.search(next_word):
+            continue
+        if next_word.startswith(_COMMAND_PATH_PREFIXES):
+            continue
+        joined = f"{value}{os.pathsep}{next_word}"
+        return (
+            f"`{name}={value};{next_word}` cannot work: the shell treats `;` as a command separator, "
+            f"so it assigns `{name}` and then tries to run `{next_word}` as a command. Quote the value "
+            f"so the shell keeps it whole — `{name}='{joined}' <command>` — or export it on its own "
+            f"line (`export {name}='{joined}'`)."
+        )
+    return None
+
+
+def precheck_command(command: str) -> Optional[str]:
+    """Actionable error for a command that cannot succeed as written, else ``None``."""
+    text = (command or "").strip()
+    if not text:
+        return None
+    return _glued_path_list_problem(text) or _maven_precheck_problem(text)

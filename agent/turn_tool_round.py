@@ -17,6 +17,7 @@ from agent.message_sanitization import normalize_provider_tool_call_ids
 from session_rules.turns import coalesce_tool_call_id
 from agent.turn_preflight import compress_after_tool_results
 from agent.turn_tool_validation import validate_tool_calls
+from agent.turn_truncation import clear_continuation_flags, settle_continuation_fragments
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -44,7 +45,46 @@ class ToolRoundVerdict:
     _turn_exit_reason: Any
     truncated_tool_call_retries: Any
     current_turn_user_idx: Any
+    truncated_response_parts: Any = None
+    length_continue_retries: Any = 0
     result: Optional[dict[str, Any]] = None
+
+
+def _settle_validation_retry_continuation(
+    messages: Any, len_before: int, truncated_response_parts: Any, length_continue_retries: Any,
+) -> tuple[Any, Any]:
+    """Clear continuation state only when validation appended an assistant+tool exchange
+    answering the nudge; a bare invalid-JSON retry (< 3) re-issues from the same nudge tail
+    and still needs the buffered fragments."""
+    if len(messages) > len_before and (truncated_response_parts or length_continue_retries):
+        clear_continuation_flags(messages)
+        return [], 0
+    return truncated_response_parts, length_continue_retries
+
+
+def _consume_tool_round_continuation(
+    agent: Any, assistant_message: Any, assistant_msg: dict[str, Any], messages: Any,
+    truncated_response_parts: Any, length_continue_retries: Any,
+) -> tuple[dict[str, Any], Any, Any]:
+    """[fork P-158] Consume buffered length-continuation fragments when recovery lands on a
+    tool-calling step so message.interim seals this step's full text instead of leaking stale
+    fragments into later tool rounds or the final reply. Keep assistant_msg["content"] as
+    this step's own wire piece so prompt caching and persisted history (which retain the
+    unflagged fragment row) stay deduplicated and byte-stable."""
+    joined_interim, truncated_response_parts, length_continue_retries, joined = (
+        settle_continuation_fragments(
+            assistant_msg.get("content") or "", truncated_response_parts,
+            length_continue_retries, messages,
+        )
+    )
+    if not joined:
+        return assistant_msg, truncated_response_parts, length_continue_retries
+    if joined_interim and agent._has_content_after_think_block(joined_interim):
+        agent._last_content_with_tools = joined_interim
+        agent._last_content_tools_all_housekeeping = all(
+            tc.function.name in _LINE_IS_REPLY_TOOLS for tc in assistant_message.tool_calls
+        )
+    return {**assistant_msg, "content": joined_interim}, truncated_response_parts, length_continue_retries
 
 
 def run_tool_round(
@@ -53,6 +93,7 @@ def run_tool_round(
     system_message: Any, active_system_prompt: Any, compression_attempts: Any,
     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any,
+    truncated_response_parts: Any = None, length_continue_retries: Any = 0,
 ) -> ToolRoundVerdict:
     """Execute one tool round in the exact original order. Persist-before-execute is a
     durability invariant: resume must see the executed block if a destructive tool restarts
@@ -66,7 +107,10 @@ def run_tool_round(
             active_system_prompt=active_system_prompt, compression_attempts=compression_attempts,
             final_response=final_response, failed=failed, _turn_exit_reason=_turn_exit_reason,
             truncated_tool_call_retries=truncated_tool_call_retries,
-            current_turn_user_idx=current_turn_user_idx, result=result,
+            current_turn_user_idx=current_turn_user_idx,
+            truncated_response_parts=truncated_response_parts,
+            length_continue_retries=length_continue_retries,
+            result=result,
         )
 
     if not agent.quiet_mode:
@@ -78,6 +122,7 @@ def run_tool_round(
             args_preview = raw_args[:200] if isinstance(raw_args, str) else repr(raw_args)[:200]
             logging.debug("Tool call: %s with args: %s...", tc.function.name, args_preview)
 
+    _messages_len_before = len(messages)
     _tvv = validate_tool_calls(
         agent, assistant_message, finish_reason, messages=messages,
         conversation_history=conversation_history, api_call_count=api_call_count,
@@ -86,6 +131,9 @@ def run_tool_round(
     if _tvv.action == "return":
         return _verdict("return", _tvv.result)
     if _tvv.action == "continue":
+        truncated_response_parts, length_continue_retries = _settle_validation_retry_continuation(
+            messages, _messages_len_before, truncated_response_parts, length_continue_retries
+        )
         return _verdict("continue")
 
     # Normalize only this unpersisted turn. Each local bridge entry must pass
@@ -118,6 +166,12 @@ def run_tool_round(
 
     assistant_msg, duplicate_previous_interim = stage_tool_call_message(
         agent, assistant_message=assistant_message, finish_reason=finish_reason, messages=messages
+    )
+    interim_emit_msg, truncated_response_parts, length_continue_retries = (
+        _consume_tool_round_continuation(
+            agent, assistant_message, assistant_msg, messages,
+            truncated_response_parts, length_continue_retries,
+        )
     )
     append_message(messages, assistant_msg)
 
@@ -164,7 +218,7 @@ def run_tool_round(
     # A UI must never observe an assistant/tool-call row that is only an in-memory
     # projection: emit interim commentary after the DB append.
     if not duplicate_previous_interim:
-        agent._emit_interim_assistant_message(assistant_msg)
+        agent._emit_interim_assistant_message(interim_emit_msg)
 
     # Flush open streaming boxes before tools so early content doesn't wrap tool feed
     # lines. Display callback only — TTS (_stream_callback) must NOT receive None (EOS).

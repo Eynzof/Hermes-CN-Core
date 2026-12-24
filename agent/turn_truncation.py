@@ -43,6 +43,38 @@ _CONTEXT_OVERFLOW_PARTIAL_FINAL = (
     "chats are reset automatically)."
 )
 
+def clear_continuation_flags(messages: Any) -> None:
+    """Unmark length-continuation fragment/nudge rows once the trail has settled."""
+    for frag in messages:
+        if isinstance(frag, dict):
+            frag.pop("_length_continuation_fragment", None)
+            frag.pop("_length_continuation_nudge", None)
+
+
+def absorb_continuation_fragments(final_response: Any, parts: Any, messages: Any) -> tuple[Any, bool]:
+    """Stitch length-continuation fragments in front of the closing piece; True when there were
+    any. The continuation recovered, so the fragment rows stay in the transcript, unflagged."""
+    if not parts:
+        return final_response, False
+    from agent.conversation_loop import _join_truncated_parts
+
+    clear_continuation_flags(messages)
+    return _join_truncated_parts([*parts, (final_response, False)]), True
+
+
+def settle_continuation_fragments(
+    content: Any, parts: Any, retries: int, messages: Any,
+) -> tuple[Any, Any, int, bool]:
+    """Absorb buffered continuation fragments and clear active trail/retry state."""
+    if parts:
+        joined, _ = absorb_continuation_fragments(content, parts, messages)
+        return joined, [], 0, True
+    if retries:
+        clear_continuation_flags(messages)
+        return content, [], 0, False
+    return content, parts, retries, False
+
+
 def collapse_continuation_trail(
     agent: Any, messages: list[dict[str, Any]], current_turn_user_idx: Any, *,
     finish_reason: str, parts: Optional[list[str]] = None,
@@ -291,10 +323,7 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
         # coherent continuation point; unmark survivors (their text left the partial).
         if st.truncated_response_parts:
             st.messages = agent._get_messages_up_to_last_assistant(st.messages)
-        for _frag in st.messages:
-            if isinstance(_frag, dict):
-                _frag.pop("_length_continuation_fragment", None)
-                _frag.pop("_length_continuation_nudge", None)
+        clear_continuation_flags(st.messages)
         agent._session_messages = st.messages
         st.length_continue_retries = 0
         st.truncated_response_parts = []

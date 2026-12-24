@@ -613,8 +613,10 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         ),
         _bridge_schema(
             TOOL_CALL_NAME,
-            "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per "
-            "invocation (batch independent calls; results come back in order). Arguments match "
+            # [CN-fork] P-152: same rule as local_batch_error; "batch independent calls" got every batch refused.
+            "Invoke a deferred tool: `calls` is an array holding exactly one {name, arguments}. For "
+            f"several calls, issue several `{TOOL_CALL_NAME}`s in the same response; only connectors__ names "
+            "may share one array (results come back in order). Arguments match "
             f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual.",
             {
                 "calls": {
@@ -627,7 +629,7 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                         },
                         "required": ["name", "arguments"],
                     },
-                    "description": "One or more independent deferred tool invocations.",
+                    "description": "Exactly one entry; several only when every name starts with connectors__.",
                 },
             },
             ["calls"],

@@ -115,3 +115,13 @@ def test_dispatch_connector_batch_guard_echoes_first_entry(monkeypatch):
         middleware_trace=[], enabled_toolsets=None, disabled_toolsets=None))
     assert 'Retry with only: {"calls":[{"name":"session_search","arguments":{"query":"alpha"}}]}' in result["error"]
     assert invoked == []
+
+
+def test_tool_call_schema_states_the_rule_the_executor_enforces():
+    """[CN-fork] P-152: the schema used to advertise batching that local tools refuse."""
+    from tools.deferral import bridge_tool_schemas
+
+    schema = next(s["function"] for s in bridge_tool_schemas(1) if s["function"]["name"] == "tool_call")
+    for text in (schema["description"], schema["parameters"]["properties"]["calls"]["description"]):
+        assert "exactly one" in text.lower() and "connectors__" in text
+    assert "batch independent" not in schema["description"]

@@ -375,14 +375,17 @@ def _tool_search_scoped_names(agent) -> frozenset:
     try:
         from tools import schemas as tool_schemas
         from tools import deferral as _ts
+        from tools.toolsets import agent_tool_drops
     except Exception:
         return frozenset()
     try:
+        # A tool this agent never carries (``manage_connections`` in a side agent) stays out of
+        # reach when it is deferred: the drop edits ``agent.tools``, where a deferred tool is absent.
         return _ts.scoped_deferrable_names(tool_schemas.get_tool_definitions(
             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
             quiet_mode=True, skip_tool_search_assembly=True,
-        ) or [])
+        ) or []) - agent_tool_drops(agent)
     except Exception:
         return frozenset()
 

@@ -447,6 +447,10 @@ _DIRECT_SURFACE_TOOLSETS = CLIENT_SURFACE_TOOLSETS | TOOLSET_SESSION_PLATFORMS.k
 
 # Event-triggered tools deferred BY DEFAULT (a catalog stub suffices). Keep the curated
 # list in DEFAULT_CONFIG so config discovery and runtime behavior cannot drift. An explicit
+# ``defer`` list replaces this wholesale ([] = everything eager).
+# [CN-fork] P-152: ``manage_connections`` is in it. Its first sentence is the only line the model
+# sees up front, so it must keep naming both jobs (app accounts, MCP servers): with a line that
+# left MCP out, a weak model installed servers through the terminal (evals/tts_connections_deferral).
 _DEFAULT_DEFERRED_TOOLS: frozenset[str] = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"])
 
 

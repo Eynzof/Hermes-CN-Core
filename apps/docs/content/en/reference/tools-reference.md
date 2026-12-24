@@ -48,6 +48,7 @@ If the prompt times out part-way, answers the user already locked are kept: the 
 One tool for both kinds of external app. A target is a managed connector (`"gmail"` or
 `{"name": "gmail"}`, authorized through the Nous gateway) or a local MCP server
 (`{"name": "linear", "mcp": true}`, an entry in `mcp_servers`).
+Deferred behind `tool_search` by default.
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|

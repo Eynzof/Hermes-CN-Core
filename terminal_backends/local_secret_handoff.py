@@ -74,8 +74,9 @@ def _named_generation(fd: int) -> str:
 
 
 def _pipe_with(data: bytes) -> int:
-    """A pipe's read end that yields *data* then EOF. A writer thread feeds it, so a set larger
-    than the pipe buffer never blocks the spawn; it ends when the reader closes its end."""
+    """A pipe's read end that yields *data* then EOF. A writer thread feeds it at every size: the
+    reader is spawned only after this returns, and no size is sure to fit the buffer (macOS gives a
+    new pipe 512 bytes once pipe memory is tight). The thread ends when the reader closes its end."""
     read_fd, write_fd = os.pipe()
 
     def feed() -> None:
@@ -88,8 +89,8 @@ def _pipe_with(data: bytes) -> int:
         finally:
             os.close(write_fd)
 
-    if len(data) <= 4096:  # fits the pipe buffer on every POSIX host: no thread needed
-        feed()
+    if not data:  # nothing to write, so nothing can block: EOF at once
+        os.close(write_fd)
     else:
         # health: allow HX012 -- writes bytes already in hand to a pipe; reads no scope, config or home
         threading.Thread(target=feed, name="hermes-secret-restore", daemon=True).start()
@@ -144,8 +145,8 @@ class SecretHandoff:
     def start_reader(self, snapshot_path: str, generation: str) -> tuple[int, threading.Thread]:
         """Open the channel for one spawn: returns the inheritable write fd to hand the child and the
         reader thread (already running) that records what arrives as *generation* of *snapshot_path*.
-        The thread must run while the child does, since a pipe holds only ~64 KB before the writer
-        blocks."""
+        The thread must run while the child does, since the writer blocks once the pipe is full (512
+        bytes on a macOS host short of pipe memory, usually 64 KB)."""
         read_fd, write_fd = os.pipe()
         os.set_inheritable(write_fd, True)
         # health: allow HX012 -- reads one pipe into this object; no secret scope, config or home is read

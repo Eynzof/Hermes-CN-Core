@@ -654,11 +654,11 @@ browser:
 # Exploration Budget (converge from search/read to edit-and-test)
 # =============================================================================
 # read_file/search_files calls since the last edit (patch/write_file) are counted per
-# session. At soft_calls one notice is appended to the newest tool result; at hard_calls
-# search_files — and a read_file of a file this budget period already read — is refused
-# until an edit resets the budget (a path not yet read stays readable).
-# search_repeat_limit / file_read_repeat_limit / reads_per_dir_limit fire their own
-# notices earlier.
+# session. At soft_calls one notice is appended to the newest tool result; hard_gate
+# (opt-in, off by default so a session is never blocked mid-task) also refuses search_files
+# — and a read_file of a file this budget period already read — at hard_calls until an edit
+# resets the budget (a path not yet read stays readable). search_repeat_limit /
+# file_read_repeat_limit / reads_per_dir_limit fire their own notices earlier.
 exploration_budget:
   enabled: true
   soft_calls: 5
@@ -666,7 +666,7 @@ exploration_budget:
   search_repeat_limit: 2
   file_read_repeat_limit: 2
   reads_per_dir_limit: 6
-  hard_gate: true
+  hard_gate: false
 # Before the session's first edit, 8 read/search calls force their own notice even when
 # soft_calls already fired (hermes_defection.md 2026-12-24 defect 2); a refusal names the
 # files already in context and says terminal probes are not an exemption.
@@ -675,15 +675,16 @@ exploration_budget:
 # Convergence Gate (an edit verified by a passing test run ends the session)
 # =============================================================================
 # A terminal command that runs a test suite (pytest, jest, mvn, go test, ...) and exits 0 after an
-# edit marks the run converged: its result says "[converged] ... answer now". After max_calls more
-# tool calls, read_file/search_files and terminal probes (any terminal command that is not a test
-# run: python -c, node -e, cat, grep, ...) are refused until a new edit reopens the run;
-# patch/write_file and verification commands always keep working, and a verification that FAILS
-# reopens the run. A run that never edited never converges.
+# edit marks the run converged: its result says "[converged] ... answer now" and further calls carry
+# the reminder. hard_gate (opt-in, off by default: finishing the task comes before saving tokens)
+# would refuse further read_file/search_files past max_calls until a new edit; patch/write_file and
+# verification commands always keep working, a terminal command is never replaced by a refusal
+# (it has already run), and a verification that FAILS reopens the run. A run that never edited
+# never converges.
 convergence_gate:
   enabled: true
   max_calls: 2
-  hard_gate: true
+  hard_gate: false
 
 # =============================================================================
 # Tool Loop Guardrails

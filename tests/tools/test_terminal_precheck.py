@@ -29,6 +29,9 @@ def test_glued_windows_path_list_is_refused_with_the_quoted_fix():
     "MAVEN_OPTS=-Xmx1g;mvn test",                            # not a path list
     "ls;echo done",
     "git status",
+    # a real command path after `;` is valid shell, not a glued Windows list
+    "PYTHONPATH=src;./run_tests.sh",
+    "export PATH=$PATH;/usr/bin/env python -m pytest",
 ])
 def test_well_formed_commands_pass(command):
     assert precheck_command(command) is None
@@ -67,9 +70,17 @@ def test_missing_local_workdir_is_refused_with_the_nearest_parent(tmp_path):
     assert precheck_command("ls", workdir="sub/missing", cwd=str(workspace), env_type="local") is not None
     # a remote backend resolves its own paths — never stat the host
     assert precheck_command("ls", workdir="/remote/missing", env_type="docker") is None
-    # `$VAR` / `~` / MSYS-style refs are left to the shell
+    # `$VAR` / `%VAR%` / `~` / MSYS-style refs are left to the shell
     assert precheck_command("ls", workdir="$HOME/nope", cwd=str(workspace)) is None
+    assert precheck_command("ls", workdir="%TEMP%/nope", cwd=str(workspace)) is None
     assert precheck_command("ls", workdir="/c/be/missing", cwd=str(workspace)) is None
+    # a relative workdir with no session cwd is the shell's business, not ours
+    assert precheck_command("ls", workdir="definitely/missing/relative") is None
+    # an existing non-directory is named as such, not as "does not exist"
+    file_path = workspace / "a_file.txt"
+    file_path.write_text("x", encoding="utf-8")
+    not_dir = precheck_command("ls", workdir=str(file_path), cwd=str(workspace), env_type="local")
+    assert not_dir is not None and "not a directory" in not_dir
 
 
 def test_pre_exec_block_rejects_with_the_precheck_message(monkeypatch):

@@ -100,12 +100,15 @@ def test_rereading_the_same_file_notices_and_the_defaults_are_the_tightened_ones
     assert (defaults.soft_calls, defaults.hard_calls) == (5, 10)
     assert defaults.file_read_repeat_limit == 2 and defaults.search_repeat_limit == 2
     assert defaults.reads_per_dir_limit == 6
+    # never refuse a read/search mid-task unless the operator opts in
+    assert defaults.hard_gate is False
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     section = DEFAULT_CONFIG["exploration_budget"]
     assert section["soft_calls"] == defaults.soft_calls and section["hard_calls"] == defaults.hard_calls
     assert section["file_read_repeat_limit"] == defaults.file_read_repeat_limit
     assert section["search_repeat_limit"] == defaults.search_repeat_limit
     assert section["reads_per_dir_limit"] == defaults.reads_per_dir_limit
+    assert section["hard_gate"] is defaults.hard_gate is False
 
 
 def test_disabled_budget_never_notices_or_blocks():
@@ -201,36 +204,63 @@ def test_non_exploration_tools_do_not_spend_the_budget(tool):
     assert tracker.snapshot()["edits"] == 0
 
 
-@pytest.mark.parametrize("tool", ["patch", "write_file"])
-def test_edit_tools_reset_the_budget(tool):
-    tracker = _tracker(soft_calls=1, hard_calls=1)
-    tracker.observe("read_file", {"path": "pkg/a.py"})
-    tracker.observe(tool, {"path": "pkg/a.py"})
-    assert tracker.snapshot()["calls_since_edit"] == 0
-    assert tracker.snapshot()["edits"] == 1
+    @pytest.mark.parametrize("tool", ["patch", "write_file"])
+    def test_edit_tools_reset_the_budget(tool):
+        tracker = _tracker(soft_calls=1, hard_calls=1)
+        tracker.observe("read_file", {"path": "pkg/a.py"})
+        tracker.observe(tool, {"path": "pkg/a.py"})
+        assert tracker.snapshot()["calls_since_edit"] == 0
+        assert tracker.snapshot()["edits"] == 1
+
+    def test_a_failed_patch_does_not_reset_the_budget_or_count_as_an_edit():
+        from agent.exploration_budget import exploration_gate as _exploration_gate
+
+        tracker = _tracker(soft_calls=1, hard_calls=2)
+        agent = _agent(tracker)
+        _exploration_gate(agent, "read_file", {"path": "pkg/a.py"}, '{"content": "x"}')
+        _exploration_gate(agent, "patch", {"path": "pkg/a.py"},
+                          json.dumps({"success": False, "error": "no match"}))
+        snap = tracker.snapshot()
+        assert snap["calls_since_edit"] == 1 and snap["edits"] == 0
+        # a non-JSON error is not a landed edit either
+        _exploration_gate(agent, "patch", {"path": "pkg/a.py"}, "Error executing tool 'patch'")
+        assert tracker.snapshot()["edits"] == 0
+        # a landed edit still resets everything, through the same seam
+        _exploration_gate(agent, "write_file", {"path": "pkg/new.py"}, json.dumps({"success": True}))
+        assert tracker.snapshot()["calls_since_edit"] == 0 and tracker.snapshot()["edits"] == 1
+
+    def test_default_budget_never_blocks_and_its_notice_does_not_claim_a_pause():
+        tracker = ExplorationTracker()
+        for index in range(15):
+            out = tracker.observe("search_files", {"pattern": "x", "path": f"pkg/{index}"})
+            assert out.blocked is False
+        for index in range(15):
+            out = tracker.observe("read_file", {"path": "pkg/same.py"})
+            assert out.blocked is False and "pauses" not in out.notice
 
 
 # ── round 3 (hermes_defection.md 2026-12-24, defect 2) ─────────────────────────
 
-def test_refusal_names_the_files_already_in_context_and_rules_out_terminal_probes():
-    """The measured run answered a paused read with `node -e` probes: the refusal now points at the
-    files already read (path list, patch target advice) and says probes are not an exemption."""
-    from agent.exploration_budget import exploration_gate as _exploration_gate
+    def test_refusal_names_the_files_already_in_context_and_rules_out_terminal_probes():
+        from agent.exploration_budget import exploration_gate as _exploration_gate
 
-    tracker = _tracker(soft_calls=2, hard_calls=3)
-    for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
-        tracker.observe("read_file", {"path": name})
-    blocked = tracker.observe("search_files", {"pattern": "foo", "path": "pkg"})
-    payload = json.loads(blocked.blocked_result("search_files", budget=tracker.budget))
-    assert "pkg/a.py" in payload["error"] and "pkg/c.py" in payload["error"]
-    assert "path:line" in payload["error"] and "patch/write_file" in payload["error"]
-    assert payload["exploration_budget"]["already_read"] == ["pkg/a.py", "pkg/b.py", "pkg/c.py"]
-    assert "NOT an exemption" in payload["hint"] and "python -c" in payload["hint"]
+        tracker = _tracker(soft_calls=2, hard_calls=3)
+        for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
+            tracker.observe("read_file", {"path": name})
+        blocked = tracker.observe("search_files", {"pattern": "foo", "path": "pkg"})
+        payload = json.loads(blocked.blocked_result("search_files", budget=tracker.budget))
+        assert "pkg/a.py" in payload["error"] and "pkg/c.py" in payload["error"]
+        assert "path:line" in payload["error"] and "patch/write_file" in payload["error"]
+        assert payload["exploration_budget"]["already_read"] == ["pkg/a.py", "pkg/b.py", "pkg/c.py"]
+        assert "NOT an exemption" in payload["hint"] and "python -c" in payload["hint"]
 
-    # through the seam the pointer survives as a guardrail refusal
-    agent = _agent(tracker)
-    refused = _exploration_gate(agent, "search_files", {"pattern": "x", "path": "pkg"}, '{"matches": []}')
-    assert json.loads(refused)["exploration_budget"]["already_read"]
+        # through the seam the pointer survives as a guardrail refusal
+        agent = _agent(tracker)
+        refused = _exploration_gate(agent, "search_files", {"pattern": "x", "path": "pkg"}, '{"matches": []}')
+        assert json.loads(refused)["exploration_budget"]["already_read"]
+        # a re-read of the oldest path moves it to the end of the pointer list (most recent last)
+        tracker.observe("read_file", {"path": "pkg/a.py"})
+        assert tracker._pointer_paths()[-1] == "pkg/a.py"
 
 
 def test_first_edit_delay_notice_fires_at_eight_calls_and_only_before_an_edit():

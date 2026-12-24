@@ -28,6 +28,9 @@ _GLUED_SEMICOLON_ASSIGNMENT_RX = re.compile(
 )
 # A continuation that is itself a path segment (`.bench-tmp`, `C:/x`, `src/lib`), not a command name.
 _PATH_SEGMENT_RX = re.compile(r"[./\\]")
+# A next word that is unmistakably an executable path the user meant to RUN after the assignment
+# (`PYTHONPATH=src;./run.sh`, `PATH=$PATH:/opt/bin;/usr/bin/python x`): never the glued-list bug.
+_COMMAND_PATH_PREFIXES = ("/", "./", "../", "~/", ".\\", "..\\", "~\\")
 
 # Flags Maven 3.9+ removed; the run fails before the build starts.
 _MAVEN_REMOVED_FLAGS = {
@@ -77,12 +80,14 @@ def _maven_problem(command: str) -> Optional[str]:
 
 
 def _workdir_problem(workdir: str, cwd: Optional[str]) -> Optional[str]:
-    """Missing local ``workdir`` (MSYS-style `/c/...` paths, `~` and `$` refs are left to the shell)."""
+    """Missing local ``workdir`` (MSYS-style `/c/...` paths, `~`, `$`/`%VAR%` refs are left to the shell)."""
     raw = str(workdir or "").strip()
-    if not raw or "$" in raw or raw.startswith("~"):
+    if not raw or "$" in raw or "%" in raw or raw.startswith("~"):
         return None
     if sys.platform == "win32" and raw.startswith("/") and not raw.startswith("//"):
         return None  # Git Bash / MSYS path: bash resolves it, os.path would not
+    if not os.path.isabs(raw) and not cwd:
+        return None  # relative to a session cwd we were not given — the shell knows it
     candidate = raw if os.path.isabs(raw) or not cwd else os.path.join(str(cwd), raw)
     try:
         if os.path.isdir(candidate):
@@ -90,6 +95,11 @@ def _workdir_problem(workdir: str, cwd: Optional[str]) -> Optional[str]:
         parent = os.path.dirname(candidate.rstrip("/\\")) or candidate
     except OSError:
         return None
+    if os.path.exists(candidate):
+        return (
+            f"workdir is not a directory: {raw}. Pass a directory path (or omit workdir= to stay in "
+            "the current one)."
+        )
     suggestion = f" The nearest existing parent is {parent}." if os.path.isdir(parent) else ""
     return (
         f"workdir does not exist: {raw}.{suggestion} Pass an existing directory (or omit workdir= to "
@@ -103,6 +113,8 @@ def _glued_path_list_problem(text: str) -> Optional[str]:
         name, value, next_word = match.group(1), match.group(2), match.group(3)
         if name.upper() not in _PATH_LIST_VARS or not _PATH_SEGMENT_RX.search(next_word):
             continue
+        if next_word.startswith(_COMMAND_PATH_PREFIXES):
+            continue  # a real command path after `;` (export ...; ./run.sh) is valid shell
         joined = f"{value}{os.pathsep}{next_word}"
         return (
             f"`{name}={value};{next_word}` cannot work: the shell treats `;` as a command separator, "

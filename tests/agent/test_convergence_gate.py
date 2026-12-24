@@ -37,10 +37,12 @@ def test_verification_command_shape():
                 "npx jest --ci", "TZ=UTC node node_modules/jest/bin/jest.js --ci",
                 "mvn.cmd -o -B test -pl gson -Dtest=GsonBuilderTest",
                 "./gradlew test", "go test ./...", "cargo test", "python bin/test -C sympy/sets",
-                "python -m unittest discover"):
+                "python -m unittest discover", "npm test", "cd app && pnpm run test:unit"):
         assert is_verification_command(cmd), cmd
     for cmd in ("node -e \"console.log(1)\"", "python smoke_check.py", "ls -la", "git status",
-                "cat src/index.js", "python -c 'import m'", ""):
+                "cat src/index.js", "python -c 'import m'", "",
+                # naming a test runner in an argument is a read/probe, not a verification run
+                "cat jest.config.js", "grep -rn pytest src", "cat mvn.log", "echo mvn test"):
         assert not is_verification_command(cmd), cmd
 
 
@@ -116,6 +118,8 @@ def test_disabled_gate_is_inert_and_config_round_trips():
 
     budget = ConvergenceBudget.from_mapping({"max_calls": 5, "hard_gate": False})
     assert budget.max_calls == 5 and budget.hard_gate is False
+    # the shipped default never refuses a tool call (hard_gate is opt-in; finishing comes first)
+    assert ConvergenceBudget().hard_gate is False
     # a typo falls back to the default rather than crashing
     assert ConvergenceBudget.from_mapping({"max_calls": "x"}).max_calls == ConvergenceBudget().max_calls
 
@@ -123,31 +127,51 @@ def test_disabled_gate_is_inert_and_config_round_trips():
     section = DEFAULT_CONFIG["convergence_gate"]
     defaults = ConvergenceBudget()
     assert section["enabled"] is defaults.enabled and section["max_calls"] == defaults.max_calls
-    assert section["hard_gate"] is defaults.hard_gate
+    assert section["hard_gate"] is defaults.hard_gate is False
 
 
-def test_terminal_probes_spend_the_post_convergence_budget_and_pause(monkeypatch):
+def test_terminal_probes_spend_the_post_convergence_budget_and_never_lose_their_output(monkeypatch):
     """hermes_defection.md 2026-12-24 defect 1: T07/T30/T26 answered the paused read_file with
-    ``python -c`` / ``node -e`` probes. A terminal probe now costs a unit and pauses past max_calls;
-    a verification command keeps running, and one that FAILS reopens the run."""
+    ``python -c`` / ``node -e`` probes. A terminal probe now costs a unit and escalates the notice;
+    it is never replaced by a refusal because the command has already run (its output must reach the
+    model), while a read past the line is still refused under hard_gate. A verification command
+    keeps running, and one that FAILS reopens the run."""
     tracker = _tracker(max_calls=1)
     tracker.observe("patch", {"path": "a.py"}, json.dumps({"success": True}))
     tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(0, "32 passed"))
 
     probe = tracker.observe("terminal", {"command": "python -c 'import m; print(m.sq)'"}, _terminal(0))
     assert probe.blocked is False and "[converged]" in probe.notice
-    blocked = tracker.observe("terminal", {"command": "node -e 'console.log(1)'"}, _terminal(0))
+    over = tracker.observe("terminal", {"command": "node -e 'console.log(1)'"}, _terminal(0))
+    assert over.blocked is False and "over the 1 allowed" in over.notice
+    # the read past the line is refused under hard_gate (a pure read changes nothing)
+    blocked = tracker.observe("read_file", {"path": "src/a.py"}, json.dumps({"content": "x"}))
     assert blocked.blocked is True
-    payload = json.loads(blocked.blocked_result())
-    assert payload["guardrail_refusal"] is True and "answer now" in payload["error"]
-    # a refused probe spends no unit, so the counter stays put
-    assert tracker.snapshot()["calls_since_convergence"] == 1
+    assert tracker.snapshot()["calls_since_convergence"] == 2
 
     # verification commands keep working, and a FAILING one reopens the run (the edit is not verified)
     assert tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(0)).blocked is False
     reopened = tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(1, "1 failed"))
     assert reopened.blocked is False and tracker.snapshot()["converged"] is False
-    assert tracker.observe("terminal", {"command": "python -c 1"}, _terminal(0)).blocked is False
+    assert tracker.observe("read_file", {"path": "src/y.py"}, json.dumps({"content": "y"})).blocked is False
+
+
+def test_default_gate_only_notices_and_never_blocks_or_claims_a_pause():
+    tracker = ConvergenceTracker()  # shipped defaults
+    tracker.observe("patch", {"path": "a.py"}, json.dumps({"success": True}))
+    conv = tracker.observe("terminal", {"command": "pytest -q"}, _terminal(0, "4 passed"))
+    assert "[converged]" in conv.notice and "pause" not in conv.notice
+    for _ in range(5):
+        out = tracker.observe("read_file", {"path": "src/a.py"}, json.dumps({"content": "x"}))
+        assert out.blocked is False and "paused" not in out.notice
+
+
+def test_a_failed_non_json_edit_result_does_not_count_as_a_landed_edit():
+    tracker = _tracker()
+    tracker.observe("terminal", {"command": "pytest -q"}, _terminal(0))
+    # not JSON: no evidence the patch landed -> the run stays un-converged
+    assert tracker.observe("patch", {"path": "a.py"}, "Error executing tool 'patch': no match").notice == ""
+    assert tracker.observe("terminal", {"command": "pytest -q"}, _terminal(0)).notice == ""
 
 
 def test_over_budget_notice_escalates_for_calls_the_gate_never_refuses():

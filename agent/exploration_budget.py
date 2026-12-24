@@ -26,8 +26,13 @@ saying "reset the budget", and says in as many words that terminal probes are no
 the session's FIRST edit the soft line bites earlier — :data:`DEFAULT_FIRST_EDIT_CALLS` read/search
 calls without any edit force a notice even when ``soft_calls`` already fired.
 
+``hard_gate`` is an OPT-IN refusal and is **off by default**: finishing the task comes before saving
+tokens, so a session is never refused a read/search mid-task unless the operator turns it on. A
+failed edit does not reset the budget (nothing changed on disk).
+
 Config (``exploration_budget`` in config.yaml): ``enabled``, ``soft_calls``, ``hard_calls``,
-``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate``.
+``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate`` (default
+false).
 """
 from __future__ import annotations
 
@@ -80,7 +85,8 @@ class ExplorationBudget:
     search_repeat_limit: int = DEFAULT_SEARCH_REPEAT_LIMIT
     file_read_repeat_limit: int = DEFAULT_FILE_READ_REPEAT_LIMIT
     reads_per_dir_limit: int = DEFAULT_READS_PER_DIR_LIMIT
-    hard_gate: bool = True
+    # Opt-in refusal; off by default so a running session is never refused mid-task.
+    hard_gate: bool = False
 
     @classmethod
     def from_mapping(cls, data: Any) -> ExplorationBudget:
@@ -165,8 +171,10 @@ class ExplorationObservation:
 _SOFT_NOTICE = (
     "[exploration budget] {calls} read/search calls since the last edit. Stop exploring: edit the "
     "file you already found (patch/write_file), then run the narrowest test. The budget resets after "
-    "an edit — search_files pauses at {hard} calls."
+    "an edit"
 )
+_SOFT_NOTICE_TAIL_ON = " — search_files pauses at {hard} calls."
+_SOFT_NOTICE_TAIL_OFF = "."
 _SEARCH_REPEAT_NOTICE = (
     "[exploration budget] This is search #{count} over the same target ({target}). The matches are "
     "already in context: read one hit and edit it instead of widening the search."
@@ -182,9 +190,23 @@ _READ_REPEAT_NOTICE = (
 _FIRST_EDIT_NOTICE = (
     "[exploration budget] {calls} read/search calls and no edit yet. Stop reading and make the first "
     "change now: patch the file you already found, then run the narrowest test. Terminal probes "
-    "(python -c, node -e, cat, grep) are not a way around this budget; search_files pauses at {hard} "
-    "calls."
+    "(python -c, node -e, cat, grep) are not a way around this budget.{tail}"
 )
+_FIRST_EDIT_TAIL_ON = " search_files pauses at {hard} calls."
+_FIRST_EDIT_TAIL_OFF = ""
+
+
+def _edit_landed(result: Any) -> bool:
+    """Whether a patch/write_file result shows a landed edit (an unreadable result is not evidence)."""
+    if not isinstance(result, str) or not result.lstrip().startswith("{"):
+        return False
+    try:
+        payload = json.loads(result)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict) or not payload:
+        return False
+    return payload.get("success") is not False and not payload.get("error")
 
 
 def _target_dir(path: Any) -> str:
@@ -254,14 +276,22 @@ class ExplorationTracker:
         """The files this budget period already read, newest last — the refusal's where-to-edit."""
         return tuple(list(self._reads_by_file)[-MAX_POINTER_PATHS:])
 
-    def observe(self, tool_name: str, args: Optional[Mapping[str, Any]] = None) -> ExplorationObservation:
-        """Account for one tool call; returns the notice / refusal to surface to the model."""
+    def observe(self, tool_name: str, args: Optional[Mapping[str, Any]] = None,
+                result: Any = None) -> ExplorationObservation:
+        """Account for one tool call; returns the notice / refusal to surface to the model.
+
+        ``result`` is optional: when given, an edit only resets the budget when it actually landed
+        (a failed patch changes nothing on disk); a direct tracker call without a result keeps the
+        old "the edit tool was called" semantics.
+        """
         budget = self.budget
         if not budget.enabled:
             return ExplorationObservation()
         args = args if isinstance(args, Mapping) else {}
         with self._lock:
             if tool_name in EDIT_TOOL_NAMES:
+                if result is not None and not _edit_landed(result):
+                    return ExplorationObservation(calls_since_edit=self.calls_since_edit)
                 self.edits += 1
                 self._reset_locked()
                 return ExplorationObservation(calls_since_edit=0)
@@ -294,6 +324,9 @@ class ExplorationTracker:
                     notices.append(_SEARCH_REPEAT_NOTICE.format(count=repeat, target=path_key))
             else:
                 reads = self._bump(self._reads_by_file, path_key)
+                # Re-reading an already-seen path makes it the most recent one for _pointer_paths.
+                self._reads_by_file.pop(path_key, None)
+                self._reads_by_file[path_key] = reads
                 if reads == budget.file_read_repeat_limit and path_key not in self._file_notified:
                     self._file_notified.add(path_key)
                     notices.append(_FILE_REPEAT_NOTICE.format(path=path_key, count=reads))
@@ -309,14 +342,18 @@ class ExplorationTracker:
             if (not self.edits and not self._first_edit_notified
                     and calls >= max(budget.soft_calls, DEFAULT_FIRST_EDIT_CALLS)):
                 self._first_edit_notified = True
-                notices.append(_FIRST_EDIT_NOTICE.format(calls=calls, hard=budget.hard_calls))
+                tail = (_FIRST_EDIT_TAIL_ON.format(hard=budget.hard_calls) if budget.hard_gate
+                        else _FIRST_EDIT_TAIL_OFF)
+                notices.append(_FIRST_EDIT_NOTICE.format(calls=calls, tail=tail))
             return ExplorationObservation(
                 notice=("\n\n" + "\n".join(notices)) if notices else "",
                 calls_since_edit=calls,
             )
 
     def _soft_notice(self) -> str:
-        return _SOFT_NOTICE.format(calls=self.calls_since_edit, hard=self.budget.hard_calls)
+        tail = (_SOFT_NOTICE_TAIL_ON.format(hard=self.budget.hard_calls) if self.budget.hard_gate
+                else _SOFT_NOTICE_TAIL_OFF)
+        return _SOFT_NOTICE.format(calls=self.calls_since_edit) + tail
 
     @staticmethod
     def _bump(counter: dict[str, int], key: str) -> int:
@@ -357,7 +394,7 @@ def exploration_gate(agent: Any, tool_name: str, args: Any, result: Any) -> Any:
     if tracker is None or not isinstance(result, str) or is_guardrail_refusal(result):
         return result
     try:
-        outcome = tracker.observe(tool_name, args if isinstance(args, dict) else None)
+        outcome = tracker.observe(tool_name, args if isinstance(args, dict) else None, result)
     except Exception as exc:  # health: allow BLE001 -- budget bookkeeping must never break a tool result
         logger.debug("exploration budget observation failed for %s: %s", tool_name, exc)
         return result

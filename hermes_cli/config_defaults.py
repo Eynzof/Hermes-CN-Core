@@ -591,10 +591,12 @@ DEFAULT_CONFIG = {
     },
     # Exploration budget: read_file/search_files calls since the last edit (patch/write_file) are
     # counted per session. At soft_calls one notice is appended to the newest tool result ("edit the
-    # file you already found, then test"); at hard_calls search_files — and a read_file of a file this
-    # budget period already read — is refused (hard_gate) until an edit resets the budget; a fresh
-    # path stays readable. search_repeat_limit / file_read_repeat_limit / reads_per_dir_limit fire
-    # earlier notices on a repeated search target, a re-read file, or a directory read too often.
+    # file you already found, then test"); hard_gate (OPT-IN, off by default) additionally refuses
+    # search_files — and a read_file of a file this budget period already read — at hard_calls until
+    # an edit resets the budget; a fresh path stays readable. search_repeat_limit /
+    # file_read_repeat_limit / reads_per_dir_limit fire earlier notices on a repeated search target,
+    # a re-read file, or a directory read too often. hard_gate stays off so a session is never
+    # blocked mid-task to save tokens.
     "exploration_budget": {
         "enabled": True,
         "soft_calls": 5,
@@ -602,19 +604,19 @@ DEFAULT_CONFIG = {
         "search_repeat_limit": 2,
         "file_read_repeat_limit": 2,
         "reads_per_dir_limit": 6,
-        "hard_gate": True,
+        "hard_gate": False,
     },
     # Convergence gate: an edit that a verification-shaped terminal command (pytest/jest/mvn/go test…)
-    # confirms with exit 0 ends the run. The passing result carries a "[converged]" notice; after
-    # max_calls further tool calls, read_file/search_files AND terminal probes (any terminal command
-    # that is not a test run) are refused (hard_gate) until a new edit reopens the run — patch/
-    # write_file and verification commands are never refused, and a verification that fails reopens
-    # it. A zero-edit run never converges. hermes_defection.md 2026-12-24 defect 1: the paused read was
-    # answered with python -c / node -e probes (23 requests, 348,821 tokens = 16.1% of the run).
+    # confirms with exit 0 marks the run converged. The passing result carries a "[converged]" notice
+    # and further tool calls spend a max_calls budget with a reminder; a verification that fails
+    # reopens it. A zero-edit run never converges. hard_gate (OPT-IN, off by default: finishing the
+    # task comes before saving tokens) would refuse further read_file/search_files past max_calls
+    # until a new edit; patch/write_file and verification commands are never refused, and terminal
+    # commands are never replaced by a refusal because they have already run.
     "convergence_gate": {
         "enabled": True,
         "max_calls": 2,
-        "hard_gate": True,
+        "hard_gate": False,
     },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.

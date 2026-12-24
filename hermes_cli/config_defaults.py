@@ -591,15 +591,27 @@ DEFAULT_CONFIG = {
     },
     # Exploration budget: read_file/search_files calls since the last edit (patch/write_file) are
     # counted per session. At soft_calls one notice is appended to the newest tool result ("edit the
-    # file you already found, then test"); at hard_calls search_files is refused (hard_gate) until an
-    # edit resets the budget; read_file is never refused. search_repeat_limit / reads_per_dir_limit
-    # fire earlier notices on a repeated search target or a directory read too many times.
+    # file you already found, then test"); at hard_calls search_files — and a read_file of a file this
+    # budget period already read — is refused (hard_gate) until an edit resets the budget; a fresh
+    # path stays readable. search_repeat_limit / file_read_repeat_limit / reads_per_dir_limit fire
+    # earlier notices on a repeated search target, a re-read file, or a directory read too often.
     "exploration_budget": {
         "enabled": True,
-        "soft_calls": 8,
-        "hard_calls": 16,
-        "search_repeat_limit": 3,
-        "reads_per_dir_limit": 8,
+        "soft_calls": 5,
+        "hard_calls": 10,
+        "search_repeat_limit": 2,
+        "file_read_repeat_limit": 2,
+        "reads_per_dir_limit": 6,
+        "hard_gate": True,
+    },
+    # Convergence gate: an edit that a verification-shaped terminal command (pytest/jest/mvn/go test…)
+    # confirms with exit 0 ends the run. The passing result carries a "[converged]" notice; after
+    # max_calls further tool calls, read_file/search_files are refused (hard_gate) until a new edit
+    # reopens the run — patch/write_file and verification commands are never refused. A zero-edit
+    # run never converges. hermes_defection.md H-2 (T30: 28 requests, 39 calls, no stop signal).
+    "convergence_gate": {
+        "enabled": True,
+        "max_calls": 2,
         "hard_gate": True,
     },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings

@@ -230,7 +230,7 @@ def test_oneshot_guidance_blocks_stay_compact():
     assert len(ONESHOT_WINDOWS_BASH_SHELL_HINT) <= 260
     # the rules that carried the measured wins survive the diet
     assert "patch" in ONESHOT_CODING_GUIDANCE and "Converge" in ONESHOT_CODING_GUIDANCE
-    assert "stateful" in ONESHOT_CODING_GUIDANCE and "Maven" in ONESHOT_CODING_GUIDANCE
+    assert "Stateful classes" in ONESHOT_CODING_GUIDANCE and "Maven" in ONESHOT_CODING_GUIDANCE
     assert "Parallel" in ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE
 
 
@@ -343,3 +343,55 @@ def test_oneshot_coding_system_prompt_fits_the_4000_char_budget(monkeypatch, tmp
     env_block = f"{pb.RUNTIME_ENVIRONMENT_HEADING}\n\n{pb.build_environment_hints()}\n\n{pb.RUNTIME_ENVIRONMENT_END}"
     assert len(env_block) < 800
     assert len(full) <= 4_000, f"one-shot coding prompt is {len(full)} chars:\n{full}"
+
+
+def test_oneshot_prompt_round_two_diet_and_the_stock_identity_swap(monkeypatch, tmp_path):
+    """Round 2 (hermes_defection.md H-5: the measured one-shot prompt was 3,521 chars vs 2,118 for
+    the control client). The stock identity is swapped for its compact form, the runtime block drops
+    the home dir, and the whole one-shot coding prompt stays under 3,400 chars — while a customised
+    SOUL.md and every interactive prompt keep their bytes."""
+    from agent import prompt_builder as pb
+    from agent import system_prompt as sp
+    from agent.oneshot_footprint import ONESHOT_AGENT_IDENTITY
+
+    assert len(ONESHOT_AGENT_IDENTITY) <= 340
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    # no SOUL.md: the compact identity replaces DEFAULT_AGENT_IDENTITY
+    parts = sp._identity_parts(_prompt_agent(load_soul_identity=False, skip_context_files=True), None)
+    assert parts == ([ONESHOT_AGENT_IDENTITY], False)
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    assert sp._identity_parts(_prompt_agent(load_soul_identity=False, skip_context_files=True), None)[0] == [
+        pb.DEFAULT_AGENT_IDENTITY]
+    # a customised SOUL.md is never swapped, one-shot or not
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setattr(sp._pb, "load_soul_md", lambda *_a, **_k: "CUSTOM PERSONA")
+    assert sp._identity_parts(_prompt_agent(load_soul_identity=True), None) == (["CUSTOM PERSONA"], True)
+
+    # the one-shot runtime block no longer pays for the home dir
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    hints = pb.build_environment_hints()
+    assert hints.startswith("Host: ") and "Home:" not in hints and "CWD: " in hints
+
+    skills = _many_skills(tmp_path)
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: skills)
+    agent = _prompt_agent(
+        platform="cli", model="ds_flash", provider="custom", _environment_probe=False,
+        valid_tool_names=["terminal", "read_file", "write_file", "patch", "search_files", "todo_list",
+                          "skills_list", "skill_view", "skill_manage"],
+    )
+    full = "\n\n".join(p for p in sp.build_system_prompt_parts(agent).values() if p)
+    assert len(full) <= 3_400, f"one-shot coding prompt is {len(full)} chars:\n{full}"
+
+
+def test_oneshot_coding_brief_carries_the_stateful_class_reset_rule():
+    """hermes_defection.md H-1 (P0): T11's hidden test reused one instance (calculate -> prepare) and
+    the postfix buffer kept the first call's tokens. The brief now says a method that fills a
+    self.<buffer> resets it first and that the self-test calls the same instance twice."""
+    from agent.oneshot_footprint import ONESHOT_CODING_GUIDANCE
+
+    assert "resets it first" in ONESHOT_CODING_GUIDANCE
+    assert "SAME instance twice" in ONESHOT_CODING_GUIDANCE
+    assert "never extend a previous call" in ONESHOT_CODING_GUIDANCE
+    assert "calculate" in ONESHOT_CODING_GUIDANCE and "prepare" in ONESHOT_CODING_GUIDANCE

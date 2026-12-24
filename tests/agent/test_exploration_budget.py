@@ -43,7 +43,7 @@ def test_soft_notice_fires_once_then_an_edit_resets_the_budget():
     assert "[exploration budget]" in tracker.observe("read_file", {"path": "pkg/c.py"}).notice
 
 
-def test_hard_line_refuses_search_files_but_never_read_file():
+def test_hard_line_refuses_search_files_and_repeat_reads_but_a_fresh_path_stays_readable():
     tracker = _tracker(soft_calls=2, hard_calls=3)
     tracker.observe("read_file", {"path": "pkg/a.py"})
     tracker.observe("read_file", {"path": "pkg/b.py"})
@@ -54,11 +54,16 @@ def test_hard_line_refuses_search_files_but_never_read_file():
     # a refused search does not spend another unit, so the model cannot walk past the line
     assert tracker.observe("search_files", {"pattern": "bar", "path": "pkg"}).blocked is True
     assert tracker.snapshot()["calls_since_edit"] == 3
-    # read_file stays available: patch context must remain reachable
-    assert tracker.observe("read_file", {"path": "pkg/c.py"}).blocked is False
+    # a re-read of a file already in context is refused past the line, naming the path...
+    repeat = tracker.observe("read_file", {"path": "pkg/c.py"})
+    assert repeat.blocked is True and repeat.blocked_target == "pkg/c.py"
+    assert "pkg/c.py is paused" in json.loads(repeat.blocked_result("read_file", budget=tracker.budget))["error"]
+    # ...but patch context stays reachable through a path this session has not read yet
+    assert tracker.observe("read_file", {"path": "pkg/d.py"}).blocked is False
 
     tracker.observe("write_file", {"path": "pkg/new.py"})
     assert tracker.observe("search_files", {"pattern": "foo", "path": "pkg"}).blocked is False
+    assert tracker.observe("read_file", {"path": "pkg/c.py"}).blocked is False
 
 
 def test_hard_gate_off_keeps_searching():
@@ -77,6 +82,30 @@ def test_repeated_search_target_and_directory_reads_raise_their_own_notice():
     assert tracker.observe("read_file", {"path": "pkg/sub/x.py"}).notice == ""
     reads = tracker.observe("read_file", {"path": "pkg/sub/y.py"}).notice
     assert "2 read_file calls in pkg/sub" in reads
+
+
+def test_rereading_the_same_file_notices_and_the_defaults_are_the_tightened_ones():
+    """Round 2: reading one file again is its own notice (T30 read the same files repeatedly), and
+    the shipped defaults are the tightened 5/10 lines the next benchmark run is measured against."""
+    tracker = _tracker(soft_calls=99, hard_calls=100, file_read_repeat_limit=2, reads_per_dir_limit=99)
+    assert tracker.observe("read_file", {"path": "src/a.js"}).notice == ""
+    again = tracker.observe("read_file", {"path": "src/a.js"}).notice
+    assert "src/a.js has been read 2 times" in again and "patch it" in again
+    # a different file is not a repeat, and the notice fires once per file per budget period
+    assert tracker.observe("read_file", {"path": "src/b.js"}).notice == ""
+    assert tracker.observe("read_file", {"path": "src/a.js"}).notice == ""
+    assert tracker.snapshot()["reads_by_file"] == {"src/a.js": 3, "src/b.js": 1}
+
+    defaults = ExplorationBudget()
+    assert (defaults.soft_calls, defaults.hard_calls) == (5, 10)
+    assert defaults.file_read_repeat_limit == 2 and defaults.search_repeat_limit == 2
+    assert defaults.reads_per_dir_limit == 6
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    section = DEFAULT_CONFIG["exploration_budget"]
+    assert section["soft_calls"] == defaults.soft_calls and section["hard_calls"] == defaults.hard_calls
+    assert section["file_read_repeat_limit"] == defaults.file_read_repeat_limit
+    assert section["search_repeat_limit"] == defaults.search_repeat_limit
+    assert section["reads_per_dir_limit"] == defaults.reads_per_dir_limit
 
 
 def test_disabled_budget_never_notices_or_blocks():

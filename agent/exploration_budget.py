@@ -10,10 +10,16 @@ This module is the deterministic counter behind the nudge. It is pure bookkeepin
 config reads in ``observe`` — and is consumed by the tool executor: an observation returns a notice
 text to append to the newest tool result (cache-safe, same one-shot channel as the delegation
 budget notice) and, once the hard line is crossed, a refusal for further ``search_files`` calls
-until an edit resets the slate. ``read_file`` is never refused (patch context must stay reachable).
+until an edit resets the slate. ``read_file`` on a path this session has not read is never refused
+(patch context must stay reachable).
+
+Round 2 (the next benchmark run): 43% of the calls were still exploration against 19% for the other
+client and the 8/16 lines never bit (T24 spent 21 tool calls, T30 14 reads + 2 searches), so the
+lines moved down (5/10), a re-read of a file this session already read got its own notice, and past
+the hard line a repeated read is refused too (a path this session has not read stays readable).
 
 Config (``exploration_budget`` in config.yaml): ``enabled``, ``soft_calls``, ``hard_calls``,
-``search_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate``.
+``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate``.
 """
 from __future__ import annotations
 
@@ -29,10 +35,11 @@ logger = logging.getLogger("hermes.exploration_budget")
 EXPLORATION_TOOL_NAMES = frozenset({"read_file", "search_files"})
 EDIT_TOOL_NAMES = frozenset({"patch", "write_file"})
 
-DEFAULT_SOFT_CALLS = 8
-DEFAULT_HARD_CALLS = 16
-DEFAULT_SEARCH_REPEAT_LIMIT = 3
-DEFAULT_READS_PER_DIR_LIMIT = 8
+DEFAULT_SOFT_CALLS = 5
+DEFAULT_HARD_CALLS = 10
+DEFAULT_SEARCH_REPEAT_LIMIT = 2
+DEFAULT_FILE_READ_REPEAT_LIMIT = 2
+DEFAULT_READS_PER_DIR_LIMIT = 6
 
 
 def _int_at_least(value: Any, default: int, minimum: int) -> int:
@@ -57,6 +64,7 @@ class ExplorationBudget:
     soft_calls: int = DEFAULT_SOFT_CALLS
     hard_calls: int = DEFAULT_HARD_CALLS
     search_repeat_limit: int = DEFAULT_SEARCH_REPEAT_LIMIT
+    file_read_repeat_limit: int = DEFAULT_FILE_READ_REPEAT_LIMIT
     reads_per_dir_limit: int = DEFAULT_READS_PER_DIR_LIMIT
     hard_gate: bool = True
 
@@ -74,6 +82,8 @@ class ExplorationBudget:
             hard_calls=hard,
             search_repeat_limit=_int_at_least(
                 data.get("search_repeat_limit"), defaults.search_repeat_limit, 1),
+            file_read_repeat_limit=_int_at_least(
+                data.get("file_read_repeat_limit"), defaults.file_read_repeat_limit, 1),
             reads_per_dir_limit=_int_at_least(
                 data.get("reads_per_dir_limit"), defaults.reads_per_dir_limit, 1),
             hard_gate=_as_bool(data.get("hard_gate"), defaults.hard_gate),
@@ -103,14 +113,17 @@ class ExplorationObservation:
     notice: str = ""
     blocked: bool = False
     calls_since_edit: int = 0
+    blocked_target: str = ""
 
     def blocked_result(self, tool_name: str, *, budget: ExplorationBudget) -> str:
+        what = (f"read_file on {self.blocked_target} is paused" if self.blocked_target
+                else f"{tool_name} is paused")
         return json.dumps({
             "success": False,
             "error": (
-                f"{tool_name} is paused: {self.calls_since_edit} read/search calls since the last edit "
-                f"without changing any file. Edit the file you already found (patch/write_file) to "
-                f"reset the exploration budget."
+                f"{what}: {self.calls_since_edit} read/search calls since the last edit without "
+                f"changing any file. Edit the file you already found (patch/write_file) to reset "
+                f"the exploration budget."
             ),
             "exploration_budget": {
                 "calls_since_edit": self.calls_since_edit,
@@ -119,9 +132,9 @@ class ExplorationObservation:
                 "search_repeat_limit": budget.search_repeat_limit,
             },
             "hint": (
-                "You already have the evidence these searches keep returning. Apply the change you "
+                "You already have the evidence these calls keep returning. Apply the change you "
                 "identified with patch (or write_file for a new file), then run the narrowest test; "
-                "read_file on a known path stays available."
+                "read_file on a path this session has not read stays available."
             ),
             "guardrail_refusal": True,
         }, ensure_ascii=False)
@@ -135,6 +148,10 @@ _SOFT_NOTICE = (
 _SEARCH_REPEAT_NOTICE = (
     "[exploration budget] This is search #{count} over the same target ({target}). The matches are "
     "already in context: read one hit and edit it instead of widening the search."
+)
+_FILE_REPEAT_NOTICE = (
+    "[exploration budget] {path} has been read {count} times with no edit in between. Its content is "
+    "already in context — patch it, or read a different file."
 )
 _READ_REPEAT_NOTICE = (
     "[exploration budget] {count} read_file calls in {directory} without an edit. The files you "
@@ -167,9 +184,11 @@ class ExplorationTracker:
         self.edits = 0
         self._searches_by_target: dict[str, int] = {}
         self._reads_by_dir: dict[str, int] = {}
+        self._reads_by_file: dict[str, int] = {}
         self._soft_notified = False
         self._repeat_notified: set[str] = set()
         self._dir_notified: set[str] = set()
+        self._file_notified: set[str] = set()
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -182,9 +201,11 @@ class ExplorationTracker:
         self.calls_since_edit = 0
         self._searches_by_target.clear()
         self._reads_by_dir.clear()
+        self._reads_by_file.clear()
         self._soft_notified = False
         self._repeat_notified.clear()
         self._dir_notified.clear()
+        self._file_notified.clear()
 
     def snapshot(self) -> dict[str, Any]:
         """Plain dict for tests / diagnostics."""
@@ -194,6 +215,7 @@ class ExplorationTracker:
                 "edits": self.edits,
                 "searches_by_target": dict(self._searches_by_target),
                 "reads_by_dir": dict(self._reads_by_dir),
+                "reads_by_file": dict(self._reads_by_file),
             }
 
     # ── observation ─────────────────────────────────────────────────────────
@@ -212,27 +234,37 @@ class ExplorationTracker:
             if tool_name not in EXPLORATION_TOOL_NAMES:
                 return ExplorationObservation(calls_since_edit=self.calls_since_edit)
 
-            # A hard-line search_files call is refused and does not spend another unit, so a
-            # model that ignores the notice cannot walk the counter past the line forever.
-            if budget.hard_gate and tool_name == "search_files" and self.calls_since_edit >= budget.hard_calls:
-                return ExplorationObservation(blocked=True, calls_since_edit=self.calls_since_edit)
+            path_key = _target_key(args.get("path"))
+            # A hard-line call is refused and does not spend another unit, so a model that ignores
+            # the notice cannot walk the counter past the line forever: search_files always, and a
+            # read_file of a file this budget period already read (an unchanged path whose content is
+            # still in context) — a path it has not opened yet stays readable.
+            if budget.hard_gate and self.calls_since_edit >= budget.hard_calls:
+                if tool_name == "search_files":
+                    return ExplorationObservation(blocked=True, calls_since_edit=self.calls_since_edit)
+                if path_key in self._reads_by_file:
+                    return ExplorationObservation(
+                        blocked=True, calls_since_edit=self.calls_since_edit, blocked_target=path_key)
 
             self.calls_since_edit += 1
             calls = self.calls_since_edit
             notices: list[str] = []
 
             if tool_name == "search_files":
-                target = _target_key(args.get("path"))
-                repeat = self._bump(self._searches_by_target, target)
-                if repeat == budget.search_repeat_limit and target not in self._repeat_notified:
-                    self._repeat_notified.add(target)
-                    notices.append(_SEARCH_REPEAT_NOTICE.format(count=repeat, target=target))
+                repeat = self._bump(self._searches_by_target, path_key)
+                if repeat == budget.search_repeat_limit and path_key not in self._repeat_notified:
+                    self._repeat_notified.add(path_key)
+                    notices.append(_SEARCH_REPEAT_NOTICE.format(count=repeat, target=path_key))
             else:
+                reads = self._bump(self._reads_by_file, path_key)
+                if reads == budget.file_read_repeat_limit and path_key not in self._file_notified:
+                    self._file_notified.add(path_key)
+                    notices.append(_FILE_REPEAT_NOTICE.format(path=path_key, count=reads))
                 directory = _target_dir(args.get("path"))
-                reads = self._bump(self._reads_by_dir, directory)
-                if reads == budget.reads_per_dir_limit and directory not in self._dir_notified:
+                dir_reads = self._bump(self._reads_by_dir, directory)
+                if dir_reads == budget.reads_per_dir_limit and directory not in self._dir_notified:
                     self._dir_notified.add(directory)
-                    notices.append(_READ_REPEAT_NOTICE.format(count=reads, directory=directory))
+                    notices.append(_READ_REPEAT_NOTICE.format(count=dir_reads, directory=directory))
 
             if calls >= budget.soft_calls and not self._soft_notified:
                 self._soft_notified = True

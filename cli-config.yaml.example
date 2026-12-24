@@ -655,14 +655,29 @@ browser:
 # =============================================================================
 # read_file/search_files calls since the last edit (patch/write_file) are counted per
 # session. At soft_calls one notice is appended to the newest tool result; at hard_calls
-# search_files is refused until an edit resets the budget (read_file is never refused).
-# search_repeat_limit / reads_per_dir_limit fire their own notices earlier.
+# search_files — and a read_file of a file this budget period already read — is refused
+# until an edit resets the budget (a path not yet read stays readable).
+# search_repeat_limit / file_read_repeat_limit / reads_per_dir_limit fire their own
+# notices earlier.
 exploration_budget:
   enabled: true
-  soft_calls: 8
-  hard_calls: 16
-  search_repeat_limit: 3
-  reads_per_dir_limit: 8
+  soft_calls: 5
+  hard_calls: 10
+  search_repeat_limit: 2
+  file_read_repeat_limit: 2
+  reads_per_dir_limit: 6
+  hard_gate: true
+
+# =============================================================================
+# Convergence Gate (an edit verified by a passing test run ends the session)
+# =============================================================================
+# A terminal command that runs a test suite (pytest, jest, mvn, go test, ...) and exits 0 after an
+# edit marks the run converged: its result says "[converged] ... answer now". After max_calls more
+# tool calls, read_file/search_files are refused until a new edit reopens the run; patch/write_file
+# and verification commands always keep working. A run that never edited never converges.
+convergence_gate:
+  enabled: true
+  max_calls: 2
   hard_gate: true
 
 # =============================================================================

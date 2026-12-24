@@ -1053,11 +1053,11 @@ def _hint_field(label: str, probe) -> str:
 
 
 def _oneshot_local_hints() -> str:
-    """The one-shot runtime block: host · home · cwd, the scratch dir, one shell sentence.
+    """The one-shot runtime block: host · cwd, the scratch dir, one shell sentence.
 
-    Same facts as ``_local_host_hints`` (Windows hostname note, Bot Screen, WSL note and the long
-    shell essays are interactive niceties) in ~450 chars instead of ~1,300
-    (hermes_defection.md H-5: 7,472-char one-shot prompt vs 1,724 for the control client).
+    Same facts as ``_local_host_hints`` (Windows hostname note, Bot Screen, WSL note, the home dir
+    and the long shell essays are interactive niceties) in ~350 chars instead of ~1,300
+    (hermes_defection.md H-5: the one-shot prompt is a fixed tax on the first, uncached request).
     """
     import platform
 
@@ -1074,16 +1074,15 @@ def _oneshot_local_hints() -> str:
         else f"{platform.system()} ({platform.release()})"
     )
     bits = [f"Host: {host}"]
-    home = _hint_field("home", lambda: os.path.expanduser("~"))
-    if home:
-        bits.append(f"Home: {home}")
+    # No `Home:` line: a one-shot's temp files go to the scratch dir, and the workspace line already
+    # carries the project root (hermes_defection.md H-5).
     cwd = _hint_field("cwd", resolve_agent_cwd)
     if cwd:
         bits.append(f"CWD: {cwd}")
     line = " · ".join(bits)
     scratch = _hint_field("scratch dir", get_scratch_dir)
     if scratch:
-        line += f"\nScratch: {scratch} (TMPDIR; temp files here, never the system temp dir)"
+        line += f"\nScratch: {scratch} (TMPDIR; keep temp files here, not in the system temp dir)"
     if sys.platform == "win32" and not is_wsl():
         shell_hint = (ONESHOT_WINDOWS_BASH_SHELL_HINT if _windows_shell_kind() == "bash"
                       else ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT)

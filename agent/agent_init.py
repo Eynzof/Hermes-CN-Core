@@ -648,6 +648,11 @@ def _init_turn_state(agent, run_budget_seconds):
     from agent.exploration_budget import ExplorationTracker
 
     agent._exploration_tracker = ExplorationTracker()
+    # Convergence gate — a verification that passes after an edit ends the run (hermes_defection.md
+    # H-2); ``_apply_agent_section`` swaps in the configured budget.
+    from agent.convergence_gate import ConvergenceTracker
+
+    agent._convergence_tracker = ConvergenceTracker()
     # Wall-clock run budget per turn: constructor arg wins, else agent.run_budget_seconds
     # (in _apply_agent_section). None = fully off (no clock reads, injection, or capping).
     agent.run_budget_seconds = _normalize_run_budget_seconds(run_budget_seconds)
@@ -1247,6 +1252,11 @@ def _apply_display_config(agent, _agent_cfg, platform):
         agent._exploration_tracker = build_tracker(_agent_cfg)
     except Exception as _eb_err:  # health: allow BLE001 -- a bad section keeps the default tracker
         _ra().logger.warning("Exploration budget config ignored: %s", _eb_err)
+    try:
+        from agent.convergence_gate import build_tracker as _build_convergence_tracker
+        agent._convergence_tracker = _build_convergence_tracker(_agent_cfg)
+    except Exception as _cg_err:  # health: allow BLE001 -- a bad section keeps the default tracker
+        _ra().logger.warning("Convergence gate config ignored: %s", _cg_err)
 
 
 def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):

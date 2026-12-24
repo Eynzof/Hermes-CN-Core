@@ -632,10 +632,15 @@ def _response_language_line(agent: Any) -> Optional[str]:
 def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool]:
     """SOUL.md (primary identity; cron keeps the persona while skipping cwd
     instructions, scoped to the agent's OWN home) or the default identity.
-    Returns ``(parts, soul_loaded)``."""
+    Returns ``(parts, soul_loaded)``. A one-shot session gets the compact form of the stock
+    identity (hermes_defection.md H-5); a customised SOUL.md is never swapped."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
-    return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
+    identity = _soul_content or DEFAULT_AGENT_IDENTITY
+    from agent.oneshot_footprint import ONESHOT_AGENT_IDENTITY, agent_is_oneshot
+    if agent_is_oneshot(agent) and identity.strip() == DEFAULT_AGENT_IDENTITY.strip():
+        identity = ONESHOT_AGENT_IDENTITY
+    return ([identity], bool(_soul_content))
 
 
 def _guidance_parts(agent: Any) -> list[str]:

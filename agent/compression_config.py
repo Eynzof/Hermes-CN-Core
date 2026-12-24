@@ -27,6 +27,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         _compression_threshold, _parse_config_int, _positive_int, cfg_get, is_truthy_value,
     )
     cfg = _cfg_dict(_agent_cfg, "compression")
+    from agent.oneshot_footprint import ONESHOT_PROACTIVE_PRUNE_TOKENS, agent_is_oneshot
     threshold, autoraise_notice_enabled = _compression_threshold(agent, cfg)
     soft_threshold = _clamped_config_float(cfg.get("soft_threshold", 0.60), 0.60, 0.05, 0.98)
     hard_threshold = _clamped_config_float(cfg.get("hard_threshold", 0.92), 0.92, 0.05, 0.98)
@@ -66,6 +67,13 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     else:
         prepare_ahead = is_truthy_value(raw_prepare_ahead, default=True)
     min_prepare_turns = max(0, min(100, _parse_config_int(cfg.get("min_prepare_turns", 2), 2)))
+    # hermes_defection.md H-2/H-8: a one-shot coding run has nobody to notice a 65K prompt, and its
+    # long tail (T30) replayed 30-65K on every request. The deterministic tool-result prune costs no
+    # LLM call, so a one-shot session arms it at ONESHOT_PROACTIVE_PRUNE_TOKENS unless the config
+    # already names its own trigger.
+    _prune_cfg = cfg.get("proactive_prune_tokens", cfg_get(DEFAULT_CONFIG, "compression", "proactive_prune_tokens"))
+    if _prune_cfg in (None, 0) and agent_is_oneshot(agent):
+        _prune_cfg = ONESHOT_PROACTIVE_PRUNE_TOKENS
     min_prepare_growth_ratio = _clamped_config_float(
         cfg.get("min_prepare_growth_ratio", 0.15), 0.15, 0.0, 1.0)
     return CompressionSettings(
@@ -81,7 +89,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         min_tail_users=max(1, _parse_config_int(cfg.get("min_tail_user_messages", 1), 1)),
         max_attempts=min(max_attempts, 10),
         # Opt-in proactive tool-result prune trigger (0 = disabled; negatives = disabled).
-        proactive_prune_tokens=max(0, _parse_config_int(cfg.get("proactive_prune_tokens", 0), 0)),
+        proactive_prune_tokens=max(0, _parse_config_int(_prune_cfg, 0)),
         proactive_prune_min_chars=_parse_config_int(
             cfg.get("proactive_prune_min_result_chars", 8000), 8000
         ),

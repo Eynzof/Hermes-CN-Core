@@ -271,3 +271,46 @@ def test_a_generation_built_for_another_interpreter_is_never_activated(tmp_path,
     assert process.returncode == 0, process.stderr
     assert process.stdout.splitlines() == ["True", "True"], process.stdout
     assert f"built for Python {built_for.rsplit('.', 1)[0]}" in process.stderr, process.stderr
+
+
+def test_boot_never_shadows_a_project_interpreter_and_keeps_the_callers_pythonpath(tmp_path, monkeypatch):
+    """hermes_defection.md H-3/H-6/H-7: activation put the committed environment's bin dir on the
+    FRONT of PATH, so the terminal's `python` was Hermes' own 3.15 venv instead of the project's 3.9
+    interpreter the task runner had exported — every `python -m pytest`/sympy probe then failed on
+    imports it did not have. The venv bin dir is now appended (a fallback) and the caller's own
+    PYTHONPATH entries survive after Hermes' own (the terminal strips only Hermes-owned ones)."""
+    import os
+    import subprocess
+    import sys
+    from pm import environments as runtime_paths
+
+    root = tmp_path / "repo"
+    home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    state = runtime_paths.install_state_dir(root)
+    selected = state / "environments" / "new" / "venv"
+    site = selected / ("Lib/site-packages" if os.name == "nt" else
+                       f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
+    site.mkdir(parents=True)
+    (selected / "pyvenv.cfg").write_text("home = test\n")
+    venv_bin = runtime_paths.venv_bin_dir(selected)
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    (root / ".hermes" / "bin").mkdir(parents=True)
+    (state / "facts.json").write_text(json.dumps({"schema": 1, "packages": {
+        "venv": {"environment": str(selected)}
+    }}))
+    project_bin = tmp_path / "project-venv" / "bin"
+    project_bin.mkdir(parents=True)
+    env = dict(os.environ,
+               PATH=os.pathsep.join([str(project_bin), os.environ.get("PATH", "")]),
+               PYTHONPATH=os.pathsep.join(["src", "lib"]))
+    code = ("import os; from pathlib import Path; from pm.environments import activate_dependencies; "
+            "activate_dependencies(Path(__import__('sys').argv[1])); "
+            "print(os.environ.get('PATH', '')); print(os.environ.get('PYTHONPATH', ''))")
+    process = subprocess.run([sys.executable, "-c", code, str(root)], env=env, text=True,
+                             capture_output=True, timeout=30, check=False)
+    assert process.returncode == 0, process.stderr
+    path_line, pythonpath_line = process.stdout.strip().splitlines()[-2:]
+    entries = path_line.split(os.pathsep)
+    assert entries.index(str(project_bin)) < entries.index(str(venv_bin))
+    assert pythonpath_line.split(os.pathsep)[-2:] == ["src", "lib"]

@@ -87,7 +87,8 @@ def _cli_tool_defs():
 
     discover_builtin_tools()
     toolsets = sorted(_get_platform_tools(load_config(), "cli"))
-    return get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)
+    # The full list the tool_search bridge is dispatched with (tools.calls), deferred tools included.
+    return get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True, skip_tool_search_assembly=True)
 
 
 def test_tool_search_gives_no_hosted_connector_hint(home, no_network, no_mint):
@@ -95,7 +96,7 @@ def test_tool_search_gives_no_hosted_connector_hint(home, no_network, no_mint):
     from tools.deferral import dispatch_tool_search
 
     defs = _cli_tool_defs()
-    assert connections_in_scope(defs)  # manage_connections stays listed: it also manages plain MCP
+    assert connections_in_scope(defs)  # manage_connections stays available: it also manages plain MCP
     out = json.loads(dispatch_tool_search({"queries": ["open a web page in the browser"]}, current_tool_defs=defs))
     assert "connectors" not in out
     assert "Hosted connectors are not set up" not in json.dumps(out)

@@ -12,6 +12,7 @@ import contextvars
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -972,6 +973,32 @@ def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
     return sid, sid
 
 
+def _open_turn(*session_ids: str) -> Optional[dict]:
+    """CN fork (P-153): the turn running on this session in this process, if any. Never raises."""
+    import sys
+
+    if "tui_gateway.server" not in sys.modules:  # no gateway here: nothing can be running
+        return None
+    try:
+        from tui_gateway.session_history import open_turn_for
+
+        return open_turn_for(session_ids)
+    except Exception:
+        logging.getLogger(__name__).debug("open turn lookup skipped", exc_info=True)
+        return None
+
+
+def _label_open_turn(store, rows: list[dict], session_ids: tuple[str, ...], open_turn: Optional[dict]) -> None:
+    """Give the running turn's rows on this page the identity they will be stored with."""
+    if not open_turn or not any(int(r.get("id") or 0) > open_turn["after_id"] for r in rows):
+        return
+    import hermes_state_turns
+
+    identities = hermes_state_turns.open_turn_identities(store, session_ids, open_turn)
+    for row in rows:
+        row.update(identities.get(row.get("id")) or {})
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
@@ -1002,10 +1029,15 @@ async def get_session_messages(
         # prefetch only shows the child continuation's messages after a
         # compression rotation, hiding the pre-compaction transcript
         # (#51058).
+        # CN fork (P-153): asked before the read too, so a turn that ends in between still names the
+        # unlabelled rows this read saw; asked again after it for a turn that started in between.
+        open_turn = _open_turn(sid, read_sid)
         page = store.messages.read_transcript_page(read_sid, TranscriptRead(
             view=view, limit=_limit, offset=offset, latest=latest_page,
             before_cursor=parsed_cursor, include_lineage=True,
             tool_preview_chars=tool_preview_chars))
+        rows = [row.as_wire_row() for row in page.rows]
+        _label_open_turn(store, rows, (sid, read_sid), open_turn or _open_turn(sid, read_sid))
         failures = None
         if include_failed_turns:
             # CN fork (P-100): failed turns of this session, merged below
@@ -1021,8 +1053,7 @@ async def get_session_messages(
                 reached_end if latest_page else first_page,
                 first_page if latest_page else reached_end,
             )
-        return (sid, _limit, latest_page, [row.as_wire_row() for row in page.rows], page.has_more, page.next_cursor,
-                failures)
+        return (sid, _limit, latest_page, rows, page.has_more, page.next_cursor, failures)
 
     try:
         result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)

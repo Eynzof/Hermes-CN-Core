@@ -1440,6 +1440,34 @@ def _(rid, params: dict, session: dict) -> dict:
         _clear_session_context(tokens)
 
 
+@_session_method("session.context_inventory")
+def _(rid, params: dict, session: dict) -> dict:
+    """[CN-fork] P-151: the itemised window, also for a new chat that has sent nothing. Reading never waits for
+    the agent: while it builds the answer is ``building`` and the client asks again."""
+    if (agent := session.get("agent")) is None:
+        ready = session.get("agent_ready")
+        if ready is not None and ready.is_set():
+            return _err(rid, 5000, session.get("agent_error") or "agent is not available")  # ty: ignore[unresolved-reference]
+        _start_agent_build(params.get("session_id") or "", session)  # ty: ignore[unresolved-reference]
+        return _ok(rid, {"status": "building" if session.get("agent_build_started") else "empty"})  # ty: ignore[unresolved-reference]
+    item = _str_param(params, "item")
+    with session["history_lock"]:
+        history = list(session.get("history", []))
+    # Same scopes as session.context_breakdown above, for the same reasons.
+    tokens = _set_session_context(session["session_key"])  # ty: ignore[unresolved-reference]
+    try:
+        from agent.context_inventory import agent_item_text, compute_context_inventory
+        with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]
+            if not item:
+                return _ok(rid, compute_context_inventory(agent, history))  # ty: ignore[unresolved-reference]
+            text = agent_item_text(agent, item)
+        return _ok(rid, {"status": "ready", "item": text}) if text else _err(rid, 4004, "no such context item")  # ty: ignore[unresolved-reference]
+    except Exception as exc:  # health: allow BLE001 -- any failure is the client's answer
+        return _err(rid, 5000, f"Could not list the context window: {exc}")  # ty: ignore[unresolved-reference]
+    finally:
+        _clear_session_context(tokens)  # ty: ignore[unresolved-reference]
+
+
 # ── pet ──────────────────────────────────────────────────────────────
 _PET_OFF = {"enabled": False}
 
@@ -1952,7 +1980,7 @@ def _(rid, params: dict, session: dict) -> dict:
         import hermes_state_turns
 
         def _read_turn_rows(holder):
-            identities = hermes_state_turns.identity_by_row_id(holder, [m.get("row_id") for m in messages])
+            identities = _turn_row_identities(holder, row_session, messages)  # ty: ignore[unresolved-reference]
             failures = (hermes_state_turns.get_turn_failures(holder, _turn_lineage(holder, row_session))
                         if include_failed_turns else [])
             return identities, failures

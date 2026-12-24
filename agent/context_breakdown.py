@@ -70,10 +70,15 @@ def _bytes_to_tokens(size: Optional[int]) -> Optional[int]:
     return None if size is None else (int(size) + 3) // CHARS_PER_TOKEN
 
 
-def _skills_block(stable: str) -> str:
-    """The live ``<available_skills>`` block inside the stable tier, or ''."""
-    m = _SKILLS_BLOCK_RE.search(stable)
+def _skills_block(text: str) -> str:
+    """The ``<available_skills>`` block inside *text*, or ''."""
+    m = _SKILLS_BLOCK_RE.search(text)
     return m.group(0) if m else ""
+
+
+def _skills_index(parts: dict[str, str]) -> str:
+    """The live index from the prompt tiers: it leads the volatile tier; older layouts kept it in stable."""
+    return _skills_block(parts.get("volatile", "") or "") or _skills_block(parts.get("stable", "") or "")
 
 
 def _split_tools(tools: Sequence[dict]) -> tuple[list[dict], list[dict], list[dict]]:
@@ -172,24 +177,9 @@ def stored_context_breakdown(system_prompt: str, tools: Sequence[dict], messages
     return _categories(_strip_blocks(system_prompt, skills_index), skills_index, tools, messages)
 
 
-def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]] = None) -> dict[str, Any]:
-    """Return a Cursor-style context usage breakdown for one live agent."""
-    from agent.prompt_cache_clock import cache_window_payload
+def context_occupancy(agent: Any, messages: list[dict], estimated_total: int) -> dict[str, Any]:
+    """How full the window is: the provider-anchored reading, else the measured one, else *estimated_total*."""
     from agent.usage_anchor import anchored_reading
-    from agent.system_prompt import build_system_prompt_parts
-
-    messages = messages or []
-    parts = build_system_prompt_parts(agent)
-    stable = parts.get("stable", "") or ""
-    skills_index = _skills_block(stable)
-    memory_block, user_block = _memory_blocks(agent)
-    system_prompt_text = _join(
-        _strip_blocks(stable, skills_index), _strip_blocks(parts.get("volatile", "") or "", memory_block, user_block)
-    )
-    breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
-                            rules=parts.get("context", "") or "", memory=_join(memory_block, user_block))
-    estimated_total = breakdown["estimated_total"]
-
     comp = getattr(agent, "context_compressor", None)
     context_max = int(getattr(comp, "context_length", 0) or 0) if comp else 0
     # Usage-anchored figure (provider-exact tokens of a response + delta of what was
@@ -211,12 +201,32 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
         context_used = min(context_used, context_max)
 
     return {
-        **breakdown,
         "context_max": context_max,
         "context_percent": max(0, min(100, round(context_used / context_max * 100))) if context_max else 0,
         "context_used": context_used,
         "context_source": source,
         "context_estimated": source != "provider_usage",
+    }
+
+
+def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]] = None) -> dict[str, Any]:
+    """Return a Cursor-style context usage breakdown for one live agent."""
+    from agent.prompt_cache_clock import cache_window_payload
+    from agent.system_prompt import build_system_prompt_parts
+
+    messages = messages or []
+    parts = build_system_prompt_parts(agent)
+    stable, volatile = parts.get("stable", "") or "", parts.get("volatile", "") or ""
+    skills_index = _skills_index(parts)
+    memory_block, user_block = _memory_blocks(agent)
+    system_prompt_text = _join(
+        _strip_blocks(stable, skills_index), _strip_blocks(volatile, skills_index, memory_block, user_block)
+    )
+    breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
+                            rules=parts.get("context", "") or "", memory=_join(memory_block, user_block))
+    return {
+        **breakdown,
+        **context_occupancy(agent, messages, breakdown["estimated_total"]),
         "model": getattr(agent, "model", "") or "",
         "prompt_cache": cache_window_payload(agent),
     }
@@ -231,7 +241,7 @@ def compute_context_details(agent: Any) -> dict[str, Any]:
     from hermes_cli.prompt_size import _compute_skills_breakdown, _compute_toolsets_breakdown
     from agent.system_prompt import build_system_prompt_parts
 
-    skills_block = _skills_block(build_system_prompt_parts(agent).get("stable", "") or "")
+    skills_block = _skills_index(build_system_prompt_parts(agent))
     tools = list(getattr(agent, "tools", None) or [])
     return {
         "skills": [

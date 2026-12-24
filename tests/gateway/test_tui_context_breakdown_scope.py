@@ -566,3 +566,20 @@ def test_an_idle_named_provider_launched_on_its_own_url_keeps_that_endpoints_win
     # A later pick moved model.base_url off the launch URL: the creation request no longer applies.
     moved = {**config, 'model': {**config['model'], 'base_url': entry}}
     assert session_tui_reads._idle_lookup(moved, model, row, launch_url=launch) == 0
+
+
+@pytest.mark.asyncio
+async def test_inventory_of_a_session_no_agent_holds(owner):
+    """Before the first turn there is nothing to list; afterwards the stored prompt and tools pin are itemised."""
+    sid = (await owner.call('session.create', request_id='inv', source='tui', cwd=str(owner.workdir)))['session_id']
+    assert (await owner.call('session.context_inventory', session_id=sid))['status'] == 'empty'
+    sid, stored = await _agentless_session(owner, 'inv2', {'version': 'v', 'tools': [
+        {'type': 'function', 'function': {'name': 'terminal', 'parameters': {'type': 'object'}}}]})
+    prompt = 'You are Hermes. ' * 50 + '\n\n<available_skills>\n  - plan: write plans\n</available_skills>'
+    owner.authority.persistence.sessions.update_system_prompt(stored, prompt)
+    listing = await owner.call('session.context_inventory', session_id=sid)
+    groups = {g['id']: g for g in listing['groups']}
+    assert listing['status'] == 'ready' and groups['conversation']['tokens'] and groups['tools']['tokens']
+    assert 'skill:plan' in {i['id'] for i in groups['skills']['items']}
+    shown = await owner.call('session.context_inventory', session_id=sid, item='skill:plan')
+    assert shown['item']['text'] == '- plan: write plans'

@@ -832,6 +832,25 @@ class TestLargeFileHint(unittest.TestCase):
         _read_tracker.clear()
 
     @patch("tools.file_tools._get_file_ops")
+    def test_wide_read_with_unread_lines_gets_a_slice_hint(self, mock_ops):
+        """hermes_defection.md 2026-12-24 defect 2: a >8K-char read that leaves lines unread names the
+        narrower alternative (offset/limit) instead of silently replaying the slice."""
+        lines = "".join(f"{i:04d} " + "y" * 60 + "\n" for i in range(400))
+        fake = _make_fake_ops(content=lines, total_lines=10_000, file_size=400_000)
+        mock_ops.return_value = fake
+        result = orjson.loads(read_file_tool("/tmp/wide.py", task_id="wide"))
+        assert len(lines) > 8_000
+        assert "offset=" in result["_hint"] and "limit=120" in result["_hint"]
+        assert "of 10000" in result["_hint"]
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_wide_read_that_reaches_the_end_of_the_file_stays_quiet(self, mock_ops):
+        lines = "".join(f"{i:04d} " + "y" * 60 + "\n" for i in range(120))
+        mock_ops.return_value = _make_fake_ops(content=lines, total_lines=120, file_size=8_000)
+        result = orjson.loads(read_file_tool("/tmp/small_tail.py", task_id="tail"))
+        assert "_hint" not in result
+
+    @patch("tools.file_tools._get_file_ops")
     def test_large_truncated_file_gets_hint(self, mock_ops):
         content = "line\n" * 400  # 2000 chars, small enough to pass char guard
         fake = _make_fake_ops(content=content, total_lines=10000, file_size=600_000)

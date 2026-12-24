@@ -667,14 +667,19 @@ exploration_budget:
   file_read_repeat_limit: 2
   reads_per_dir_limit: 6
   hard_gate: true
+# Before the session's first edit, 8 read/search calls force their own notice even when
+# soft_calls already fired (hermes_defection.md 2026-12-24 defect 2); a refusal names the
+# files already in context and says terminal probes are not an exemption.
 
 # =============================================================================
 # Convergence Gate (an edit verified by a passing test run ends the session)
 # =============================================================================
 # A terminal command that runs a test suite (pytest, jest, mvn, go test, ...) and exits 0 after an
 # edit marks the run converged: its result says "[converged] ... answer now". After max_calls more
-# tool calls, read_file/search_files are refused until a new edit reopens the run; patch/write_file
-# and verification commands always keep working. A run that never edited never converges.
+# tool calls, read_file/search_files and terminal probes (any terminal command that is not a test
+# run: python -c, node -e, cat, grep, ...) are refused until a new edit reopens the run;
+# patch/write_file and verification commands always keep working, and a verification that FAILS
+# reopens the run. A run that never edited never converges.
 convergence_gate:
   enabled: true
   max_calls: 2
@@ -914,6 +919,12 @@ compression:
   # instead of a tiny break on every tool iteration. 0 = commit any non-zero
   # prune. Default 4096.
   proactive_prune_min_reclaim_tokens: 4096
+
+  # Runway (in tokens) the prompt must regrow after a committed prune before the
+  # next prune may commit. 0 = the trigger size (proactive_prune_tokens); a
+  # one-shot session uses 8000 instead, since rewriting its prefix costs less
+  # than replaying a 40K prompt on every remaining request.
+  proactive_prune_rearm_tokens: 0
 
   # To pin a specific model/provider for compression summaries, use the
   # auxiliary section below (auxiliary.compression.provider / model).

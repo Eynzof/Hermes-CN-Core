@@ -208,3 +208,44 @@ def test_edit_tools_reset_the_budget(tool):
     tracker.observe(tool, {"path": "pkg/a.py"})
     assert tracker.snapshot()["calls_since_edit"] == 0
     assert tracker.snapshot()["edits"] == 1
+
+
+# ── round 3 (hermes_defection.md 2026-12-24, defect 2) ─────────────────────────
+
+def test_refusal_names_the_files_already_in_context_and_rules_out_terminal_probes():
+    """The measured run answered a paused read with `node -e` probes: the refusal now points at the
+    files already read (path list, patch target advice) and says probes are not an exemption."""
+    from agent.exploration_budget import exploration_gate as _exploration_gate
+
+    tracker = _tracker(soft_calls=2, hard_calls=3)
+    for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
+        tracker.observe("read_file", {"path": name})
+    blocked = tracker.observe("search_files", {"pattern": "foo", "path": "pkg"})
+    payload = json.loads(blocked.blocked_result("search_files", budget=tracker.budget))
+    assert "pkg/a.py" in payload["error"] and "pkg/c.py" in payload["error"]
+    assert "path:line" in payload["error"] and "patch/write_file" in payload["error"]
+    assert payload["exploration_budget"]["already_read"] == ["pkg/a.py", "pkg/b.py", "pkg/c.py"]
+    assert "NOT an exemption" in payload["hint"] and "python -c" in payload["hint"]
+
+    # through the seam the pointer survives as a guardrail refusal
+    agent = _agent(tracker)
+    refused = _exploration_gate(agent, "search_files", {"pattern": "x", "path": "pkg"}, '{"matches": []}')
+    assert json.loads(refused)["exploration_budget"]["already_read"]
+
+
+def test_first_edit_delay_notice_fires_at_eight_calls_and_only_before_an_edit():
+    from agent.exploration_budget import DEFAULT_FIRST_EDIT_CALLS
+
+    assert DEFAULT_FIRST_EDIT_CALLS == 8
+    tracker = _tracker(soft_calls=5, hard_calls=20)
+    notices = [tracker.observe("read_file", {"path": f"src/f{i}.py"}).notice for i in range(1, 9)]
+    assert all(n == "" for n in notices[:4])          # calls 1-4 stay quiet
+    assert "[exploration budget]" in notices[4]       # soft line at 5
+    assert notices[5] == "" and notices[6] == ""      # 6-7 add nothing
+    assert "no edit yet" in notices[-1] and "8 read/search calls" in notices[-1]
+    assert "Terminal probes" in notices[-1]
+    # once per budget period, and never for a streak that follows an edit
+    assert tracker.observe("read_file", {"path": "src/f9.py"}).notice == ""
+    tracker.observe("patch", {"path": "src/f1.py"})
+    after_edit = [tracker.observe("read_file", {"path": f"src/g{i}.py"}).notice for i in range(1, 10)]
+    assert all("no edit yet" not in n for n in after_edit)

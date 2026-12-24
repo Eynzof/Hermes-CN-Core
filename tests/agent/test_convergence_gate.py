@@ -124,3 +124,38 @@ def test_disabled_gate_is_inert_and_config_round_trips():
     defaults = ConvergenceBudget()
     assert section["enabled"] is defaults.enabled and section["max_calls"] == defaults.max_calls
     assert section["hard_gate"] is defaults.hard_gate
+
+
+def test_terminal_probes_spend_the_post_convergence_budget_and_pause(monkeypatch):
+    """hermes_defection.md 2026-12-24 defect 1: T07/T30/T26 answered the paused read_file with
+    ``python -c`` / ``node -e`` probes. A terminal probe now costs a unit and pauses past max_calls;
+    a verification command keeps running, and one that FAILS reopens the run."""
+    tracker = _tracker(max_calls=1)
+    tracker.observe("patch", {"path": "a.py"}, json.dumps({"success": True}))
+    tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(0, "32 passed"))
+
+    probe = tracker.observe("terminal", {"command": "python -c 'import m; print(m.sq)'"}, _terminal(0))
+    assert probe.blocked is False and "[converged]" in probe.notice
+    blocked = tracker.observe("terminal", {"command": "node -e 'console.log(1)'"}, _terminal(0))
+    assert blocked.blocked is True
+    payload = json.loads(blocked.blocked_result())
+    assert payload["guardrail_refusal"] is True and "answer now" in payload["error"]
+    # a refused probe spends no unit, so the counter stays put
+    assert tracker.snapshot()["calls_since_convergence"] == 1
+
+    # verification commands keep working, and a FAILING one reopens the run (the edit is not verified)
+    assert tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(0)).blocked is False
+    reopened = tracker.observe("terminal", {"command": "python -m pytest -q"}, _terminal(1, "1 failed"))
+    assert reopened.blocked is False and tracker.snapshot()["converged"] is False
+    assert tracker.observe("terminal", {"command": "python -c 1"}, _terminal(0)).blocked is False
+
+
+def test_over_budget_notice_escalates_for_calls_the_gate_never_refuses():
+    tracker = _tracker(max_calls=1)
+    tracker.observe("write_file", {"path": "a.py"}, json.dumps({"success": True}))
+    tracker.observe("terminal", {"command": "pytest -q"}, _terminal(0))
+    ok = json.dumps({"success": True})
+    first = tracker.observe("todo_list", {}, ok)
+    assert "[converged]" in first.notice and "over the 1 allowed" not in first.notice
+    second = tracker.observe("todo_list", {}, ok)
+    assert "over the 1 allowed" in second.notice and "Answer now" in second.notice

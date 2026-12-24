@@ -122,6 +122,11 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
 
+# hermes_defection.md 2026-12-24, defect 2: T30's first reads were 360- and 450-line slices
+# (13,228 / 16,919 chars) paid again on every later request. A read that returns more than this AND
+# leaves lines unread carries one line naming the narrower read.
+_WIDE_READ_HINT_CHARS = 8_000
+
 def _file_ops_uses_host_paths(file_ops) -> bool:
     """True when *file_ops* targets the host filesystem (only then may we stat paths
     or rewrite V4A headers to host-absolute paths; sandboxes have their own namespace)."""
@@ -614,6 +619,22 @@ def _read_device_base(path: str, task_id: str) -> tuple[Path | PurePosixPath | N
         return None, True
 
 
+def _note_wide_read_hint(result_dict: dict, read_chars: int, offset: int, end_line: int) -> None:
+    """One-line advisory when a read returned a wide slice that still leaves lines unread.
+
+    hermes_defection.md 2026-12-24 defect 2: T30's first reads were 360- and 450-line slices
+    (13,228 / 16,919 chars) paid again on every later request. Never overwrites an existing hint.
+    """
+    total_lines = result_dict.get("total_lines")
+    if (read_chars > _WIDE_READ_HINT_CHARS and isinstance(total_lines, int)
+            and total_lines > end_line):
+        result_dict.setdefault("_hint", (
+            f"This read returned {read_chars:,} chars (lines {offset}-{end_line} of {total_lines}) "
+            "and every one of them is replayed on each later request. Read only the slice you "
+            f"need with offset/limit (e.g. offset={end_line + 1}, limit=120), or search_files for "
+            "the symbol first."))
+
+
 def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
     """Read a file with pagination and line numbers.
 
@@ -741,6 +762,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             end_line = offset + limit - 1
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
+        _note_wide_read_hint(result_dict, len(result.content or ""), offset, end_line)
         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted or bool(result_dict.get("truncated_lines")),

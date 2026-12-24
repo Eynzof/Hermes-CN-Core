@@ -18,6 +18,14 @@ client and the 8/16 lines never bit (T24 spent 21 tool calls, T30 14 reads + 2 s
 lines moved down (5/10), a re-read of a file this session already read got its own notice, and past
 the hard line a repeated read is refused too (a path this session has not read stays readable).
 
+Round 3 (hermes_defection.md 2026-12-24, defect 2): the measured run still made 132/267 calls
+exploration (49.4%), first-edit latency averaged 21,129 tokens, the hard line fired 3 times in 28
+runs, and a refused read was answered with twice as many ``node -e`` probes. So (a) the refusal now
+names the files already in context (they ARE the evidence the call was looking for) instead of only
+saying "reset the budget", and says in as many words that terminal probes are no exemption; (b) before
+the session's FIRST edit the soft line bites earlier — :data:`DEFAULT_FIRST_EDIT_CALLS` read/search
+calls without any edit force a notice even when ``soft_calls`` already fired.
+
 Config (``exploration_budget`` in config.yaml): ``enabled``, ``soft_calls``, ``hard_calls``,
 ``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate``.
 """
@@ -40,6 +48,12 @@ DEFAULT_HARD_CALLS = 10
 DEFAULT_SEARCH_REPEAT_LIMIT = 2
 DEFAULT_FILE_READ_REPEAT_LIMIT = 2
 DEFAULT_READS_PER_DIR_LIMIT = 6
+# Before the first edit of a session there is nothing to go back to: a read-only streak longer than
+# this gets its own notice even when the soft line already fired (hermes_defection.md defect 2: T30
+# spent 166,878 tokens before its first patch).
+DEFAULT_FIRST_EDIT_CALLS = 8
+# How many already-read paths a refusal names (the model's own evidence, not a new lookup).
+MAX_POINTER_PATHS = 3
 
 
 def _int_at_least(value: Any, default: int, minimum: int) -> int:
@@ -114,27 +128,35 @@ class ExplorationObservation:
     blocked: bool = False
     calls_since_edit: int = 0
     blocked_target: str = ""
+    # Paths this budget period already read: the evidence a refused call was looking for.
+    already_read: tuple[str, ...] = ()
 
     def blocked_result(self, tool_name: str, *, budget: ExplorationBudget) -> str:
         what = (f"read_file on {self.blocked_target} is paused" if self.blocked_target
                 else f"{tool_name} is paused")
+        where = ""
+        if self.already_read:
+            where = (" You already have these in context: " + ", ".join(self.already_read)
+                     + " — patch the one that needs the change (reference it as path:line).")
         return json.dumps({
             "success": False,
             "error": (
                 f"{what}: {self.calls_since_edit} read/search calls since the last edit without "
-                f"changing any file. Edit the file you already found (patch/write_file) to reset "
-                f"the exploration budget."
+                f"changing any file.{where} patch/write_file resets the exploration budget."
             ),
             "exploration_budget": {
                 "calls_since_edit": self.calls_since_edit,
                 "hard_calls": budget.hard_calls,
                 "reads_per_dir_limit": budget.reads_per_dir_limit,
                 "search_repeat_limit": budget.search_repeat_limit,
+                "already_read": list(self.already_read),
             },
             "hint": (
                 "You already have the evidence these calls keep returning. Apply the change you "
-                "identified with patch (or write_file for a new file), then run the narrowest test; "
-                "read_file on a path this session has not read stays available."
+                "identified with patch (or write_file for a new file), then run the narrowest test "
+                "against the files named above. Terminal probes (python -c, node -e, cat, grep) are "
+                "NOT an exemption — they replay the same context and cost the same. read_file on a "
+                "path this session has not read stays available."
             ),
             "guardrail_refusal": True,
         }, ensure_ascii=False)
@@ -156,6 +178,12 @@ _FILE_REPEAT_NOTICE = (
 _READ_REPEAT_NOTICE = (
     "[exploration budget] {count} read_file calls in {directory} without an edit. The files you "
     "already read are in context — patch the one that needs the change."
+)
+_FIRST_EDIT_NOTICE = (
+    "[exploration budget] {calls} read/search calls and no edit yet. Stop reading and make the first "
+    "change now: patch the file you already found, then run the narrowest test. Terminal probes "
+    "(python -c, node -e, cat, grep) are not a way around this budget; search_files pauses at {hard} "
+    "calls."
 )
 
 
@@ -186,6 +214,7 @@ class ExplorationTracker:
         self._reads_by_dir: dict[str, int] = {}
         self._reads_by_file: dict[str, int] = {}
         self._soft_notified = False
+        self._first_edit_notified = False
         self._repeat_notified: set[str] = set()
         self._dir_notified: set[str] = set()
         self._file_notified: set[str] = set()
@@ -203,6 +232,7 @@ class ExplorationTracker:
         self._reads_by_dir.clear()
         self._reads_by_file.clear()
         self._soft_notified = False
+        self._first_edit_notified = False
         self._repeat_notified.clear()
         self._dir_notified.clear()
         self._file_notified.clear()
@@ -219,6 +249,10 @@ class ExplorationTracker:
             }
 
     # ── observation ─────────────────────────────────────────────────────────
+
+    def _pointer_paths(self) -> tuple[str, ...]:
+        """The files this budget period already read, newest last — the refusal's where-to-edit."""
+        return tuple(list(self._reads_by_file)[-MAX_POINTER_PATHS:])
 
     def observe(self, tool_name: str, args: Optional[Mapping[str, Any]] = None) -> ExplorationObservation:
         """Account for one tool call; returns the notice / refusal to surface to the model."""
@@ -241,10 +275,13 @@ class ExplorationTracker:
             # still in context) — a path it has not opened yet stays readable.
             if budget.hard_gate and self.calls_since_edit >= budget.hard_calls:
                 if tool_name == "search_files":
-                    return ExplorationObservation(blocked=True, calls_since_edit=self.calls_since_edit)
+                    return ExplorationObservation(
+                        blocked=True, calls_since_edit=self.calls_since_edit,
+                        already_read=self._pointer_paths())
                 if path_key in self._reads_by_file:
                     return ExplorationObservation(
-                        blocked=True, calls_since_edit=self.calls_since_edit, blocked_target=path_key)
+                        blocked=True, calls_since_edit=self.calls_since_edit, blocked_target=path_key,
+                        already_read=self._pointer_paths())
 
             self.calls_since_edit += 1
             calls = self.calls_since_edit
@@ -269,6 +306,10 @@ class ExplorationTracker:
             if calls >= budget.soft_calls and not self._soft_notified:
                 self._soft_notified = True
                 notices.append(self._soft_notice())
+            if (not self.edits and not self._first_edit_notified
+                    and calls >= max(budget.soft_calls, DEFAULT_FIRST_EDIT_CALLS)):
+                self._first_edit_notified = True
+                notices.append(_FIRST_EDIT_NOTICE.format(calls=calls, hard=budget.hard_calls))
             return ExplorationObservation(
                 notice=("\n\n" + "\n".join(notices)) if notices else "",
                 calls_since_edit=calls,
@@ -326,6 +367,7 @@ def exploration_gate(agent: Any, tool_name: str, args: Any, result: Any) -> Any:
 
 
 __all__ = [
+    "DEFAULT_FIRST_EDIT_CALLS",
     "EDIT_TOOL_NAMES",
     "EXPLORATION_TOOL_NAMES",
     "ExplorationBudget",

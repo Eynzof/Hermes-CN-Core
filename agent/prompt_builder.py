@@ -1082,7 +1082,7 @@ def _oneshot_local_hints() -> str:
     line = " · ".join(bits)
     scratch = _hint_field("scratch dir", get_scratch_dir)
     if scratch:
-        line += f"\nScratch: {scratch} (TMPDIR; keep temp files here, not in the system temp dir)"
+        line += f"\nScratch: {scratch} (TMPDIR; temp files here)"
     if sys.platform == "win32" and not is_wsl():
         shell_hint = (ONESHOT_WINDOWS_BASH_SHELL_HINT if _windows_shell_kind() == "bash"
                       else ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT)

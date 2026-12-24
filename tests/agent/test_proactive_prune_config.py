@@ -99,3 +99,25 @@ class TestProactivePruneConfig:
         monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
         interactive = _make_agent(monkeypatch, tmp_path)
         assert interactive.context_compressor.proactive_prune_tokens == 0
+
+    def test_oneshot_session_arms_the_rearm_runway_and_interactive_keeps_the_trigger_size(
+            self, monkeypatch, tmp_path):
+        """hermes_defection.md 2026-12-24 defect 4: a one-shot session re-arms at 8K (T30's last
+        re-arm was 55,614 tokens); an interactive session keeps 0 = trigger size, and an explicit
+        config value wins in both."""
+        from agent.oneshot_footprint import ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
+
+        assert ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS == 8_000
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        one = _make_agent(monkeypatch, tmp_path)
+        assert one.context_compressor.proactive_prune_tokens >= ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
+        assert one.context_compressor.proactive_prune_rearm_tokens == ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
+
+        explicit = _make_agent(monkeypatch, tmp_path, proactive_prune_rearm_tokens=16_000)
+        assert explicit.context_compressor.proactive_prune_rearm_tokens == 16_000
+
+        monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+        interactive = _make_agent(monkeypatch, tmp_path)
+        assert interactive.context_compressor.proactive_prune_rearm_tokens == 0
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        assert DEFAULT_CONFIG["compression"]["proactive_prune_rearm_tokens"] == 0

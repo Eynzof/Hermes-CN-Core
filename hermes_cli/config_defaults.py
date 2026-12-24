@@ -606,9 +606,11 @@ DEFAULT_CONFIG = {
     },
     # Convergence gate: an edit that a verification-shaped terminal command (pytest/jest/mvn/go test…)
     # confirms with exit 0 ends the run. The passing result carries a "[converged]" notice; after
-    # max_calls further tool calls, read_file/search_files are refused (hard_gate) until a new edit
-    # reopens the run — patch/write_file and verification commands are never refused. A zero-edit
-    # run never converges. hermes_defection.md H-2 (T30: 28 requests, 39 calls, no stop signal).
+    # max_calls further tool calls, read_file/search_files AND terminal probes (any terminal command
+    # that is not a test run) are refused (hard_gate) until a new edit reopens the run — patch/
+    # write_file and verification commands are never refused, and a verification that fails reopens
+    # it. A zero-edit run never converges. hermes_defection.md 2026-12-24 defect 1: the paused read was
+    # answered with python -c / node -e probes (23 requests, 348,821 tokens = 16.1% of the run).
     "convergence_gate": {
         "enabled": True,
         "max_calls": 2,
@@ -680,6 +682,9 @@ DEFAULT_CONFIG = {
         # A prune only commits when it reclaims at least this many tokens, then waits for a
         # trigger-sized runway to regrow before rearming. 0 = no minimum-savings gate.
         "proactive_prune_min_reclaim_tokens": 4096,
+        # Runway (tokens) the prompt must regrow before a committed prune may rearm; 0 = the
+        # trigger size (a one-shot session uses its own 8K runway instead).
+        "proactive_prune_rearm_tokens": 0,
         # micro_compact: opt-in — after each turn fold the oldest un-absorbed exchange into a
         # rolling summary, amortizing compression cost. Off by default because every pass rewrites
         # sent history and breaks the prompt-cache prefix EVERY turn; enable only if the amortized

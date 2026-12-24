@@ -285,3 +285,28 @@ def test_windows_bash_hint_names_cmd_wrappers():
     assert "mvn.cmd" in _WINDOWS_BASH_SHELL_HINT
     assert "npm.cmd" in _WINDOWS_BASH_SHELL_HINT
     assert "gradle.bat" in _WINDOWS_BASH_SHELL_HINT
+
+
+class TestTestRunnerLoadHints:
+    """hermes_defection.md 2026-12-24 defects 3/6: the two test-runner load failures that cost a
+    whole extra request on each side of the benchmark (T09's missing PYTHONPATH=src, T26's jest)."""
+
+    def test_pytest_not_importable_names_pythonpath_src(self):
+        out = r"C:\be\venv_pytest\Scripts\python.exe: No module named pytest"
+        hint = annotate_failure("python -m pytest -q", 1, out)
+        assert "PYTHONPATH=src" in hint and "`pip install pytest` is not the fix" in hint
+
+    def test_pytest_hint_does_not_swallow_pytest_asyncio(self):
+        out = "ModuleNotFoundError: No module named 'pytest_asyncio'"
+        hint = annotate_failure("python -m pytest -q", 1, out)
+        assert "pytest_asyncio" in hint and "PYTHONPATH=src" not in hint
+
+    def test_jest_no_tests_found_names_testregex(self):
+        out = "No tests found, exiting with code 1\nRun with --passWithNoTests to exit with code 0."
+        hint = annotate_failure("npx jest .bench-tmp/verify.test.js", 1, out)
+        assert "--testRegex" in hint and "--testPathIgnorePatterns" in hint
+
+    def test_node_cannot_find_module_hint(self):
+        out = "Error: Cannot find module '../src/printer-postcss'\nRequire stack:\n- test.js"
+        hint = annotate_failure("node test.js", 1, out)
+        assert "printer-postcss" in hint and "moduleNameMapper" in hint

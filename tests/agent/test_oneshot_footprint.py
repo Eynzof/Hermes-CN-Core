@@ -395,3 +395,48 @@ def test_oneshot_coding_brief_carries_the_stateful_class_reset_rule():
     assert "SAME instance twice" in ONESHOT_CODING_GUIDANCE
     assert "never extend a previous call" in ONESHOT_CODING_GUIDANCE
     assert "calculate" in ONESHOT_CODING_GUIDANCE and "prepare" in ONESHOT_CODING_GUIDANCE
+
+
+# ── P-104: one-shot prompt diet round 3 (hermes_defection.md 2026-12-24, defect 5) ─────────────
+# Round 2 left the measured one-shot coding prompt at 2,976 chars (7 tools, 9,233 schema chars) vs
+# 2,441 + 8,000 for the control client: +274 tokens on the first, uncached request of every run.
+# Round 3 cuts 437 chars of prose out of the prompt blocks and pins the result.
+
+def test_oneshot_prompt_round_three_diet_is_measured_and_pinned(monkeypatch, tmp_path):
+    from agent import prompt_builder as pb
+    from agent import system_prompt as sp
+    from agent.oneshot_footprint import (
+        ONESHOT_AGENT_IDENTITY, ONESHOT_CLI_PLATFORM_HINT, ONESHOT_CODING_GUIDANCE,
+        ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE,
+        ONESHOT_WINDOWS_BASH_SHELL_HINT,
+    )
+
+    assert len(ONESHOT_AGENT_IDENTITY) <= 260
+    assert len(ONESHOT_TASK_COMPLETION_GUIDANCE) <= 180
+    assert "# Finishing the job" not in ONESHOT_TASK_COMPLETION_GUIDANCE
+    assert len(ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE) <= 160
+    assert len(ONESHOT_CODING_GUIDANCE) <= 660
+    assert len(ONESHOT_CLI_PLATFORM_HINT) <= 80
+    assert len(ONESHOT_WINDOWS_BASH_SHELL_HINT) <= 180
+    # the rules that carried the measured wins still survive the cut
+    assert "SAME instance twice" in ONESHOT_CODING_GUIDANCE
+    assert "prefer stdlib parsers" in ONESHOT_CODING_GUIDANCE
+    assert "try an alternative" in ONESHOT_TASK_COMPLETION_GUIDANCE
+    # the one-shot runtime block no longer spells out the system temp dir rule twice
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    hints = pb.build_environment_hints()
+    assert "Scratch: " in hints and "not in the system temp dir" not in hints
+
+    skills = _many_skills(tmp_path)
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: skills)
+    agent = _prompt_agent(
+        platform="cli", model="ds_flash", provider="custom", _environment_probe=False,
+        valid_tool_names=["terminal", "read_file", "write_file", "patch", "search_files", "todo_list",
+                          "skills_list", "skill_view", "skill_manage"],
+    )
+    full = "\n\n".join(p for p in sp.build_system_prompt_parts(agent).values() if p)
+    # the same harness measured 2,753 chars before this trim
+    assert len(full) <= 2_400, f"one-shot coding prompt is {len(full)} chars:\n{full}"

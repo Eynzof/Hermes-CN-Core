@@ -13,9 +13,17 @@ side (a zero-edit hard stop, kimix_defection.md K-1), so the rule here is delibe
 
 Then the result carries a ``[converged]`` notice (the one-shot channel: the newest tool row is the
 only mutable one, so the prompt-cache prefix holds). Past ``max_calls`` further tool calls the
-exploration calls (``read_file`` / ``search_files``) are answered with a guardrail refusal
-(``guardrail_refusal``, so the failure counters stay clean) until a new edit reopens the run; edits
-and verification commands are never refused, so an incomplete change can still be finished.
+exploration calls (``read_file`` / ``search_files``) AND terminal probes (any terminal command that
+is not a test run: ``python -c`` / ``node -e`` / ``cat`` / ``grep`` ...) are answered with a
+guardrail refusal (``guardrail_refusal``, so the failure counters stay clean) until a new edit
+reopens the run; edits and verification commands are never refused, so an incomplete change can
+still be finished.
+
+Round 2 (hermes_defection.md 2026-12-24, defect 1): the gate only paused read_file/search_files, so
+a converged model answered the pause with ``python -c`` / ``node -e`` probes — 23 probe requests
+across 8 runs burned 348,821 tokens (16.1% of the run's total). A terminal probe now spends the same
+budget as a read, and a verification command that FAILS after convergence reopens the run (the edit
+is not verified after all).
 
 Config (``convergence_gate`` in config.yaml): ``enabled``, ``max_calls``, ``hard_gate``.
 """
@@ -125,8 +133,9 @@ class ConvergenceObservation:
             ),
             "convergence_gate": {"calls_since_convergence": self.calls_since_convergence},
             "hint": (
-                "patch/write_file and a verification command still run; read_file/search_files are "
-                "paused until a new edit reopens the run."
+                "patch/write_file and a verification command still run; read_file/search_files and "
+                "terminal probes (python -c, node -e, cat, grep) are paused until a new edit or a "
+                "verification command reopens the run."
             ),
             "guardrail_refusal": True,
         }, ensure_ascii=False)
@@ -134,13 +143,32 @@ class ConvergenceObservation:
 
 _CONVERGED_NOTICE = (
     "[converged] {command} passed after your edit. If the requested change is complete, answer now "
-    "— stop probing. Further read/search calls pause after {max_calls} more tool call(s); patch/"
-    "write_file and verification commands keep working."
+    "— stop probing. After {max_calls} more tool call(s), read/search and terminal probes pause; "
+    "patch/write_file and verification commands keep working."
 )
 _STILL_CALLING_NOTICE = (
-    "[converged] {count} tool calls since the verification passed. Nothing is pending: answer now, or "
-    "make one edit if a requirement is still unmet."
+    "[converged] {count} tool call(s) since the verification passed. Nothing is pending: answer now, "
+    "or make one edit if a requirement is still unmet."
 )
+_OVER_BUDGET_NOTICE = (
+    "[converged] {count} tool call(s) since the verification passed — over the {max_calls} allowed. "
+    "Answer now with what changed and what is verified: read/search and terminal probes are paused, "
+    "only patch/write_file and a verification command still run."
+)
+
+
+def is_probe_call(tool_name: str, args: Optional[Mapping[str, Any]]) -> bool:
+    """Whether a post-convergence call probes instead of finishing the job.
+
+    Exploration tools always do, and so does any ``terminal`` command that is not a verification run:
+    the measured tail answered the paused ``read_file`` with ``python -c`` / ``node -e`` probes, which
+    cost exactly as much replayed context as the read the gate had refused.
+    """
+    if tool_name in EXPLORATION_TOOL_NAMES:
+        return True
+    if tool_name == "terminal":
+        return not is_verification_command((args or {}).get("command"))
+    return False
 
 
 class ConvergenceTracker:
@@ -189,15 +217,25 @@ class ConvergenceTracker:
                 return ConvergenceObservation()
 
             if self.converged:
-                self.calls_since_convergence += 1
-                if (budget.hard_gate and tool_name in EXPLORATION_TOOL_NAMES
-                        and self.calls_since_convergence > budget.max_calls):
+                if tool_name == "terminal" and is_verification_command(args.get("command")):
+                    # The sanctioned loop: a passing re-run confirms, a failing one reopens the run.
+                    if payload.get("exit_code") != 0:
+                        self.converged = False
+                        self.calls_since_convergence = 0
+                        return ConvergenceObservation()
+                    return ConvergenceObservation(
+                        calls_since_convergence=self.calls_since_convergence)
+                count = self.calls_since_convergence + 1
+                if (budget.hard_gate and count > budget.max_calls
+                        and is_probe_call(tool_name, args)):
+                    # A refused probe spends no unit, like the exploration budget's hard line.
                     return ConvergenceObservation(
                         blocked=True, calls_since_convergence=self.calls_since_convergence)
-                return ConvergenceObservation(
-                    notice="\n\n" + _STILL_CALLING_NOTICE.format(count=self.calls_since_convergence),
-                    calls_since_convergence=self.calls_since_convergence,
-                )
+                self.calls_since_convergence = count
+                notice = (_OVER_BUDGET_NOTICE.format(count=count, max_calls=budget.max_calls)
+                          if count > budget.max_calls
+                          else _STILL_CALLING_NOTICE.format(count=count))
+                return ConvergenceObservation(notice="\n\n" + notice, calls_since_convergence=count)
 
             if (tool_name == "terminal" and self.edited
                     and payload.get("exit_code") == 0 and is_verification_command(args.get("command"))):
@@ -251,6 +289,7 @@ __all__ = [
     "ConvergenceTracker",
     "build_tracker",
     "convergence_gate",
+    "is_probe_call",
     "is_verification_command",
     "tracker_for",
 ]

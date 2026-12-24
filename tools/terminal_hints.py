@@ -57,6 +57,51 @@ def _maven_hint(command: str, output: str) -> Optional[str]:
     return _maven_classworlds_hint(command, output)
 
 
+_PYTEST_NOT_IMPORTABLE_RX = re.compile(r"No module named '?pytest'?(?![\w.])")
+_JEST_NO_TESTS_RX = re.compile(r"No tests found, exiting with code 1")
+_NODE_CANNOT_FIND_MODULE_RX = re.compile(r"Cannot find module '([^']+)'")
+
+
+def _pytest_not_importable_hint(command: str, output: str) -> Optional[str]:
+    """A src-layout project that ships pytest itself cannot ``python -m pytest`` until its own source
+    is on PYTHONPATH (hermes_defection.md 2026-12-24 defects 3/6: T09 lost 2 requests / 21,306 tokens
+    to one missing PYTHONPATH=src)."""
+    if not _PYTEST_NOT_IMPORTABLE_RX.search(output):
+        return None
+    return (
+        "pytest is not importable from this interpreter. If this project IS pytest (a src-layout "
+        "tree), it is not a missing dependency: run it from the repo root with the project's own "
+        "src first on PYTHONPATH — `PYTHONPATH=src <python> -m pytest ...` (Windows: "
+        "`PYTHONPATH=C:/repo/src;C:/other/src`), or the interpreter that already has pytest "
+        "installed. `pip install pytest` is not the fix."
+    )
+
+
+def _jest_no_tests_hint(command: str, output: str) -> Optional[str]:
+    """jest ran but selected no file: its testMatch / roots / ignore patterns skipped the new test
+    (hermes_defection.md 2026-12-24 defect 6: T26's .bench-tmp/verify.test.js)."""
+    if not _JEST_NO_TESTS_RX.search(output):
+        return None
+    return (
+        "jest ran but its testMatch/roots/ignore patterns selected no file (a test written outside "
+        "__tests__ or under an ignored directory is skipped). Target it explicitly with "
+        "`--testRegex` / `--testPathIgnorePatterns` (e.g. `npx jest --testRegex "
+        "'verify[.]test[.]js$'`), or move the file where jest looks: __tests__/<name>.test.js."
+    )
+
+
+def _node_cannot_find_module_hint(command: str, output: str) -> Optional[str]:
+    m = _NODE_CANNOT_FIND_MODULE_RX.search(output)
+    if not m:
+        return None
+    return (
+        f"Node could not resolve '{m.group(1)}'. A relative specifier needs ./ (or ../), a workspace "
+        "package needs its package name, and under jest a CommonJS `require` of an ESM-only module "
+        "(or the reverse) fails exactly this way — map it in moduleNameMapper, pass "
+        "`--experimental-vm-modules`, or run the file with node directly instead of retrying."
+    )
+
+
 def _regex_hint(pattern: str, message: str | Callable[[str], str], flags: int = 0) -> Callable[[str, str], Optional[str]]:
     """Hint firing when ``pattern`` matches; ``{0}`` = first group, or ``message(group1)``."""
     rx = re.compile(pattern, flags)
@@ -107,6 +152,11 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
                 "that repo is already populated."),
     _regex_hint(r"(?:bash: line \d+: |bash: |sh: \d*:? ?)?([\w.+-]+): command not found",
                 _missing_command_hint),
+    # Test-runner load failures are a one-line fix, not a dependency hunt
+    # (hermes_defection.md 2026-12-24 defects 3/6: T09's missing PYTHONPATH=src, T26's jest load).
+    _pytest_not_importable_hint,
+    _jest_no_tests_hint,
+    _node_cannot_find_module_hint,
     # Almost always a venv-activation slip, not a missing dependency.
     _regex_hint(r"(?:ModuleNotFoundError|ImportError): No module named '?([\w.]+)",
                 "Python cannot import '{0}'. Most often the wrong interpreter is running: "

@@ -2837,7 +2837,8 @@ class ContextCompressor(
         api_mode: str = "", abort_on_summary_failure: bool = False, max_tokens: int | None = None,
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
-        proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
+        proactive_prune_min_reclaim_tokens: int = 4096, proactive_prune_rearm_tokens: int = 0,
+        min_tail_user_messages: int = 1, tail_mode: str = "lean",
         custom_providers: list | None = None, prepare_ahead: bool | str = False,
         soft_threshold: float = 0.60, hard_threshold: float = 0.92,
         soft_threshold_no_retrieval: float = 0.85, ledger_max_tokens: int = 500,
@@ -2896,7 +2897,11 @@ class ContextCompressor(
         self.proactive_prune_min_result_chars = max(_PRUNE_MIN_CHARS, int(proactive_prune_min_result_chars or 8000))
         # Every commit breaks the prompt-cache prefix; require a meaningful reclaim batch so fires are episodic.
         self.proactive_prune_min_reclaim_tokens = max(0, int(proactive_prune_min_reclaim_tokens or 0))
-        # A committed prune is a cache boundary: rearm only after the prompt regrows the reclaimed tokens.
+        # A committed prune is a cache boundary: rearm only after the prompt regrows the reclaimed
+        # tokens. The configured runway overrides the trigger size (0 = proactive_prune_tokens); a
+        # one-shot session arms 8K so a 30K+ tail re-prunes instead of replaying 40K prompts
+        # (hermes_defection.md 2026-12-24 defect 4).
+        self.proactive_prune_rearm_tokens = max(0, int(proactive_prune_rearm_tokens or 0))
         self._proactive_prune_rearm_tokens: int = 0
         # Dedup key for the over-threshold "reclamation no-oped" warning
         # (#101889) so a tool loop riding above the threshold warns once per

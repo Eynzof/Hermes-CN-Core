@@ -27,7 +27,9 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         _compression_threshold, _parse_config_int, _positive_int, cfg_get, is_truthy_value,
     )
     cfg = _cfg_dict(_agent_cfg, "compression")
-    from agent.oneshot_footprint import ONESHOT_PROACTIVE_PRUNE_TOKENS, agent_is_oneshot
+    from agent.oneshot_footprint import (
+        ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS, ONESHOT_PROACTIVE_PRUNE_TOKENS, agent_is_oneshot,
+    )
     threshold, autoraise_notice_enabled = _compression_threshold(agent, cfg)
     soft_threshold = _clamped_config_float(cfg.get("soft_threshold", 0.60), 0.60, 0.05, 0.98)
     hard_threshold = _clamped_config_float(cfg.get("hard_threshold", 0.92), 0.92, 0.05, 0.98)
@@ -74,6 +76,14 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     _prune_cfg = cfg.get("proactive_prune_tokens", cfg_get(DEFAULT_CONFIG, "compression", "proactive_prune_tokens"))
     if _prune_cfg in (None, 0) and agent_is_oneshot(agent):
         _prune_cfg = ONESHOT_PROACTIVE_PRUNE_TOKENS
+    # hermes_defection.md 2026-12-24 defect 4: after a prune committed, the next one waited for a
+    # trigger-sized regrowth (T30: 55,614 tokens) and never ran again. A one-shot session re-arms
+    # at 8K instead; an explicit config value wins.
+    _rearm_cfg = cfg.get(
+        "proactive_prune_rearm_tokens",
+        cfg_get(DEFAULT_CONFIG, "compression", "proactive_prune_rearm_tokens"))
+    if _rearm_cfg in (None, 0) and agent_is_oneshot(agent):
+        _rearm_cfg = ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
     min_prepare_growth_ratio = _clamped_config_float(
         cfg.get("min_prepare_growth_ratio", 0.15), 0.15, 0.0, 1.0)
     return CompressionSettings(
@@ -96,6 +106,8 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         proactive_prune_min_reclaim=max(
             0, _parse_config_int(cfg.get("proactive_prune_min_reclaim_tokens", 4096), 4096)
         ),
+        # Runway (tokens) the prompt must regrow before another prune may commit; 0 = trigger size.
+        proactive_prune_rearm_tokens=max(0, _parse_config_int(_rearm_cfg, 0)),
         protect_first=protect_first,
         abort_on_summary_failure=_cfg_flag(cfg, "abort_on_summary_failure", False),
         # Per-model threshold overrides: keys substring-matched against the model name

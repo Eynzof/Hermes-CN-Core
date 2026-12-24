@@ -1942,6 +1942,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             proactive_prune_tokens=cs.proactive_prune_tokens,
             proactive_prune_min_result_chars=cs.proactive_prune_min_chars,
             proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
+            proactive_prune_rearm_tokens=cs.proactive_prune_rearm_tokens,
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
             custom_providers=_custom_providers,
             prepare_ahead=cs.prepare_ahead, soft_threshold=cs.soft_threshold,

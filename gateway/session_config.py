@@ -223,8 +223,11 @@ def _project(params, policy, cfg):
 
 async def model_options(connection, ref, params):
     flags = {'explicit_only', 'include_unconfigured', 'refresh', 'picker_usage'}
-    if (set(params) - flags - {'profile', 'session_id'}
-            or any(type(params[k]) is not bool for k in flags & params.keys())):
+    slug_filter_raw = params.get('slug_filter')
+    if (set(params) - flags - {'profile', 'session_id', 'slug_filter'}
+            or any(type(params[k]) is not bool for k in flags & params.keys())
+            or (slug_filter_raw is not None and not (
+                isinstance(slug_filter_raw, list) and all(isinstance(s, str) for s in slug_filter_raw)))):
         raise AuthorityRefusal('invalid_params')
     policy = _authorize(connection, ref, params)
     agent = connection.authority.agent(ref) if ref.session_id else None
@@ -242,6 +245,16 @@ async def model_options(connection, ref, params):
                 from hermes_cli.runtime_provider import canonical_custom_identity
                 selected = canonical_custom_identity(base_url=base_url, config_provider=ctx.current_provider, model=model,
                                                      requested=getattr(agent, 'requested_provider', None)) or selected
-            return build_model_options_payload(ctx.with_overrides(current_provider=selected,
+            payload = build_model_options_payload(ctx.with_overrides(current_provider=selected,
                 current_model=model, current_base_url=base_url), **{k: params[k] for k in flags & params.keys()})
+            if isinstance(slug_filter_raw, list):
+                # [CN-fork] P-159: match tui_gateway/methods_complete.py slug_filter semantics on canonical gateway.
+                from hermes_cli.models import CANONICAL_PROVIDERS
+                slug_filter = set(slug_filter_raw)
+                canonical_slugs = {entry.slug for entry in CANONICAL_PROVIDERS}
+                payload['providers'] = [
+                    row for row in payload.get('providers', [])
+                    if row.get('slug') not in canonical_slugs or row.get('slug') in slug_filter
+                ]
+            return payload
     return await asyncio.to_thread(discover)

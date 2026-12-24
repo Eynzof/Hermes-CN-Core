@@ -32,6 +32,9 @@ _ANSWER_ID = "relay-answer-"  # the gateway respond calls sent for them
 _OPEN = {"approval.request": "approval", "clarify.request": "clarify"}
 _SETTLED = {"approval.settled", "clarify.settled"}
 _APPROVAL_FIELDS = ("command", "description", "choices", "timeout_s", "edit")
+# [CN-fork] P-159: control verbs whose canonical contract requires ``execution_generation``;
+# older/CN clients omit it, so the relay fills in the latest generation observed on this socket.
+_GEN_METHODS = frozenset({"session.interrupt", "session.redirect", "session.steer"})
 
 
 def _frame(text: str) -> dict | None:
@@ -53,20 +56,46 @@ class OldPromptWire:
         self._prompts: dict[str, dict[str, Any]] = {}
         #: prompt ids whose server request was sent to this client and not yet answered.
         self._asked: set[str] = set()
+        #: session_id -> latest integer execution_generation observed from gateway frames.
+        self._generations: dict[str, int] = {}
         self._ids = itertools.count(1)
 
     def mark_old(self) -> None:
         self.old = True
 
+    def _note_generation(self, frame: dict) -> None:
+        """Record the latest integer ``execution_generation`` reported by the gateway for a session."""
+        if frame.get("method") == "event":
+            params = frame.get("params")
+            if isinstance(params, dict):
+                sid, gen = params.get("session_id"), params.get("execution_generation")
+                if isinstance(sid, str) and sid and type(gen) is int:
+                    self._generations[sid] = gen
+            return
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            return
+        gen = result.get("execution_generation")
+        if type(gen) is not int:
+            return
+        sid = result.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            ref = result.get("ref")
+            sid = ref.get("session_id") if isinstance(ref, dict) else None
+        if isinstance(sid, str) and sid:
+            self._generations[sid] = gen
+
     # --- gateway -> client ------------------------------------------------------------------
 
     def to_client(self, text: str) -> str | None:
         """The frame to send the client for one gateway text frame, or None to drop it."""
-        if _ANSWER_ID not in text and ".request" not in text and ".settled" not in text:
+        if (_ANSWER_ID not in text and ".request" not in text
+                and ".settled" not in text and "execution_generation" not in text):
             return text  # the cheap test first: frames can be transcript-sized
         frame = _frame(text)
         if frame is None:
             return text
+        self._note_generation(frame)
         if str(frame.get("id") or "").startswith(_ANSWER_ID) and "method" not in frame:
             if "error" in frame:
                 _log.info("session relay: an older client's prompt answer was refused: %s", frame["error"])
@@ -114,7 +143,8 @@ class OldPromptWire:
 
     def to_gateway(self, text: str) -> tuple[str | None, str | None]:
         """``(frame for the gateway or None, frame answered straight back to the client or None)``."""
-        if _REQUEST_ID not in text and ".respond" not in text:
+        if (_REQUEST_ID not in text and ".respond" not in text
+                and not any(f'"{method}"' in text for method in _GEN_METHODS)):
             return text, None
         frame = _frame(text)
         if frame is None:
@@ -138,6 +168,10 @@ class OldPromptWire:
                 return _dump({**frame, "params": {
                     "session_id": prompt["session_id"], "execution_generation": prompt["execution_generation"],
                     "prompt_id": params["request_id"], **answer}}), None
+        if method in _GEN_METHODS and "execution_generation" not in params:
+            sid = params.get("session_id")
+            if isinstance(sid, str) and sid in self._generations:
+                return _dump({**frame, "params": {**params, "execution_generation": self._generations[sid]}}), None
         return text, None
 
     def _answer(self, prompt_id: str, frame: dict) -> str | None:

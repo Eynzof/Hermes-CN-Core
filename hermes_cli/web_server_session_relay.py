@@ -353,13 +353,16 @@ async def _client_dial(home: Path, subject: str | None):
 # that never negotiates the gateway's wire (Desktop older than v0.23.0, a web dashboard tab loaded
 # before the update, scripts) keeps working:
 #
-# - ``prompt.submit`` with no ``submission_id``/``input_id``: one is minted (the gateway's idempotency key);
+# - ``prompt.submit``: CN-fork ``client_message_id`` is stripped (and promoted to ``submission_id``
+#   when neither ``submission_id`` nor ``input_id`` is present so retries keep idempotency); if still
+#   missing both, a ``relay-<uuid>`` ``submission_id`` is minted;
 # - ``session.create``: ``close_on_disconnect``, ``cols`` dropped; ``reasoning_effort`` -> ``reasoning``,
 #   ``fast`` -> ``service_tier``, ``room_plumbing`` -> ``follow_profile_config``, ``idempotency_key`` ->
 #   ``request_id``, ``source: desktop`` -> ``gui``;
-# - ``session.resume`` with ``lazy``: dropped, the transcript is returned (``omit_messages: false``);
+# - ``session.resume``: ``lazy`` dropped (returning the transcript with ``omit_messages: false``);
+#   CN-fork P-100 reconnect replay keys (``since_seq``, ``since_session_id``, ``epoch``) dropped;
 # - ``session.activate`` (a legacy-only verb): ``session.resume`` of the same session.
-_SHAPE_METHODS = ("prompt.submit", "session.create", "session.resume", "session.activate")
+_LEGACY_RESUME_DROP = frozenset({"lazy", "since_seq", "since_session_id", "epoch"})
 
 
 def _create_params(params: dict) -> dict:
@@ -378,6 +381,61 @@ def _create_params(params: dict) -> dict:
     return out
 
 
+def _prompt_submit_params(params: dict) -> dict | None:
+    """Adapt a legacy or CN-fork ``prompt.submit`` for the canonical gateway, or None if already canonical."""
+    has_cmid = "client_message_id" in params
+    missing_id = not params.get("submission_id") and not params.get("input_id")
+    if not has_cmid and not missing_id:
+        return None
+    out = {k: v for k, v in params.items() if k != "client_message_id"}
+    if missing_id:
+        cmid = params.get("client_message_id")
+        if isinstance(cmid, str) and cmid.strip():
+            out["submission_id"] = cmid
+        else:
+            import uuid
+            out["submission_id"] = f"relay-{uuid.uuid4()}"
+    return out
+
+
+def _resume_params(params: dict) -> dict | None:
+    """Adapt a legacy or CN-fork ``session.resume`` for the canonical gateway, or None if already canonical."""
+    if not (_LEGACY_RESUME_DROP & params.keys()):
+        return None
+    out = {k: v for k, v in params.items() if k not in _LEGACY_RESUME_DROP}
+    if "lazy" in params:
+        out["omit_messages"] = False
+    return out
+
+
+def _adapt_prompt_submit(request: dict, params: dict) -> tuple[dict, dict] | None:
+    fixed = _prompt_submit_params(params)
+    return None if fixed is None else (request, fixed)
+
+
+def _adapt_session_create(request: dict, params: dict) -> tuple[dict, dict] | None:
+    fixed = _create_params(params)
+    return None if fixed == params else (request, fixed)
+
+
+def _adapt_session_resume(request: dict, params: dict) -> tuple[dict, dict] | None:
+    fixed = _resume_params(params)
+    return None if fixed is None else (request, fixed)
+
+
+def _adapt_session_activate(request: dict, params: dict) -> tuple[dict, dict]:
+    return {**request, "method": "session.resume"}, {k: v for k, v in params.items() if k in {"session_id", "profile"}}
+
+
+_SHAPE_ADAPTERS: dict[str, Callable[[dict, dict], tuple[dict, dict] | None]] = {
+    "prompt.submit": _adapt_prompt_submit,
+    "session.create": _adapt_session_create,
+    "session.resume": _adapt_session_resume,
+    "session.activate": _adapt_session_activate,
+}
+_SHAPE_METHODS = tuple(_SHAPE_ADAPTERS)
+
+
 def fix_up_old_shape(frame: str) -> str:
     """One client text frame as the gateway accepts it; anything else passes through untouched. A frame
     that needs no rewrite is returned as the same object: the relay reads a new object as an old client."""
@@ -388,25 +446,14 @@ def fix_up_old_shape(frame: str) -> str:
         request = json.loads(frame)
     except ValueError:
         return frame
-    params = request.get("params") if isinstance(request, dict) else None
-    if not isinstance(params, dict):
+    if not isinstance(request, dict) or not isinstance(params := request.get("params"), dict):
         return frame
     method = request.get("method")
-    if method == "prompt.submit" and not params.get("submission_id") and not params.get("input_id"):
-        import uuid
-        params = {**params, "submission_id": f"relay-{uuid.uuid4()}"}
-    elif method == "session.create":
-        if (fixed := _create_params(params)) == params:
-            return frame  # already the gateway's shape (current Desktop, the Webapp, mobile)
-        params = fixed
-    elif method == "session.resume" and "lazy" in params:
-        params = {**{k: v for k, v in params.items() if k != "lazy"}, "omit_messages": False}
-    elif method == "session.activate":
-        request = {**request, "method": "session.resume"}
-        params = {k: v for k, v in params.items() if k in {"session_id", "profile"}}
-    else:
+    adapter = _SHAPE_ADAPTERS.get(method) if isinstance(method, str) else None
+    if adapter is None or (adapted := adapter(request, params)) is None:
         return frame
-    return json.dumps({**request, "params": params}, ensure_ascii=False)
+    out_request, out_params = adapted
+    return json.dumps({**out_request, "params": out_params}, ensure_ascii=False)
 
 
 class SessionRelay:

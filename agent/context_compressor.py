@@ -2105,6 +2105,7 @@ class ContextCompressor(
     def on_session_reset(self) -> None:
         """Reset all per-session state for /new or /reset (also resets micro-compaction)."""
         super().on_session_reset()
+        self.last_compacted_at = None
         self._forget_prepared_summary()
         self._reset_session_compaction_state()
         self._reset_micro_compact_cursor_state()
@@ -4946,6 +4947,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         spared = _pending_tool_round(compressed) if spare_pending_images else range(0)
         compressed = self._reappend_inflight_user_task(compressed, self._find_inflight_user_task(messages))
         self.compression_count += 1
+        self.last_compacted_at = time.time()  # [CN-fork] P-151: shown by session.context_inventory
         # Replace historical image payloads with placeholders; multi-MB base64 blobs otherwise
         # exceed body limits.
         # Replace image parts in all compressed messages before the newest image-bearing user turn with a

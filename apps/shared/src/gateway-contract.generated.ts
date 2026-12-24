@@ -4009,6 +4009,63 @@ export interface PromptCacheWindow {
   tier_pending?: boolean
   learned?: string | null
 }
+export interface SessionContextInventoryParams {
+  session_id: string
+  profile?: string | null
+  item?: string | null
+}
+/** ``agent.context_inventory``. ``status``: ready | building (ask again shortly) | empty (nothing was sent yet and no agent is being built). With ``item`` only ``status`` and ``item`` are set. */
+export interface SessionContextInventoryResult {
+  status: string
+  groups?: ContextInventoryGroup[]
+  deferred?: ContextInventoryItem[]
+  estimated_total?: number
+  context_max?: number
+  context_percent?: number
+  context_used?: number
+  context_estimated?: boolean
+  context_source?: string
+  model?: string
+  compression?: ContextCompressionState | null
+  item?: ContextItemText | null
+}
+export interface ContextInventoryGroup {
+  id: string
+  tokens: number
+  items: ContextInventoryItem[]
+}
+/** One row of ``agent.context_inventory``; which optional fields are set depends on ``kind``. */
+export interface ContextInventoryItem {
+  id: string
+  kind: string
+  name: string
+  tokens: number
+  chars: number
+  has_text: boolean
+  count?: number | null
+  category?: string | null
+  on_demand_tokens?: number | null
+  path?: string | null
+  status?: string | null
+  tools?: ContextInventoryTool[] | null
+}
+export interface ContextInventoryTool {
+  id: string
+  name: string
+  tokens: number
+}
+export interface ContextCompressionState {
+  enabled: boolean
+  threshold_tokens: number
+  min_threshold_percent: number
+  count: number
+  last_at?: number | null
+}
+export interface ContextItemText {
+  id: string
+  text: string
+  masked: boolean
+}
 export interface SessionCompressParams {
   session_id: string
   profile?: string | null
@@ -7336,6 +7393,8 @@ export interface RpcMethods {
   'session.compress': { params: SessionCompressParams; result: SessionCompressResult }
   /** Cursor-style split of the context window by category. */
   'session.context_breakdown': { params: SessionContextBreakdownParams; result: SessionContextBreakdownResult }
+  /** Every item in the context window with its size, or one item's injected text (credentials masked). */
+  'session.context_inventory': { params: SessionContextInventoryParams; result: SessionContextInventoryResult }
   /** Run one allowlisted goal / loop / subgoal / heartbeat action and return the exact resulting snapshot. */
   'session.control': { params: SessionControlParams; result: SessionControlResult }
   /** Stable, allowlisted snapshot of one live session's goal / loop / heartbeat state. */
@@ -7694,6 +7753,7 @@ export const RPC_METHODS = [
   'session.close',
   'session.compress',
   'session.context_breakdown',
+  'session.context_inventory',
   'session.control',
   'session.control.read',
   'session.create',

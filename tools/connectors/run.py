@@ -38,7 +38,9 @@ Callback = Callable[[dict[str, Any]], Optional[str]]
 # from the client's ``connection_cards`` capability) and says no gets the action refused before any
 # operation, mint, OAuth flow or config change. Callbacks without ``renderable`` keep the card.
 _MCP_VERBS = {"install": "添加", "enable": "启用", "disable": "停用", "remove": "删除", "authorize": "授权"}
-NO_CARD_TAIL = "不要再调用这个工具重试这一步，把上面的话转告用户即可。"
+# The refusal says the limit is deliberate and rules out the ways around it: told only not to retry this
+# tool, the model went on to install through the terminal or by editing config.yaml.
+NO_CARD_DETOURS = "不要用终端、hermes 命令、改 config.yaml 或其他工具代替用户{verb}，也不需要再检查配置。"
 
 
 def card_unrenderable(connection_callback: Optional[Callback]) -> bool:
@@ -58,19 +60,23 @@ def no_card_error(kind: str, action: str, names: Sequence[str]) -> str:
 
     shown = "、".join(f"'{name}'" for name in names)
     if kind == "mcp":
-        verb = _MCP_VERBS.get(action, action)
-        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示确认卡片，无法{verb} MCP 服务 {shown}。"
-                f"请让用户在 设置 → MCP 里自己{verb} {shown} 后再试。")
+        verb, what = _MCP_VERBS.get(action, action), "MCP 服务"
+        reply = f"请在 设置 → MCP 里自己{verb} {shown}"
+        if action == "install":
+            reply += "，并附上服务地址和认证方式"
     elif kind == "connector":
-        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示连接卡片，无法连接 {shown}。"
-                "请让用户在桌面端的设置里自己连接后再试。")
+        verb, what = "连接", "外部账号"
+        reply = f"请在桌面端的设置里自己连接 {shown}"
     elif kind == "display":
-        text = ("没有做任何改动：当前的 Hermes 桌面端不能在对话里显示连接卡片。"
-                "请让用户在桌面端的设置里自己查看和连接账号。")
+        verb, what = "连接", "外部账号"
+        reply = "请在桌面端的设置里自己查看和连接账号"
     else:
-        text = (f"没有做任何改动：当前的 Hermes 桌面端不能在对话里显示安装卡片，无法安装 {shown}。"
-                "请让用户在桌面端的设置里自己安装后再试。")
-    return tool_error(f"{text}{NO_CARD_TAIL}")
+        verb, what = "安装", "插件和技能"
+        reply = f"请在桌面端的设置里自己安装 {shown}"
+    gap = " " if what[0].isascii() else ""
+    return tool_error(
+        f"没有做任何改动。{verb}{gap}{what}必须由用户本人在设置里确认，这是有意的限制，不是故障。"
+        f"{NO_CARD_DETOURS.format(verb=verb)}现在不要再调用任何工具，直接回复用户：{reply}。")
 
 
 def _no_card_error_for(operation: ConnectionOperation) -> str:

@@ -935,6 +935,18 @@ hermes config set skills.config.myplugin.path ~/myplugin-data
 
 For details on declaring config settings in your own skills, see [Creating Skills — Config Settings](../developer-guide/creating-skills.md#config-settings-configyaml).
 
+### Switching off all bundled skills
+
+Hermes CN Desktop can switch off every bundled skill at once and later restore your earlier choice. The skills it switches off are added to `skills.disabled`; `skills.bundled_off_restore` remembers what to go back to:
+
+```yaml
+skills:
+  bundled_off_restore: null   # null = not switched off (default)
+                              # a list = switched off; the bundled skills you had already disabled before that
+```
+
+Hermes writes this key when you use the switch and sets it back to `null` when you restore or switch everything on, so you normally do not edit it by hand. While it is a list (even an empty one), bundled skills added by an update arrive disabled. Skills you created or installed from the hub are not affected, and the essential `hermes-agent` skill always stays on. Agent-scoped.
+
 ### Auto-loading skills every session
 
 Pin skills so they are fully loaded at the start of every new session, on every surface:

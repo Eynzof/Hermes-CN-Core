@@ -126,7 +126,10 @@ tools:
 
 The default `defer` list also includes the selected desktop GUI helpers listed
 in `hermes_cli/config_defaults.py`. It is the single source of truth for the
-shipped curated set; the runtime fallback uses the same value.
+shipped curated set; the runtime fallback uses the same value. If you set your
+own `defer` list, it is used as written, and later changes to the default do not
+affect it. To load `manage_connections` from the start of every chat again, set
+`defer` to the tools you do want deferred and leave it out.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

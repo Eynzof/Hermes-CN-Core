@@ -164,6 +164,22 @@ def test_mcp_enable_through_the_tool_names_the_server(monkeypatch, loop):
     assert backend.calls == [] and emitted == [] and live._open == {}
 
 
+@pytest.mark.parametrize("kind, action, names", [
+    ("mcp", "install", ["linear"]), ("mcp", "enable", ["notes"]), ("mcp", "disable", ["notes"]),
+    ("mcp", "remove", ["notes"]), ("mcp", "authorize", ["notes"]), ("connector", "connect", ["gmail"]),
+    ("display", "display", []), ("catalog", "install", ["some-plugin"]),
+])
+def test_refusal_rules_out_the_ways_around_it(kind, action, names):
+    """Told only not to retry this tool, a model installed through the terminal or config.yaml instead."""
+    error = json.loads(connector_run.no_card_error(kind, action, names))["error"]
+    assert error.startswith(NOTHING_CHANGED) and "用户本人" in error
+    for way_around in ("终端", "hermes 命令", "config.yaml", "其他工具"):
+        assert way_around in error.split("不要用", 1)[1].split("。", 1)[0]
+    assert "不要再调用任何工具，直接回复用户" in error
+    assert all(f"'{name}'" in error for name in names)
+    assert ("服务地址和认证方式" in error) is (kind == "mcp" and action == "install")
+
+
 @pytest.mark.parametrize("action", ["connect", "reconnect"])
 def test_hosted_connect_refused_before_any_portal_client(monkeypatch, loop, action):
     """A user signed in to Nous Portal (connectors available) is covered too: no client, no mint."""

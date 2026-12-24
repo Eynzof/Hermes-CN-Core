@@ -396,6 +396,17 @@ def _seed_category_descriptions(bundled_dir: Path, only_dirs: Optional[set[Path]
             logger.debug("Could not copy %s: %s", desc_md, e)
 
 
+def _keep_bundled_switch_off(new_names: set[str]) -> None:
+    """[CN-fork] P-150: built-ins this sync added stay disabled while the user has all of them switched off."""
+    if not new_names:
+        return
+    try:
+        from hermes_cli.bundled_skills_switch import keep_new_bundled_off  # health: allow PLC0415 -- the switch imports this module
+        keep_new_bundled_off(new_names)
+    except Exception:
+        logger.warning("Could not keep new built-in skills switched off: %s", ", ".join(sorted(new_names)), exc_info=True)
+
+
 def sync_skills(quiet: bool = False) -> dict:
     """Sync bundled skills into ~/.hermes/skills/ using the manifest; returns the per-category
     result dict. Opted-out profiles seed ONLY ESSENTIAL_SKILLS (the system prompt always
@@ -414,6 +425,7 @@ def sync_skills(quiet: bool = False) -> dict:
     suppressed = _read_suppressed_names()
     external_index = _build_external_skill_index()
     st = _SyncState(manifest=_read_manifest(), quiet=quiet)
+    known_before = set(st.manifest)
 
     for skill_name, skill_src in bundled_skills:
         # Curator-pruned built-ins must not resurrect on every update; essentials are exempt.
@@ -450,6 +462,7 @@ def sync_skills(quiet: bool = False) -> dict:
     _seed_category_descriptions(
         bundled_dir,
         {_compute_relative_dest(src, bundled_dir).parent for _, src in bundled_skills} if essential_only else None)
+    _keep_bundled_switch_off(set(st.manifest) - known_before)
     _write_manifest(st.manifest)
     return {
         "copied": st.copied, "updated": st.updated, "skipped": st.skipped, "user_modified": st.user_modified,

@@ -194,6 +194,25 @@ async def context_breakdown(connection, ref, params) -> dict:
     return await asyncio.to_thread(gauge, payload) if agent is None else payload
 
 
+def _sync_resident_agent_compression(agent) -> None:
+    """[CN-fork] P-151: adopt on-disk compression.* / model.context_length edits onto an idle
+    resident agent (already running inside ``owner_scope(authority)``)."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        from tui_gateway.session_compression import (
+            _apply_live_compression_config, _tui_compression_config_signature,
+        )
+        cfg = load_user_config_effective() or {}
+        signature = _tui_compression_config_signature(cfg)
+        if getattr(agent, '_gateway_compression_config_seen', None) == signature:
+            return
+        agent._gateway_compression_config_seen = signature
+        _apply_live_compression_config(agent, cfg)
+    except Exception:  # health: allow BLE001 -- best-effort config sync on inventory read; traceback logged
+        import logging
+        logging.getLogger(__name__).warning("live compression config sync failed", exc_info=True)
+
+
 async def context_inventory(connection, ref, params) -> dict:
     """[CN-fork] P-151: ``session.context_inventory`` on the owner: the resident agent's itemised window, else what
     the session row froze (prompt and tools pin); ``empty`` before the first turn. ``item`` reads one text."""
@@ -229,6 +248,10 @@ async def context_inventory(connection, ref, params) -> dict:
                 return {'status': 'ready', 'item': text} if text else None
             conversation = _model_history(store, tip)
             if agent is not None:
+                # [CN-fork] P-151: keep a resident idle agent's compression trigger aligned with
+                # config.yaml edits (e.g. PUT /api/config in another process) without breaking prompt cache.
+                if not getattr(live, 'active_turn_id', None) and not getattr(live, 'running', False):
+                    _sync_resident_agent_compression(agent)
                 return inventory.compute_context_inventory(agent, conversation)
             return inventory.stored_context_inventory(prompt, tools, conversation)
     payload = await asyncio.to_thread(build)

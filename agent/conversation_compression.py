@@ -182,7 +182,7 @@ def _refresh_agent_tool_definitions(agent) -> bool:
 
 
 _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
-    "_previous_summary", "_summary_has_user_turn", "compression_count", "_last_compression_savings_pct",
+    "_previous_summary", "_summary_has_user_turn", "compression_count", "last_compacted_at", "_last_compression_savings_pct",
     "_ineffective_compression_count", "_anti_thrash_recovery_deadline", "_fallback_compression_streak",
     "_verify_compaction_cleared_threshold", "_last_compression_made_progress", "_summary_failure_cooldown_until",
     "_cooldown_persist_failed", "_last_summary_error", "_consecutive_timeout_failures", "_consecutive_truncation_failures",
@@ -1349,6 +1349,12 @@ def _restore_prune_rearm_tokens(compressor: Any, snapshot: dict) -> None:
     compress() zeroes it in memory while the durable copy only clears on a successful commit; a kept
     transcript keeps its cached prefix, and 0 would let the next prune break that cache."""
     for key in (k for k in ("_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit") if k in snapshot):
+        setattr(compressor, key, snapshot[key])
+
+
+def _restore_uncommitted_compaction_counters(compressor: Any, snapshot: dict) -> None:
+    """Restore compression_count and last_compacted_at on uncommitted refusal/rollback (P-151)."""
+    for key in (k for k in ("compression_count", "last_compacted_at") if k in snapshot):
         setattr(compressor, key, snapshot[key])
 
 
@@ -3040,13 +3046,6 @@ def _salvage_or_refuse_grown_transcript(
     Compares like-for-like rough estimates; on growth tries one mechanical salvage pass, else treats the
     attempt as a refused no-op. Returns ``(compressed, None)`` to proceed or ``(None, prompt)`` when refused
     (caller releases the lease)."""
-    # Anti-growth guard at the COMMIT SITE: never persist a compression that makes the transcript larger
-    # (observed: 379K -> 687K when the generated summary plus retained reasoning exceeded what it replaced).
-    # Compare like-for-like (both rough estimates of the same message shape) so an "actual vs estimate"
-    # measurement mismatch cannot produce a false verdict. The gateway has a rotation-path-only guard
-    # (#83339), but in-place compaction commits inside this method via archive_and_compact — before the
-    # gateway can inspect the result — so the guard must live here to protect both paths. On growth, treat
-    # the attempt as a no-op: the original transcript stays untouched and durable.
     _rough_in = estimate_messages_tokens_rough(original_messages)
     _rough_out = estimate_messages_tokens_rough(compressed)
     if _rough_out > _rough_in:
@@ -3086,6 +3085,7 @@ def _salvage_or_refuse_grown_transcript(
             # keeps bypassing the latch (force=True skips the guards).
             agent.context_compressor.record_rejected_compaction()
         _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
+        _restore_uncommitted_compaction_counters(agent.context_compressor, attempt.snapshot)
         return None, _existing_sp
     return compressed, None
 
@@ -3386,6 +3386,7 @@ def _candidate_rejected(
         _emit_aborted_attempt_telemetry(
             agent, attempt.started_at, _summary_error and "summary_generation_aborted", attempt.seed
         )
+        _restore_uncommitted_compaction_counters(agent.context_compressor, attempt.snapshot)
         return True
 
     # Compare semantic state, not identity: engines may return an equal copy or
@@ -3406,6 +3407,7 @@ def _candidate_rejected(
             if callable(_recorder := getattr(agent.context_compressor, "_record_structural_no_op", None)):
                 _recorder("compaction returned the transcript unchanged (no_progress)")
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "no_progress", attempt.seed)
+        _restore_uncommitted_compaction_counters(agent.context_compressor, attempt.snapshot)
         return True
     if not compressed:
         logger.error(
@@ -3417,6 +3419,7 @@ def _candidate_rejected(
                 "⚠ Compression returned an empty transcript. No session split was performed; conversation continues unchanged."
             )
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "empty_transcript", attempt.seed)
+        _restore_uncommitted_compaction_counters(agent.context_compressor, attempt.snapshot)
         return True
 
     # A newer WORKING attempt supersedes us; discard the late candidate. No-op
@@ -3627,27 +3630,15 @@ def _commit_compaction(
             ):
                 if rotation_rollback:
                     old_session_id = None
-                # In-place sibling of the rotation rollback above (#99477). archive_and_compact() is atomic,
-                # so a raise before it returned means EVERY pre-compaction row is still ``active = 1`` in
-                # state.db — nothing was archived and the compacted set was never inserted. But
-                # ``compressed`` is the marker-swept output of compress() (_strip_persistence_markers,
-                # #57491) and the post-commit ``stamp_db_persisted_markers`` never ran, so handing it back
-                # makes the next append-only flush treat the whole compacted transcript as new and INSERT it
-                # ON TOP of the rows it was supposed to replace. The active set then holds the summary AND
-                # the turns it summarized; the next resume reloads both, the token count goes UP, preflight
-                # fires again, and each failed attempt appends another copy of the protected head + tail
-                # (#99477: ~15 real turns stored as 3,814 rows, the first user message repeated 893 times).
-                # Gate on ``split_status`` rather than ``compacted_in_place``: it is assigned on the
-                # statement immediately after the atomic commit returns, so a committed compaction can never
-                # be rolled back into a live/durable mismatch of the opposite sign. The deepcopy carries
-                # each row's _DB_PERSISTED_MARKER from the pre-compression snapshot, so the restored
-                # transcript is correctly skipped by the flush, and replacing every dict breaks
-                # _db_flush_scan_prefix identity (same reasoning as the rotation branch — no explicit clear
-                # needed).
+                # In-place sibling (#99477): archive_and_compact() is atomic, so a pre-commit raise leaves all
+                # original rows active=1 while marker-swept `compressed` (#57491) would re-INSERT on top of them.
+                # Gate on `split_status` (set right after commit) so a committed pass is never rolled back;
+                # deepcopy keeps _DB_PERSISTED_MARKER and breaks _db_flush_scan_prefix identity.
                 messages[:] = copy.deepcopy(messages_before_compression) if messages_before_compression is not None else messages
                 compressed = messages
                 made_progress = False
                 _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
+                _restore_uncommitted_compaction_counters(agent.context_compressor, attempt.snapshot)
             split_status = "aborted" if old_session_id is None and not in_place else "failed_not_indexed"
             # If rotation rolled back to the parent, agent.session_id is the indexed parent
             # and old_session_id was cleared: recovery, not an un-indexed orphan.

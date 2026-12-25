@@ -5,6 +5,7 @@ list pasted into a POSIX shell (`PYTHONPATH=src;.bench-tmp python ...` → `.ben
 found`), Maven's removed `-llr` flag, a `-Dkey value` pair Maven rejects, and a missing workdir.
 """
 import os
+import sys
 import uuid
 
 import pytest
@@ -73,7 +74,8 @@ def test_missing_local_workdir_is_refused_with_the_nearest_parent(tmp_path):
     # `$VAR` / `%VAR%` / `~` / MSYS-style refs are left to the shell
     assert precheck_command("ls", workdir="$HOME/nope", cwd=str(workspace)) is None
     assert precheck_command("ls", workdir="%TEMP%/nope", cwd=str(workspace)) is None
-    assert precheck_command("ls", workdir="/c/be/missing", cwd=str(workspace)) is None
+    if sys.platform == "win32":  # a Git Bash / MSYS path only exists on a Windows host
+        assert precheck_command("ls", workdir="/c/be/missing", cwd=str(workspace)) is None
     # a relative workdir with no session cwd is the shell's business, not ours
     assert precheck_command("ls", workdir="definitely/missing/relative") is None
     # an existing non-directory is named as such, not as "does not exist"

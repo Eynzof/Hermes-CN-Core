@@ -55,8 +55,9 @@ def verdict(command):
 # confident wrong answer.  Everything here also runs under the other shell.
 
 AMBIGUOUS = [
-    # the canonical five from the policy
-    "ls -la",
+    # the canonical everyday cross-shell shapes (note: `ls -la` and `rm -rf` fail in
+    # PowerShell with ParameterBindingException, so they live in POSIX below)
+    "ls",
     "git status",
     "cd build",
     "make test",
@@ -81,8 +82,14 @@ AMBIGUOUS = [
     "dotnet test",
     "nuget restore",
     "node --version",
+    # Windows drive paths without PowerShell-specific syntax stay undecided so
+    # cross-platform CLIs and Git Bash (with bash_fix) are not hijacked to PowerShell
+    r"git -C C:\repo status",
+    r"echo hi > C:\out.txt",
+    r"python C:\a.py",
+    "cd C:\\repo\\ && ls",
+    "echo C:\\tmp",
     # WEAK-only piles: no DECISIVE/STRONG hit, so the policy forbids deciding
-    "rm -rf ~/x",
     "ls *.txt | xargs rm -f",
     "(cd src && make)",
     "npm ci \\\n  && npm run build",
@@ -97,13 +104,15 @@ def test_ambiguous_keeps_the_default(command):
 @pytest.mark.parametrize(
     "command",
     [
-        "ls -la",
+        "ls",
         "git status",
         "cd build",
         "make test",
         "python x.py",
         "docker ps",
         "npm ci && npm run build",
+        r"git -C C:\repo status",
+        r"echo hi > C:\out.txt",
     ],
 )
 def test_ambiguous_follows_the_callers_default(command):
@@ -158,11 +167,9 @@ def test_quoted_span_carries_no_evidence(command):
 _GIT_LOG_FORMAT = "git log --" + "format=Get-Date"
 
 FALSE_POSITIVES = [
-    "grep -e Foo-Bar file",
+    "grep Foo-Bar file",
     _GIT_LOG_FORMAT,
-    "grep -rn 'Select-Object' .",
     'curl -H "X: $x" url',
-    "sed -i 's/$/$/g' f",
     "awk '{print $1}' f",
     "docker run --rm image -eq 1",
     "printf '%s\\n' -like",
@@ -171,7 +178,6 @@ FALSE_POSITIVES = [
     "echo Get-Date",
     "type Get-ChildItem",
     "where.exe Get-ChildItem",
-    "sort -k 1,1 -t: file",
     # A scoped npm/jsr package is `@scope/name`, not a PowerShell splat: the `@`
     # is data in argument position, exactly like the quoted traps above.
     "npm install @angular/core",
@@ -184,6 +190,22 @@ FALSE_POSITIVES = [
 @pytest.mark.parametrize("command", FALSE_POSITIVES)
 def test_word_in_argument_is_not_evidence(command):
     assert verdict(command) == NO_CLUE
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -e Foo-Bar file",
+        "grep -rn 'Select-Object' .",
+        "sed -i 's/$/$/g' f",
+        "sort -k 1,1 -t: file",
+    ],
+)
+def test_posix_flag_command_with_pwsh_looking_argument_scores_zero_for_pwsh(command):
+    """POSIX flags decide bash; PowerShell-shaped words in argument position add zero pwsh score."""
+    guess = detect_command_shell(command, default=BASH)
+    assert (guess.shell, guess.detected) == BASH_HIT
+    assert guess.pwsh_score == 0
 
 
 # ── hard contract: comments carry no evidence ───────────────────────────────
@@ -338,6 +360,17 @@ POSIX = [
     "python -m venv .venv && . .venv/bin/activate",
     "#!" + "/bin/bash\necho hi",
     "#!/usr/bin/env -S bash -eu\necho hi",
+    # POSIX utilities with lowercase short flags (incompatible with PowerShell aliases)
+    "ls -la",
+    "rm -rf ~/x",
+    r"rm -rf C:\Users\alice\temp\demo-dir",
+    r"ls -la C:\Users",
+    r"mkdir -p C:\a\b",
+    r"cp -rf C:\a C:\b",
+    r"grep -rn foo C:\src",
+    r"tar -xzf C:\a.tgz",
+    r'sed -i "s/a/b/" C:\f',
+    r"wc -l C:\f",
     # a real multi-line script with backslash continuations
     "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\" \\\n"
     "  && npm ci \\\n  && npm test",
@@ -366,8 +399,6 @@ POWERSHELL = [
     '[System.IO.Path]::Combine("a", "b")',
     "& C:\\Windows\\System32\\notepad.exe",
     "Copy-Item C:\\a C:\\b",
-    "cd C:\\repo\\ && ls",
-    "echo C:\\tmp",
     "Write-Host \"a`tb\"",
     "echo hi `\n  -bar",  # backtick line continuation
     "#Requires -Version 7",
@@ -409,12 +440,12 @@ def test_powershell_shape_decides_pwsh(command):
 # ── hard contract: a tie is never resolved by guessing ──────────────────────
 
 TIES = [
-    "x=1; Get-ChildItem",  # DECISIVE 5 vs DECISIVE 5
+    "x=1; Get-ChildItem",  # DECISIVE 8 vs DECISIVE 8
     "#!/bin/sh\nGet-ChildItem",
     "Get-ChildItem <<EOF\nfoo\nEOF",
-    "grep -rn --include=*.ps1 x .",  # STRONG 3 vs STRONG 3
-    # _WEAK_CAP == STRONG, so one STRONG can at best tie a full weak pile
-    "ls -la | cat -n | head -c 5 -Recurse",
+    "chmod +x build.ps1",  # STRONG 4 vs STRONG 4
+    # WEAK-only piles stay unanchored and undecided
+    "curl -s https://example.com | tee log && git status --short -Recurse",
 ]
 
 
@@ -423,7 +454,14 @@ def test_tie_stays_undecided(command):
     assert verdict(command) == NO_CLUE
 
 
-@pytest.mark.parametrize("command", ["x=1; Get-ChildItem", "ls -la | cat -n | head -c 5 -Recurse"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "x=1; Get-ChildItem",
+        "chmod +x build.ps1",
+        "curl -s https://example.com | tee log && git status --short -Recurse",
+    ],
+)
 def test_tie_follows_the_default(command):
     assert detect_command_shell(command, default=PWSH).shell == PWSH
 
@@ -431,9 +469,9 @@ def test_tie_follows_the_default(command):
 def test_weak_pile_cannot_outvote_one_strong_signal():
     """The WEAK tier is capped: eight hints must score what three do."""
     many = detect_command_shell(
-        "ls -la | cat -n | head -c 5 | tail -f -v | sort -r 2>&1 && true || false"
+        "curl -s https://example.com | tee log 2>&1 && echo $HOME || git status --short"
     )
-    few = detect_command_shell("ls -la && cat")
+    few = detect_command_shell("curl -s https://example.com && echo $HOME")
     assert many.detected is False
     assert many.bash_score == few.bash_score
     assert many.bash_score <= 3

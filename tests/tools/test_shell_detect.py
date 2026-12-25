@@ -59,7 +59,7 @@ VERIFIED_PWSH = [
 VERIFIED_UNDECIDED = [
     "git status",
     'git commit -m "Get-ChildItem"',
-    "ls -la",
+    "ls",
     'echo "Get-ChildItem"',
     "echo 'x=1'",
     'python -c "print(1)"',
@@ -68,7 +68,7 @@ VERIFIED_UNDECIDED = [
     "make test",
     "npm run build",
     "docker ps -a",
-    "grep -e Foo-Bar file.txt",
+    "grep Foo-Bar file.txt",
 ]
 
 #: Neutral commands that work under both shells: no evidence either way.
@@ -387,8 +387,12 @@ class TestPwshEvidence:
         assert (guess.shell, guess.detected) == (SHELL_PWSH, True)
 
     def test_custom_verb_noun_mid_argument_is_not_evidence(self):
-        for command in ("grep -e Foo-Bar file.txt", "echo Foo-Bar", "ls Foo-Bar"):
+        for command in ("grep Foo-Bar file.txt", "echo Foo-Bar", "ls Foo-Bar"):
             assert detect_command_shell(command).detected is False, command
+        # `grep -e` decides bash via POSIX flags, while `Foo-Bar` contributes zero pwsh score.
+        guess = detect_command_shell("grep -e Foo-Bar file.txt")
+        assert (guess.shell, guess.detected) == (SHELL_BASH, True)
+        assert guess.pwsh_score == 0
 
     def test_lowercase_hyphenated_tool_is_not_a_cmdlet(self):
         assert detect_command_shell("apt-get install -y curl").shell == SHELL_BASH
@@ -477,13 +481,16 @@ class TestPwshEvidence:
             ("$x -eq 1", SHELL_PWSH),
             ("$x -in $list", SHELL_PWSH),
             ('if [ "$x" -eq 1 ]', None),
-            ("grep -in foo bar.txt", None),
+            # `grep -in` and `awk -f` decide bash via POSIX flags while contributing zero pwsh score.
+            ("grep -in foo bar.txt", SHELL_BASH),
             ("find . -not -name x", SHELL_BASH),
-            ("awk -f prog.awk data", None),
+            ("awk -f prog.awk data", SHELL_BASH),
         )
         for command, expected in cases:
             guess = detect_command_shell(command)
             assert (guess.shell if guess.detected else None) == expected, command
+            if expected != SHELL_PWSH:
+                assert guess.pwsh_score == 0, (command, guess)
 
     def test_backtick_continuation_is_pwsh(self):
         guess = detect_command_shell("Write-Host `\n  hi")
@@ -498,7 +505,8 @@ class TestPwshEvidence:
         assert "pwsh:windows-path" in guess.reasons
 
     def test_windows_path_alone_is_not_decisive(self):
-        assert detect_command_shell("C:\\Windows").detected is True
+        # Drive paths are WEAK hints (shared across Windows tools and normalised for Git Bash).
+        assert detect_command_shell("C:\\Windows").detected is False
         assert detect_command_shell("cd C:\\Windows && x=1").shell == SHELL_BASH
 
     def test_ps1_reference_is_pwsh(self):
@@ -527,8 +535,11 @@ class TestPwshEvidence:
             assert (guess.shell, guess.detected) == (SHELL_PWSH, True), command
 
     def test_named_parameter_alone_is_a_hint_not_evidence(self):
-        for command in ("ls -Recurse", "head -c 5 -Recurse"):
+        for command in ("ls -Recurse", "rm -Recurse -Force C:\\foo", "echo -Recurse"):
             assert detect_command_shell(command).detected is False, command
+        # `head -c` is a STRONG POSIX flag command, outranking the WEAK `-Recurse` hint.
+        guess = detect_command_shell("head -c 5 -Recurse")
+        assert (guess.shell, guess.detected) == (SHELL_BASH, True)
 
     def test_host_flag_is_pwsh(self):
         for command in ("-NoProfile -Command x", "-ExecutionPolicy Bypass"):
@@ -564,21 +575,21 @@ class TestAmbiguityPolicy:
 
     def test_weak_tier_is_capped(self):
         many = detect_command_shell(
-            "ls -la | cat -n | head -c 5 | tail -f -v | sort -r 2>&1 && true || false"
+            "curl -s https://example.com | tee log 2>&1 && echo $HOME || git status --short"
         )
-        few = detect_command_shell("ls -la && cat")
+        few = detect_command_shell("curl -s https://example.com && echo $HOME")
         assert many.detected is False
         assert many.bash_score == few.bash_score == 3
 
     def test_one_strong_signal_beats_the_whole_weak_pile(self):
         guess = detect_command_shell(
-            "ls -la | cat -n | head -c 5 | xargs grep -n build.ps1"
+            "curl -s https://example.com | tee log && git status --short build.ps1"
         )
         assert (guess.shell, guess.detected) == (SHELL_PWSH, True)
         assert (guess.bash_score, guess.pwsh_score) == (3, 4)
 
     def test_one_decisive_signal_beats_a_strong_plus_a_weak(self):
-        guess = detect_command_shell("x=1; C:\\x -Recurse")
+        guess = detect_command_shell("x=1; gci -Recurse")
         assert (guess.shell, guess.detected) == (SHELL_BASH, True)
         assert (guess.bash_score, guess.pwsh_score) == (8, 5)
 
@@ -611,3 +622,121 @@ class TestVerifiedExamples:
         for command in VERIFIED_UNDECIDED:
             guess = detect_command_shell(command)
             assert (guess.shell, guess.detected) == (SHELL_BASH, False), command
+
+
+class TestWindowsDrivePathRouting:
+    """Windows drive paths alone must not hijack POSIX or neutral commands to PowerShell."""
+
+    def test_posix_commands_with_short_flags_and_drive_paths_decide_bash(self):
+        cases = (
+            r"rm -rf C:\Users\alice\AppData\Local\Temp\demo-dir",
+            r"ls -la C:\Users",
+            r"mkdir -p C:\a\b",
+            r"cp -rf C:\a C:\b",
+            r"mv -f C:\a C:\b",
+            r"grep -rn foo C:\src",
+            r"tar -xzf C:\a.tgz",
+            r'sed -i "s/a/b/" C:\f',
+            r"wc -l C:\f",
+            r"cat -n C:\f",
+            r"head -n 10 C:\f",
+            r"tail -n 20 C:\f",
+            r"diff -u C:\a C:\b",
+            r"sort -u C:\f",
+            r"uniq -c C:\f",
+            r"cut -d, -f1 C:\f",
+            r"ln -s C:\a C:\b",
+            r"xargs -n 1 echo < C:\f",
+        )
+        for default in (SHELL_BASH, SHELL_PWSH):
+            for command in cases:
+                guess = detect_command_shell(command, default=default)
+                assert (guess.shell, guess.detected) == (SHELL_BASH, True), (command, default, guess)
+                assert any(
+                    reason.startswith("bash:posix-command-flags:") for reason in guess.reasons
+                ), (command, guess)
+
+    def test_drive_paths_without_pwsh_syntax_stay_undecided(self):
+        cases = (
+            r"C:\Windows",
+            r"git -C C:\repo status",
+            r"python C:\a.py",
+            r"echo hi > C:\out.txt",
+            r"grep foo C:\a.txt",
+            r"wc C:\a.txt",
+            r"cd C:\repo\ && ls",
+            r"echo C:\tmp",
+        )
+        for default in (SHELL_BASH, SHELL_PWSH):
+            for command in cases:
+                guess = detect_command_shell(command, default=default)
+                assert (guess.shell, guess.detected, guess.reasons) == (default, False, ()), (
+                    command,
+                    default,
+                    guess,
+                )
+
+    def test_pwsh_anchored_commands_with_drive_paths_still_decide_pwsh(self):
+        cases = (
+            r"Get-Item C:\Windows",
+            r"gci C:\Windows",
+            r"Remove-Item -Recurse -Force C:\foo",
+            r"Copy-Item C:\a C:\b",
+            r"& C:\Windows\System32\notepad.exe",
+        )
+        for default in (SHELL_BASH, SHELL_PWSH):
+            for command in cases:
+                guess = detect_command_shell(command, default=default)
+                assert (guess.shell, guess.detected) == (SHELL_PWSH, True), (command, default, guess)
+                assert "pwsh:windows-path" in guess.reasons, (command, guess)
+
+    def test_pwsh_named_switches_on_shared_commands_never_trigger_posix_flags(self):
+        cases = (
+            "ls -Recurse",
+            r"rm -Recurse -Force C:\foo",
+            r"cp -Recurse -Force C:\a C:\b",
+            "ls -recurse",
+            r"rm -force C:\foo",
+            r"cat -raw C:\foo.txt",
+        )
+        for default in (SHELL_BASH, SHELL_PWSH):
+            for command in cases:
+                guess = detect_command_shell(command, default=default)
+                assert (guess.shell, guess.detected) == (default, False), (command, default, guess)
+
+    def test_adversarial_posix_flag_inputs_stay_linear(self):
+        hostile = (
+            ";rm " * 50_000,
+            ";rm -" + "a" * MAX_ANALYZED + "-",
+            ";rm -" + ("a" * 200 + "-") * 500,
+            "; " * 100_000,
+            "(   " * 50_000,
+        )
+        for command in hostile:
+            started = time.monotonic()
+            guess = detect_command_shell(command)
+            assert time.monotonic() - started < 5.0
+            assert isinstance(guess, ShellGuess)
+
+    def test_detected_bash_command_normalizes_drive_path_for_git_bash(self):
+        from terminal_backends.bash_fix import _Scanner
+
+        command = r"rm -rf C:\Users\alice\AppData\Local\Temp\demo-dir"
+        for default in (SHELL_BASH, SHELL_PWSH):
+            guess = detect_command_shell(command, default=default)
+            assert (guess.shell, guess.detected) == (SHELL_BASH, True), (default, guess)
+        fixed = _Scanner(command).fix()
+        assert fixed.command == "rm -rf C:/Users/alice/AppData/Local/Temp/demo-dir"
+        assert fixed.path_changes == (r"C:\Users\alice\AppData\Local\Temp\demo-dir",)
+
+    @pytest.mark.platforms("windows")
+    def test_detected_bash_command_rewritten_by_fix_bash_command_on_windows(self):
+        from terminal_backends.bash_fix import fix_bash_command
+
+        command = r"rm -rf C:\Users\alice\AppData\Local\Temp\demo-dir"
+        guess = detect_command_shell(command, default=SHELL_PWSH)
+        assert (guess.shell, guess.detected) == (SHELL_BASH, True)
+        fixed = fix_bash_command(command)
+        assert fixed.command == "rm -rf C:/Users/alice/AppData/Local/Temp/demo-dir"
+        assert fixed.path_changes == (r"C:\Users\alice\AppData\Local\Temp\demo-dir",)
+

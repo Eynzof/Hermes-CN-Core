@@ -270,7 +270,7 @@ def _heredoc_end(text: str, start: int) -> int:
 
 
 def _is_drive_path(text: str, index: int) -> bool:
-    """True for a ``C:\\…`` drive path, which bash would read as escapes."""
+    """True for a ``C:\\…`` drive path (shared across Windows shells; WEAK hint only)."""
     if index and (text[index - 1].isalnum() or text[index - 1] in "_:"):
         return False
     return (
@@ -364,6 +364,16 @@ _BASH_ADMIN_TOOLS = (
     "|passwd|apt|apt-get|yum|dnf|apk|pacman|brew|nohup|export|unset"
 )
 
+#: Classic POSIX utilities whose lowercase short flags (``-rf``, ``-la``, ``-p``,
+#: ``-rn``, ``-xzf``, ``-i``, ``-l``, …) are incompatible with PowerShell: either
+#: PowerShell lacks the tool or its same-named cmdlet alias rejects POSIX flags.
+#: ``chmod`` and ``chown`` are omitted because :data:`_BASH_ADMIN_TOOLS` already
+#: scores them at :data:`STRONG`.
+_BASH_POSIX_FLAG_TOOLS = (
+    "rm|ls|cp|mv|mkdir|rmdir|cat|tar|grep|egrep|fgrep|sed|awk|head|tail|wc"
+    "|ln|touch|diff|sort|uniq|cut|tr|xargs|du|df"
+)
+
 _BASH_UTILITY_TOOLS = (
     "grep|sed|awk|find|xargs|tar|gzip|gunzip|curl|wget|make|cmake|pip3|pip|python3"
     "|node|npm|npx|git|docker|kubectl|helm|rsync|scp|ssh|tee|wc|head|tail|sort|uniq"
@@ -406,6 +416,38 @@ _PWSH_PARAMETERS = (
     "|MemberType|NewName|TypeName|Append|Nonewline|Separator"
 )
 
+#: Lowercase PowerShell parameter names excluded from POSIX short-flag matching so
+#: lowercase PowerShell switches (``ls -recurse``, ``rm -force``, ``cat -raw``) are
+#: never misrouted to bash.
+_PWSH_PARAM_NAMES_LOWER = frozenset(
+    name.lower()
+    for name in (
+        *_PWSH_PARAMETERS.split("|"),
+        "Descending",
+        "Unique",
+        "Directory",
+        "File",
+        "Hidden",
+        "ReadOnly",
+        "System",
+        "OutFile",
+        "ReferenceObject",
+        "DifferenceObject",
+        "Attributes",
+        "FollowSymlink",
+        "AsByteStream",
+        "FromSession",
+        "ToSession",
+        "ErrorVariable",
+        "WarningVariable",
+        "InformationVariable",
+        "OutVariable",
+        "OutBuffer",
+        "PipelineVariable",
+        "ProgressAction",
+    )
+)
+
 #: The PowerShell types a command casts to.  A closed list on purpose: `[abc]` in a
 #: bash glob is not a cast.
 _PWSH_TYPE_NAMES = (
@@ -440,6 +482,16 @@ _RE_PWSH_OPERATOR = re.compile(
 
 #: The head of a `source FILE` / `. FILE` line; :func:`_source_operand` reads the word.
 _RE_BASH_SOURCE = re.compile(_CMD_START + r"(?P<head>source|\.)[ \t]+")
+
+#: Classic POSIX utility in command position immediately followed by a lowercase
+#: short flag (``-rf``, ``-la``, ``-p``, ``-xzf``).  Case-sensitive on purpose so
+#: PowerShell Capitalised switches (``-Recurse``, ``-Force``, ``-Path``) never match.
+_RE_BASH_POSIX_COMMAND_FLAGS = re.compile(
+    _CMD_START
+    + r"(?P<cmd>"
+    + _BASH_POSIX_FLAG_TOOLS
+    + r")[ \t]+(?P<flag>-[a-z][a-z0-9]*)(?![\w-])"
+)
 
 #: A `.ps1` mention.  Its *token* decides what it is: `build.ps1` names a file,
 #: `*.ps1` is the glob pattern a POSIX command line writes (`find . -name *.ps1`).
@@ -644,6 +696,16 @@ def _bash_set_option(scan: _Scan) -> Optional[str]:
     return flags if any(letter in flags for letter in "exo") else None
 
 
+def _bash_posix_command_flags(scan: _Scan) -> Optional[str]:
+    """A classic POSIX utility paired with a lowercase POSIX short flag."""
+    for match in _RE_BASH_POSIX_COMMAND_FLAGS.finditer(scan.masked):
+        flag = match.group("flag")
+        if flag[1:] in _PWSH_PARAM_NAMES_LOWER:
+            continue
+        return f"{match.group('cmd')} {flag}"
+    return None
+
+
 def _value_before(text: str, start: int) -> bool:
     """True when the token just before *start* names a PowerShell value.
 
@@ -725,6 +787,10 @@ _BASH_RULES: tuple[_Rule, ...] = (
     _rx(STRONG, "bash:find-predicate:{0}",
         _CMD_START + r"find[ \t]+[^\n;|]{0,160}?(?<![\w-])-(?P<detail>name|iname|type"
         r"|exec|mtime|maxdepth|print0|newer)\b"),
+    # Classic POSIX utilities paired with lowercase short flags (`rm -rf`, `ls -la`,
+    # `mkdir -p`, `grep -rn`, `tar -xzf`, `sed -i`, `wc -l`, …): PowerShell either
+    # lacks the tool or its cmdlet alias rejects POSIX short flags.
+    _Rule(STRONG, "bash:posix-command-flags:{0}", _bash_posix_command_flags),
     # Weak: shapes that also work in PowerShell, or that bash and PowerShell share.
     _rx(WEAK, "bash:variable:{0}", r"\$(?P<detail>PATH|USER|SHELL|UID|PWD|HOME)(?!\w)"),
     _rx(WEAK, "bash:special-parameter:{0}", r"\$(?P<detail>[1-9@*#?$!])(?!\w)"),
@@ -779,8 +845,7 @@ _PWSH_RULES: tuple[_Rule, ...] = (
         _CMD_START + r"try[ \t]*\{(?=[\s\S]{0,400}\b(?:catch|finally)[ \t]*\{)",
         re.IGNORECASE),
     _Rule(DECISIVE, "pwsh:script-command:{0}", _pwsh_script_command),
-    # Strong: Windows-shaped arguments and PowerShell's own command names.
-    _Rule(STRONG, "pwsh:windows-path", _flag("drive_path")),
+    # Strong: PowerShell's own command names, call operator, and script references.
     _Rule(STRONG, "pwsh:script-file", _pwsh_script_file),
     _rx(STRONG, "pwsh:module-cmdlet:{0}", _CMD_START_NO_SUBST
         + r"(?P<detail>(?:Import|Install|Update|Save|Get|Remove)-Module)\b"),
@@ -789,11 +854,18 @@ _PWSH_RULES: tuple[_Rule, ...] = (
         r"|EncodedCommand|WindowStyle)(?![\w-])"),
     _rx(STRONG, "pwsh:alias:{0}",
         _CMD_START_NO_SUBST + r"(?P<detail>" + _PWSH_ALIASES + r")\b"),
-    # Weak: names that exist in both worlds, plus a parameter, which only qualifies the
-    # command it is bound to: `ls -Recurse` is PowerShell (`ls` is Get-ChildItem's
-    # alias) but `head -c 5 -Recurse` is a bash line with a PowerShell-looking switch,
-    # and the spelling alone cannot tell the two apart.  The cmdlet/alias rules above
-    # are what make a parameter line a *decision*.
+    # PowerShell call operator `& <target>` at command start; leading `&` (not `&&`
+    # or `&>`) is a syntax error in bash, while `;[ \t]+&` skips bash `case` `;&`.
+    _rx(STRONG, "pwsh:call-operator",
+        r"(?:(?:\A|[\n({])[ \t]*|;[ \t]+)&(?![&|>])[ \t]+\S"),
+    # Weak: shapes shared across Windows tools, plus named parameters that only
+    # qualify the command they are bound to.  Drive paths (`C:\...`) are valid
+    # arguments to cross-platform CLIs and to Git Bash (where `bash_fix` normalises
+    # them before execution), so a bare drive path must not hijack an undecided
+    # command to PowerShell.  Similarly, `ls -Recurse` is PowerShell (`ls` is
+    # Get-ChildItem's alias) while `echo -Recurse` is ambiguous; the cmdlet/alias
+    # rules above are what make a parameter or drive-path line a *decision*.
+    _Rule(WEAK, "pwsh:windows-path", _flag("drive_path")),
     _rx(WEAK, "pwsh:parameter:{0}",
         r"(?<![\w-])-(?P<detail>" + _PWSH_PARAMETERS + r")(?![\w-])"),
     _rx(WEAK, "pwsh:automatic-weak:{0}", r"\$(?P<detail>args|input|Error|PID)(?!\w)"),

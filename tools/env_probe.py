@@ -102,7 +102,7 @@ def _effective_probe_env() -> tuple[dict[str, str], str]:
         overlaid = toolchain_environ(env)
         if overlaid:
             env = overlaid
-    except Exception:  # health: allow BLE001 -- no bound session/client env means ambient env
+    except Exception:  # health: allow BLE001, S110 -- no bound session/client env means ambient env
         pass
     return env, _env_value(env, "PATH")
 
@@ -357,7 +357,7 @@ def warm_environment_probe_async() -> None:
         backend = _resolve_terminal_backend()
         if backend in _REMOTE_BACKENDS or _plugin_backend_is_remote(backend):
             return
-    except Exception:  # health: allow BLE001 -- warming is best-effort
+    except Exception:  # health: allow BLE001, S110 -- warming is best-effort
         pass
     effective_env, effective_path = _effective_probe_env()
     slot = _slot_for(_cache_key(effective_env, effective_path))

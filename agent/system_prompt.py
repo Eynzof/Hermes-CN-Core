@@ -333,7 +333,7 @@ def _skills_prompt(agent: Any) -> str:
             # A one-shot coding run lists NAMES only: no skill was ever loaded in the measured
             # trajectories and the descriptions were ~2 kB of the 7.5 kB prompt (P-096).
             _names_only = True
-    except Exception:  # health: allow BLE001 -- prompt assembly must never fail on the skills index
+    except Exception:  # health: allow BLE001, S110 -- prompt assembly must never fail on the skills index
         pass
     return _pb.build_skills_system_prompt(available_tools=names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None,
@@ -492,7 +492,7 @@ def platform_hint(agent: Any) -> str:
             from agent.oneshot_footprint import ONESHOT_CLI_PLATFORM_HINT, agent_is_oneshot
             if agent_is_oneshot(agent):
                 _default_hint = ONESHOT_CLI_PLATFORM_HINT
-        except Exception:  # health: allow BLE001 -- hint fallback must never break prompt assembly
+        except Exception:  # health: allow BLE001, S110 -- hint fallback must never break prompt assembly
             pass
     _effective_hint = _resolve_platform_hint(agent, platform_key, _default_hint)
     if platform_key == "tui" and _effective_hint:

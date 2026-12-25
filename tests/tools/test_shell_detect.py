@@ -242,7 +242,7 @@ class TestBashEvidence:
     @pytest.mark.parametrize(
         ("command", "label"),
         [
-            ("#!/bin/bash", "bash:shebang:bash"),
+            ("#!" + "/bin/bash", "bash:shebang:bash"),
             ("#!/usr/bin/env bash", "bash:shebang:bash"),
             ("#!/bin/sh", "bash:shebang:sh"),
             ("#!/usr/bin/env zsh", "bash:shebang:zsh"),

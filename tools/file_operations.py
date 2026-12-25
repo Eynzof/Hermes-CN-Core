@@ -36,7 +36,7 @@ from tools.file_operations_common import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
     _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
-    normalize_search_pagination, summarize_unified_diff)
+    normalize_search_pagination, prepare_line_ending_match, summarize_unified_diff)
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
@@ -2186,17 +2186,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
         from tools.fuzzy_match import boundary_note, fuzzy_find_and_replace
         correction_notes = []
-        # Models send bare-LF old/new strings (read_file shows the CR stripped), so on a CRLF
-        # file an exact anchor could only ever match through a similarity strategy — which
-        # picks the wrong span. Match on LF-normalized text and put the file's own ending back
-        # on the result below; a CR-bearing old_string is the caller being explicit: keep it.
-        file_ending = _detect_line_ending(content)
-        match_content, match_old, match_new = content, old_string, new_string
-        if file_ending == "\r\n" and "\r" not in old_string:
-            match_content = content.replace("\r\n", "\n")
-            match_new = new_string.replace("\r\n", "\n")
+        match_content, match_new, file_ending = prepare_line_ending_match(content, old_string, new_string)
         new_content, match_count, strategy, error = fuzzy_find_and_replace(
-            match_content, match_old, match_new, replace_all, correction_notes=correction_notes)
+            match_content, old_string, match_new, replace_all, correction_notes=correction_notes)
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
         if file_ending:

@@ -819,7 +819,7 @@ def _tool_defs_cache_key(
     try:
         from agent.oneshot_footprint import is_single_query_session
         _oneshot_fp = bool(is_single_query_session())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the memo key falls back to the non-oneshot shape
         _oneshot_fp = False
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
@@ -936,7 +936,7 @@ def _rewrite_execute_code(td: dict[str, Any], available: set) -> Optional[dict[s
         policy_cfg = load_config_readonly()
         enabled = {n for n in (SANDBOX_ALLOWED_TOOLS & available)
                    if is_first_class_tool_name(n, policy_cfg)}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the full sandbox allowlist is the fallback shape
         enabled = SANDBOX_ALLOWED_TOOLS & available
     return _fn_def(build_execute_code_schema(enabled, mode=_get_execution_mode()))
 
@@ -1686,6 +1686,17 @@ def _elapsed_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
+def _second_class_refusal(function_name: str, ids: _CallIds,
+                          enabled_tools: Optional[list[str]]) -> Optional[tuple[str, str]]:
+    """The gate's refusal for a bare deferred name, or None; agent-loop names are never gated."""
+    if function_name in _AGENT_LOOP_TOOLS:
+        return None
+    from agent.tool_search_activation import direct_call_gate
+    return direct_call_gate(
+        function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
+    )
+
+
 def handle_function_call(
     function_name: str, function_args: dict[str, Any], task_id: Optional[str] = None,
     tool_call_id: Optional[str] = None, session_id: Optional[str] = None, turn_id: Optional[str] = None,
@@ -1773,15 +1784,11 @@ def handle_function_call(
     # activates it in this session. Bridge calls were handled above and never gate here;
     # recursive tool_call dispatch arrives with the tool already activated. Names owned by
     # the agent loop keep their own refusal below (they are never dispatched from here).
-    from agent.tool_search_activation import direct_call_gate
-    if function_name not in _AGENT_LOOP_TOOLS:
-        _gate_refusal = direct_call_gate(
-            function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
-        )
-        if _gate_refusal is not None:
-            _gate_message, _gate_error_type = _gate_refusal
-            return _emit(tool_error(_gate_message), status="blocked",
-                         error_type=_gate_error_type, error_message=_gate_message)
+    _gate_refusal = _second_class_refusal(function_name, ids, enabled_tools)
+    if _gate_refusal is not None:
+        _gate_message, _gate_error_type = _gate_refusal
+        return _emit(tool_error(_gate_message), status="blocked",
+                     error_type=_gate_error_type, error_message=_gate_message)
 
     original_args = dict(function_args)
     if not skip_tool_request_middleware:

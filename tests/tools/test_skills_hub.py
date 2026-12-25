@@ -2116,7 +2116,6 @@ class TestLoadHermesIndex:
         cache_file.write_text(json.dumps({"skills": [{"name": "stale"}]}))
         # Force the cache to look expired so the network path runs.
         old = time.time() - (HERMES_INDEX_TTL + 100)
-        import os
 
         os.utime(cache_file, (old, old))
 

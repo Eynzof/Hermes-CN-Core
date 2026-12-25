@@ -42,7 +42,7 @@ def default_first_class_names() -> frozenset[str]:
         configured = DEFAULT_CONFIG["tools"]["tool_search"].get("first_class")
         if isinstance(configured, (list, tuple, set)):
             return frozenset(str(n).strip() for n in configured if str(n).strip())
-    except Exception:
+    except Exception:  # health: allow BLE001, S110 -- a missing defaults module keeps the pinned tuple
         pass
     return frozenset(FIRST_CLASS_TOOL_NAMES)
 
@@ -52,7 +52,7 @@ def core_tool_names() -> frozenset[str]:
     try:
         from toolsets import _HERMES_CORE_TOOLS
         return frozenset(_HERMES_CORE_TOOLS)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unavailable toolsets module reads as no core names
         return frozenset()
 
 
@@ -60,7 +60,7 @@ def _registry_entry(name: str) -> Any:
     try:
         from tools.registry import registry
         return registry.get_entry(name)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unregistered name has no entry
         return None
 
 

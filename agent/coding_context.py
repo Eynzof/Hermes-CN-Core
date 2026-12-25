@@ -257,7 +257,7 @@ def _detect_profile(mode: str, platform: str, cwd: Path) -> ContextProfile:
     resolved = cwd.resolve()
     try:
         temp_root = Path(tempfile.gettempdir()).resolve()
-    except Exception:
+    except OSError:  # an unusable temp root only loses the standalone-workspace exemption
         temp_root = None
     if resolved not in (_home(), temp_root) and resolved.parent != resolved and _has_code_files(resolved):
         return CODING_PROFILE

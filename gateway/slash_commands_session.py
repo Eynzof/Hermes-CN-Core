@@ -310,7 +310,7 @@ class GatewaySessionCommandsMixin:
             try:
                 from agent.tool_search_activation import reset_session_activation
                 reset_session_activation(_old_sid)
-            except Exception:
+            except Exception:  # health: allow BLE001, S110 -- activation state is per-process; a failed reset must not block /new
                 pass
         from gateway.session_automation import move_route_wakes, route_owner_lock
         async with route_owner_lock(self, _old_sid):

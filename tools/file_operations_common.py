@@ -276,6 +276,21 @@ def _normalize_line_endings(text: str, target: str) -> str:
     return text
 
 
+def prepare_line_ending_match(content: str, old_string: str,
+                              new_string: str) -> tuple[str, str, Optional[str]]:
+    """The text a patch matches on, its new text, and the file's own line ending.
+
+    Models send bare-LF old/new strings (read_file shows the CR stripped), so on a CRLF
+    file an exact anchor could only ever match through a similarity strategy — which
+    picks the wrong span. Match on LF-normalized text and put the file's own ending back
+    on the result; a CR-bearing old_string is the caller being explicit and keeps its
+    bytes."""
+    file_ending = _detect_line_ending(content)
+    if file_ending == "\r\n" and "\r" not in old_string:
+        return content.replace("\r\n", "\n"), new_string.replace("\r\n", "\n"), file_ending
+    return content, new_string, file_ending
+
+
 # UTF-8 BOM (EF BB BF == U+FEFF), prepended by some Windows editors. Stripped on
 # read so the model never sees a phantom first character (and patch's first-line
 # match works), restored on write when the on-disk file had one.

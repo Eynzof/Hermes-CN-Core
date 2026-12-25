@@ -375,7 +375,7 @@ def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
                 gate = second_class_gate(session_key_of(agent), name, config=gate_cfg)
                 if gate:
                     return json.dumps({"error": gate}, ensure_ascii=False)
-        except Exception:
+        except Exception:  # health: allow BLE001, S110 -- the gate is advisory here; dispatch still answers
             pass
         return call_with_arg_checks(
             registry.get_entry(name), coerce_tool_args(name, args), lambda checked: executor(agent, checked, ctx))

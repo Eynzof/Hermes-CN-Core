@@ -6,6 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
+from hermes_cli.config_defaults_budget import FILE_TOOLS_DEFAULTS, TOKEN_BUDGET_DEFAULTS
 from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE, VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
@@ -533,7 +534,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "context_file_read_timeout": 5.0,
     # Max chars per read_file call; larger reads are rejected with offset+limit guidance. 100K chars
     # ≈ 25–35K tokens.
-    "file_read_max_chars": 100_000,
+    "file_read_max_chars": 48_000,
     # Seconds the first agent build waits for background MCP discovery before snapshotting its tool
     # list. Returns the instant discovery completes (no MCP servers → ~0s); the bound only bites
     # when a server is still connecting. Turn-1 latency knob only: a server that misses it is picked
@@ -557,12 +558,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # multi-profile fleets). 0 = unlimited.
         "discovery_concurrency": 4,
     },
-    # Tool-output truncation. max_bytes: terminal_tool output cap in chars (head+tail kept; 50_000 ≈
-    # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
-    # max_line_length: per-line cap in read_file's line-numbered view (chars).
+    # Tool-output limits, patch diff verbosity, and unified token-budget authority (chars/4).
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
-    # Tool loop guardrails: warnings and the identical-call steer (not run again, turn continues) are
-    # on everywhere; hard_stop_enabled only governs the same_tool_failure turn halt.
+    "file_tools": FILE_TOOLS_DEFAULTS,
+    "token_budget": TOKEN_BUDGET_DEFAULTS,
+    # Tool loop guardrails: warnings and identical-call steer on everywhere; hard_stop_enabled governs halts.
     "tool_loop_guardrails": {
         "warnings_enabled": True,
         "hard_stop_enabled": False,

@@ -58,7 +58,10 @@ from tools.results import (
     enforce_turn_budget,
     extract_persisted_path,
 )
+from agent.token_budget import _budget_for_agent
+from tools.builtin.files.patch_compact import enrich_patch_display_result, patch_display_capture_scope
 from tools.results import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
+from tools.tool_output_bound import executor_bounds_scope
 from hermes_cli.observability.shared_metrics_efficiency import note_tool_result, record_tool_batch
 
 
@@ -121,22 +124,6 @@ def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effe
         agent._checkpoint_mgr.get_working_dir_for_path(str(resolved_path)), f"before {function_name}",
     )
 
-
-def _budget_for_agent(agent) -> BudgetConfig:
-    """Tool-result BudgetConfig scaled to the agent's context window. Unknown length goes
-    through ``budget_for_context_window(None)`` (not DEFAULT_BUDGET) so the MCP threshold
-    override still applies.
-
-    Large-context models keep the historical 100K/200K char defaults; small models (e.g. a 65K-token local
-    model switched into mid-session) get a budget proportional to their window so a single large tool result
-    can't push the request past the model's limit (#23767). Falls back to the default budget when the
-    context length isn't resolvable.
-    """
-    try:
-        ctx = getattr(getattr(agent, "context_compressor", None), "context_length", None)
-        return budget_for_context_window(int(ctx) if ctx else None)
-    except Exception:
-        return DEFAULT_BUDGET
 
 _MAX_TOOL_WORKERS = 8  # concurrent worker threads per batch
 _DEFAULT_IMAGE_PARALLEL_REQUESTS = 4
@@ -1105,6 +1092,7 @@ def _commit_tool_result(
     error_preview: Callable[[Any], Any] = lambda result: result,
     success_log_chars: Optional[int] = None,
     verbose_text: Callable[[Any], Any] = lambda result: result,
+    display_sidechannel: Optional[dict[str, Any]] = None,
 ):
     """Observe (``observed`` results only) and log the outcome; mark the tool done; persist/
     spill, hint, wrap and append the result; flush the session DB; project ``tool.completed``.
@@ -1182,11 +1170,12 @@ def _commit_tool_result(
     plugin_live_notes.attach_to_tool_message(agent, tool_message)
     # Prepare presentation data before the append. The emitting completion callback
     # stays below the durability fence; raw tool/model content remains unchanged.
+    display_result = enrich_patch_display_result(function_name, function_result, display_sidechannel)
     prepare_metadata = getattr(agent, "tool_result_metadata_callback", None)
     if not blocked and prepare_metadata:
         try:
             display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
-            metadata = prepare_metadata(tool_call_id, function_name, display_args, function_result)
+            metadata = prepare_metadata(tool_call_id, function_name, display_args, display_result)
             if metadata:
                 tool_message["display_metadata"] = metadata
         except Exception as callback_error:
@@ -1201,11 +1190,11 @@ def _commit_tool_result(
         # reconstruct the result even if the UI bridge dies mid-projection.
         _safe_callback(
             agent.tool_progress_callback, "Tool progress",
-            "tool.completed", function_name, None, None, duration=tool_duration, is_error=is_error, result=function_result,
+            "tool.completed", function_name, None, None, duration=tool_duration, is_error=is_error, result=display_result,
         )
     if isinstance(function_result, str) and len(function_result) >= _LARGE_TOOL_RESULT_TRIM_CHARS:
         agent._trim_after_tool_batch = True
-    return persisted_result, function_result, tool_message.get("_tool_output_risk")
+    return persisted_result, display_result, tool_message.get("_tool_output_risk")
 
 
 def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: str, env, budget: BudgetConfig) -> dict:
@@ -1284,6 +1273,7 @@ class _ToolOutcome:
     is_error: bool
     blocked: bool
     data_use: frozenset[str] = frozenset()
+    display_sidechannel: Optional[dict[str, Any]] = None
 
 
 def _start_order_gate_timeout(batch_timeout: float | None) -> float:
@@ -1377,18 +1367,25 @@ class _ConcurrentBatch:
         start = time.time()
         blocked = dispatched = False
         data_use: frozenset[str] = frozenset()
+        sidechannel: dict[str, Any] = {}
+
+        def _invoke(next_args: dict) -> Any:
+            with executor_bounds_scope(), patch_display_capture_scope() as captured:
+                try:
+                    return agent._invoke_tool(
+                        ref.name, next_args, ref.task_id, ref.call_id,
+                        messages=self.messages, pre_tool_block_checked=True,
+                        skip_tool_request_middleware=True, skip_tool_execution_middleware=True,
+                        tool_request_middleware_trace=list(ref.trace),
+                    )
+                finally:
+                    sidechannel.update(captured)
+
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
                 **ref.middleware_kwargs(),
-                execute=lambda next_args: agent._invoke_tool(
-                    ref.name, next_args, ref.task_id, ref.call_id,
-                    messages=self.messages,
-                    pre_tool_block_checked=True,
-                    skip_tool_request_middleware=True,
-                    skip_tool_execution_middleware=True,
-                    tool_request_middleware_trace=list(ref.trace),
-                ),
+                execute=_invoke,
                 scope_block=scope_block,
                 display_index=index + 1,
                 begin_execution=start_gate.advance,
@@ -1421,7 +1418,7 @@ class _ConcurrentBatch:
             logger.info(
                 "tool %s completed (%.2fs, %d chars)", ref.name, duration, result_chars
             )
-        return _ToolOutcome(ref, result, duration, is_error, blocked, data_use)
+        return _ToolOutcome(ref, result, duration, is_error, blocked, data_use, sidechannel or None)
 
     def run_worker(self, index: int, start_order: int) -> None:
         """Worker function executed in a thread."""
@@ -1593,6 +1590,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             budget=budget, tool_duration=tool_duration, is_error=is_error, blocked=blocked,
             effect_disposition=effect_disposition, observed=r is not None, data_use=r.data_use if r else frozenset(),
             error_preview=lambda res: _multimodal_text_summary(res)[:200],
+            display_sidechannel=r.display_sidechannel if r is not None else None,
         )
         if committed is None:
             return False
@@ -1788,6 +1786,7 @@ class _SequentialDispatch:
     finish_in_finally: bool = True  # inline tools print their completion line only on success
     transform_applied: bool = False  # True when execute already fired transform_tool_result
     emit_tool_start: bool = True  # False when execute delegates to handle_function_call (which emits after ACP/unwrap)
+    display_sidechannel: Optional[dict[str, Any]] = None
 
 
 def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _SequentialDispatch:
@@ -1845,27 +1844,26 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
         )
 
     # Registry tools: post hook is owned by this executor (inner observer suppressed).
+    sidechannel: dict[str, Any] = {}
+
     def _execute(next_args: dict) -> Any:
         from tools import calls as call_path
 
-        with call_path.suppress_post_tool_call_hook():
-            return call_path.handle_function_call(
-                function_name,
-                next_args,
-                effective_task_id,
-                tool_call_id=tool_call_id,
-                session_id=agent.session_id or "",
-                conversation_id=conversation_id(agent),
-                turn_id=getattr(agent, "_current_turn_id", "") or "",
-                api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
-                skip_pre_tool_call_hook=True,
-                skip_tool_request_middleware=True,
-                skip_tool_execution_middleware=True,
-                tool_request_middleware_trace=list(middleware_trace),
-                enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-            )
+        with call_path.suppress_post_tool_call_hook(), executor_bounds_scope(), patch_display_capture_scope() as captured:
+            try:
+                return call_path.handle_function_call(
+                    function_name, next_args, effective_task_id, tool_call_id=tool_call_id,
+                    session_id=agent.session_id or "", conversation_id=conversation_id(agent),
+                    turn_id=getattr(agent, "_current_turn_id", "") or "",
+                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                    skip_pre_tool_call_hook=True, skip_tool_request_middleware=True,
+                    skip_tool_execution_middleware=True, tool_request_middleware_trace=list(middleware_trace),
+                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                )
+            finally:
+                sidechannel.update(captured)
 
     return _SequentialDispatch(
         execute=_execute,
@@ -1877,6 +1875,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
         finish_spinner=bool(agent.quiet_mode),
         transform_applied=True,  # handle_function_call fires transform_tool_result itself
         emit_tool_start=False,  # handle_function_call emits on_tool_start after ACP edit approval / tool_call unwrap
+        display_sidechannel=sidechannel,
     )
 
 
@@ -1949,7 +1948,7 @@ def _run_sequential_call(
     return managed, tool_duration
 
 
-def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed: _ManagedToolResult, *, tool_duration: float, index: int, budget: BudgetConfig, transform_applied: bool) -> bool:
+def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed: _ManagedToolResult, *, tool_duration: float, index: int, budget: BudgetConfig, transform_applied: bool, display_sidechannel: Optional[dict[str, Any]] = None) -> bool:
     """Terminal hook → observe → commit → completion callbacks/print for one sequential
     result; False when the incremental flush failed (the caller must stop the batch)."""
     ref.args, ref.trace, function_result = managed.args, managed.middleware_trace, managed.result
@@ -1976,8 +1975,8 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
         budget=budget, tool_duration=tool_duration, is_error=_is_error_result, blocked=managed.blocked,
         effect_disposition="unknown" if _execution_timed_out else None, observed=True, data_use=managed.data_use,
         error_preview=lambda res: res[:200] if isinstance(res, str) and not agent.verbose_logging else res,
-        success_log_chars=_result_len,
-        verbose_text=_multimodal_text_summary,
+        success_log_chars=_result_len, verbose_text=_multimodal_text_summary,
+        display_sidechannel=display_sidechannel,
     )
     if committed is None:
         return False
@@ -2049,7 +2048,8 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             tool_start_time=tool_start_time,
         )
         if not _publish_sequential_result(agent, messages, ref, managed, tool_duration=tool_duration, index=i,
-                                          budget=_tool_budget, transform_applied=dispatch.transform_applied):
+                                          budget=_tool_budget, transform_applied=dispatch.transform_applied,
+                                          display_sidechannel=dispatch.display_sidechannel):
             return
 
         if agent._interrupt_requested and i < len(tool_calls):

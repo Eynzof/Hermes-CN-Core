@@ -45,117 +45,27 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from agent.redaction.exact_stream import redact_exact_values
 from hermes_constants import hermes_home_key
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
+from tools.budget_config import (
+    DEFAULT_BUDGET,
+    DEFAULT_MCP_RESULT_SIZE_CHARS,
+    DEFAULT_PREVIEW_SIZE_CHARS,
+    DEFAULT_RESULT_SIZE_CHARS,
+    DEFAULT_TURN_BUDGET_CHARS,
+    MCP_TOOL_PREFIX,
+    PINNED_THRESHOLDS,
+    BudgetConfig,
+    _CHARS_PER_TOKEN,
+    _MIN_RESULT_SIZE_CHARS,
+    _MIN_TURN_BUDGET_CHARS,
+    _PER_RESULT_WINDOW_FRACTION,
+    _PER_TURN_WINDOW_FRACTION,
+    _configured_mcp_result_size,
+    budget_for_context_window,
+)
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
+from tools.spill_safety import ensure_spill_dir, write_bytes_exclusive
 
 logger = logging.getLogger(__name__)
-
-# --- Budget ---
-
-# Never overridden; read_file=inf prevents infinite persist->read->persist loops.
-PINNED_THRESHOLDS: dict[str, float] = {"read_file": float("inf")}
-
-# Single source of truth for the defaults.
-DEFAULT_RESULT_SIZE_CHARS: int = 100_000
-DEFAULT_TURN_BUDGET_CHARS: int = 200_000
-DEFAULT_PREVIEW_SIZE_CHARS: int = 1_500
-
-# Tighter per-result default for ``mcp_`` tools: MCP servers routinely return
-# un-paginated 20-50K payloads that sail under the generic 100K threshold; spillover
-# keeps the full payload on disk. Config: ``tool_budget.mcp_result_size_chars``.
-DEFAULT_MCP_RESULT_SIZE_CHARS: int = 50_000
-# Same prefix the untrusted-content wrapper keys on (agent/tool_dispatch_helpers.py).
-MCP_TOOL_PREFIX: str = "mcp_"
-
-
-def _configured_mcp_result_size() -> int:
-    """Read ``tool_budget.mcp_result_size_chars`` via ``load_config_readonly`` (the
-    sanctioned path; raw config.yaml parsing outside owner modules is test-guarded).
-    Any error, missing key or non-positive value returns the built-in default.
-
-    The ``tool_budget:`` block name is shared with the wider configurable-caps proposal (#80508) so the two
-    can merge without a key rename.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        data = load_config_readonly()
-        block = data.get("tool_budget") if isinstance(data, dict) else None
-        raw = block.get("mcp_result_size_chars") if isinstance(block, dict) else None
-        if raw is not None and int(raw) > 0:
-            return int(raw)
-    except Exception:
-        pass
-    return DEFAULT_MCP_RESULT_SIZE_CHARS
-
-
-@dataclass(frozen=True)
-class BudgetConfig:
-    """Immutable budget constants: per-result threshold (``resolve_threshold``),
-    per-turn aggregate (``turn_budget``) and inline snippet size (``preview_size``)."""
-
-    default_result_size: int = DEFAULT_RESULT_SIZE_CHARS
-    turn_budget: int = DEFAULT_TURN_BUDGET_CHARS
-    preview_size: int = DEFAULT_PREVIEW_SIZE_CHARS
-    mcp_result_size: int = DEFAULT_MCP_RESULT_SIZE_CHARS
-    tool_overrides: dict[str, int] = field(default_factory=dict)
-
-    def resolve_threshold(self, tool_name: str) -> int | float:
-        """Priority: pinned -> tool_overrides -> mcp_ prefix -> registry per-tool -> default.
-        MCP tools get ``mcp_result_size`` (no registry entry). MCP and registry values
-        are capped at ``default_result_size`` so a context-scaled budget for a small
-        model still constrains tools registering a fixed 100K ``max_result_size_chars``.
-
-        For the default budget this is a no-op because both equal 100K; for a scaled-down budget it prevents
-        a per-tool registry value from re-inflating the cap past the model's window (#23767).
-        """
-        if tool_name in PINNED_THRESHOLDS:
-            return PINNED_THRESHOLDS[tool_name]
-        if tool_name in self.tool_overrides:
-            return self.tool_overrides[tool_name]
-        if tool_name.startswith(MCP_TOOL_PREFIX):
-            return min(self.mcp_result_size, self.default_result_size)
-        registry_value = registry.get_max_result_size(tool_name, default=self.default_result_size)
-        if registry_value == float("inf"):
-            return registry_value
-        return min(registry_value, self.default_result_size)
-
-
-# Default config -- matches the historical hardcoded behavior exactly.
-DEFAULT_BUDGET = BudgetConfig()
-
-# Same rough chars-per-token the estimator uses; a smaller divisor would UNDER-protect small models.
-_CHARS_PER_TOKEN: int = CHARS_PER_TOKEN
-# Window fraction ONE result / the WHOLE turn's tool output may occupy — well
-# under 1.0 since system prompt, schemas, history and the reply all compete.
-_PER_RESULT_WINDOW_FRACTION: float = 0.15
-_PER_TURN_WINDOW_FRACTION: float = 0.30
-# Floors so a tiny model still gets a usable result, never a 0-char budget.
-_MIN_RESULT_SIZE_CHARS: int = 8_000
-_MIN_TURN_BUDGET_CHARS: int = 16_000
-
-
-def budget_for_context_window(context_length: int | None) -> BudgetConfig:
-    """Return a BudgetConfig scaled to the model's context window: the fixed
-    defaults suit 200K+ models but on 65K one result/turn can fill the window.
-    The proportional value is clamped to the defaults as a CAP (large models
-    stay byte-identical) and floored so a usable preview always survives.
-
-    The fixed defaults (100K result / 200K turn chars) are correct for large (200K+ token) models but blind
-    to small ones: on a 65K-token model a single tool result persisted at the 100K-char threshold, or a
-    200K-char turn budget (~50K tokens), can by itself approach or exceed the whole window and force an
-    oversized request (#23767).
-    """
-    mcp_result_size = _configured_mcp_result_size()
-    if not context_length or context_length <= 0:
-        if mcp_result_size == DEFAULT_MCP_RESULT_SIZE_CHARS:
-            return DEFAULT_BUDGET
-        return BudgetConfig(mcp_result_size=mcp_result_size)
-    window_chars = context_length * _CHARS_PER_TOKEN
-    return BudgetConfig(
-        default_result_size=max(_MIN_RESULT_SIZE_CHARS, min(int(window_chars * _PER_RESULT_WINDOW_FRACTION), DEFAULT_RESULT_SIZE_CHARS)),
-        turn_budget=max(_MIN_TURN_BUDGET_CHARS, min(int(window_chars * _PER_TURN_WINDOW_FRACTION), DEFAULT_TURN_BUDGET_CHARS)),
-        preview_size=DEFAULT_PREVIEW_SIZE_CHARS,
-        mcp_result_size=mcp_result_size,
-    )
 
 
 # --- Output limits ---
@@ -416,25 +326,26 @@ def _is_host_side_env(env) -> bool:
 def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUBDIR, exclusive: bool = False):
     """Write host-side to $HERMES_HOME/<subdir> (default cache/spillover); returns path str or None.
 
-    The write is read back and compared byte-for-byte before the caller tells the model "Full
-    output saved": a partially-flushed or corrupted file (quota, ENOSPC race) fails closed to the
-    bounded inline truncation instead of referencing an archive that silently lost bytes.
+    Uses ``tools.spill_safety`` (``0o700`` private directory, ``0o600`` exclusive create without
+    following symlinks) AND retains byte-for-byte post-write verification (``os.stat`` +
+    ``read_bytes``): a partially-flushed or corrupted file (quota, ENOSPC race) fails closed
+    instead of referencing an archive that silently lost bytes.
     """
     data = content.encode("utf-8", errors="replace")
     created = False
+    path = None
     try:
         from hermes_constants import get_hermes_home
-        spill_dir = get_hermes_home() / subdir
-        spill_dir.mkdir(parents=True, exist_ok=True)
+
+        spill_dir = ensure_spill_dir(get_hermes_home() / subdir, private=True)
         path = spill_dir / filename
-        with open(path, "xb" if exclusive else "wb") as fh:  # exclusive: never overwrite another original
-            created = True
-            fh.write(data)
+        write_bytes_exclusive(path, data, private=True, overwrite=not exclusive)
+        created = True
         persisted_size = os.stat(path).st_size
         # Size first (cheap), then the bytes: the content is already in memory.
         exact = persisted_size == len(data) and path.read_bytes() == data
     except OSError as exc:
-        if exclusive and created:
+        if exclusive and created and path is not None:
             try:
                 path.unlink()
             except OSError as cleanup_error:
@@ -878,16 +789,13 @@ _PREVIEW_MARKER_SLACK = 96
 
 
 def _head_tail_preview(page: _Pageable, max_chars: int):
-    """Lead + head + elision marker + tail preview for command output (a result with ``exit_code``).
+    """Lead + head + elision marker + tail preview for any oversized text result.
 
-    ``generate_preview`` is a head truncation: even with ``exit_code``/``error`` in the lead, a
-    failing build's error line sits at the END of a large output and still needed ``read_file``
-    (#126444). Compose the preview within *max_chars* so it also carries a tail window of the
-    text, never of the metadata block after it; the spillover file keeps the full output -- the
-    elision is preview-only. ``None`` when *page* is not command output, fits whole, or has no
-    room for a meaningful tail."""
-    if not page.command_output:
-        return None
+    ``generate_preview`` is head-only, so errors or verdicts at the END of a large output
+    required an extra ``read_file`` call. Compose the preview within *max_chars* so it
+    carries both head and tail windows of ``page.text`` (never of the trailing metadata
+    block); the spillover file keeps the full output. ``None`` when the text fits whole or
+    has no room for a meaningful tail."""
     lead, output = page.lead, page.text
     if len(output) <= max_chars - len(lead):
         return None
@@ -982,46 +890,23 @@ def extract_persisted_path(content: str) -> str | None:
 def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, env=None,
                               config: BudgetConfig = DEFAULT_BUDGET,
                               threshold: float | None = None) -> str:
-    """Layer 2: persist an oversized result, return preview + path. ``threshold`` overrides
-    ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no write
-    location succeeds."""
+    """Layer 2: persist an oversized result through the unified token-bounded envelope.
+
+    ``threshold`` (characters) overrides ``config.resolve_threshold(tool_name)``; a spill
+    failure keeps the same ``<persisted-output>`` envelope with ``spill_status=unavailable``
+    and never raises."""
+    from tools.tool_output_bound import bound_tool_output  # health: allow PLC0415 -- breaks tools.results <-> tools.tool_output_bound cycle
+
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
-    if threshold == float("inf") or len(content) <= threshold:
+    if threshold == float("inf") or (threshold > 0 and len(content) <= threshold):
         return content
-    # The size decision above stays on the raw inline result (that is what cost context); the file
-    # and the preview carry the pageable text inside an MCP envelope (#90426).
-    page = _pageable_text(content)
-    persisted_content = page.content
-    filename = _safe_result_filename(tool_use_id)
-    preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
-        persisted_content, max_chars=config.preview_size)
-
-    def _persisted(path: str, host_suffix: str = "") -> str:
-        logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
-                    tool_name, tool_use_id, len(persisted_content), path, host_suffix)
-        return _build_persisted_message(preview, has_more, len(persisted_content), path)
-
-    if (hosted_path := _persist_hosted(persisted_content, tool_use_id, env)) is not None:
-        return _persisted(hosted_path) if hosted_path else _inline_truncated(preview, tool_name, content)
-    # Always persist host-side first: cache/spillover is the single canonical home.
-    host_path = _write_to_spillover(persisted_content, filename)
-    host_side = _is_host_side_env(env)
-    if host_side and host_path is not None:
-        return _persisted(host_path)
-    if not host_side:
-        # Remote backend: reference the mounted/synced path when the sandbox can actually read
-        # it, else write into the sandbox temp dir (containers without the spillover mount).
-        visible = _sandbox_visible_spillover_path(host_path, env) if host_path else None
-        if visible is not None:
-            return _persisted(visible, f" [host: {host_path}]")
-        remote_path = f"{_resolve_storage_dir(env)}/{filename}"
-        try:
-            if _write_to_sandbox(persisted_content, remote_path, env):
-                return _persisted(remote_path)
-        except Exception as exc:
-            logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
-    return _inline_truncated(preview, tool_name, content)
+    tokens_override = 0 if threshold <= 0 else max(1, math.ceil(threshold / CHARS_PER_TOKEN))
+    bounded = bound_tool_output(
+        content, tool_name=tool_name, tool_use_id=tool_use_id, env=env,
+        config=config, threshold_override=tokens_override,
+    )
+    return bounded.text
 
 
 def _inline_truncated(preview: str, tool_name: str, content: str) -> str:
@@ -1066,53 +951,12 @@ def _content_text_size(content) -> int:
     return len(content or "")
 
 
-def _spill_largest_text_part(parts: list, tool_use_id: str, env, config: BudgetConfig) -> tuple[list, int]:
-    """Persist the largest non-persisted text part of a multimodal list; ``(new parts, chars saved)``."""
-    texts = [(i, p["text"]) for i, p in enumerate(parts) if isinstance(p, dict) and p.get("type") == "text"
-             and isinstance(p.get("text"), str) and PERSISTED_OUTPUT_TAG not in p["text"]]
-    if not texts:
-        return parts, 0
-    idx, text = max(texts, key=lambda t: len(t[1]))
-    replacement = maybe_persist_tool_result(content=text, tool_name=_BUDGET_TOOL_NAME,
-                                            tool_use_id=f"{tool_use_id}_part{idx}", env=env, config=config, threshold=0)
-    if replacement == text:
-        return parts, 0
-    return [*parts[:idx], {**parts[idx], "text": replacement}, *parts[idx + 1:]], len(text) - len(replacement)
-
-
 def enforce_turn_budget(tool_messages: list[dict], env=None,
                         config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
-    """Layer 3: persist the largest non-persisted results first until the turn's aggregate is
-    under budget. Mutates the list in-place and returns it. A multimodal result (part list) counts its
-    text characters and spills its largest text part; its images stay inline."""
-    sizes = [_content_text_size(msg.get("content", "")) for msg in tool_messages]
-    total_size = sum(sizes)
-    candidates = [(i, size) for i, size in enumerate(sizes)
-                  if isinstance(tool_messages[i].get("content"), list)
-                  or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", "")]
-    if total_size <= config.turn_budget:
-        return tool_messages
-    for idx, size in sorted(candidates, key=lambda x: x[1], reverse=True):
-        if total_size <= config.turn_budget:
-            break
-        content = tool_messages[idx]["content"]
-        tool_use_id = tool_messages[idx].get("tool_call_id", f"budget_{idx}")
-        if isinstance(content, list):
-            parts, saved = _spill_largest_text_part(content, tool_use_id, env, config)
-            if saved:
-                total_size -= saved
-                tool_messages[idx]["content"] = parts
-                logger.info("Budget enforcement: persisted a text part of tool result %s (%d chars)", tool_use_id, saved)
-            continue
-        replacement = maybe_persist_tool_result(
-            content=content, tool_name=_BUDGET_TOOL_NAME, tool_use_id=tool_use_id,
-            env=env, config=config, threshold=0)
-        if replacement != content:
-            total_size += len(replacement) - size
-            tool_messages[idx]["content"] = replacement
-            logger.info("Budget enforcement: persisted tool result %s (%d chars)",
-                        tool_use_id, size)
-    return tool_messages
+    """Layer 3: bound the turn's aggregate tool-result text through the unified pipeline."""
+    from tools.tool_output_bound import bound_tool_messages  # health: allow PLC0415 -- breaks tools.results <-> tools.tool_output_bound cycle
+
+    return bound_tool_messages(tool_messages, env=env, config=config)
 
 
 # --- Classification ---

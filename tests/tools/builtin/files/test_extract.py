@@ -176,7 +176,7 @@ def test_notebook_recovery_hint_opens_the_original_file(tmp_path, monkeypatch, r
     elif reader == "text":
         text = extract_document_text(str(path))
     else:
-        result = json.loads(read_file_tool(str(path), task_id="notebook-hint-recovery"))
+        result = json.loads(read_file_tool(str(path), limit=2000, task_id="notebook-hint-recovery"))
         assert result.get("extracted_document"), result
         text = result["content"]
     hint = next(line for line in text.splitlines() if "full output: jq" in line)

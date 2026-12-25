@@ -863,7 +863,22 @@ compression:
 # lost — the full result is on disk and readable with read_file.
 #
 # tool_budget:
-#   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
+#   mcp_result_size_chars: 50000   # legacy per-result spillover threshold for mcp_* tools
+#
+# token_budget:
+#   result_tokens: 12000           # per-result token cap (chars/4; 0 disables)
+#   turn_tokens: 48000             # per-turn aggregate token cap across all tool results
+#   preview_head_tokens: 500       # head preview tokens inside <persisted-output>
+#   preview_tail_tokens: 300       # tail preview tokens inside <persisted-output>
+#   mcp_result_tokens: 8000        # tighter token cap for mcp_* tools
+#   capture_bytes: 5000000         # raw capture window while executor owns bounding
+#   window_result_pct: 0.06        # context-window fraction for per-result cap
+#   window_turn_pct: 0.24          # context-window fraction for per-turn cap
+#   per_tool:
+#     skill_view: 24000            # per-tool token override (0 = uncapped/pinned)
+#
+# file_tools:
+#   patch_diff_mode: compact       # compact (default) | full | range
 
 # =============================================================================
 # Anthropic prompt caching TTL

@@ -527,8 +527,8 @@ def classify_tool_name(name: str, config: Any = None) -> str:
     or ``None``."""
     if not name or name in BRIDGE_TOOL_NAMES:
         return "bridge"
-    if isinstance(config, ToolSearchConfig):
-        if name in config.hidden:
+    if isinstance(config, ToolSearchConfig) or hasattr(config, "effective_defer_tools"):
+        if name in (getattr(config, "hidden", ()) or ()):
             return "hidden"
         mode = exposure_for_tool(name, config)
         if mode == "hidden":
@@ -537,12 +537,13 @@ def classify_tool_name(name: str, config: Any = None) -> str:
             return "first_class"
         if mode in ("deferred", "codemode"):
             return "second_class"
-        if name in config.always_load:
+        if name in (getattr(config, "always_load", ()) or ()):
             return "first_class"
-        if name in config.effective_defer_tools:
+        if name in (getattr(config, "effective_defer_tools", ()) or ()):
             return "second_class"
-        if config.first_class_tools is not None:
-            if name in config.first_class_tools:
+        first_class = getattr(config, "first_class_tools", None)
+        if first_class is not None:
+            if name in first_class:
                 return "first_class"
             if name not in _core_tool_names() and _registry_entry(name) is None:
                 return "first_class"
@@ -562,21 +563,23 @@ def is_hidden_tool_name(name: str, config: Any = None) -> bool:
     if not name:
         return False
     cfg = config if isinstance(config, ToolSearchConfig) else load_config_readonly()
-    return name in cfg.hidden or exposure_for_tool(name, cfg) == "hidden"
+    hidden = getattr(cfg, "hidden", ()) or ()
+    return name in hidden or exposure_for_tool(name, cfg) == "hidden"
 
 
 def hidden_tool_names(config: Any = None) -> frozenset[str]:
     """Every tool name hidden in this session (explicit list + hidden exposure sources)."""
     cfg = config if isinstance(config, ToolSearchConfig) else load_config_readonly()
-    names: set[str] = set(cfg.hidden)
-    if any(mode == "hidden" for mode in cfg.exposure.values()):
+    names: set[str] = set(getattr(cfg, "hidden", ()) or ())
+    exposure = getattr(cfg, "exposure", None)
+    if isinstance(exposure, dict) and any(mode == "hidden" for mode in exposure.values()):
         try:
             for entry in _tool_registry.get_all_entries():
                 if exposure_for_tool(entry.name, cfg) == "hidden":
                     names.add(entry.name)
         except Exception:  # health: allow BLE001 -- registry scan is best-effort; explicit keys still apply
             logger.debug("hidden_tool_names registry scan failed", exc_info=True)
-        for key, mode in cfg.exposure.items():
+        for key, mode in exposure.items():
             if mode == "hidden":
                 names.add(str(key))
     return frozenset(names)

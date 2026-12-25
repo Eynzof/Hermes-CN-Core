@@ -1,5 +1,5 @@
 {
-  "description": "Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.\n\nForeground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's \"cwd\" after a cd. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
+  "description": "Run shell commands on the OS/shell/backend named in your environment section. Only `shell=\"bash\"` (POSIX) works here: PowerShell is not installed (pwsh is not on PATH). PowerShell mode is disabled — `shell=\"pwsh\"` returns an error. Default: bash — always, no detection. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.\n\nForeground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's \"cwd\" after a cd. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
   "name": "terminal",
   "parameters": {
     "properties": {
@@ -75,6 +75,15 @@
         "default": false,
         "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
         "type": "boolean"
+      },
+      "shell": {
+        "default": "auto",
+        "description": "Shell: 'auto' runs bash; pwsh disabled (nothing detected, asking errors). Available: auto, bash.",
+        "enum": [
+          "auto",
+          "bash"
+        ],
+        "type": "string"
       },
       "timeout": {
         "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",

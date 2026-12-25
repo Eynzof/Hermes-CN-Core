@@ -791,4 +791,3 @@ class TestArguable:
     def test_arguable_default_exe_spelling(self):
         assert detect_command_shell("git status", default="powershell.exe").shell == PWSH
         assert detect_command_shell("git status", default="pwsh.exe").shell == PWSH
-

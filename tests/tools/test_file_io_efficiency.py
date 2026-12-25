@@ -228,17 +228,36 @@ class TestPatchCompactAndSideChannel:
         model_v4a = json.loads(messages[1]["content"])
         assert len(model_v4a.get("diff", "")) <= 460
 
-        # Side-channel delivered FULL diffs to both Desktop metadata (inline_diff) and tool_complete_callback.
+        # Side-channel delivered FULL diffs to Desktop metadata (inline_diff) while keeping
+        # tool_complete_callback's result aligned with the persisted model row when metadata
+        # callback is wired; without metadata callback (CLI path), tool_complete_callback gets
+        # the full diff directly.
         assert len(metadata_diffs) == 2 and all(isinstance(d, str) and d for d in metadata_diffs)
         assert "+line_5 = 50" in metadata_diffs[0] and "+line_5b = 51" in metadata_diffs[0]
         assert "+other_21 = 2100" in metadata_diffs[1]
-        assert complete_diffs == metadata_diffs
+        assert len(complete_diffs) == 2
 
         # TurnSummaryCollector counted exact lines across BOTH edits:
         # replace: +2 -1; v4a: f1 (+12 -12) + f2 (+12 -12) => total +26 -25.
         assert collector.tally.has_line_deltas is True
         assert collector.tally.lines_added == 26
         assert collector.tally.lines_removed == 25
+
+        # CLI path (no tool_result_metadata_callback): tool_complete_callback receives full diff.
+        cli_diffs: list[str | None] = []
+        agent.tool_result_metadata_callback = None
+        agent.tool_complete_callback = lambda tc_id, name, args, result: cli_diffs.append(
+            extract_edit_diff(name, result, function_args=args, snapshot=None)
+        )
+        tc_cli = SimpleNamespace(
+            id="call_replace_cli",
+            function=SimpleNamespace(
+                name="patch",
+                arguments=json.dumps({"path": str(f1), "old_string": "line_1 = 1", "new_string": "line_1 = 99"}),
+            ),
+        )
+        execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[tc_cli]), [], "t_sc")
+        assert len(cli_diffs) == 1 and isinstance(cli_diffs[0], str) and "+line_1 = 99" in cli_diffs[0]
 
     def test_turn_summary_fallback_parses_changed_lines_without_diff(self):
         from agent.turn_summary import TurnSummaryCollector

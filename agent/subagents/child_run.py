@@ -831,13 +831,14 @@ def _is_image_url(ref: str) -> bool:
 
 def _ledger_block_for_child(child: Any) -> str:
     """The parent session's active constraint-ledger block for the child brief ("" when none)."""
-    session_id = str(getattr(child, "_delegate_parent_session_id", "")
-                     or getattr(child, "_parent_session_id", "") or "")
-    if not session_id:
+    raw_sid = getattr(child, "_delegate_parent_session_id", None)
+    if not isinstance(raw_sid, str) or not raw_sid:
+        raw_sid = getattr(child, "_parent_session_id", None)
+    if not isinstance(raw_sid, str) or not raw_sid:
         return ""
     try:
         from agent.constraint_ledger import active_entries, render_ledger_block
-        return render_ledger_block(active_entries(session_id, max_tokens=500))
+        return render_ledger_block(active_entries(raw_sid, max_tokens=500))
     except Exception:
         logger.debug("delegate_task: constraint ledger block unavailable", exc_info=True)
         return ""
@@ -845,12 +846,12 @@ def _ledger_block_for_child(child: Any) -> str:
 
 def _child_brief_prefix(child: Any, user_words: Any = None, ledger_block: Any = None) -> str:
     """Verbatim triggering user words (bounded ~1,000 chars) + <=500-token active ledger block."""
-    words = user_words if user_words is not None else getattr(child, "_delegate_user_words", "")
-    words = str(words or "").strip()
+    raw_words = user_words if user_words is not None else getattr(child, "_delegate_user_words", "")
+    words = raw_words.strip() if isinstance(raw_words, str) else ""
     if len(words) > 1000:
         words = words[:1000].rstrip() + "\n[user words truncated]"
-    block = ledger_block if ledger_block is not None else _ledger_block_for_child(child)
-    block = str(block or "").strip()
+    raw_block = ledger_block if ledger_block is not None else _ledger_block_for_child(child)
+    block = raw_block.strip() if isinstance(raw_block, str) else ""
     parts: list[str] = []
     if words:
         parts.append("## User request (verbatim)\n" + words)

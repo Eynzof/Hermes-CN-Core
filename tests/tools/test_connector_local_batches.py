@@ -142,4 +142,3 @@ def test_connectors_unavailable_error_forbids_terminal_detour():
         "status", [], {}, connectors_available=lambda: False))["error"].lower()
     assert "connectors are not available in this session" in managed_err
     assert "terminal" in managed_err and "config" in managed_err
-

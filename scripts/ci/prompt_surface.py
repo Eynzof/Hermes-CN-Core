@@ -32,6 +32,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from collections import Counter
 from datetime import UTC, datetime
@@ -81,8 +82,10 @@ def _pin_environment() -> None:
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
     # Third-party packages pick a native backend at import time from ``sys.platform``
-    # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
+    # (psutil loads ``_pslinux`` and its POSIX-only imports; zoneinfo on Python 3.15 loads
+    # sysconfig's host-platform module); load them for the real host first.
     import psutil
+    sysconfig.get_config_vars()
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -96,6 +99,20 @@ def _pin_environment() -> None:
     # The toolchain probe line reports the host's python/node/pip; it is environment, not code.
     from agent import environment_probe as env_probe
     env_probe.get_environment_probe_line = lambda **_k: ""  # type: ignore[assignment]
+    # Shell-mode probes inspect host binaries (bash/pwsh); pin to a stock POSIX/bash host
+    # so machines with or without pwsh on PATH produce identical terminal schemas.
+    from terminal_backends import shell_modes as _shell_modes
+    from tools import terminal_tool_shell_mode as _terminal_shell_mode
+    _shell_modes.clear_cache()
+    _pinned_probes = _shell_modes.ShellProbes(
+        is_windows=False,
+        find_bash=lambda: None,
+        find_bash_posix=lambda: "/bin/bash",
+        find_pwsh=lambda: None,
+        find_powershell=lambda: "",
+    )
+    _shell_modes.default_probes = lambda: _pinned_probes  # ty: ignore[invalid-assignment]
+    _terminal_shell_mode.default_probes = lambda: _pinned_probes  # ty: ignore[invalid-assignment]
     # Workspace detection walks up from the cwd; the throwaway home sits under the host's temp
     # dir, whose ancestors (on Windows the real user profile, which may hold a package.json or
     # a git repo) are the host's, not the code's. Only roots inside the throwaway home count.

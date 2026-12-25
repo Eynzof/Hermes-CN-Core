@@ -152,6 +152,7 @@ def test_removed_frozen_window_tool_returns_non_strike_unavailable_error(monkeyp
         _buffer_vprint=lambda *a, **kw: None,
         _build_assistant_message=lambda msg, fr: {"role": "assistant", "tool_calls": []},
     )
+    monkeypatch.setattr("tools.registry.registry.get_all_tool_names", lambda: ["terminal", "mcp__gone__op"])
     freeze_window_tools(agent, bridge_active=False)
     # Registry no longer contains mcp__gone__op.
     monkeypatch.setattr("tools.registry.registry.get_all_tool_names", lambda: ["terminal"])
@@ -173,3 +174,24 @@ def test_removed_frozen_window_tool_returns_non_strike_unavailable_error(monkeyp
     assert len(tool_rows) == 1
     payload = json.loads(tool_rows[0]["content"])
     assert "unavailable" in payload["error"].lower()
+
+
+def test_bridge_and_non_registry_tools_stay_available_after_window_freeze(monkeypatch):
+    from agent.mcp_tools_delta import freeze_window_tools, unavailable_in_window
+
+    monkeypatch.setattr("agent.mcp_tools_delta.freeze_per_compaction_window_enabled", lambda: True)
+    monkeypatch.setattr("tools.registry.registry.get_all_tool_names", lambda: ["terminal"])
+    agent = SimpleNamespace(
+        session_id="sess-bridge",
+        tools=[
+            _tool_def("terminal"),
+            _tool_def("tool_search"),
+            _tool_def("tool_describe"),
+            _tool_def("tool_call"),
+            _tool_def("synthetic_context_tool"),
+        ],
+        valid_tool_names={"terminal", "tool_search", "tool_describe", "tool_call", "synthetic_context_tool"},
+    )
+    assert freeze_window_tools(agent) is True
+    for name in ("terminal", "tool_search", "tool_describe", "tool_call", "synthetic_context_tool"):
+        assert unavailable_in_window(agent, name) is False

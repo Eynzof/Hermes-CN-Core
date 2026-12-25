@@ -101,6 +101,18 @@ def _hidden_names_from_config() -> frozenset[str]:
         return frozenset()
 
 
+def _registry_backed_snapshot_names(snapshot: dict[str, str]) -> frozenset[str]:
+    """Names in *snapshot* backed by ``tools.registry`` at freeze time (excludes bridge/synthetic tools)."""
+    try:
+        from tools.registry import registry
+        from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
+
+        live = set(registry.get_all_tool_names())
+        return frozenset((set(snapshot) & live) - set(BRIDGE_TOOL_NAMES))
+    except Exception:  # health: allow BLE001 -- registry probe only; best-effort freeze record
+        return frozenset()
+
+
 def freeze_window_tools(agent: Any, *, bridge_active: bool | None = None) -> bool:
     """Capture the tools[] snapshot for a compaction window (idempotent; no-op when disabled)."""
     if is_window_frozen(agent):
@@ -109,6 +121,8 @@ def freeze_window_tools(agent: Any, *, bridge_active: bool | None = None) -> boo
         return False
     agent._window_tools_frozen = True
     agent._window_tools_snapshot = snapshot_from_defs(getattr(agent, "tools", None) or [])
+    agent._window_registry_tools = _registry_backed_snapshot_names(agent._window_tools_snapshot)
+    agent._window_removed_tools = frozenset()
     agent._window_bridge_active = _infer_bridge_active(agent) if bridge_active is None else bool(bridge_active)
     agent._window_added_tools = frozenset()
     agent._window_hidden_tools = _hidden_names_from_config()
@@ -123,6 +137,8 @@ def unfreeze_window_tools(agent: Any) -> None:
     """Forget the frozen tools[] snapshot (compaction boundary, reload, model switch)."""
     agent._window_tools_frozen = False
     agent._window_tools_snapshot = {}
+    agent._window_registry_tools = frozenset()
+    agent._window_removed_tools = frozenset()
     agent._window_bridge_active = False
     agent._window_added_tools = frozenset()
     agent._window_hidden_tools = frozenset()
@@ -226,6 +242,7 @@ def stage_tools_index_note(agent: Any, live_defs: Iterable[Any]) -> bool:
     added, removed, changed = _diff(stored, current)
     added = [n for n in added if n not in hidden]
     changed = [n for n in changed if n not in hidden]
+    agent._window_removed_tools = frozenset(removed)
     signature = (tuple(added), tuple(removed), tuple(changed))
     told = getattr(agent, "_mcp_tools_told", None)
     if told == signature or (told is None and not (added or removed or changed)):
@@ -252,11 +269,28 @@ def stage_tools_index_note(agent: Any, live_defs: Iterable[Any]) -> bool:
 
 
 def unavailable_in_window(agent: Any, name: str) -> bool:
-    """True when *name* was in the frozen tools[] snapshot but the live registry dropped it."""
+    """True when *name* was in the frozen tools[] snapshot and left the live tool surface.
+
+    Bridge tools (``tool_search``, ``tool_describe``, ``tool_call``) and non-registry tools
+    (context-engine, authorized dynamic, or synthetic tools never backed by ``tools.registry``)
+    are never flagged unavailable merely for being absent from ``tools.registry``.
+    """
     if not name or not is_window_frozen(agent):
         return False
     snapshot = getattr(agent, "_window_tools_snapshot", None)
     if not isinstance(snapshot, dict) or name not in snapshot:
+        return False
+    try:
+        from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
+
+        if name in BRIDGE_TOOL_NAMES:
+            return False
+    except Exception as exc:  # health: allow BLE001 -- bridge-name check is best-effort
+        logger.debug("Bridge-name check failed in unavailable_in_window: %s", exc)
+    if name in (getattr(agent, "_window_removed_tools", None) or ()):
+        return True
+    registry_backed = getattr(agent, "_window_registry_tools", None)
+    if not registry_backed or name not in registry_backed:
         return False
     try:
         from tools.registry import registry

@@ -23,9 +23,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Optional
 
-from hermes_cli.config import load_config
 from hermes_constants import get_hermes_home_override, hermes_home_key
-from utils.env import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +143,8 @@ def diff(prev: Mapping[str, str], cur: Mapping[str, str], *, max_lines: int = 50
 def cu_config_value(key: str, default: Any) -> Any:
     """Read one key under ``computer_use`` from the active profile's config, falling back to ``default``."""
     try:
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- keep computer_use importable without fcntl
+
         cfg = (load_config() or {}).get("computer_use") or {}
     except Exception:  # health: allow BLE001 -- unreadable config falls back to safe default
         return default
@@ -154,6 +154,8 @@ def cu_config_value(key: str, default: Any) -> Any:
 
 
 def semantic_diff_enabled() -> bool:
+    from utils.env import is_truthy_value  # health: allow PLC0415 -- avoid importing utils/files.py (fcntl) at module load
+
     return is_truthy_value(cu_config_value("semantic_diff", True), default=True)
 
 

@@ -111,12 +111,20 @@ def write_bytes_exclusive(path: Path, data: bytes, *, private: bool = True, over
     """``Path.write_bytes`` equivalent that refuses to follow symlinks and writes exact bytes."""
     path = Path(path)
     fd = _open_exclusive_fd(path, private=private, overwrite=overwrite)
+    opened = False
     try:
-        with os.fdopen(fd, "wb") as fh:
+        cm = os.fdopen(fd, "wb")
+        opened = True
+        with cm as fh:
             fh.write(data)
     except Exception:
+        if not opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
-            os.close(fd)
+            path.unlink()
         except OSError:
             pass
         raise

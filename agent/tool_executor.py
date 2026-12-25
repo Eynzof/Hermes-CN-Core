@@ -1198,7 +1198,11 @@ def _commit_tool_result(
         )
     if isinstance(function_result, str) and len(function_result) >= _LARGE_TOOL_RESULT_TRIM_CHARS:
         agent._trim_after_tool_batch = True
-    return persisted_result, display_result, tool_message.get("_tool_output_risk")
+    # When tool_result_metadata_callback already prepared inline_diff from display_result before
+    # the DB flush (tui_gateway / Desktop), keep tool_complete_callback's payload["result"] equal
+    # to the persisted model-facing result so live events match cold SQLite history replay.
+    complete_result = function_result if prepare_metadata else display_result
+    return persisted_result, complete_result, tool_message.get("_tool_output_risk")
 
 
 def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: str, env, budget: BudgetConfig) -> dict:

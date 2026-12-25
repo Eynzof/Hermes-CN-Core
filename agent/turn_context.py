@@ -703,6 +703,11 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     agent._turn_failed_file_mutations = {}
     agent._turn_file_mutation_paths = set()
     agent._tool_guardrails.reset_for_turn()
+    # Reset convergence state on each new user turn so follow-up read-only Q&A is never
+    # polluted by a previous turn's [converged] status.
+    _conv_tracker = getattr(agent, "_convergence_tracker", None)
+    if _conv_tracker is not None and hasattr(_conv_tracker, "reset"):
+        _conv_tracker.reset()
     _reset_consol = getattr(agent._memory_store, "reset_consolidation_failures", None)
     if callable(_reset_consol):
         _reset_consol()

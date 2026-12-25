@@ -746,6 +746,14 @@ def _build_result_entry(
 
     _cost = getattr(child, "session_estimated_cost_usd", 0.0)
     _cost_status = getattr(child, "session_cost_status", None)
+    _delegation_budget_exit = (
+        result.get("turn_exit_reason") == "budget_exhausted"
+        and (bool(getattr(child, "_delegation_request_budget_enforced", False))
+             or int(getattr(child, "_delegation_token_budget", 0) or 0) > 0)
+    )
+    if _delegation_budget_exit:
+        status = "completed" if usable_summary else "failed"
+        exit_reason = "budget_exhausted"
     # Result entry contract: see the _run_single_child docstring.
     entry: dict[str, Any] = {
         "task_index": task_index,
@@ -757,7 +765,7 @@ def _build_result_entry(
         "exit_reason": exit_reason,
         # A budget-exhausted child still returns a summary (status stays
         # "completed"), so the parent needs this explicit flag.
-        "truncated": exit_reason == "max_iterations",
+        "truncated": exit_reason in ("max_iterations", "budget_exhausted"),
         "tokens": {
             "input": _num(getattr(child, "session_prompt_tokens", 0)),
             "output": _num(getattr(child, "session_completion_tokens", 0)),

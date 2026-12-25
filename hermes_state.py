@@ -539,6 +539,25 @@ class _SessionDB:
             return []
         return [(entry.key, entry.value) for entry in self._store.state_meta.list_prefix(prefix)]
 
+    # -- lineage usage (P-084) -------------------------------------------------------------
+    @_held
+    def session_lineage_ids(self, session_id: "str") -> "list[str]":
+        from hermes_state_usage import session_lineage_ids
+
+        return session_lineage_ids(self._store, session_id)
+
+    @_held
+    def session_usage_breakdown(self, session_id: "str", *, include_children: "bool" = True) -> "dict[str, Any]":
+        from hermes_state_usage import session_usage_breakdown
+
+        return session_usage_breakdown(self._store, session_id, include_children=include_children)
+
+    @_held
+    def session_lineage_usage(self, session_id: "str") -> "dict[str, Any]":
+        from hermes_state_usage import session_lineage_usage
+
+        return session_lineage_usage(self._store, session_id)
+
 
 def _hit_dict(hit: "Any", names: "tuple[str, ...]") -> "dict[str, Any]":
     """One search hit as the old result dict: ``id`` is the message id, ``context`` a list of role/content dicts."""

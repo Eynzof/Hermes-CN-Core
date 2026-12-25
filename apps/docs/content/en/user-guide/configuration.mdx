@@ -1181,7 +1181,9 @@ compression:
   protect_first_n: 3                                # Non-system head messages pinned across compactions (0 = pin nothing)
   in_place: true                                    # Compact on the same session id (no rotation) — see below
   idle_compact_after_seconds: 0                     # Opt-in idle compaction (0 = disabled) — see below
-  prepare_ahead: true                               # Prepare the next summary in the background — see below
+  prepare_ahead: auto                               # Prepare the next summary in the background ("auto" | true | false) — see below
+  min_prepare_turns: 2                              # Auto-gate: minimum assistant turns since the last compaction before preparing
+  min_prepare_growth_ratio: 0.15                    # Auto-gate: minimum prompt regrowth fraction since the last compaction before preparing
   hygiene_hard_message_limit: 5000                  # Gateway safety valve — see below
   hygiene_timeout_seconds: 30                       # Max seconds of NO summary-model output before hygiene compression is cut off
   hygiene_total_ceiling_seconds: 600                # Absolute cap on the hygiene wait even while tokens are still streaming
@@ -1192,6 +1194,7 @@ compression:
   proactive_prune_tokens: 0                         # Tokens trigger for the no-LLM tool-result prune (0 = off; see below)
   proactive_prune_min_result_chars: 8000            # Prune's summarize pass only touches tool results larger than this (clamped >= 200)
   proactive_prune_min_reclaim_tokens: 4096          # Prune only commits when it reclaims at least this many tokens (0 = commit any)
+  proactive_prune_rearm_tokens: 0                   # Regrowth runway (tokens) before another proactive prune commits (0 = trigger size)
 
 # The summarization model/provider is configured under auxiliary:
 auxiliary:
@@ -3388,7 +3391,14 @@ delegation:
   #     provider:
   #       sort: throughput
   max_iterations: null                      # Tool-calling turns per child; null = unlimited (default), same values as agent.max_turns, a positive int caps.
+  child_soft_request_budget: 60             # Completed model calls before appending a cache-safe wrap-up notice (0 = off).
+  child_hard_request_budget: 120            # Hard request cap per child returning partial findings with exit_reason="budget_exhausted" (0 = off).
+  child_token_budget: 0                     # Optional per-child prompt+completion token cap (0 = off).
+  child_budget_notice: true                 # Append wrap-up notice to the newest tool result when child_soft_request_budget is reached.
   max_concurrent_children: 10               # Parallel children per batch and concurrent background units (floor 1, no ceiling).
+  max_queued_children: 20                   # Bounded FIFO admission queue for background units beyond max_concurrent_children (0 = disabled).
+  release_slot_on_human_wait: true          # Release a concurrency slot while a background unit awaits human input.
+  max_pending_human_escalations: 5          # Max pending awaiting-human units per profile before FIFO dequeues pause.
   prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when the first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
   worktree_isolation: false                 # Give each child its own git worktree branched from HEAD (local backend + git repos only; inspired by Muse Code). See Subagent Delegation → Worktree Isolation.
   max_spawn_depth: 1                        # Delegation tree depth cap (floor 1, no ceiling). 1 = flat (default): parent spawns leaves that cannot delegate. 2 = orchestrator children can spawn leaf grandchildren. 3 = three levels.
@@ -3432,6 +3442,26 @@ The delegation provider uses the same credential resolution as CLI/gateway start
 **Width and depth:** `max_concurrent_children` caps how many subagents run in parallel per batch (default `10`, floor of 1, no ceiling). When the model submits a `tasks` array longer than the cap, `delegate_task` returns a tool error explaining the limit rather than silently truncating. `max_spawn_depth` controls the delegation tree depth (floor of 1, no ceiling). At the default `1`, delegation is flat: children cannot spawn grandchildren. Raise to `2` so children can spawn leaf grandchildren; `3` for three-level trees. The runtime decides from depth which children may delegate (`delegate_task` has no `role` parameter); `orchestrator_enabled: false` makes every child a leaf regardless. Cost scales multiplicatively — at `max_spawn_depth: 3` with `max_concurrent_children: 3`, the tree can reach 3×3×3 = 27 concurrent leaf agents. See [Subagent Delegation → Depth Limit and Nested Orchestration](features/delegation.md#depth-limit-and-nested-orchestration) for usage patterns.
 
 **Child process notifications:** background processes started by subagents route their completion/watch notifications to the parent conversation, but those are **suppressed** there by default — the child's consolidated result is the deliverable. Set `delegation.surface_child_process_notifications: true` to deliver them (with subagent attribution). Delegation results themselves are never suppressed. See [Subagent Delegation → Child background-process notifications](features/delegation.md#child-background-process-notifications).
+
+### Exploration Budget & Convergence Gate
+
+`exploration_budget` nudges broad `read_file`/`search_files` streaks to focus on core files or summarize findings (compatible with both edit tasks and read-only Q&A). `convergence_gate` appends a cache-safe `[converged]` reminder after a landed edit passes an unmasked verification command and resets at the start of every new user turn. Both keep `hard_gate: false` by default so sessions are never blocked mid-task.
+
+```yaml
+exploration_budget:
+  enabled: true
+  soft_calls: 5
+  hard_calls: 10
+  search_repeat_limit: 2
+  file_read_repeat_limit: 2
+  reads_per_dir_limit: 6
+  hard_gate: false
+
+convergence_gate:
+  enabled: true
+  max_calls: 2
+  hard_gate: false
+```
 
 **Prompt-cache warm-up for batches:** siblings in one `tasks` batch send the same tools and system-prompt scaffold; only the first user message differs (it carries each task's `context` and goal). Started together, each child's first request misses the provider's prompt cache and pays the full prefix. With `prefix_stagger_seconds: N` the first child starts at once and the siblings on its provider/model wait until its first response starts streaming (by then its request has written the cache), until it finishes, or N seconds, whichever comes first. N is a cap on that one wait, not a spacing between children: siblings normally start about one time-to-first-token after the leader, whatever N is. The cost is roughly one time-to-first-token added to the batch; routes Hermes does not prompt-cache (most non-Anthropic models) and siblings routed to a different model start without waiting. The leader is always the batch's first task: when task 0 is on an uncached or different route, the batch is not gated even if later tasks share a cached route, and a one-task unit (e.g. under `independent_completions`) never waits. Off (`0`) by default.
 

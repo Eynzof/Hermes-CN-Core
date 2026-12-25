@@ -112,17 +112,69 @@ class InsightsEngine:
         message_stats = self._get_message_stats(cutoff, source)
         if not sessions:
             return {"days": days, "source_filter": source, "empty": True, "overview": {}, "models": [], "platforms": [], "tools": [],
-                    "skills": self._compute_skill_breakdown([]), "activity": {}, "top_sessions": []}
+                    "skills": self._compute_skill_breakdown([]), "activity": {}, "top_sessions": [], "ledger": None}
         models = self._compute_model_breakdown(sessions, cutoff, source)
+        ledger = self._compute_ledger_summary(sessions)
+        overview = self._compute_overview(sessions, message_stats, models)
+        overview["tokens_per_verified_success"] = ledger.get("tokens_per_verified_success") if ledger else None
         return {
             "days": days, "source_filter": source, "empty": False, "generated_at": time.time(),
-            "overview": self._compute_overview(sessions, message_stats, models),
+            "overview": overview,
             "models": models,
             "platforms": self._compute_platform_breakdown(sessions),
             "tools": self._compute_tool_breakdown(tool_usage),
             "skills": self._compute_skill_breakdown(skill_usage),
             "activity": self._compute_activity_patterns(sessions),
             "top_sessions": self._compute_top_sessions(sessions),
+            "ledger": ledger,
+        }
+
+    def _compute_ledger_summary(self, sessions: list[dict]) -> dict[str, Any] | None:
+        """Lineage-aware token ledger summary across the report's root sessions."""
+        try:
+            from agent.session_token_ledger import _empty_usage, build_session_ledger
+            from hermes_state_usage import has_usage_source, root_session_ids
+        except Exception:  # health: allow BLE001 -- ledger import is optional; insights renders without it
+            return None
+        ids = [str(s["id"]) for s in sessions if s.get("id")]
+        if not ids:
+            return None
+        source = self.persistence if has_usage_source(self.persistence) else self.db
+        roots = root_session_ids(source, ids)
+        main_total = _empty_usage()
+        aux_total: dict[str, dict[str, Any]] = {}
+        children_total = _empty_usage()
+        total_tokens = 0
+        weighted = 0.0
+        cost = 0.0
+        verified = 0
+        for sid in roots:
+            ledger = build_session_ledger(
+                sid, session_db=self.db, persistence=self.persistence, include_children=True,
+            )
+            usage = ledger.usage
+            for field in main_total:
+                main_total[field] += (usage.get("main") or {}).get(field, 0)
+                children_total[field] += sum(
+                    (child.get(field) or 0) for child in (usage.get("children") or {}).values())
+            for task, row in (usage.get("aux") or {}).items():
+                bucket = aux_total.setdefault(task, _empty_usage())
+                for field in bucket:
+                    bucket[field] += row.get(field, 0)
+            total_tokens += ledger.total_tokens
+            weighted += ledger.weighted_tokens
+            cost += ledger.cost_usd
+            verified += ledger.verified_turns
+        return {
+            "sessions": len(roots),
+            "total_tokens": total_tokens,
+            "weighted_tokens": round(weighted, 2),
+            "cost_usd": round(cost, 8),
+            "verified_successes": verified,
+            "tokens_per_verified_success": (total_tokens / verified) if verified > 0 else None,
+            "main": main_total,
+            "aux": aux_total,
+            "children": children_total,
         }
 
     def get_usage_breakdown(self, days: int = 30, source: str | None = None) -> dict[str, Any]:
@@ -438,6 +490,28 @@ class InsightsEngine:
                                           "  Unknown:            {} session(s) (no pricing data)"))
         if cost_lines:
             lines += self._section("💰 Cost") + cost_lines + [""]
+        ledger = report.get("ledger")
+        if ledger:
+            tps = ledger.get("tokens_per_verified_success")
+            tps_text = f"{tps:,.1f}" if tps is not None else "n/a"
+            aux_tokens = sum(
+                (row.get("input_tokens", 0) + row.get("output_tokens", 0)
+                 + row.get("cache_read_tokens", 0) + row.get("cache_write_tokens", 0))
+                for row in (ledger.get("aux") or {}).values())
+            children = ledger.get("children") or {}
+            children_tokens = sum(
+                children.get(k, 0) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))
+            lines += self._section("🧾 Verified Token Ledger") + [
+                f"  Tokens/verified success: {tps_text:<18}  Verified successes: {ledger.get('verified_successes', 0):,}",
+                f"  Raw tokens: {ledger.get('total_tokens', 0):,}  Weighted: {ledger.get('weighted_tokens', 0):,.0f}"
+                f"  Aux: {aux_tokens:,}  Children: {children_tokens:,}",
+            ]
+            if ledger.get("aux"):
+                aux_desc = ", ".join(
+                    f"{task}={row.get('input_tokens', 0) + row.get('output_tokens', 0):,}"
+                    for task, row in sorted(ledger["aux"].items()))
+                lines.append(f"  Aux by task: {aux_desc}")
+            lines.append("")
         if report["models"]:
             lines += self._section("🤖 Models Used") + [f"  {'Model':<30} {'Sessions':>8} {'Tokens':>12}"]
             lines += [f"  {m['model'][:28]:<30} {m['sessions']:>8} {m['total_tokens']:>12,}" for m in report["models"]] + [""]

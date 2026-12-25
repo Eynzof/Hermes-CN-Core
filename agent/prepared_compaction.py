@@ -299,6 +299,32 @@ class PreparedCompaction:
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
         self._restored_for: Optional[str] = None  # the session whose saved summary was looked up
         self._restored_unchecked = False  # a restored candidate not yet checked against the live transcript
+        self._counts: dict[str, int] = {
+            "started": 0, "completed": 0, "cancelled": 0, "failed": 0,
+            "spliced": 0, "skipped_busy": 0, "wasted_tokens": 0,
+        }
+
+    def _bump(self, key: str, delta: int = 1) -> None:
+        with self._lock:
+            self._counts[key] = self._counts.get(key, 0) + int(delta)
+
+    def snapshot(self) -> dict[str, int]:
+        """Local observation counters for prepared-compaction passes."""
+        with self._lock:
+            return dict(self._counts)
+
+    @staticmethod
+    def _tokens_of(entry: Optional[PreparedSummary]) -> int:
+        telemetry = getattr(entry, "telemetry", None)
+        if not isinstance(telemetry, dict):
+            return 0
+        total = 0
+        for key in ("aux_prompt_tokens", "aux_output_reservation"):
+            try:
+                total += max(0, int(telemetry.get(key) or 0))
+            except (TypeError, ValueError):
+                pass
+        return total
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -306,6 +332,7 @@ class PreparedCompaction:
         with self._lock:
             taken, self._taken = self._taken, None
         if taken is not None:
+            self._bump("wasted_tokens", self._tokens_of(taken))
             _record("discarded", reason="compaction_aborted", wait_seconds=taken.waited, origin=_origin(taken))
 
     def discard(self, reason: str, code: str = "session_boundary") -> None:
@@ -320,6 +347,8 @@ class PreparedCompaction:
                 self._boundaries += 1
         if entry is not None or pending is not None:
             _record("discarded", reason=code, origin=_origin(entry))
+        if entry is not None:
+            self._bump("wasted_tokens", self._tokens_of(entry))
         dropped = entry or (pending.window if pending is not None else None)
         if dropped is not None:
             logger.info(
@@ -465,7 +494,9 @@ class PreparedCompaction:
         if reason is not None or entry is None:
             if entry is not None or pending is not None:
                 logger.info("prepared compaction: splice miss session=%s reason=%s", session_id, reason)
-                if reason.code != "discarded_while_waiting":  # the discard() that woke the wait counted it
+                if entry is not None:
+                    self._bump("wasted_tokens", self._tokens_of(entry))
+                if reason is not None and reason.code != "discarded_while_waiting":  # the discard() that woke the wait counted it
                     _record("discarded", reason=reason.code, wait_seconds=waited, origin=_origin(entry))
             return None
         logger.info(
@@ -536,6 +567,16 @@ class PreparedCompaction:
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
         if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
             return True
+        if getattr(compressor, "_prepare_ahead_mode", None) == "auto":
+            last_tokens = int(getattr(compressor, "_last_compaction_prompt_tokens", 0) or 0)
+            growth_ratio = float(getattr(compressor, "_min_prepare_growth_ratio", 0.15) or 0.0)
+            min_growth = max(2000, int(band_floor * max(0.0, growth_ratio)))
+            if tokens < last_tokens + min_growth:
+                return True
+            min_turns = max(0, int(getattr(compressor, "_min_prepare_turns", 2) or 0))
+            completed = int(getattr(compressor, "_assistant_turns_since_compaction", 0) or 0)
+            if completed < min_turns:
+                return True
         now = time.monotonic()
         return now < compressor._summary_failure_cooldown_until or now < self._retry_after
 
@@ -571,6 +612,7 @@ class PreparedCompaction:
             if not _slots.acquire(blocking=False):
                 if self._busy_window != (window.session_id, start, end):  # count refused passes, not tool batches
                     self._busy_window = (window.session_id, start, end)
+                    self._bump("skipped_busy")
                     _record("skipped_busy", origin=origin)
                 return None
             with self._lock:
@@ -592,6 +634,7 @@ class PreparedCompaction:
                 self._run_pass, name="compaction-prepare", args=(worker, copy.deepcopy(turns), focus, token, origin),
             )
             thread.start()
+            self._bump("started")
             _record("pass_started", origin=origin)
             return thread
         except Exception:
@@ -665,6 +708,12 @@ class PreparedCompaction:
                         )
             token.done.set()
             _slots.release()
+            if event == "pass_completed":
+                self._bump("completed")
+            elif event == "pass_cancelled":
+                self._bump("cancelled")
+            else:
+                self._bump("failed")
             _record(
                 event, origin=origin, reason=token.cancel_reason if event == "pass_cancelled" else None,
                 failure_class=failure_class,
@@ -739,9 +788,12 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
     telemetry = getattr(compressor, "_active_compression_telemetry", None)
     if state is not None:
         with state._lock:
-            if state._taken is prepared:
+            spliced = state._taken is prepared
+            if spliced:
                 state._taken = None
             state.spliced_attempt_id = telemetry.get("attempt_id") if isinstance(telemetry, dict) else None
+        if spliced:
+            state._bump("spliced")
     compressor._record_summary_success(prepared.body)
     for name, value in ({} if prepared.restored else prepared.call_state).items():
         setattr(compressor, name, value)

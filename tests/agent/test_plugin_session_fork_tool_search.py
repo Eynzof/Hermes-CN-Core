@@ -193,9 +193,11 @@ def test_probe_repro_a_plugin_tool_in_a_core_toolset_is_deferred_and_still_reach
         assembled = _names(model_tools.get_tool_definitions(enabled_toolsets=["skills"], quiet_mode=True))
     assert "cw_offer" not in assembled
     assert {"tool_call", "tool_describe", "tool_search"} <= set(assembled)
-    # Under P-076's first-class whitelist the core skills tools are second-class too: they are
-    # reachable through the bridge rather than sent eagerly.
-    assert not {n for n in assembled if n.startswith("skill")}
+    # skill_view rides with the first-class whitelist (the prompt tells the model to load a
+    # skill by name); the rest of the skills toolset is second-class and reaches the model
+    # through the bridge rather than being sent eagerly.
+    assert "skill_view" in assembled
+    assert not {n for n in assembled if n.startswith("skill") and n != "skill_view"}
     with patch("tools.tool_search.load_config", lambda: ToolSearchConfig.from_raw({"enabled": "on"})), \
             patch("model_tools.check_toolset_requirements", return_value={}), patch("agent.process_bootstrap.OpenAI"):
         parent = AIAgent(api_key="k", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,

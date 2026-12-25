@@ -21,8 +21,9 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.output_decode import make_stream_decoder
-from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
-from terminal_backends.process_registry_windows_shell import _git_bash_background_command, _windows_powershell_bg_argv  # [CN-fork] P-016/P-019, P-131
+from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _resolve_shell, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
+from terminal_backends.process_registry_shell import posix_pwsh_spawn_argv as _posix_pwsh_spawn_argv, windows_spawn_argv as _windows_spawn_argv
+from terminal_backends.shell_modes import shell_for_spawn as _shell_for_spawn
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -724,26 +725,22 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return tempfile.gettempdir()
 
-    def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
-        """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
-        sourced, user tools on PATH), wrapped in a transient systemd scope when we are
-        the supervised gateway (own cgroup: an OOM kills only the worker, not the
-        gateway and its messaging control plane)."""
-        pwsh_argv = _windows_powershell_bg_argv(session.command, session.cwd)
-        if pwsh_argv is not None:
-            return pwsh_argv
-        argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+    def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str,
+                    shell: tuple[str, str] | None = None) -> list[str]:
+        """Login-shell argv for *safe_command*, wrapped in a transient systemd scope when supervised."""
+        if _IS_WINDOWS:
+            return _windows_spawn_argv(shell, session, safe_command, resolve=_resolve_shell)
+        argv = (_posix_pwsh_spawn_argv(shell, session, safe_command)
+                if shell is not None and shell[0] in ("pwsh", "powershell")
+                else [_find_shell(), "-lic", f"set +m; {safe_command}"])
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
             return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
         if in_supervised_gateway:
-            # Under a supervisor but no private cgroup: a worker OOM can still take
-            # the whole gateway down.
-            logger.debug(
-                "%s background executor not isolated in a systemd scope "
-                "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
+            logger.debug("%s background executor not isolated in a systemd scope (systemd-run --user unavailable); "
+                         "worker shares the gateway cgroup.", label)
         return argv
 
     @staticmethod
@@ -770,7 +767,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._running[session.id] = session
         self._write_checkpoint()
 
-    def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
+    def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict,
+                         shell_mode: str | None = None) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).
         Raises ImportError when no PTY backend is installed and re-raises any spawn
         failure; ``spawn_local`` falls back to pipe mode in both cases."""
@@ -778,7 +776,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             from winpty import PtyProcess as _PtyProcessCls
         else:
             from ptyprocess import PtyProcess as _PtyProcessCls
-        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY")
+        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY", shell=_shell_for_spawn(shell_mode))
         pty_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             pty_env = systemd_user_bus_env(pty_env)
@@ -797,7 +795,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def spawn_local(
         self, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         env_vars: dict | None = None, use_pty: bool = False, owner_task_id: str = "",
-        persist_on_release: bool = False, restore_login_path: bool = False) -> ProcessSession:
+        persist_on_release: bool = False, restore_login_path: bool = False,
+        shell_mode: str | None = None) -> ProcessSession:
         """Spawn a background process locally (TERMINAL_ENV=local; other backends: spawn_via_env()).
         ``use_pty`` asks ptyprocess/pywinpty for a pseudo-terminal; on failure: pipe + ``pty_fallback``.
         ``persist_on_release``: no agent kill sweeps (#41225); ``restore_login_path``: re-add reset PATH dirs (#56634)."""
@@ -806,8 +805,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         from terminal_backends.sudo import _rewrite_compound_background as _rewrite_bg
 
         shell_command = _rewrite_bg(command)
-        if _IS_WINDOWS:  # [CN-fork] P-131: same order as the foreground path (compound rewrite, then bash_fix)
-            shell_command = _git_bash_background_command(shell_command)
         safe_command = _append_dropped_path_entries(shell_command, self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
                                     persist_on_release=persist_on_release)
@@ -816,7 +813,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         log = worker_output_log(session.id)
         if use_pty and log is None:
             try:
-                return self._spawn_local_pty(session, safe_command, env_vars)
+                return self._spawn_local_pty(session, safe_command, env_vars, shell_mode=shell_mode)
             except ImportError:
                 session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
@@ -835,7 +832,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
         spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
-                                      unit_suffix, "Local")
+                                      unit_suffix, "Local", shell=_shell_for_spawn(shell_mode))
         spawn_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             spawn_env = systemd_user_bus_env(spawn_env)

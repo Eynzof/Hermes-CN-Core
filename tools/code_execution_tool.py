@@ -161,10 +161,10 @@ _TOOL_STUBS = {
     "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = None, patch: str = None, cross_profile: bool = False',
         '"""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
-    # [CN-fork] P-049: token_kill (rtk rewrite) and max_lines (output post-process) reach sandbox scripts too.
-    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None",
-        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
-        '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines}'),
+    # [CN-fork] P-049/P-174: token_kill, max_lines, and per-call shell reach sandbox scripts too.
+    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None, shell: str = None",
+        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code". shell="auto" (default) picks bash or PowerShell from the command; "bash"/"pwsh" force one."""',
+        '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines, "shell": shell}'),
 }
 
 

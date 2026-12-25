@@ -111,6 +111,23 @@ def test_two_shell_host_keeps_the_default_for_a_neutral_command(monkeypatch):
     assert result.dual is True
 
 
+def test_two_shell_host_routes_posix_command_with_windows_path_to_bash(monkeypatch):
+    _fake_host(monkeypatch, WINDOWS_BOTH)
+    result = sm.resolve_auto_shell(r"rm -rf C:\Users\alice\AppData\Local\Temp\demo-dir")
+    assert result.mode == sm.MODE_BASH
+    assert result.detected is True
+    assert result.dual is True
+
+
+def test_two_shell_host_does_not_hijack_neutral_command_with_windows_path(monkeypatch):
+    _fake_host(monkeypatch, WINDOWS_BOTH)
+    for command in (r"git -C C:\repo status", r"echo hi > C:\out.txt"):
+        result = sm.resolve_auto_shell(command)
+        assert result.mode == sm.MODE_BASH, (command, result)
+        assert result.detected is False, (command, result)
+        assert result.dual is True, (command, result)
+
+
 def test_configured_mode_pins_auto_without_detecting(monkeypatch):
     _fake_host(monkeypatch, WINDOWS_BOTH)
     monkeypatch.setenv("HERMES_SHELL_TYPE", "pwsh")

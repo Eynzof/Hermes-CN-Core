@@ -47,8 +47,10 @@ from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret
 from hermes_cli._startup_fast import project_root_str
 from terminal_backends._process_bash_command import _prepare_bash_cmd
 from terminal_backends.bash_fix import fix_bash_command
+from terminal_backends import local_shell_mode as _shell_mode
 from terminal_backends.process_pwsh import pwsh_transform
 from terminal_backends.pwsh_fix import fix_pwsh_command
+from terminal_backends.shell_modes import resolve_shell_for_mode, shell_type_mode
 from terminal_backends.windows_env import refresh_env_from_registry
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
 
@@ -1954,11 +1956,15 @@ class LocalEnvironment(BaseEnvironment):
                 continue
         return {n for n in names if isinstance(n, str)}
 
-    def __init__(self, cwd: str = "", timeout: int = 60, env: dict | None = None, persistent: bool = True):
+    def __init__(self, cwd: str = "", timeout: int = 60, env: dict | None = None, persistent: bool = True,
+                 shell_mode: str | None = None):
         super().__init__(cwd=_resolve_local_initial_cwd(cwd), timeout=timeout, env=env, persist_env=persistent)
         self._secret_handoff = SecretHandoff()
-        # [CN-fork P-016/P-019] Windows: Git Bash → pwsh → powershell.exe; POSIX: bash.
-        self._shell_type, self._shell_path = _resolve_shell()
+        # [CN-fork P-016/P-019/P-174] Windows: Git Bash → pwsh → powershell.exe; POSIX: bash.
+        # An explicit ``shell_mode`` resolves strictly and raises ShellModeUnavailable when absent.
+        self._shell_type, self._shell_path = _resolve_shell() if shell_mode is None else resolve_shell_for_mode(shell_mode)
+        self.shell_mode = shell_type_mode(self._shell_type)
+        self._shell_profiles: dict[str, tuple[str, str]] = {self.shell_mode: (self._shell_type, self._shell_path)}
         # [CN-fork P-042] persistent PowerShell session / cmd.exe fast path (opt-in,
         # Windows + PowerShell only; both resolvers return False for bash).
         self._pwsh_session = None
@@ -1966,6 +1972,14 @@ class LocalEnvironment(BaseEnvironment):
         self._pwsh_session_reuse = _resolve_pwsh_session_reuse(self._shell_type)
         self._cmd_fast_path = _resolve_cmd_fast_path(self._shell_type)
         self.init_session()
+
+    def _effective_shell(self) -> tuple[str, str]:
+        """``(shell_type, shell_path)`` for the command in flight (P-174)."""
+        return _shell_mode.effective_shell(self)
+
+    def _effective_shell_type(self) -> str:
+        """The shell type (``bash`` / ``pwsh`` / ``powershell``) in effect now."""
+        return _shell_mode.effective_shell_type(self)
 
     def _secret_dump_args(self) -> dict:
         """Secret exports leave the snapshot file through a pipe ``_run_bash`` hands the shell and
@@ -2046,14 +2060,15 @@ class LocalEnvironment(BaseEnvironment):
 
         _PS_MAX_CMDLINE = 30000
         _tmp_ps1 = None
+        shell_path = self._effective_shell()[1]
         if len(cmd_string) > _PS_MAX_CMDLINE:
             fd, tmp_path = tempfile.mkstemp(suffix=".ps1", prefix="hermes_cmd_")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(cmd_string)
             _tmp_ps1 = tmp_path
-            args = [self._shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-File", tmp_path]
+            args = [shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-File", tmp_path]
         else:
-            args = [self._shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-C", cmd_string]
+            args = [shell_path, "-NoP", "-NonI", "-Exec", "Bypass", "-NoL", "-C", cmd_string]
         run_env = _make_run_env(self.env)
         safe_cwd = self._spawn_cwd()
 
@@ -2131,7 +2146,7 @@ class LocalEnvironment(BaseEnvironment):
         # the user's command.  When running PowerShell 7 (``pwsh``) natively,
         # skip the transform entirely — PS7 supports all modern operators
         # natively.
-        if self._shell_type != "pwsh":
+        if self._effective_shell_type() != "pwsh":
             command, transform_warnings = pwsh_transform(command)
             pwsh_warnings.extend(transform_warnings)
         self._pwsh_warnings = pwsh_warnings
@@ -2218,7 +2233,7 @@ class LocalEnvironment(BaseEnvironment):
             elif fix.changed:
                 command = fix.command
                 pwsh_warnings.append(fix.warning)
-        if self._shell_type != "pwsh":
+        if self._effective_shell_type() != "pwsh":
             command, transform_warnings = pwsh_transform(command)
             pwsh_warnings.extend(transform_warnings)
         self._pwsh_warnings = pwsh_warnings
@@ -2271,7 +2286,7 @@ class LocalEnvironment(BaseEnvironment):
             refresh_env_from_registry()
             run_env = _make_run_env(self.env)
             session = PowerShellSession(
-                shell_path=self._shell_path,
+                shell_path=self._effective_shell()[1],
                 cwd=_resolve_safe_cwd(self.cwd),
                 env=run_env,
                 default_timeout=float(self.timeout),
@@ -2445,90 +2460,22 @@ class LocalEnvironment(BaseEnvironment):
         output_callback=None,
         wait_for_pattern: str | None = None,
         promote_on_timeout: bool = False,
+        shell_mode: str | None = None,
     ) -> dict:
-        """Execute a command via the fastest eligible path (P-042).
+        """Execute a command via the fastest eligible path (P-042 / P-174).
 
-        Order: the persistent PowerShell session (opt-in, warm ~1-5ms) → the
-        opt-in cmd.exe fast path for trivial builtins (spawn ~10-20ms) → the
-        unchanged spawn-per-call path in :meth:`BaseEnvironment.execute`.  Both
-        fast paths are OFF by default and fall through to spawn on anything they
-        can't serve (stdin present, non-PowerShell shell, ineligible command).
+        ``shell_mode`` runs THIS command under ``bash`` or ``pwsh`` regardless of
+        the environment's own shell; the fast-path ladder and mode bookkeeping live
+        in :mod:`terminal_backends.local_shell_mode`.
         """
-        if (
-            self._pwsh_session_reuse
-            and stdin_data is None
-            and not bounded_capture
-            and output_callback is None
-            and not wait_for_pattern
-            and not promote_on_timeout
-            and self._shell_type in ("powershell", "pwsh")
-        ):
-            try:
-                return self._execute_via_session(
-                    command,
-                    cwd,
-                    timeout=timeout,
-                    rewrite_compound_background=rewrite_compound_background,
-                )
-            except _SessionFallback as exc:
-                logger.info(
-                    "PowerShell session fast path declined (%s); using spawn.", exc
-                )
-            except Exception as exc:
-                # wedge the tool; the spawn path is the safety net.
-                logger.warning(
-                    "PowerShell session execute failed (%s); using spawn.",
-                    exc,
-                    exc_info=True,
-                )
-        # [CN-fork P-042 #3] cmd.exe fast path (opt-in, spawn-model) — considered
-        # only when the session path didn't serve the call.  Narrow eligibility
-        # keeps behaviour identical to PowerShell; anything else falls through.
-        if (
-            self._cmd_fast_path
-            and stdin_data is None
-            and not bounded_capture
-            and output_callback is None
-            and not wait_for_pattern
-            and not promote_on_timeout
-            and self._shell_type in ("powershell", "pwsh")
-            and _cmd_fast_path_eligible(command)
-        ):
-            try:
-                return self._execute_via_cmd(command, cwd, timeout=timeout)
-            except _SessionFallback as exc:
-                logger.info("cmd fast path declined (%s); using spawn.", exc)
-            except Exception as exc:
-                logger.warning(
-                    "cmd fast path failed (%s); using spawn.", exc, exc_info=True
-                )
-        kwargs = {"yield_handler": yield_handler} if yield_handler is not None else {}
-        if output_callback is not None:
-            kwargs["output_callback"] = output_callback
-        if wait_for_pattern:
-            kwargs["wait_for_pattern"] = wait_for_pattern
-        if promote_on_timeout:
-            kwargs["promote_on_timeout"] = True
-        result = super().execute(
-            command,
-            cwd,
-            timeout=timeout,
-            stdin_data=stdin_data,
+        return _shell_mode.execute(
+            self, command, cwd, timeout=timeout, stdin_data=stdin_data,
             rewrite_compound_background=rewrite_compound_background,
-            bounded_capture=bounded_capture,
-            allow_cwd_fallback=allow_cwd_fallback,
-            **kwargs,
+            bounded_capture=bounded_capture, yield_handler=yield_handler,
+            allow_cwd_fallback=allow_cwd_fallback, output_callback=output_callback,
+            wait_for_pattern=wait_for_pattern, promote_on_timeout=promote_on_timeout,
+            shell_mode=shell_mode,
         )
-        # [CN-fork P-037/P-052] surface PowerShell down-level / bash_fix rewrites once.
-        pwsh_warnings = getattr(self, "_pwsh_warnings", None)
-        if pwsh_warnings and isinstance(result, dict):
-            result["pwsh_warnings"] = pwsh_warnings
-        self._pwsh_warnings = None
-        bash_fix_warnings = getattr(self, "_bash_fix_warnings", None)
-        if bash_fix_warnings and isinstance(result, dict):
-            result["bash_fix_warnings"] = bash_fix_warnings
-        self._bash_fix_warnings = None
-        return result
 
     def _read_cwd_file(self, result: dict) -> None:
         """Session / cmd fast paths: the wrapper persisted the cwd to ``self._cwd_file``."""
@@ -2562,14 +2509,14 @@ class LocalEnvironment(BaseEnvironment):
         (P-052: native POSIX words get Git Bash fallbacks, backslash paths normalized)
         and ``MSYSTEM`` neutralization, then the official bash wrapper. Off Windows the
         command is passed through byte-for-byte."""
-        if getattr(self, "_shell_type", "bash") in ("powershell", "pwsh"):
+        if self._effective_shell_type() in ("powershell", "pwsh"):
             return self._wrap_command_powershell(command, cwd)
         if sys.platform == "win32":
             bash_fix_result = fix_bash_command(command)
             command = bash_fix_result.command
             if bash_fix_result.changed:
                 self._bash_fix_warnings = bash_fix_result.warning
-            command = _with_msystem_neutralized(command, getattr(self, "_shell_path", None))
+            command = _with_msystem_neutralized(command, self._effective_shell()[1])
         return super()._wrap_command(command, cwd, cwd_fallback=cwd_fallback)
 
     def _desktop_cli_dir_for_shell(self) -> str | None:
@@ -2616,9 +2563,10 @@ class LocalEnvironment(BaseEnvironment):
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
-        if getattr(self, "_shell_type", "bash") in ("powershell", "pwsh"):
+        shell_type, shell_path = self._effective_shell()
+        if shell_type in ("powershell", "pwsh"):
             return self._run_powershell(cmd_string, login=login, timeout=timeout, stdin_data=stdin_data)
-        bash = _find_bash()
+        bash = shell_path or _find_bash()
         # [CN-fork] Windows: unquoted backslashes → ``/`` so ``src\\pkg\\x`` survives ``bash -c``.
         cmd_string = _prepare_bash_cmd(cmd_string)
         run_env = _make_run_env(self.env)

@@ -27,6 +27,10 @@ from tests.ci.desktop_release_roles import (
     native_builds, needs_of,
 )
 
+from tests import shells
+
+_BASH = shells.bash()
+
 _REPO = Path(__file__).resolve().parents[2]
 _WORKFLOW = _REPO / ".github" / "workflows" / "desktop-bundled-release.yml"
 _SIGNING_ENV = "release-signing"
@@ -303,7 +307,7 @@ def test_downloadable_native_builds_refuse_to_ship_unsigned(tmp_path: Path):
             env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path)}
             env.update({name: "" for name in names})
             env.update(values)
-            return subprocess.run(["bash", "-euo", "pipefail", "-c", step["run"]], env=env,
+            return subprocess.run([_BASH, "-euo", "pipefail", "-c", step["run"]], env=env,
                                   capture_output=True, text=True, timeout=60, check=False)
 
         proc = run()

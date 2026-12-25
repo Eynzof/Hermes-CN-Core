@@ -12,6 +12,8 @@ import pytest
 from tools.process_registry import ProcessRegistry, ProcessSession
 from tools.process_registry_env_log import parse_log_delta_reply
 
+from tests import shells
+
 
 @pytest.fixture()
 def registry(monkeypatch):
@@ -65,11 +67,19 @@ class TestEnvPollerIncrementalRead:
         patterns at the seam). Every prefix of a mixed ASCII/2/3/4-byte
         string must come back decodable, with at most 3 bytes held back and
         nothing held back once the trailing character is complete. The pid
-        file names this test process, so the command sees a running process.
+        file names a live process the local shell can see, so the command reports
+        `run`.
         """
         full = "hé😀中a\n€bz🚀".encode()
         log, pid = tmp_path / "bg.log", tmp_path / "bg.pid"
-        pid.write_text(f"{os.getpid()}\n")
+        # A pid the local sh can address: MSYS's `kill` has its own pid space, so a
+        # Windows pid (os.getpid()) reads as gone there. `$!` is the pid of a process
+        # that shell started, in whichever space that shell uses.
+        live = subprocess.run(
+            [shells.bash(), "-c", "sleep 30 >/dev/null 2>&1 & echo $!"],
+            capture_output=True, text=True, timeout=30, check=False,
+        ).stdout.strip()
+        pid.write_text(f"{live}\n")
         q = lambda p: shlex.quote(str(p))
         command = ProcessRegistry._log_delta_command(q(log), 0, q(pid), q(tmp_path / "bg.exit"))
         for n in range(1, len(full) + 1):
@@ -332,7 +342,9 @@ class TestEnvPollerIncrementalRead:
         log = tmp_path / "bg.log"
         log.write_bytes(b"ok\xc3")
         (tmp_path / "bg.exit").write_text("0\n")
-        (tmp_path / "bg.pid").write_text("")  # no pid: reads as exited
+        # A pid nothing owns: empty reads as ALIVE under MSYS's `kill -0`, so name one
+        # no process can have. Either way the poller must take its exit branch.
+        (tmp_path / "bg.pid").write_text("4294967\n")
         q = lambda p: shlex.quote(str(p))
         cmd = ProcessRegistry._log_delta_command(q(log), 0, q(tmp_path / "bg.pid"), q(tmp_path / "bg.exit"))
         out = subprocess.run(["sh", "-c", cmd], capture_output=True, timeout=30, check=False).stdout

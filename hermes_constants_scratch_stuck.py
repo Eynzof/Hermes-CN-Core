@@ -150,7 +150,9 @@ def rmtree_collecting_permission_errors(entry: Path) -> list[str]:
             if blocker not in blockers:
                 blockers.append(blocker)
 
-    if sys.version_info >= (3, 12):
+    # requires-python still allows 3.11 (the update path, which imports this helper's callers),
+    # where rmtree(onerror=...) is the only supported spelling.
+    if sys.version_info >= (3, 12):  # noqa: UP036
         shutil.rmtree(entry, onexc=_onexc)
     else:  # pragma: no cover - 3.11
         shutil.rmtree(entry, onerror=lambda f, p, info: _onexc(f, p, info[1]))

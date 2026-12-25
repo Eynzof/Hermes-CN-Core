@@ -992,3 +992,31 @@ class TestConversationStartedTwoLine:
         vol = self._volatile(agent)
         assert "Conversation started:" not in vol
         assert "as of the last context rebuild" not in vol
+
+
+def _response_language_prompt(monkeypatch, value):
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(Path(__file__).resolve().parent))
+    agent = _make_agent(platform="cli", _response_language=value)
+    return build_system_prompt_parts(agent)
+
+
+@pytest.mark.parametrize("value", ["", "auto", "AUTO", None])
+def test_response_language_default_emits_no_forced_language(monkeypatch, value):
+    parts = _response_language_prompt(monkeypatch, value)
+    full = "\n\n".join(parts.values())
+    assert "Always respond in" not in full
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("Chinese", "Always respond in Chinese."),
+    ("zh", "Always respond in Chinese."),
+    ("zh-CN", "Always respond in Chinese."),
+    ("zh-tw", "Always respond in Traditional Chinese."),
+    ("en", "Always respond in English."),
+    ("French", "Always respond in French."),
+])
+def test_response_language_injects_directive_into_stable_tier(monkeypatch, value, expected):
+    parts = _response_language_prompt(monkeypatch, value)
+    assert expected in parts["stable"]
+    assert "Always respond in" not in parts["volatile"]

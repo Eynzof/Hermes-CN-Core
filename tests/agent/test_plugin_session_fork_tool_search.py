@@ -59,6 +59,19 @@ def register(ctx):
 '''
 
 
+@pytest.fixture(autouse=True)
+def _bridge_config(monkeypatch):
+    """These tests exercise fork carrier mechanics, not the activation gate: pin Tool Search on
+    and let tool_call reach deferred tools without a preceding tool_search (P-077 auto gate)."""
+    from tools.tool_search import ToolSearchConfig
+    cfg = ToolSearchConfig.from_raw(
+        {"enabled": "on", "require_search_first": False},
+        explicit_keys={"enabled", "require_search_first"})
+    monkeypatch.setattr("tools.tool_search.load_config", lambda: cfg)
+    monkeypatch.setattr("tools.tool_search.load_config_readonly", lambda: cfg)
+    return cfg
+
+
 @pytest.fixture
 def probe(monkeypatch, request):
     """``wisdom`` (granted ``llm.session_fork``) registers ``cw_offer`` and ``cw_hidden``;
@@ -85,7 +98,7 @@ def _raw(*names: str) -> list[dict]:
             else _tool(n) for n in names]
 
 
-def _session_defs(names, *, tool_search="auto"):
+def _session_defs(names, *, tool_search="on"):
     """A stand-in for ``model_tools.get_tool_definitions`` over ``names``: raw when asked to skip
     Tool Search, else assembled by the real ``assemble_tool_defs``."""
     from tools.tool_search import ToolSearchConfig, assemble_tool_defs
@@ -102,7 +115,7 @@ def _session_defs(names, *, tool_search="auto"):
 SESSION = ("cw_offer", "peer_probe", "session_search", "terminal")
 
 
-def _parent(names=SESSION, *, tool_search="auto", tools=None):
+def _parent(names=SESSION, *, tool_search="on", tools=None):
     get = _session_defs(names, tool_search=tool_search)
     return _base._agent(tools=get() if tools is None else tools, enabled_toolsets=None, disabled_toolsets=None)
 
@@ -174,12 +187,19 @@ def test_probe_repro_a_plugin_tool_in_a_core_toolset_is_deferred_and_still_reach
     tool. Before the fix the fork was refused ``tools_not_in_session``; now it starts."""
     import model_tools
     from run_agent import AIAgent
+    from tools.tool_search import ToolSearchConfig
 
-    assembled = _names(model_tools.get_tool_definitions(enabled_toolsets=["skills"], quiet_mode=True))
+    with patch("tools.tool_search.load_config", lambda: ToolSearchConfig.from_raw({"enabled": "on"})):
+        assembled = _names(model_tools.get_tool_definitions(enabled_toolsets=["skills"], quiet_mode=True))
     assert "cw_offer" not in assembled
     assert {"tool_call", "tool_describe", "tool_search"} <= set(assembled)
-    assert {n for n in assembled if n.startswith("skill")}  # the core skills tools stay direct
-    with patch("model_tools.check_toolset_requirements", return_value={}), patch("agent.process_bootstrap.OpenAI"):
+    # skill_view rides with the first-class whitelist (the prompt tells the model to load a
+    # skill by name); the rest of the skills toolset is second-class and reaches the model
+    # through the bridge rather than being sent eagerly.
+    assert "skill_view" in assembled
+    assert not {n for n in assembled if n.startswith("skill") and n != "skill_view"}
+    with patch("tools.tool_search.load_config", lambda: ToolSearchConfig.from_raw({"enabled": "on"})), \
+            patch("model_tools.check_toolset_requirements", return_value={}), patch("agent.process_bootstrap.OpenAI"):
         parent = AIAgent(api_key="k", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
                          skip_context_files=True, skip_memory=True, enabled_toolsets=["skills"])
     parent._cached_system_prompt, parent._current_turn_id = "sys", "turn-1"
@@ -262,7 +282,12 @@ def test_inside_the_fork_tool_call_reaches_only_the_requested_own_tool(forks, pr
     by_id = {r["tool_call_id"]: str(r["content"]) for r in results}
     assert "denied" not in by_id[f"{path}-own"]
     for label in ("own_not_requested", "another_plugin", "core_deferred", "core", "connector", "describe", "search"):
-        assert "was denied" in by_id[f"{path}-{label}"], (label, by_id)
+        text = by_id[f"{path}-{label}"]
+        if label == "core":
+            # A first-class tool cannot ride tool_call at all: refused before the whitelist.
+            assert "not a deferred one" in text or "was denied" in text, (label, by_id)
+        else:
+            assert "was denied" in text, (label, by_id)
 
 
 @pytest.mark.parametrize("path", ["sequential", "concurrent"])

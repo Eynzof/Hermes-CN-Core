@@ -345,19 +345,19 @@ def _get_runtime_status_path() -> Path:
 
 
 def _get_lock_dir() -> Path:
-    """Cross-profile rendezvous dir for machine-local locks; ``HERMES_GATEWAY_LOCK_DIR`` overrides.
+    """Cross-profile rendezvous dir for machine-local locks; ``HERMES_GATEWAY_LOCK_DIR`` overrides,
+    else ``HERMES_GATEWAY_RUNTIME_DIR``/token-locks (a relocated runtime keeps its locks beside it).
 
-    Scope is the **OS user**, not the kernel host: separate users have separate ``$HOME``s,
-    separate ``~/.hermes`` profile roots and separate credentials, so "one gateway per host"
-    means "one per host per OS user". Holds the token-scoped locks (:func:`acquire_scoped_lock`)
-    and the host-role lock + rendezvous record (``gateway/host_rendezvous.py``); the per-home
-    ``gateway.pid``/``gateway.lock`` above deliberately stay under each profile's HERMES_HOME.
-    """
+    Scope is the **OS user**, not the kernel host. Holds the token-scoped locks (:func:`acquire_scoped_lock`)
+    and the host-role lock + rendezvous record (``gateway/host_rendezvous.py``); per-home
+    ``gateway.pid``/``gateway.lock`` stay per HERMES_HOME."""
     override = os.getenv("HERMES_GATEWAY_LOCK_DIR")
     if override:
         return Path(override)
-    # XDG spec: a relative $XDG_STATE_HOME is INVALID and must be ignored. Honouring one made the
-    # lock dir CWD-relative, so two serves started from different directories shared no singleton.
+    runtime = os.getenv("HERMES_GATEWAY_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "token-locks"
+    # XDG spec: a relative $XDG_STATE_HOME is INVALID and must be ignored (CWD-relative lock dir).
     state_home_env = os.getenv("XDG_STATE_HOME") or ""
     state_home = Path(state_home_env) if os.path.isabs(state_home_env) else Path.home() / ".local" / "state"
     return state_home / "hermes" / _LOCKS_DIRNAME

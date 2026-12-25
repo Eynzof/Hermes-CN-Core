@@ -160,18 +160,27 @@ class TestStalenessCheck(unittest.TestCase):
             self.assertEqual(f.read(), "two\n")
         os.unlink(new_path)
 
+    @staticmethod
+    def _next_page(task_id, path, page):
+        """Continue a paged read: ask for the offset the last page's hint named."""
+        import re
+        offset = int(re.search(r"offset=(\d+)", page.get("hint", "")).group(1))
+        return orjson.loads(read_file_tool(path, offset=offset, task_id=task_id))
+
     def test_paged_read_of_large_file_is_a_full_baseline_that_survives_compaction(self):
-        """A file too big for one read_file page (>2000 lines) can only be seen by
-        paging; contiguous pages reaching the last line at one mtime count as a full
-        read, so write_file is not permanently refused. A compaction reset keeps that
-        baseline while the file is unchanged, and an edit between pages voids it."""
+        """A file too big for one read_file page can only be seen by paging; contiguous
+        pages reaching the last line at one mtime count as a full read, so write_file is
+        not permanently refused. A compaction reset keeps that baseline while the file is
+        unchanged, and an edit between pages voids it."""
         with open(self._tmpfile, "w") as f:
             f.write("".join(f"line {i}\n" for i in range(1, 2501)))
-        first = orjson.loads(read_file_tool(self._tmpfile, task_id="t3"))
-        self.assertTrue(first.get("truncated"), first)
+        page = orjson.loads(read_file_tool(self._tmpfile, task_id="t3"))
+        self.assertTrue(page.get("truncated"), page)
         self.assertTrue(orjson.loads(write_file_tool(self._tmpfile, "x\n", task_id="t3")).get("stale_write_blocked"))
 
-        self.assertNotIn("error", orjson.loads(read_file_tool(self._tmpfile, offset=2001, task_id="t3")))
+        while page.get("truncated"):
+            page = self._next_page("t3", self._tmpfile, page)
+            self.assertNotIn("error", page)
         reset_file_dedup("t3")
         written = orjson.loads(write_file_tool(self._tmpfile, "merged\n", task_id="t3"))
         self.assertNotIn("error", written, written)
@@ -180,9 +189,9 @@ class TestStalenessCheck(unittest.TestCase):
 
         with open(self._tmpfile, "w") as f:
             f.write("".join(f"line {i}\n" for i in range(1, 2501)))
-        orjson.loads(read_file_tool(self._tmpfile, task_id="t3"))
+        page = orjson.loads(read_file_tool(self._tmpfile, task_id="t3"))
         _modify_externally(self._tmpfile, "".join(f"other {i}\n" for i in range(1, 2501)))
-        orjson.loads(read_file_tool(self._tmpfile, offset=2001, task_id="t3"))
+        self._next_page("t3", self._tmpfile, page)  # the second page belongs to other bytes
         refused = orjson.loads(write_file_tool(self._tmpfile, "x\n", task_id="t3"))
         self.assertTrue(refused.get("stale_write_blocked"), refused)
         self.assertNotIn("Warning:", refused["error"])

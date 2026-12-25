@@ -23,6 +23,19 @@ LIVE_CONTROL = {"action", "subagent_id", "message"}
 
 
 @pytest.fixture(autouse=True)
+def _eager_tool_surface():
+    """These tests exercise the ``delegate_task`` schema/dispatch, not tool-search tiering.
+
+    The default whole-surface budget (10k tokens) defers second-class tools such as
+    ``delegate_task`` behind the bridge; pin the eager surface so the variant assertions
+    see the delegate schemas in ``tools[]`` itself.
+    """
+    from hermes_cli.config import atomic_config_write, get_config_path
+
+    atomic_config_write(get_config_path(), {"tools": {"tool_search": {"enabled": "off"}}})
+
+
+@pytest.fixture(autouse=True)
 def _clean_queue_and_context(monkeypatch):
     import gateway.session_context as sc
 

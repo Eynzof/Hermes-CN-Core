@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from agent.file_safety import HOME_CREDENTIAL_DIRS, deny_key, deny_path_under, guard_homes
-from agent.model_metadata import CHARS_PER_TOKEN, estimate_tokens_rough
+lazy from agent.file_safety import HOME_CREDENTIAL_DIRS, deny_key, deny_path_under, guard_homes
+lazy from agent.model_metadata import CHARS_PER_TOKEN, estimate_tokens_rough
 from hermes_cli._subprocess_compat import (
     FILTER_DISCOVERY_FAILED,
     IS_WINDOWS,

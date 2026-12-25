@@ -15,6 +15,27 @@ import pytest
 LIVE_CONTROL = {"action", "subagent_id", "message"}
 
 
+@pytest.fixture(autouse=True)
+def _eager_tool_surface():
+    """These tests compare the tool surface's schemas, not the whole-surface budget: pin the
+    tool-search deferral off (surface cap 0, connectors off, defer legs out of reach) so every
+    selected tool stays in tools[] instead of sitting behind the bridge."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "tools:\n"
+        "  connectors:\n"
+        "    enabled: false\n"
+        "  tool_search:\n"
+        "    enabled: auto\n"
+        "    surface_budget_tokens: 0\n"
+        "    defer_max_tools: 0\n"
+        "    defer_max_tokens: 200000\n"
+        "    auto_context_ratio: 1.0\n",
+        encoding="utf-8")
+
+
 def _built_agent(monkeypatch, oneshot: bool, disabled=None):
     from agent.agent_init import _load_tools
 
@@ -173,3 +194,60 @@ def test_skill_safety_rule_survives_prune_only_and_salvage_rewrites():
     salvaged = salvage_grown_transcript([{"role": "user", "content": "y" * 40_000}], grown)
     assert salvaged is not None and len(salvaged[0]["content"]) < len(summary)
     assert SKILL_SAFETY_RULE in salvaged[0]["content"]
+
+
+# ── WS-5: one-shot terminal schema slimming ───────────────────────────────────
+_DAEMON_PARAMS = {
+    "mode", "interactive", "process_id", "promote_on_timeout", "wait_for_pattern",
+    "inactivity_timeout", "pty", "notify", "heartbeat", "persist_on_release",
+}
+_CORE_PARAMS = {"command", "shell", "workdir", "timeout", "background"}
+
+
+def test_oneshot_terminal_schema_keeps_core_and_drops_daemon_params(monkeypatch):
+    import model_tools
+
+    interactive = _built_agent(monkeypatch, oneshot=False)
+    oneshot = _built_agent(monkeypatch, oneshot=True)
+    t_on = _by_name(oneshot)["terminal"]
+    t_ctl = _by_name(interactive)["terminal"]
+    assert set(t_on["parameters"]["properties"]) == _CORE_PARAMS
+    assert _DAEMON_PARAMS <= set(t_ctl["parameters"]["properties"])
+    assert t_on["parameters"]["required"] == ["command"]
+    assert "pty/notify/heartbeat" not in t_on["description"]
+    # Interactive terminal schema stays byte-identical to the registry definition.
+    registry_terminal = next(
+        t["function"] for t in model_tools.get_tool_definitions(
+            enabled_toolsets=["hermes-cli"], disabled_toolsets=interactive.disabled_toolsets, quiet_mode=True)
+        if t["function"]["name"] == "terminal")
+    assert t_ctl == registry_terminal
+
+
+def test_oneshot_terminal_compat_args_accept_stripped_params():
+    from tools.registry import registry
+
+    entry = registry.get_entry("terminal")
+    assert entry is not None
+    assert _DAEMON_PARAMS <= set(entry.compat_args)
+
+
+def test_terminal_schema_size_budgets():
+    import json
+
+    from tools.environments import shell_modes as sm
+    from tools.terminal_tool import (
+        TERMINAL_SCHEMA, _build_dynamic_terminal_description, oneshot_terminal_function,
+    )
+
+    posix_bash = "/usr/bin/bash"
+    probes = sm.ShellProbes(
+        is_windows=False, find_bash=lambda **_: posix_bash,
+        find_bash_posix=lambda: posix_bash, find_pwsh=lambda: None,
+        find_powershell=lambda: "",
+    )
+    dynamic = _build_dynamic_terminal_description(probes)
+    interactive_schema = {"name": "terminal", **dynamic}
+    assert len(json.dumps(interactive_schema)) < 3200
+    assert len(json.dumps(TERMINAL_SCHEMA)) < 3200
+    oneshot_schema = {"name": "terminal", **oneshot_terminal_function(dynamic)}
+    assert len(json.dumps(oneshot_schema)) < 2100

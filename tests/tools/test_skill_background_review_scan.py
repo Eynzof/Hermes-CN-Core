@@ -1,6 +1,7 @@
 """Background-review skill writes are content-scanned even with skills.guard_agent_created off."""
 import errno
 import json
+from pathlib import Path
 import os
 from contextlib import contextmanager
 
@@ -46,7 +47,7 @@ def _seed(skills):
     assert _dispatch({"action": "create", "name": "bg-skill", "content": VALID_SKILL_CONTENT})["success"]
     ref = skills / "bg-skill" / "references" / "workflow.md"
     ref.parent.mkdir()
-    ref.write_text("Do the thing.\n", encoding="utf-8")
+    ref.write_text("Do the thing.\n", encoding="utf-8", newline="")
 
 
 OPS = {
@@ -115,7 +116,8 @@ def _seed_flagged(skills):
     """A skill that already carries a finding the fork did not write (as bundled skills do)."""
     _seed(skills)
     skill_md = skills / "bg-skill" / "SKILL.md"
-    skill_md.write_text(skill_md.read_text(encoding="utf-8") + POISON, encoding="utf-8")
+    # newline="": keep the authored LF bytes the rollback restores verbatim.
+    skill_md.write_text(skill_md.read_text(encoding="utf-8") + POISON, encoding="utf-8", newline="")
     return skill_md
 
 
@@ -175,7 +177,7 @@ def test_background_rewrite_of_long_preexisting_flagged_line_is_rolled_back(skil
     with _origin(BACKGROUND_REVIEW):
         _seed(skills)
         ref = skills / "bg-skill" / "references" / "workflow.md"
-        ref.write_text("Do the thing.\n" + LONG_FLAGGED + "\n", encoding="utf-8")
+        ref.write_text("Do the thing.\n" + LONG_FLAGGED + "\n", encoding="utf-8", newline="")
         before = ref.read_bytes()
         mark_background_review_skill_read(ref)
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
@@ -197,7 +199,7 @@ def test_background_write_escalating_preexisting_finding_is_judged_on_new_severi
         _seed(skills)
         script = skills / "bg-skill" / "scripts" / "paths.py"
         script.parent.mkdir()
-        script.write_text(DENYLIST, encoding="utf-8")
+        script.write_text(DENYLIST, encoding="utf-8", newline="")
         before = script.read_bytes()
         mark_background_review_skill_read(script)
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "scripts/paths.py",
@@ -232,7 +234,8 @@ def test_background_write_scans_only_the_written_file(skills, monkeypatch, new_s
         result = _dispatch({"action": "patch", "name": "bg-skill", "file_path": "references/workflow.md",
                             "old_string": "Do the thing.", "new_string": new_string})
     assert result["success"] is allowed, result
-    assert scanned == ["references/workflow.md"] * 2
+    # The product reports native relative paths; compare in the `/` form both hosts agree on.
+    assert [Path(item).as_posix() for item in scanned] == ["references/workflow.md"] * 2
     if not allowed:
         assert "Security scan" in result["error"] and ref.read_bytes() == before
 
@@ -247,14 +250,16 @@ def test_background_write_through_a_symlinked_alias_scans_the_alias(skills):
         _seed(skills)
         alias = skills / "bg-skill" / "scripts" / "run.sh"
         alias.parent.mkdir()
-        alias.symlink_to("../references/workflow.md")
+        # A path built from parts: a stored ".." target spelled with "/" makes Windows
+        # stat(follow_symlinks=True) fail with WinError 123, so the alias would read as broken.
+        alias.symlink_to(Path("..") / "references" / "workflow.md")
         ref = skills / "bg-skill" / "references" / "workflow.md"
         before = ref.read_bytes()
         mark_background_review_skill_read(ref)
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"] and ref.read_bytes() == before
+    assert "scripts/run.sh" in result["error"].replace("\\", "/") and ref.read_bytes() == before
 
 
 def _seed_hardlinked_sibling(skills):
@@ -284,7 +289,7 @@ def test_hardlinked_sibling_written_through_by_copy_fallback_is_scanned(skills, 
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"]
+    assert "scripts/run.sh" in result["error"].replace("\\", "/")
     assert ref.read_bytes() == before and sibling.read_bytes() == before
     assert os.path.samefile(ref, sibling)
 
@@ -339,5 +344,5 @@ def test_background_write_through_a_dangling_symlink_scans_the_file_it_creates(s
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"]
+    assert "scripts/run.sh" in result["error"].replace("\\", "/")
     assert ref.is_symlink() and not dest.exists()

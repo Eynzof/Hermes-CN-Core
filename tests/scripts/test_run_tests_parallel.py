@@ -25,6 +25,7 @@ import shutil
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -834,7 +835,7 @@ def test_slices_partition_the_suite_exactly_even_with_different_duration_caches(
         "rtp_slices", Path(__file__).resolve().parents[2] / "scripts" / "run_tests_parallel.py")
     rtp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rtp)
-    root = Path("/repo")
+    root = Path(tempfile.gettempdir()) / "repo"
     files = [root / f"tests/t_{i:03d}.py" for i in range(101)]
     caches = [{f"tests/t_{i:03d}.py": float(i) for i in range(101)}, {"tests/t_000.py": 500.0}, {}]
     slices = [rtp._slice_files(list(reversed(files)) if i % 2 else files, i % 3 + 1, 3, caches[i % 3], root)
@@ -1046,7 +1047,7 @@ def test_a_green_file_that_exits_non_zero_reports_its_exit_status(tmp_path: Path
 def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> None:
     """A slow file submitted last runs alone at the end of the run; start it first."""
     rtp = _load_runner("rtp_order")
-    root = Path("/repo")
+    root = Path(tempfile.gettempdir()) / "repo"
     a, b, c, d = (root / f"tests/test_{n}.py" for n in "abcd")
     files = [a, b, c, d]
     cache = {"tests/test_b.py": 1.0, "tests/test_c.py": 90.0, "tests/test_d.py": 5.0}

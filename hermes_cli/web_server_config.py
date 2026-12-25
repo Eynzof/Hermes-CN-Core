@@ -464,7 +464,7 @@ def _schema_with_dynamic_provider_options() -> dict[str, dict[str, Any]]:
 def _validated_main_model_selection(
     cfg: dict, provider: str, model: str, base_url: str = "", api_key: str = "",
     explicit_endpoint: Optional[bool] = None,
-) -> "ModelSwitchResult":
+) -> ModelSwitchResult:
     """:func:`hermes_cli.model_assignment.validated_main_model_selection` for a dashboard route: a
     rejected pick is a 400 with the switch's reason."""
     from hermes_cli.model_assignment import ModelAssignmentRejected, validated_main_model_selection
@@ -693,7 +693,7 @@ def _provider_entry(cfg: dict, provider: str) -> Any:
     return providers_cfg.get(provider) if isinstance(providers_cfg, dict) else None
 
 
-def _prepare_main_assignment(cfg: dict, provider: str, model: str, base_url: str, api_key: str) -> "tuple[str, ModelSwitchResult]":
+def _prepare_main_assignment(cfg: dict, provider: str, model: str, base_url: str, api_key: str) -> tuple[str, ModelSwitchResult]:
     """Validation half of a main-slot assignment: ``(effective base_url, switch result)``.
     ``switch_model`` fetches catalogs / probes endpoints, so callers run this BEFORE taking
     ``CONFIG_MUTATION_LOCK``; it writes nothing."""
@@ -715,7 +715,7 @@ def _prepare_main_assignment(cfg: dict, provider: str, model: str, base_url: str
 
 
 def _apply_main_assignment_sync(cfg: dict, provider: str, model: str, base_url: str, api_key: str,
-                                prepared: "Optional[tuple[str, ModelSwitchResult]]" = None) -> dict:
+                                prepared: Optional[tuple[str, ModelSwitchResult]] = None) -> dict:
     from hermes_cli.config import save_config
     from hermes_cli.free_tier_bootstrap import reconcile_record
     from hermes_cli.model_assignment import (
@@ -909,7 +909,7 @@ def _apply_aux_assignment_sync(cfg: dict, provider: str, model: str, task: str, 
 
 def _apply_model_assignment_sync(
     scope: str, provider: str, model: str, task: str, base_url: str, api_key: str = "",
-    reasoning_effort: Optional[str] = _UNSET, prepared: "Optional[tuple[str, ModelSwitchResult]]" = None,
+    reasoning_effort: Optional[str] = _UNSET, prepared: Optional[tuple[str, ModelSwitchResult]] = None,
 ):
     """Synchronous body of POST /api/model/set.
 

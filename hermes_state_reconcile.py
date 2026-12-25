@@ -253,7 +253,7 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
             conn.set_progress_handler(None, 0)
             with contextlib.suppress(sqlite3.Error):
                 conn.execute('ROLLBACK')
-            if budget.expired and isinstance(exc, sqlite3.OperationalError):
+            if isinstance(exc, sqlite3.OperationalError) and (budget.expired or 'interrupted' in str(exc).lower()):
                 raise BrowseBudgetExceeded('browse schema catch-up exceeded its time budget') from exc
             raise
 
@@ -486,6 +486,10 @@ def reconcile_drift_for_browse(path: Path) -> bool:
                         'profile.') from exc
         except BrowseBudgetExceeded as exc:
             raise too_slow() from exc
+        except sqlite3.OperationalError as exc:
+            if any(w in str(exc).lower() for w in ('interrupted', 'locked', 'busy')):
+                raise too_slow() from exc
+            raise
         except _SiblingStillBusy as exc:
             raise DeclarativeDriftError(
                 f"Session store for profile '{label}' is being brought up to date by another Hermes "

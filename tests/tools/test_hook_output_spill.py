@@ -73,6 +73,24 @@ class SpillIfOversizedTests(unittest.TestCase):
             import shutil
             shutil.rmtree(test_home, ignore_errors=True)
 
+    def test_oversized_hook_output_uses_the_persisted_output_envelope(self):
+        """Oversized hook context shares the single bounded-output envelope: metadata,
+        a recovery line, and a saved path the model can page with read_file."""
+        import re
+
+        text = "HEAD-MARK\n" + ("y" * 5000) + "\nTAIL-MARK\n"
+        out = hos.spill_if_oversized(text, session_id="sess", source="hook", config=self._cfg())
+        self.assertIn("<persisted-output>", out)
+        self.assertIn("tokens", out)
+        self.assertIn("characters", out)
+        self.assertIn("HEAD-MARK", out)
+        self.assertIn("TAIL-MARK", out)
+        match = re.search(r"Full output saved to: (.+)", out)
+        self.assertIsNotNone(match, out[:400])
+        saved = Path(match.group(1).strip())
+        self.assertTrue(saved.exists())
+        self.assertIn("TAIL-MARK", saved.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

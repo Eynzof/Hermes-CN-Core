@@ -19,6 +19,7 @@ import threading
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
+from tests.fakes.fake_llm_provider import advertised_tool_call
 from tests.waiting import async_wait_until
 
 
@@ -44,9 +45,9 @@ class Model(BaseHTTPRequestHandler):
             self.server.child_calls += 1
             message = {'role': 'assistant', 'content': 'CRON_CHILD_DONE'}
         elif last['role'] == 'user':
-            call = {'name': 'cronjob_manage', 'arguments': {'action': 'run', 'job_id': self.server.job_id}}
+            call = advertised_tool_call(body, 'cronjob_manage', {'action': 'run', 'job_id': self.server.job_id})
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'run-1', 'index': 0, 'type': 'function',
-                       'function': {'name': 'tool_call', 'arguments': json.dumps({'calls': [call]})}}]}
+                       'function': {'name': call['name'], 'arguments': json.dumps(call['arguments'])}}]}
         else:
             message = {'role': 'assistant', 'content': 'PARENT_DONE'}
         choice = {'index': 0, 'delta': message, 'finish_reason': 'tool_calls' if message.get('tool_calls') else 'stop'}

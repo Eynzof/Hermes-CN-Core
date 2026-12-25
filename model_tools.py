@@ -501,6 +501,10 @@ _LEGACY_TOOLSET_MAP = {
 # reconnected without re-registering would stay hidden for the life of the process.
 _tool_defs_cache: dict[tuple, tuple[list[dict[str, Any]], list[str]]] = {}
 _tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
+# Second-class names the tool-search bridge deferred for the same key: capability gates (skills
+# index, kanban/session-search guidance) ask what the session can still reach, not just the
+# visible tools[] slice.
+_tool_defs_deferred: dict[tuple, frozenset[str]] = {}
 # Reentrant: _clear_tool_defs_cache() can be called by a thread that already holds
 # the lock (the CLI/gateway pre-warm the dispatch path from a background thread
 # while the main thread builds the first agent), which a plain Lock would deadlock.
@@ -519,6 +523,7 @@ def _clear_tool_defs_cache() -> None:
     with _tool_defs_cache_lock:
         _tool_defs_cache.clear()
         _tool_defs_expiry.clear()
+        _tool_defs_deferred.clear()
 
 
 def _live_tool_defs_entry(cache_key: tuple) -> Optional[tuple[list[dict[str, Any]], list[str]]]:
@@ -537,6 +542,9 @@ def _live_tool_defs_entry(cache_key: tuple) -> Optional[tuple[list[dict[str, Any
 # path from a background thread while the main thread may compute concurrently — a
 # process-global sink would cross the two calls' lines.
 _status_sink_local = threading.local()
+# Same thread-local pattern for the names the tool-search assembly deferred in this pass: the
+# uncached computation records them, get_tool_definitions() memoizes them with the entry.
+_assembly_deferred_local = threading.local()
 
 
 def _emit_status(line: str, quiet_mode: bool = False) -> None:
@@ -635,7 +643,7 @@ def warm_dispatch_path(
     *,
     background: bool = True,
     force: bool = False,
-) -> "Optional[threading.Thread]":
+) -> Optional[threading.Thread]:
     """Pre-warm the tool-dispatch path so the first real dispatch / first API
     request doesn't pay the cold-start tax.
 
@@ -718,7 +726,7 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     # window records the earliest check_fn expiry this rebuild was filtered on, so the
     # entry can never outlive a verdict the registry already expired.
     with check_fn_verdict_window() as verdict_expiry:
-        result, status_lines = _compute_tool_definitions_with_status(
+        result, status_lines, deferred = _compute_tool_definitions_with_status(
             enabled_toolsets, disabled_toolsets, quiet_mode,
             skip_tool_search_assembly=skip_tool_search_assembly,
         )
@@ -744,9 +752,28 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
                 evicted = next(iter(_tool_defs_cache))
                 _tool_defs_cache.pop(evicted)
                 _tool_defs_expiry.pop(evicted, None)
+                _tool_defs_deferred.pop(evicted, None)
             _tool_defs_cache[store_key] = cached = (result, status_lines)
             _tool_defs_expiry[store_key] = verdict_expiry[0]
+            _tool_defs_deferred[store_key] = deferred
     return list(cached[0])
+
+
+def deferred_tool_names(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+                        quiet_mode: bool = True) -> frozenset[str]:
+    """Second-class tool names the tool-search bridge deferred for this selection.
+
+    Reads the memo entry :func:`get_tool_definitions` just filled (warming it when cold) so a
+    caller learns what the session can still reach through the bridge without a second build.
+    """
+    # Keyword form matches the other callers and keeps test doubles that take **_kwargs working.
+    get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                         quiet_mode=quiet_mode)
+    key = _tool_defs_cache_key(enabled_toolsets, disabled_toolsets, False)
+    if key is None:
+        return frozenset()
+    with _tool_defs_cache_lock:
+        return _tool_defs_deferred.get(key, frozenset())
 
 
 def _serve_cached_definitions(cached: tuple[list[dict[str, Any]], list[str]], quiet_mode: bool) -> list[dict[str, Any]]:
@@ -782,17 +809,24 @@ def _tool_defs_cache_key(
     # [CN-fork] The terminal tool's description is built from the resolved shell
     # (P-016/P-019), so a mid-session shell change must invalidate the memo.
     try:
-        from tools.terminal_description import _detect_shell_for_description
+        from tools.terminal_tool import _detect_shell_for_description
         _shell_fp = _detect_shell_for_description()
     except Exception:
         _shell_fp = "bash"
     from tools.environments.sandbox_scope import hosted_scope
+    # [CN-fork] P-090: the one-shot flag changes the tool_search bridge shape (compact listing,
+    # no tool_describe, slim terminal schema), so the memo must not leak across session kinds.
+    try:
+        from agent.oneshot_footprint import is_single_query_session
+        _oneshot_fp = bool(is_single_query_session())
+    except Exception:  # health: allow BLE001 -- the memo key falls back to the non-oneshot shape
+        _oneshot_fp = False
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
-        _shell_fp, hosted_scope() is not None,
+        _shell_fp, hosted_scope() is not None, _oneshot_fp,
     )
 
 
@@ -801,23 +835,29 @@ def _compute_tool_definitions_with_status(
     disabled_toolsets: Optional[list[str]] = None,
     quiet_mode: bool = False,
     skip_tool_search_assembly: bool = False,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], frozenset[str]]:
     """:func:`_compute_tool_definitions` plus the tool-selection status lines it
-    would have printed, captured instead of emitted.
+    would have printed and the deferred (second-class) names the bridge hid, captured
+    instead of emitted.
 
     ``_compute_tool_definitions`` keeps its upstream contract (it returns the
-    definitions and prints the status lines itself); the memo needs the pair so a
-    later non-quiet cache hit can replay the lines without recomputing.
+    definitions and prints the status lines itself); the memo needs the status pair so a
+    later non-quiet cache hit can replay the lines without recomputing, and the deferred
+    names so capability gates can ask what the session still reaches.
     """
     lines: list[str] = []
+    deferred: set[str] = set()
     previous = getattr(_status_sink_local, "lines", None)
+    previous_deferred = getattr(_assembly_deferred_local, "names", None)
     _status_sink_local.lines = lines
+    _assembly_deferred_local.names = deferred
     try:
         result = _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
                                           skip_tool_search_assembly=skip_tool_search_assembly)
     finally:
         _status_sink_local.lines = previous
-    return result, lines
+        _assembly_deferred_local.names = previous_deferred
+    return result, lines, frozenset(deferred)
 
 
 def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *, disable: bool) -> None:
@@ -886,12 +926,19 @@ def _fn_def(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _rewrite_execute_code(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
-    """List only sandbox tools that are actually available."""
-    # Without this, the model sees "web_search is available in execute_code" even when the API key isn't
-    # configured or the toolset is disabled (#560-discord).
+    """Advertise only first-class sandbox tools (activation never changes this schema:
+    stable tools[] bytes for prompt caching). The model can still reach activated
+    second-class tools through tool_call/handle_function_call, which the gate governs."""
     from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, build_execute_code_schema, _get_execution_mode
-    return _fn_def(build_execute_code_schema(SANDBOX_ALLOWED_TOOLS & available, mode=_get_execution_mode()))
-
+    try:
+        from tools.tool_search import load_config_readonly
+        from tools.tool_search_policy import is_first_class_tool_name
+        policy_cfg = load_config_readonly()
+        enabled = {n for n in (SANDBOX_ALLOWED_TOOLS & available)
+                   if is_first_class_tool_name(n, policy_cfg)}
+    except Exception:  # health: allow BLE001 -- the full sandbox allowlist is the fallback shape
+        enabled = SANDBOX_ALLOWED_TOOLS & available
+    return _fn_def(build_execute_code_schema(enabled, mode=_get_execution_mode()))
 
 def _discord_rewriter(schema_fn_name: str):
     """Schema depends on the bot's privileged intents and the config action allowlist; None drops the tool."""
@@ -1062,19 +1109,22 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     except Exception as e:  # pragma: no cover — defensive
         logger.warning("Schema sanitization skipped: %s", e)
 
-    # Tool Search (progressive disclosure): replace MCP/plugin tools with the
-    # tool_search/describe/call bridge when the deferrable surface exceeds the
-    # configured share of the context window. Core tools are never deferred.
-    # Must be the LAST step (after sanitization); idempotent if called twice.
+    # Tool Search (progressive disclosure): replace second-class tools (every registered
+    # tool outside the first-class whitelist/config/declarations) with the
+    # tool_search/describe/call bridge. Must be the LAST step (after sanitization);
+    # idempotent if called twice.
     try:
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
+            sink = getattr(_assembly_deferred_local, "names", None)
+            if sink is not None:
+                sink.update(getattr(assembly, "deferred_names", ()) or ())
             if assembly.activated:
-                _emit_status(f"🔎 Tool Search (tier {assembly.tier}): {assembly.deferred_count} "
-                             f"MCP/plugin tools deferred (~{assembly.deferred_tokens} tokens) behind "
-                             f"tool_search/describe/call — "
+                _emit_status(f"🔎 Tool Search (tier {assembly.tier}): {assembly.first_class_count} "
+                             f"first-class tools kept, {assembly.deferred_count} tools deferred "
+                             f"(~{assembly.deferred_tokens} tokens) behind tool_search/describe/call — "
                              f"{_TOOL_SEARCH_LISTING_FORMS.get(assembly.listing_form, assembly.listing_form)}.",
                              quiet_mode)
             filtered_tools = assembly.tool_defs
@@ -1465,13 +1515,19 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     args = function_args or {}
     from tools.managed_gateway_identity import CallRef
     call = CallRef(turn_id=ids.turn_id, tool_call_id=ids.tool_call_id) if ids else None
+    # Stateless (None) only for direct test/display callers; real dispatches always
+    # carry a session identity, including the "" fallback for session-less paths.
+    session_key = ((ids.session_id or ids.task_id or "") if ids is not None else None)
     if function_name == ts.TOOL_SEARCH_NAME:
-        return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call), None
+        return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call,
+                                       session_key=session_key), None
     if function_name == ts.TOOL_DESCRIBE_NAME:
-        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call), None
+        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call,
+                                         session_key=session_key), None
     # Session-scoped names for the error path below: a core tool stripped from this
     # session (clarify in a subagent) must not be told to "call it directly".
-    underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
+    underlying_name, underlying_args, err = ts.resolve_underlying_call(
+        args, ts.session_tool_names(current_defs), session_key=session_key)
     if err or not underlying_name:
         return tool_error(err or "tool_call could not be resolved"), None
     if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
@@ -1489,6 +1545,9 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     probe_err = ts.validate_deferred_call_args(underlying_name, underlying_args)
     if probe_err is not None:
         return probe_err, None
+    # An accepted bridge call is the model reaching for that tool by name: record it so the
+    # recursive dispatch below (and any later direct call) is not stopped by the activation gate.
+    ts.record_session_activation(session_key, [underlying_name])
     return None, (underlying_name, underlying_args)
 
 
@@ -1563,7 +1622,9 @@ def _approval_observability(ids: _CallIds):
 
 
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: _CallIds,
-                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool) -> Any:
+                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
+                  enabled_toolsets: Optional[list[str]] = None,
+                  disabled_toolsets: Optional[list[str]] = None) -> Any:
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration."""
         # P-054: the dispatcher must carry tool_call_id (not just task_id/session_id) so
@@ -1577,6 +1638,8 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         # Prefer the caller's list so subagents can't overwrite the parent's
         # tool set via the process-global.
         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
+        dispatch_kwargs["enabled_toolsets"] = enabled_toolsets
+        dispatch_kwargs["disabled_toolsets"] = disabled_toolsets
     else:
         dispatch_kwargs["user_task"] = user_task
     from agent.plugin_session_fork import current_turn_origin
@@ -1621,6 +1684,17 @@ def _apply_transform_tool_result_hook(function_name: str, function_args: dict[st
 
 def _elapsed_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
+
+
+def _second_class_refusal(function_name: str, ids: _CallIds,
+                          enabled_tools: Optional[list[str]]) -> Optional[tuple[str, str]]:
+    """The gate's refusal for a bare deferred name, or None; agent-loop names are never gated."""
+    if function_name in _AGENT_LOOP_TOOLS:
+        return None
+    from agent.tool_search_activation import direct_call_gate
+    return direct_call_gate(
+        function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
+    )
 
 
 def handle_function_call(
@@ -1705,6 +1779,17 @@ def handle_function_call(
         if is_connector_name(function_name) and parse_connector_name(function_name) is None:
             return _emit(tool_error("Malformed connector tool name; expected connectors__<connector>__{tool}."))
 
+    # Second-class gate for programmatic/external callers (execute_code RPC, session kernel,
+    # MCP host, plugins): a deferred tool is not callable before tool_search/tool_describe
+    # activates it in this session. Bridge calls were handled above and never gate here;
+    # recursive tool_call dispatch arrives with the tool already activated. Names owned by
+    # the agent loop keep their own refusal below (they are never dispatched from here).
+    _gate_refusal = _second_class_refusal(function_name, ids, enabled_tools)
+    if _gate_refusal is not None:
+        _gate_message, _gate_error_type = _gate_refusal
+        return _emit(tool_error(_gate_message), status="blocked",
+                     error_type=_gate_error_type, error_message=_gate_message)
+
     original_args = dict(function_args)
     if not skip_tool_request_middleware:
         function_args, original_args, trace = _apply_request_middleware(function_name, function_args, ids, trace)
@@ -1753,7 +1838,8 @@ def handle_function_call(
         # duration_ms (monotonic) is exposed to post_tool_call / transform_tool_result.
         start = time.monotonic()
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
+                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

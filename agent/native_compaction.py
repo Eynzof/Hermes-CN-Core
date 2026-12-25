@@ -14,10 +14,10 @@ import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from agent.codex_headers import is_official_codex_base_url
+lazy from agent.codex_headers import is_official_codex_base_url
 from agent.context_compressor import is_compaction_summary_message
-from agent.message_content import flatten_message_text
-from agent.reasoning_effort import is_astra_model
+lazy from agent.message_content import flatten_message_text
+lazy from agent.reasoning_effort import is_astra_model
 
 logger = logging.getLogger(__name__)
 

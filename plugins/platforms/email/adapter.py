@@ -226,7 +226,7 @@ def _create_ipv4_connection(host: str, port: int, timeout: float, source_address
 
 
 
-def _open_smtp(host: str, port: int, security: str, ctx: ssl.SSLContext, smtp_cls: type, smtp_ssl_cls: type, **kwargs: Any) -> "smtplib.SMTP":
+def _open_smtp(host: str, port: int, security: str, ctx: ssl.SSLContext, smtp_cls: type, smtp_ssl_cls: type, **kwargs: Any) -> smtplib.SMTP:
     """Open one SMTP connection with TLS established per *security*; *kwargs* go to the constructor."""
     if security == "tls":
         return smtp_ssl_cls(host, port, context=ctx, **kwargs)
@@ -610,7 +610,7 @@ class EmailAdapter(BasePlatformAdapter):
         finally:
             _close_imap(imap)
 
-    def _connect_smtp(self) -> "smtplib.SMTP":
+    def _connect_smtp(self) -> smtplib.SMTP:
         """SMTP connection with TLS established (callers go straight to ``login()``). An unreachable IPv6 address can
         hang until the socket timeout, so connection-level failures retry through an IPv4-only socket path (no global
         resolver mutation); TLS verification errors are not retried."""

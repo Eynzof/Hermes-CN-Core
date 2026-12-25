@@ -10,9 +10,96 @@ from __future__ import annotations
 
 
 import re
+import sys
 from typing import Callable, Optional
 
 _SCAN_CHARS = 4000
+
+_MAVEN_CLASSWORLDS_RX = re.compile(
+    r"org\.codehaus\.plexus\.classworlds\.launcher\.Launcher"
+)
+_MAVEN_CLASSWORLDS_FAILURE_RX = re.compile(
+    r"ClassNotFoundException|Could not find or load main class|"
+    r"找不到或无法加载主类|\ufffd"
+)
+
+
+def _maven_classworlds_hint(
+    command: str, output: str, *, is_windows: bool | None = None
+) -> Optional[str]:
+    """Recovery hint for Maven's ``classworlds`` Launcher not being found.
+
+    Under Git Bash on Windows ``MSYS_NO_PATHCONV=1`` makes the extensionless
+    ``mvn`` POSIX script hand ``/c/...`` classpaths to native ``java.exe``,
+    which can never load them. ``is_windows`` is injectable for unit tests;
+    production reads ``sys.platform``.
+    """
+    if not _MAVEN_CLASSWORLDS_RX.search(output):
+        return None
+    if not _MAVEN_CLASSWORLDS_FAILURE_RX.search(output):
+        return None
+    windows = (sys.platform == "win32") if is_windows is None else is_windows
+    if windows:
+        return (
+            "Maven's POSIX `mvn` script passed MSYS `/c/...` classpaths to native java.exe. "
+            "Run `mvn.cmd` instead (e.g. `mvn.cmd test`, or the full "
+            "`C:/path/to/maven/bin/mvn.cmd`); do NOT hand-craft `java -cp ... Launcher` — "
+            "mvn.cmd uses native Windows paths and keeps MAVEN_ARGS/settings."
+        )
+    return (
+        "Maven could not load its classworlds launcher. Check `which mvn` and that "
+        "M2_HOME/MAVEN_HOME point at a complete Maven install; do not hand-craft "
+        "`java -cp ... Launcher`."
+    )
+
+
+def _maven_hint(command: str, output: str) -> Optional[str]:
+    return _maven_classworlds_hint(command, output)
+
+
+_PYTEST_NOT_IMPORTABLE_RX = re.compile(r"No module named '?pytest'?(?![\w.])")
+_JEST_NO_TESTS_RX = re.compile(r"No tests found, exiting with code 1")
+_NODE_CANNOT_FIND_MODULE_RX = re.compile(r"Cannot find module '([^']+)'")
+
+
+def _pytest_not_importable_hint(command: str, output: str) -> Optional[str]:
+    """A src-layout project that ships pytest itself cannot ``python -m pytest`` until its own source
+    is on PYTHONPATH (hermes_defection.md 2026-12-24 defects 3/6: T09 lost 2 requests / 21,306 tokens
+    to one missing PYTHONPATH=src)."""
+    if not _PYTEST_NOT_IMPORTABLE_RX.search(output):
+        return None
+    return (
+        "pytest is not importable from this interpreter. If this project IS pytest (a src-layout "
+        "tree), it is not a missing dependency: run it from the repo root with the project's own "
+        "src first on PYTHONPATH — `PYTHONPATH=src <python> -m pytest ...` (Windows: "
+        "`PYTHONPATH=C:/repo/src;C:/other/src`), or the interpreter that already has pytest "
+        "installed. `pip install pytest` is not the fix."
+    )
+
+
+def _jest_no_tests_hint(command: str, output: str) -> Optional[str]:
+    """jest ran but selected no file: its testMatch / roots / ignore patterns skipped the new test
+    (hermes_defection.md 2026-12-24 defect 6: T26's .bench-tmp/verify.test.js)."""
+    if not _JEST_NO_TESTS_RX.search(output):
+        return None
+    return (
+        "jest ran but its testMatch/roots/ignore patterns selected no file (a test written outside "
+        "__tests__ or under an ignored directory is skipped). Target it explicitly with "
+        "`--testRegex` / `--testPathIgnorePatterns` (e.g. `npx jest --testRegex "
+        "'verify[.]test[.]js$'`), or move the file where jest looks: __tests__/<name>.test.js."
+    )
+
+
+def _node_cannot_find_module_hint(command: str, output: str) -> Optional[str]:
+    m = _NODE_CANNOT_FIND_MODULE_RX.search(output)
+    if not m:
+        return None
+    return (
+        f"Node could not resolve '{m.group(1)}'. A relative specifier needs ./ (or ../), a workspace "
+        "package needs its package name, and under jest a CommonJS `require` of an ESM-only module "
+        "(or the reverse) fails exactly this way — map it in moduleNameMapper, pass "
+        "`--experimental-vm-modules`, or run the file with node directly instead of retrying."
+    )
 
 
 def _regex_hint(pattern: str, message: str | Callable[[str], str], flags: int = 0) -> Callable[[str, str], Optional[str]]:
@@ -53,8 +140,23 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
                 "Git merge conflict. Do not retry this command. Resolve the conflicted files "
                 "listed above (edit, then `git add`), then continue (`git rebase --continue` / "
                 "commit the merge) — or abort with `--abort`.", re.MULTILINE),
+    # Maven launch failures: hit on the first stderr lines well inside the scan window.
+    _maven_hint,
+    _regex_hint(r"maven\.multiModuleProjectDirectory\s+system property is not set",
+                "A raw `java -cp ... Launcher` start is missing Maven's launcher properties. "
+                "Do not hand-craft java -cp commands — run `mvn.cmd` (Windows) / `mvn` (POSIX) "
+                "so the script sets maven.multiModuleProjectDirectory and applies MAVEN_ARGS."),
+    _regex_hint(r"Option '-llr' is not supported starting with Maven",
+                "`-llr` was removed in Maven 3.9.1 — drop it. Point at the local repo with "
+                "`-Dmaven.repo.local=C:/path/to/m2` (forward slashes) and use `-o` only when "
+                "that repo is already populated."),
     _regex_hint(r"(?:bash: line \d+: |bash: |sh: \d*:? ?)?([\w.+-]+): command not found",
                 _missing_command_hint),
+    # Test-runner load failures are a one-line fix, not a dependency hunt
+    # (hermes_defection.md 2026-12-24 defects 3/6: T09's missing PYTHONPATH=src, T26's jest load).
+    _pytest_not_importable_hint,
+    _jest_no_tests_hint,
+    _node_cannot_find_module_hint,
     # Almost always a venv-activation slip, not a missing dependency.
     _regex_hint(r"(?:ModuleNotFoundError|ImportError): No module named '?([\w.]+)",
                 "Python cannot import '{0}'. Most often the wrong interpreter is running: "

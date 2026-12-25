@@ -270,9 +270,11 @@ def backend_and_session(tmp_path, monkeypatch):
 
 
 def _gate_ran_in(path, output: str) -> bool:
-    """The gate's ``sh`` prints its cwd: Git-Bash renders ``C:\\Users\\...`` as ``/c/Users/...``,
-    POSIX hosts print the native path. Normalise separators and the drive prefix before comparing."""
-    return str(path).replace("\\", "/").split(":/", 1)[-1] in output.replace("\\", "/")
+ """The gate's ``sh`` prints its cwd: Git-Bash renders ``C:\\Users\\...`` as ``/c/Users/...``
+ and maps the Windows temp tree to ``/tmp``, so an absolute-string match is host-specific.
+ Compare the last path segments instead -- they are stable across those renderings."""
+ tail = "/".join(str(path).replace("\\", "/").split("/")[-3:])
+ return tail in output.replace("\\", "/")
 
 
 def _evaluate_with_done_judge(mgr):

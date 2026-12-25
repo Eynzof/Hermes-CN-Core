@@ -12,6 +12,10 @@ from unittest.mock import patch
 
 import pytest
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 def _env_config(cwd):
     return {
@@ -110,5 +114,5 @@ def test_conversion_never_changes_what_runs_or_how_it_is_approved(command):
     assert detect_dangerous_command(stripped) == detect_dangerous_command(command)
     if shutil.which("bash"):
         def out(script):
-            return subprocess.run(["bash", "-c", script], check=False, capture_output=True, timeout=10).stdout
+            return subprocess.run([_BASH, "-c", script], check=False, capture_output=True, timeout=10).stdout
         assert out(stripped) == out(command + " wait")

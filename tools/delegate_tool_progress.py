@@ -262,7 +262,8 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     for candidate in filter(None, candidates):
         with _quiet(None):
             raw = str(candidate)
-            if on_ssh and not posixpath.isabs(raw):
+            # A drive-letter path (`C:/...`) is absolute for this host but not for posixpath.
+            if on_ssh and not (posixpath.isabs(raw) or os.path.isabs(raw)):
                 continue
             text = os.path.abspath(os.path.expanduser(raw))
             if coerce_ssh_remote_cwd(text, env_type) != text:

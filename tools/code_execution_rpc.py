@@ -98,6 +98,17 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
     tool_name = request.get("tool", "")
     tool_args = request.get("args", {})
     if tool_name not in allowed_tools:
+        try:
+            from tools.code_execution_tool import is_code_denied
+            from tools.tool_search import is_deferrable_tool_name, load_config_readonly
+            cfg = load_config_readonly()
+            if not is_code_denied(tool_name) and is_deferrable_tool_name(tool_name, cfg):
+                from agent.tool_search_activation import gate_message
+                return json.dumps({
+                    "error": {"code": "tool_not_activated", "message": gate_message(tool_name)}
+                }, ensure_ascii=False)
+        except Exception:  # health: allow BLE001, S110 -- the gate hint is advisory; the allow-list refusal below still answers
+            pass
         return tool_error(f"Tool '{tool_name}' is not available in execute_code. "
                           f"Available: {', '.join(sorted(allowed_tools))}")
     if tool_call_counter[0] >= max_tool_calls:

@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent.image_gen_provider import ImageGenProvider
+lazy from agent.image_gen_provider import ImageGenProvider
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER
 
 logger = logging.getLogger(__name__)

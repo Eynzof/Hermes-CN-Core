@@ -10,9 +10,9 @@ from __future__ import annotations
 import logging
 from typing import Any, List, Optional
 
-from agent.reminder_base import Reminder, ReminderProvider
-from agent.system_reminder import SystemReminderProvider
-from agent.user_reminder import SteerUserReminderProvider, UserReminderProvider
+lazy from agent.reminder_base import Reminder, ReminderProvider
+lazy from agent.system_reminder import SystemReminderProvider
+lazy from agent.user_reminder import SteerUserReminderProvider, UserReminderProvider
 
 logger = logging.getLogger(__name__)
 

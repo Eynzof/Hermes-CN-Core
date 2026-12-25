@@ -7,6 +7,10 @@ import tempfile
 
 from hermes_cli.completion import _walk, generate_bash, generate_fish
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -83,12 +87,12 @@ class TestGenerateBash:
     def test_valid_bash_syntax(self):
         """Script must pass `bash -n` syntax check."""
         out = generate_bash(_make_parser())
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".bash", delete=False) as f:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".bash", delete=False, encoding="utf-8") as f:
             f.write(out)
             path = f.name
         try:
-            result = subprocess.run(["bash", "-n", path], capture_output=True, check=False)
-            assert result.returncode == 0, result.stderr.decode()
+            result = subprocess.run([_BASH, "-n", path], capture_output=True, check=False)
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
         finally:
             os.unlink(path)
 

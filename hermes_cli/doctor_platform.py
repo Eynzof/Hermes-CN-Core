@@ -41,6 +41,10 @@ def _sqlite_upgrade_hint(install_method: str | None = None) -> str:
     from hermes_cli.doctor import PROJECT_ROOT
     from hermes_cli.config import detect_install_method
     method = install_method or detect_install_method(PROJECT_ROOT)
+    from tools.runtime_compat import is_frozen_runtime
+    if is_frozen_runtime():
+        return ("(the desktop app updates this runtime: Settings → Check for updates; fixed versions:"
+                " 3.51.3+ / 3.50.7 / 3.44.6 — see https://sqlite.org/wal.html#walresetbug)")
     cmd = recommended_update_command_for_method(method)
     action = cmd if is_nix_install_method(method) else {  # nix: prose guidance, not a shell command
         "docker": f"run `{cmd}`, then recreate all Hermes containers", "apt": f"run `{cmd}`"}.get(method, "run `hermes update`")

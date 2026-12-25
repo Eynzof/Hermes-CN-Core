@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from agent.reasoning_carriers import field
+lazy from agent.reasoning_carriers import field
 
 
 class _ToolCallAccumulator:

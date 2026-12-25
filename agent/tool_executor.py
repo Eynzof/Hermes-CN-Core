@@ -8,7 +8,9 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
-from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
+lazy from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
+from agent.tool_executor_budget import _budget_for_agent  # moved out for the line cap; re-exported for the patch seam
+from agent.exploration_budget import exploration_gate; from agent.convergence_gate import convergence_gate  # P-093/P-100 seams
 
 import concurrent.futures
 import contextlib
@@ -23,7 +25,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from agent.display import (
+lazy from agent.display import (
     KawaiiSpinner,
     build_tool_preview as _build_tool_preview,
     build_tool_label as _build_tool_label,
@@ -34,12 +36,12 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
-from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
+lazy from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
 from agent.message_sanitization import coalesce_tool_call_id
-from agent.onboarding import observe_tool_result as observe_onboarding_result
-from agent import plugin_live_notes
-from agent.lsp import deferred as lsp_deferred
-from agent.prompt_cache_scope import conversation_id
+lazy from agent.onboarding import observe_tool_result as observe_onboarding_result
+lazy from agent import plugin_live_notes
+lazy from agent.lsp import deferred as lsp_deferred
+lazy from agent.prompt_cache_scope import conversation_id
 from agent.inline_tool_executors import (
     INLINE_TOOL_EXECUTORS,
     InlineToolContext,
@@ -49,9 +51,9 @@ from agent.inline_tool_executors import (
     is_memory_provider_tool,
     tool_hook_ids,
 )
-from agent.message_metadata import stamp_data_use
-from agent.session_persistence import sync_rewritten_tool_rows
-from agent.tool_dispatch_helpers import (
+lazy from agent.message_metadata import stamp_data_use
+lazy from agent.session_persistence import sync_rewritten_tool_rows
+lazy from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS,
     _is_destructive_command,
     _is_multimodal_tool_result,
@@ -68,7 +70,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
     extract_persisted_path,
 )
-from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
+from tools.budget_config import BudgetConfig
 from hermes_cli.observability.shared_metrics_efficiency import note_tool_result, record_tool_batch
 
 # A tool result this large (raw stdout, file dumps) is the biggest allocation a turn ever drops.
@@ -140,22 +142,6 @@ def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effe
     )
 
 
-def _budget_for_agent(agent) -> BudgetConfig:
-    """Tool-result BudgetConfig scaled to the agent's context window. Unknown length goes
-    through ``budget_for_context_window(None)`` (not DEFAULT_BUDGET) so the MCP threshold
-    override still applies.
-
-    Large-context models keep the historical 100K/200K char defaults; small models (e.g. a 65K-token local
-    model switched into mid-session) get a budget proportional to their window so a single large tool result
-    can't push the request past the model's limit (#23767). Falls back to the default budget when the
-    context length isn't resolvable.
-    """
-    try:
-        ctx = getattr(getattr(agent, "context_compressor", None), "context_length", None)
-        return budget_for_context_window(int(ctx) if ctx else None)
-    except Exception:
-        return DEFAULT_BUDGET
-
 _MAX_TOOL_WORKERS = 8  # concurrent worker threads per batch
 _DEFAULT_IMAGE_PARALLEL_REQUESTS = 4
 # Generous: slow-but-valid tool work must never be preempted by the batch guard.
@@ -226,12 +212,16 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) 
     """Flush tool-call progress to the session DB before projecting it to any UI: tool side
     effects can kill/restart the process before turn-end persistence runs."""
     from agent.conversation_loop import _maybe_inject_run_budget_wrapup
-    from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
+    from agent.turn_iteration_prep import (
+        _maybe_inject_delegation_budget_notice,
+        _maybe_inject_iteration_budget_warning,
+    )
 
     # Persist exactly the checkpoint text the next model call will see, before stamping
     # this tool result as durable. Already-written rows must never be rewritten later.
     _maybe_inject_run_budget_wrapup(agent, messages)
     _maybe_inject_iteration_budget_warning(agent, messages)
+    _maybe_inject_delegation_budget_notice(agent, messages)
     try:
         persisted = agent._flush_messages_to_session_db(messages) is not False
         if not persisted:
@@ -1345,6 +1335,7 @@ class _ConcurrentBatch:
             dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
             if dedup_reminder and isinstance(result, str):
                 result += dedup_reminder
+            result = convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, result))
         except _BatchAbandoned:
             logger.info("tool %s abandoned at start-order gate; skipping dispatch", ref.name)
             return None
@@ -1784,8 +1775,15 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
     # Registry tools: post hook is owned by this executor (inner observer suppressed).
     def _execute(next_args: dict) -> Any:
         import model_tools
+        from tools.tool_output_bound import executor_bounds_scope
 
-        with model_tools.suppress_post_tool_call_hook():
+        enabled_for_call = set(agent.valid_tool_names or ())
+        try:
+            from agent.turn_tool_validation import _accepted_window_added
+            enabled_for_call |= _accepted_window_added(agent)
+        except Exception:  # health: allow BLE001, S110 -- window-added names only widen dispatch; the base set still works
+            pass
+        with model_tools.suppress_post_tool_call_hook(), executor_bounds_scope():
             return model_tools.handle_function_call(
                 function_name,
                 next_args,
@@ -1795,7 +1793,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
                 conversation_id=conversation_id(agent),
                 turn_id=getattr(agent, "_current_turn_id", "") or "",
                 api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                enabled_tools=list(enabled_for_call) if enabled_for_call else None,
                 skip_pre_tool_call_hook=True,
                 skip_tool_request_middleware=True,
                 skip_tool_execution_middleware=True,
@@ -1898,6 +1896,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
     if dedup_reminder and isinstance(function_result, str):
         function_result += dedup_reminder
+    function_result = convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, function_result))
     # Inline-dispatched runtime tools never reach handle_function_call, so the
     # executor owns the one terminal post_tool_call per tool_call_id (the inner
     # observer is suppressed); also stops an abandoned timeout worker reporting late.

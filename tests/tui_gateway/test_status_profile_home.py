@@ -1,8 +1,16 @@
 """Profile-owned /status path rendering for multiplexed TUI/Desktop sessions (#124500)."""
 
+import os
 import threading
 
 from tui_gateway import server
+
+
+def _shown_path(output: str) -> str:
+    """The Path: row, resolved: the row abbreviates a home-relative path with ``~``."""
+    line = next(line for line in output.splitlines() if line.startswith("Path: "))
+    shown = line[len("Path: "):].strip()
+    return os.path.abspath(os.path.expanduser(shown.replace("/", os.sep)))
 
 
 def _session(profile_home=None):
@@ -49,7 +57,8 @@ def test_session_status_path_uses_owning_profile_home(monkeypatch, tmp_path):
             {"id": "1", "method": "session.status", "params": {"session_id": "status-profile-home"}}
         )
         output = resp["result"]["output"]
-        assert f"Path: {profile_home}" in output
+        result = _shown_path(output)
+        assert result == os.path.abspath(str(profile_home))
         assert f"Path: {launch_home}" not in output
     finally:
         server._sessions.pop("status-profile-home", None)
@@ -70,6 +79,7 @@ def test_session_status_path_without_profile_home_keeps_launch_home(monkeypatch,
         resp = server.handle_request(
             {"id": "1", "method": "session.status", "params": {"session_id": "status-launch-home"}}
         )
-        assert f"Path: {launch_home}" in resp["result"]["output"]
+        shown = _shown_path(resp["result"]["output"])
+        assert shown == os.path.abspath(str(launch_home))
     finally:
         server._sessions.pop("status-launch-home", None)

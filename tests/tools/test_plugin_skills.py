@@ -217,7 +217,9 @@ class TestSkillViewQualifiedName:
         reference.write_text("API details.")
 
         main = json.loads(skill_view("superpowers:writing-plans"))
-        assert main["linked_files"] == {"references": [os.path.join("references", "api.md")]}
+        # The payload names the file in POSIX form on every host (skills_tool.relative_to(...).as_posix()),
+        # so a model can pass it back as file_path= unchanged.
+        assert main["linked_files"] == {"references": ["references/api.md"]}
         result = json.loads(
             skill_view("superpowers:writing-plans", file_path="references/api.md")
         )

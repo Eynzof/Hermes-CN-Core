@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from importlib import import_module
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from agent.prompt_cache_scope import conversation_id
+lazy from agent.prompt_cache_scope import conversation_id
 from tools.arg_coercion import coerce_tool_args
 from tools.arg_validation import call_with_arg_checks
 from tools.registry import registry
@@ -357,6 +357,26 @@ def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
         from tools.hosted_tool_policy import hosted_tool_refusal
         if refusal := hosted_tool_refusal(name):  # the table is an execution primitive: same allowlist
             return json.dumps({"error": refusal}, ensure_ascii=False)
+        # Defense in depth: the agent loop gates second-class calls in validate_tool_calls /
+        # tool_call unwrap, but a side path (execute_code RPC, direct invoke_tool) reaching
+        # an inline executor must still be refused until tool_search activates the name.
+        try:
+            from agent.tool_search_activation import second_class_gate, session_key_of
+            from tools.tool_search import is_deferrable_tool_name, load_config_readonly
+            gate_cfg = load_config_readonly()
+            # Only an ACTIVE bridge (tool_call in this session's tools[]) gates direct calls:
+            # under the budget-gated "auto" default a small toolset ships every tool inline and
+            # no tool_search round trip exists to activate anything (P-077/P-078).
+            _names = getattr(agent, "valid_tool_names", None)
+            if _names is None:
+                _names = {(t.get("function") or {}).get("name")
+                          for t in (getattr(agent, "tools", None) or []) if isinstance(t, dict)}
+            if "tool_call" in (_names or ()) and is_deferrable_tool_name(name, gate_cfg):
+                gate = second_class_gate(session_key_of(agent), name, config=gate_cfg)
+                if gate:
+                    return json.dumps({"error": gate}, ensure_ascii=False)
+        except Exception:  # health: allow BLE001, S110 -- the gate is advisory here; dispatch still answers
+            pass
         return call_with_arg_checks(
             registry.get_entry(name), coerce_tool_args(name, args), lambda checked: executor(agent, checked, ctx))
     return _exec

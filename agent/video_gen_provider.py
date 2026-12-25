@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent import provider_media
 from agent.provider_base import CatalogProviderBase
-from agent.secret_scope import get_secret_str
+lazy from agent.secret_scope import get_secret_str
 
 logger = logging.getLogger(__name__)
 

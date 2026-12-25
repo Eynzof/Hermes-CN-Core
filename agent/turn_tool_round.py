@@ -119,9 +119,8 @@ def run_tool_round(
                 "role": "tool",
                 "name": tc.function.name,
                 "tool_call_id": coalesce_tool_call_id(tc),
-                "content": _invalid_tool_name_error_content(
-                    tc.function.name, agent.valid_tool_names
-                ),
+                "content": _tvv.blocked_results.get(id(tc))
+                or _invalid_tool_name_error_content(tc.function.name, agent.valid_tool_names),
             })
         assistant_message.tool_calls = [
             tc for tc in assistant_message.tool_calls if tc.function.name in agent.valid_tool_names

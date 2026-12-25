@@ -12,6 +12,10 @@ from tests.scripts.install.test_install_autostash_conflict_recovery import (
     _make_conflicted_managed_checkout,
 )
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 @pytest.mark.platforms("windows", "posix")
 @pytest.mark.live_system_guard_bypass
@@ -30,11 +34,12 @@ def test_repository_stage_clears_unmerged_index_and_preserves_changes(tmp_path):
     if os.name == "nt":
         powershell = shutil.which("powershell")
         assert powershell, "Windows PowerShell is required on the Windows lane"
-        command = [powershell, "-NoProfile", "-File", str(INSTALL_PS1),
+        command = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                   "-File", str(INSTALL_PS1),
                    "-Stage", "repository", "-NonInteractive", "-InstallDir", str(repo),
                    "-HermesHome", env["HERMES_HOME"]]
     else:
-        command = ["bash", str(INSTALL_SH), "--stage", "repository", "--non-interactive", "--dir", str(repo)]
+        command = [_BASH, str(INSTALL_SH), "--stage", "repository", "--non-interactive", "--dir", str(repo)]
     result = subprocess.run(command, check=False, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not _git(repo, "ls-files", "--unmerged").stdout.strip()

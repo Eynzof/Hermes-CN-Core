@@ -7,8 +7,8 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import logging
 import sys
 
-from agent.i18n import t
-from agent.session_activity import ActivityProvenance
+lazy from agent.i18n import t
+lazy from agent.session_activity import ActivityProvenance
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")

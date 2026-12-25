@@ -15,6 +15,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from tests.windows_child_env import child_env_allowlist
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -39,10 +40,9 @@ def _load(tmp_path, *, config_yaml="", env=None, dotenv=""):
     (home / ".env").write_text(dotenv, encoding="utf-8")
     # A clean child: the suite process has already imported adapters, and the developer's shell
     # may carry platform env vars that are genuine activation evidence.
-    child_env = {k: v for k, v in os.environ.items()
-                 if k in {"PATH", "LANG", "TZ", "HERMES_RUNTIME_DIR", "TMPDIR", "SYSTEMROOT"}}
-    child_env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(REPO), **(env or {}))
-    out = subprocess.run([sys.executable, "-c", _PROBE], cwd=str(REPO), env=child_env,
+    child = child_env_allowlist({"PATH", "LANG", "TZ", "HERMES_RUNTIME_DIR", "TMPDIR"}, home=tmp_path)
+    child.update(HERMES_HOME=str(home), PYTHONPATH=str(REPO), **(env or {}))
+    out = subprocess.run([sys.executable, "-c", _PROBE], cwd=str(REPO), env=child,
                          capture_output=True, text=True, timeout=120, check=False)
     assert out.returncode == 0, out.stderr[-2000:]
     return json.loads(out.stdout.strip().splitlines()[-1])

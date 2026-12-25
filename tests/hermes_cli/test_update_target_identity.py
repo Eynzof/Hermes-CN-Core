@@ -55,6 +55,9 @@ def update_tree(tmp_path, monkeypatch):
     git(origin, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'unreleased')
     newer = git(origin, 'rev-parse', 'HEAD')
 
+    # A dev checkout's own .venv looks like an install venv to the retarget guard, which would
+    # re-exec the CLI against the real repo. The fixture runs repo code on a temp clone on purpose.
+    monkeypatch.setattr('hermes_cli.update_owning_install.owning_install_root', lambda root: None)
     monkeypatch.setattr(cli_main, 'PROJECT_ROOT', clone)
     monkeypatch.setattr(update_receipt, '_code_identity', lambda **_: {'commit': base})
     monkeypatch.setattr(cli_main, '_run_pre_update_backup', lambda *_: 'release-snapshot')

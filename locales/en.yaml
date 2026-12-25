@@ -716,6 +716,16 @@ gateway:
     cron_session_read_only: "⚠️ This chat belongs to a scheduled job and only runs that job, so your message was not run. Start a new chat to send it."
     workspace_unavailable: "⚠️ This chat's working folder no longer exists ({path}), so your message was not run. Recreate the folder, or move the chat to another one (`/worktree new` in the CLI, Move to project in the desktop app), then send your message again."
     launch_credentials_unavailable: "⚠️ This chat can't use the API key it was started with any more{detail}, so nothing can run in it. An open chat never switches to a different key on its own, so /retry fails the same way. Use /new to start a new chat on your current key."
+    recovery_wait: "⏳ Provider temporarily unavailable — retrying automatically in {wait_s}s (cycle {cycle}/{total})"
+    recovery_stop_hint_esc: "press Esc to stop"
+    recovery_stop_hint_api: "cancel the request to stop"
+    recovery_stop_hint_default: "send /stop to cancel"
+    recovery_stop_hint_none: ""
+    recovery_gave_up: "⏳ Automatic recovery gave up after {total} cycles — the provider is still unavailable."
+    model_not_found: "Model '{model}' isn't available on {label}. Pick a different model with /model (or `hermes model` in a terminal).{prefix_hint}"
+    failed_turn_notice: "Your request was not processed. Send it again if you still want me to carry it out."
+    partial_failed_turn_notice: "This turn did not complete. Some actions may already have run; verify their effects before resending."
+    automation_interrupted_notice: "An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects."
 
   skills:
     disabled: "The **{name}** skill is installed but disabled.\nEnable it with: `hermes skills config`"

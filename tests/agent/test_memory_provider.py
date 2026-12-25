@@ -2,6 +2,7 @@
 
 import orjson
 import json
+import re
 import threading
 import time
 import pytest
@@ -194,10 +195,14 @@ class TestMemoryManager:
 
         result = mgr.prefetch_all("what do you remember?", session_id="session-1")
 
-        assert "external memory prefetch output truncated" in result
+        # The spill notice is the shared <persisted-output> envelope (tools/tool_output_bound.py):
+        # it names the file to read next and carries a bounded head/tail preview.
+        assert "<persisted-output>" in result and "Full output saved to:" in result
+        assert re.search(r"--- tail \(last \d+ chars\) ---", result)
         spill_files = list((tmp_path / "session-1").glob("*.txt"))
         assert len(spill_files) == 1
-        assert spill_files[0].read_text(encoding="utf-8") == provider._prefetch_result + "\n"
+        # The archive holds the spilled text byte-for-byte (no added trailing newline).
+        assert spill_files[0].read_text(encoding="utf-8") == provider._prefetch_result
 
     def test_builtin_prefetch_is_not_spilled(self, tmp_path, monkeypatch):
         self._set_spill_config(monkeypatch, tmp_path, max_chars=10)
@@ -245,7 +250,7 @@ class TestMemoryManager:
         if hooks_enabled:
             (saved,) = (tmp_path / "hook_outputs" / "hook").glob("*.txt")
             assert saved.read_text(encoding="utf-8") == text
-            assert str(saved) in result and "plugin hook output truncated" in result
+            assert "<persisted-output>" in result and saved.name in result
         else:
             assert result == text
             assert not (tmp_path / "hook_outputs").exists()
@@ -316,8 +321,13 @@ class TestMemoryManager:
                     result = mgr.prefetch_all("recall", session_id="s")
                     saved = list((a / "recall" / "s").glob("*.txt"))
                     assert saved and all(p.read_text(encoding="utf-8") == text for p in saved)
-                    assert any(str(p) in result for p in saved)
-                    assert result.endswith(f"--- head ---\n{text[:12]}\n--- tail ---\n{text[-7:]}")
+                    # The head/tail preview names the saved file and keeps the head/tail bytes;
+                    # the persisted envelope closes the notice (tools/tool_output_bound.py).
+                    assert "<persisted-output>" in result and any(p.name in result for p in saved)
+                    assert f"--- head (first 12 chars) ---\n{text[:12]}" in result
+                    # The tail preview snaps to a line boundary, so its span can be shorter.
+                    assert re.search(r"--- tail \(last \d+ chars\) ---\n", result) and "TAIL!!" in result
+                    assert result.rstrip().endswith("</persisted-output>")
                     assert "ranked middle" not in result
                     # Subsequent config edits apply only to newly registered providers.
                     atomic_config_write(a / "config.yaml", {

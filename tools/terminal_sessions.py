@@ -1,4 +1,8 @@
-"""Terminal mode selection and existing background-session continuation."""
+"""Terminal mode selection and existing background-session continuation.
+
+The interactive REPL command lives in :mod:`tools.terminal_tool_shell_mode`,
+which resolves it for the per-call ``shell`` mode (P-073).
+"""
 
 import json
 import logging
@@ -36,29 +40,6 @@ def _normalize_terminal_mode(
         mode, background, interactive,
     )
     return background, interactive
-
-
-def _interactive_shell_command() -> str:
-    """Return the shell command that starts a persistent interactive session.
-
-    Used when ``terminal(mode='interactive')`` is called without an explicit
-    command — the model can also pass its own REPL (e.g. ``python``).
-    """
-    import sys
-
-    if sys.platform == "win32":
-        try:
-            from tools.environments.local import _resolve_shell
-
-            shell_type, _ = _resolve_shell()
-        except Exception:
-            shell_type = "powershell"
-        if shell_type == "bash":
-            return "bash -i"
-        if shell_type == "pwsh":
-            return "pwsh -NoLogo -NoExit"
-        return "powershell -NoLogo -NoExit"
-    return "bash -i"
 
 
 def _continue_background_session(

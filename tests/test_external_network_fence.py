@@ -11,7 +11,11 @@ import socket
 import pytest
 
 
-def test_first_connector_action_in_a_test_home_mints_no_portal_guest():
+def test_first_connector_action_in_a_test_home_mints_no_portal_guest(tmp_path, monkeypatch):
+    # An empty home: an identity already minted in the developer's own HERMES_HOME
+    # short-circuits the Portal call and leaves nothing for the fence to refuse.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_SHARED_AUTH_DIR", str(tmp_path / "shared"))
     from hermes_cli import anon_auth
     from tools.connectors.gateway.config import ensure_guest_identity
 

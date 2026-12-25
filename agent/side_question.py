@@ -11,7 +11,7 @@ the agent): a rendered transcript through :func:`agent.oneshot.run_oneshot`.
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from agent.background_review import _msg_text
+lazy from agent.background_review import _msg_text
 
 logger = logging.getLogger(__name__)
 

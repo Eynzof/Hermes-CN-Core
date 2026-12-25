@@ -77,6 +77,19 @@ def test_direct_overrides_preserve_the_declared_exact_version():
         assert versions and all(version in requirement.specifier for version in versions)
 
 
+def test_jsonschema_is_a_direct_exact_pinned_dependency():
+    """Deferred tool-call validation fails open without jsonschema; it is a direct core dep."""
+    from packaging.requirements import Requirement
+    root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
+    locked = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8-sig"))
+    requirement = next(req for spec in metadata["project"]["dependencies"]
+                       if (req := Requirement(spec)).name == "jsonschema")
+    assert [s.operator for s in requirement.specifier] == ["=="]
+    locked_versions = {row["version"] for row in locked["package"] if row["name"] == "jsonschema"}
+    assert locked_versions and all(version in requirement.specifier for version in locked_versions)
+
+
 def _load_py_modules():
     """Root single-file modules the sealed wheel ships in ``py_modules``.
 

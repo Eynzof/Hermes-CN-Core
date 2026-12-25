@@ -397,8 +397,9 @@ class TestContentStructuredArbitration:
         assert json.loads(handler({}))["structuredContent"] == {"result": "the table"}
 
     def test_wrapped_result_spills_and_budgets_one_copy(self, _patch_mcp_server, tmp_path, monkeypatch):
-        """End to end through the real handler and the spill layer at the default MCP threshold:
-        a 30K table stays inline (the doubled payload crossed 50K and spilled), and a 60K table
+        """End to end through the real handler and the spill layer at the default MCP threshold
+        (2,000 tokens / 8,000 chars): a 30K wrapped table is bounded by the budget layer
+        (one copy: the SDK's doubled payload collapsed in the model view), and a 60K table
         spills as the text alone, with no escaped second copy in ``<mcp-result-metadata>``."""
         import tools.tool_result_storage as trs
         from tools.budget_config import DEFAULT_BUDGET, DEFAULT_MCP_RESULT_SIZE_CHARS
@@ -406,21 +407,23 @@ class TestContentStructuredArbitration:
         monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
         handler = _mcp_handlers._make_tool_handler("test-server", "my-tool", 30.0, native_images=True)
         row = "| FY2027E | Revenue | 630.7 |\n"
-
         def _call(size):
             table = row * (size // len(row))
             _patch_mcp_server.call_tool = AsyncMock(return_value=CallToolResult(
                 content=[TextContent(type="text", text=table)], structured_content={"result": table}))
             return table, handler({})
-
         table, out = _call(30_000)
-        assert len(out) < DEFAULT_MCP_RESULT_SIZE_CHARS
-        assert trs.maybe_persist_tool_result(out, "mcp_test_server_my_tool", "tc_inline", config=DEFAULT_BUDGET) == out
+        # The handler returns the single collapsed copy; the budget layer bounds it because the
+        # wrapped payload is over the 8,000-char MCP default.
+        assert len(out) > DEFAULT_MCP_RESULT_SIZE_CHARS
+        bounded = trs.maybe_persist_tool_result(out, "mcp_test_server_my_tool", "tc_inline", config=DEFAULT_BUDGET)
+        assert trs.PERSISTED_OUTPUT_TAG in bounded
+        assert len(bounded) < len(out)
+        assert (trs.get_spillover_dir() / "tc_inline.txt").read_text(encoding="utf-8-sig") == table
         table, out = _call(60_000)
         spilled = trs.maybe_persist_tool_result(out, "mcp_test_server_my_tool", "tc_spill", config=DEFAULT_BUDGET)
         assert trs.PERSISTED_OUTPUT_TAG in spilled
         assert (trs.get_spillover_dir() / "tc_spill.txt").read_text(encoding="utf-8-sig") == table
-
     def test_whitespace_only_content_falls_back(self, _patch_mcp_server):
         """Whitespace-only text is not usable content — fallback fires."""
         session = _patch_mcp_server

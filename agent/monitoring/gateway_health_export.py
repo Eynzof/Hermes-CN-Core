@@ -15,8 +15,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
-from agent.monitoring import emitter, otlp_exporter
-from agent.monitoring.gateway_health import (
+lazy from agent.monitoring import emitter, otlp_exporter
+lazy from agent.monitoring.gateway_health import (
     GatewayDiagnosticLogHandler,
     GatewayMetric,
     _safe_profile as _profile,
@@ -34,7 +34,7 @@ from agent.monitoring.otlp_exporter import (
     _runtime_resource_attributes,
     _signal_endpoint,
 )
-from agent.monitoring.redaction import redact_bounded
+lazy from agent.monitoring.redaction import redact_bounded
 
 logger = logging.getLogger(__name__)
 

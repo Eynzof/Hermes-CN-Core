@@ -260,10 +260,8 @@ class TestTerminalToolSurfacesWarnings:
 class TestRunPowershellUtf8Encoding:
     """Verify _run_powershell() emits correct UTF-8 output."""
 
-    pytestmark = pytest.mark.skipif(
-        sys.platform != "win32",
-        reason="PowerShell UTF-8 roundtrip depends on Windows shell selection",
-    )
+    # Windows shell selection decides the UTF-8 roundtrip; the marker is what the Windows lane reads.
+    pytestmark = pytest.mark.platforms("windows")
 
     def test_unicode_output_roundtrips(self, tmp_path):
         """Non-ASCII output from PowerShell is preserved."""
@@ -315,10 +313,7 @@ class TestPwshTransformAndUtf8Compose:
         # No warnings should be generated for the preamble itself
         assert not any("OutputEncoding" in w for w in warnings)
 
-    @pytest.mark.skipif(
-        sys.platform != "win32",
-        reason="PowerShell UTF-8 roundtrip depends on Windows shell selection",
-    )
+    @pytest.mark.platforms("windows")
     def test_command_with_ternary_and_unicode_output(self, tmp_path):
         """Full pipeline: transform → preamble → execute → UTF-8 output."""
         from tools.environments.local import LocalEnvironment

@@ -181,6 +181,31 @@ rm -rf "${TMPDIR:-/tmp}/hermes-cn-test"
 
 If the smoke test fails, do not merge the sync PR and do not cut a runtime release.
 
+## Windows test tail
+
+The unmarked suite (99 % of `tests/`) has a history of breaking only on native Windows,
+because the only Windows lane runs `pytest -m platforms`. Two scripts make the tail
+visible and keep it shrinking:
+
+```bash
+# Summarise a Windows full-suite log: one row per failing file, its count and first error.
+python scripts/ci/windows_tail_report.py .cache/win_mid.log
+
+# Shrink-only ratchet against scripts/ci/windows_tail_status.json (full-suite log only).
+python scripts/ci/check_windows_tail.py .cache/win_mid.log
+```
+
+`windows_tail_status.json` is the frozen set of known-failing files with their counts.
+A run may only report a subset: a new failing file, a grown count, or a listed file that
+went green (remove it in the same commit and fill the appendix's resolution) all fail the
+check. `--update` rewrites the file when a workstream closes files.
+
+When a test fails only on Windows, apply the portability rules in `tests/AGENTS.md`
+§"Windows / POSIX portability pitfalls" first: most of the tail is a POSIX-shaped spawn
+environment, a POSIX absolute root, CRLF from a text-mode fixture write, a fake thread
+that drops `Popen._readerthread`'s arguments, or a bare `bash` that resolves to the WSL
+launcher in `System32` instead of Git for Windows.
+
 ## Fork Patches
 
 Every fork-only change should be traceable:
@@ -232,7 +257,7 @@ Reading: the upgrade alone is +38 % on sustained pure-Python work, the JIT adds 
 and a sub-2 s process sees nothing — warm-up eats the win. Do not set `PYTHON_JIT=1` in the CLI
 launcher.
 
-### Lazy imports (PEP 810) — evaluated, deliberately not adopted
+### Lazy imports (PEP 810) — scoped by the updater parse floor
 
 `lazy import` / `sys.set_lazy_imports("all")` were measured against the CLI entry path and
 rejected. `import hermes_cli.main` is 455 ms, but both big pieces are needed before any command
@@ -244,6 +269,69 @@ real command slower: `hermes --help` 653 → 669 ms, `hermes status` 1 995 → 1
 `hermes --version` 1 160 → 1 182 ms; `-X lazy_imports=all` was worse still (`--version`
 1 444 ms). The CLI already defers what matters via `_forward_command` (handler imports at call
 time) and `_startup_fast` (the `--version` fast path). Don't re-add a blanket lazy-import layer.
+
+That measurement still stands for the CLI path, so `hermes_cli/main.py`, `_startup_fast` and
+`hermes_bootstrap` stay eager. It is not a ban on the language feature: `lazy import` is used
+where the deferred module is genuinely off the start path.
+
+**The one rule: never inside the updater parse floor.** `lazy import` is 3.15 syntax, and
+`requires-python` keeps a 3.11 floor so an install on an older minor can run `hermes update` and
+be moved forward — the old updater imports helpers from the *new* tree after the swap
+(`hermes_cli/update_cmd.py::_m`, `hermes_cli/_update_takeover.py`). One lazy statement in that
+closure is a `SyntaxError` on every 3.11–3.14 machine that updates. `scripts/ci/check_lazy_import_floor.py`
+computes the closure from `tests/compat/old_updater_surface.json` (838 files today, module-level
+transitive, parent packages included) and fails, with the importer chain, on any `is_lazy` node
+inside it. There is no allowlist. The same closure is why `ruff.toml` carries `UP037` per-file
+ignores: quote-stripping there would drop a load-bearing forward reference on 3.11–3.14.
+
+Adopted so far, with the measured effect on this box (median of 3 fresh interpreters, warm
+`__pycache__`, CPython 3.15.2 / Windows):
+
+| entry point | before | after |
+|---|---|---|
+| `run_agent` | 366.6 ms, 905 modules | **318.1 ms, 655 modules** (`tools.terminal_tool_lifecycle`) |
+| `tui_gateway.server` | 580.2 ms, 1 000 modules | 553.0 ms, 910 modules (`contracts`, `replay_cleanup`, `compaction_display`, `environments.local`) |
+| `tools.terminal_tool_backends` | 357.9 ms | 53.8 ms (five backend classes, resolved on first construction) |
+| `gateway.run` | 422.1 ms | unchanged — `agent.conversation_compression` did not come off the start path without unwinding the whole turn-loop chain, for 7 modules and no wall time |
+
+The `agent/` package carries the same treatment: 89 modules and 205 module-level statements of
+*intra-package* imports are `lazy from` / `lazy import`. The sweep is deliberately narrow — only
+targets inside `agent` (absolute `agent.*` or relative), never an `__init__.py`, never a file in
+the parse floor, and never a statement whose names the module touches at import time (a class
+base, decorator, default or module constant resolves the proxy immediately, so there is nothing
+to gain). Same box, median of 3 fresh interpreters:
+| entry point | before | after |
+|---|---|---|
+| `agent.chat_completion_helpers` | 297.7 ms, 712 modules | **59.6 ms, 202 modules** |
+| `agent.agent_init` | 280.3 ms, 620 modules | 93.4 ms, 240 modules |
+| `agent.tool_executor` | 280.8 ms, 638 modules | 209.7 ms, 478 modules |
+| `run_agent` (on top of the row above) | 290.9 ms, 655 modules | 244.4 ms, 529 modules |
+| `hermes_cli.main` | 197.3 ms, 451 modules | unchanged — it does not import those modules |
+
+Procedure for a new one: confirm the name is only touched *inside* a function, add `lazy from`
+(or `lazy import`), then
+
+```bash
+python -B scripts/bench_startup.py --entry <module> --reps 5     # wall, modules, RSS delta
+python -B scripts/ci/check_lazy_import_floor.py                  # must stay "none lazy"
+python -m pytest tests/performance/test_startup_import_cost.py   # committed budget
+```
+
+`tests/fixtures/startup_budget.json` asserts module count (+5) and RSS (+10 %), never wall time,
+and only on the platform+interpreter it was generated on. Regenerate it only after an intentional
+change; the fixture diff is the review evidence.
+
+Two consequences worth knowing:
+
+* **Tooling must run on 3.15.** Every guard that `ast.parse`s the tree now needs the 3.15 grammar;
+  `scripts/check` says so instead of failing on "invalid syntax", `.python-version` pins 3.15, and
+  `just check` resolves it through `scripts/hermes-python`. CI runs the repo guards on 3.15 too.
+* **Frozen builds.** PyInstaller follows static imports and cannot see a lazy statement.
+  `--collect-submodules tools` covers every lazily imported `tools.*` backend;
+  `--collect-submodules agent` (added with the package sweep) covers the intra-`agent`
+  imports, which are invisible to the graph now. A lazy import of a package in neither list
+  needs its own `--collect-submodules` / `--hidden-import` (the frozen smoke test in the
+  release lane is the gate).
 
 ## Conflict Handling
 

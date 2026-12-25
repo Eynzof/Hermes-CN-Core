@@ -92,7 +92,9 @@ def remote_target(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         terminal_tool, "_get_env_config",
         lambda *a, **k: {"env_type": "local", "cwd": None})
-    inner = LocalEnvironment(cwd=str(target))
+    # The execution target is a POSIX shell (Docker/SSH/…); pin bash so a Windows host does
+    # not run the probe under PowerShell, whose syntax the remote probe does not speak.
+    inner = LocalEnvironment(cwd=str(target), shell_mode="bash")
     env = VercelSandboxEnvironment(view, target, inner)
     task_id = f"guard-{uuid.uuid4().hex}"
     # Own env key (RL/benchmark isolation override), never the shared "default".

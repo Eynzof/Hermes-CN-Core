@@ -466,29 +466,41 @@ class TestRunJobScriptFrozenRuntime:
     itself, so ``_run_job_script`` must NOT spawn ``sys.executable`` with the
     script path — that would run ``hermes <script>.py`` and make argparse
     reject the script path as an invalid subcommand. The script must instead
-    be executed in-process with the current interpreter.
+    run through the internal CLI worker in an isolated process.
     """
 
     @pytest.fixture
-    def frozen_runtime(self, monkeypatch):
+    def frozen_runtime(self, monkeypatch, tmp_path):
         from cron import scheduler as sched_mod
 
-        # PyInstaller sets sys.frozen=True; sys.executable is the frozen
-        # Hermes CLI binary (e.g. hermes-agent-cn-runtime-win32-x64.exe).
-        monkeypatch.setattr(sched_mod.sys, "frozen", True, raising=False)
-        monkeypatch.setattr(
-            sched_mod.sys,
-            "executable",
-            "C:/Portable/hermes-agent-cn-runtime-win32-x64.exe",
+        # Exercise the real hidden CLI parser/handler with a source Python.
+        # The OS and interpreter remain real, including process termination.
+        launcher = tmp_path / "worker.py"
+        launcher.write_text(
+            "import argparse, sys\n"
+            f"sys.path.insert(0, {str(Path(sched_mod.__file__).resolve().parents[1])!r})\n"
+            "from hermes_cli.main import _register_internal_worker_subcommands\n"
+            "parser = argparse.ArgumentParser()\n"
+            "_register_internal_worker_subcommands(parser.add_subparsers())\n"
+            "args = parser.parse_args()\n"
+            "args.func(args)\n",
+            encoding="utf-8",
         )
+        from tools import runtime_compat
+
+        def worker_argv(*args):
+            assert args[0] == "__run-script"
+            return [sys.executable, str(launcher), *args]
+
+        monkeypatch.setattr(runtime_compat, "is_frozen_runtime", lambda: True)
+        monkeypatch.setattr(runtime_compat, "hermes_cli_argv", worker_argv)
         return sched_mod
 
-    def test_frozen_runtime_py_script_runs_in_process_without_spawning_cli(
+    def test_frozen_runtime_py_script_uses_worker_without_changing_parent(
         self, cron_env, frozen_runtime, monkeypatch
     ):
-        """The .py script executes and its stdout is returned; sys.executable
-        (the Hermes CLI binary) is never spawned with the script path."""
-        from cron.scheduler import _run_job_script
+        """The worker captures output without replacing the gateway's streams."""
+        from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "whitecat_inspect.py"
         script.write_text(
@@ -498,17 +510,11 @@ class TestRunJobScriptFrozenRuntime:
                 print(f"argv0={sys.argv[0]!r}")
                 print("RAM 91% on host")
                 """
-            )
+            ),
+            encoding="utf-8",
         )
 
-        def _forbid_subprocess(*args, **kwargs):
-            raise AssertionError(
-                "frozen runtime must not spawn sys.executable with the script "
-                "path (would be `hermes whitecat_inspect.py` -> invalid choice)"
-            )
-
-        monkeypatch.setattr(frozen_runtime.subprocess, "run", _forbid_subprocess)
-
+        parent_argv, parent_stdout, parent_stderr = sys.argv, sys.stdout, sys.stderr
         success, output = _run_job_script("whitecat_inspect.py")
 
         assert success is True
@@ -516,6 +522,9 @@ class TestRunJobScriptFrozenRuntime:
         # sys.argv behaves like `python script.py` (argv[0] is the script).
         assert "argv0=" in output
         assert "whitecat_inspect.py" in output
+        assert sys.argv is parent_argv
+        assert sys.stdout is parent_stdout
+        assert sys.stderr is parent_stderr
 
     def test_frozen_runtime_no_agent_job_runs_py_script(
         self, cron_env, frozen_runtime, monkeypatch
@@ -526,8 +535,7 @@ class TestRunJobScriptFrozenRuntime:
         from cron.scheduler import run_job
 
         script = cron_env / "scripts" / "whitecat_inspect.py"
-        script.write_text('print("RAM 91% on host")\n')
-
+        script.write_text('print("RAM 91% on host")\n', encoding="utf-8")
         job = create_job(
             prompt=None,
             schedule="every 5m",
@@ -535,7 +543,9 @@ class TestRunJobScriptFrozenRuntime:
             no_agent=True,
             deliver="local",
         )
+
         success, doc, final_response, error = run_job(job)
+
         assert success is True
         assert error is None
         assert "RAM 91% on host" in final_response
@@ -544,7 +554,7 @@ class TestRunJobScriptFrozenRuntime:
     def test_frozen_runtime_script_nonzero_exit_fails(self, cron_env, frozen_runtime):
         """sys.exit(nonzero) + stderr -> failure with the same error shape as
         the subprocess path."""
-        from cron.scheduler import _run_job_script
+        from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "broken.py"
         script.write_text(
@@ -555,10 +565,12 @@ class TestRunJobScriptFrozenRuntime:
                 print("oops", file=sys.stderr)
                 sys.exit(3)
                 """
-            )
+            ),
+            encoding="utf-8",
         )
 
         success, output = _run_job_script("broken.py")
+
         assert success is False
         assert "exited with code 3" in output
         assert "oops" in output
@@ -566,28 +578,60 @@ class TestRunJobScriptFrozenRuntime:
 
     def test_frozen_runtime_script_sys_exit_zero_succeeds(self, cron_env, frozen_runtime):
         """sys.exit(0) is a clean success, like the subprocess path."""
-        from cron.scheduler import _run_job_script
+        from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "clean_exit.py"
-        script.write_text('import sys\nprint("clean")\nsys.exit(0)\n')
+        script.write_text('import sys\nprint("clean")\nsys.exit(0)\n', encoding="utf-8")
 
         success, output = _run_job_script("clean_exit.py")
+
         assert success is True
         assert output == "clean"
 
     def test_frozen_runtime_script_timeout(self, cron_env, frozen_runtime, monkeypatch):
-        """In-process execution still honours the script timeout."""
+        """Timeout kills the script process instead of leaving a live thread."""
         from cron import scheduler as sched_mod
-        from cron.scheduler import _run_job_script
+        from cron.scheduler_script import _run_job_script
 
         monkeypatch.setattr(sched_mod, "_SCRIPT_TIMEOUT", 1)
-
         script = cron_env / "scripts" / "slow.py"
-        script.write_text("import time; time.sleep(30)\n")
+        pid_file = cron_env / "script.pid"
+        script.write_text(
+            "import os, time\nfrom pathlib import Path\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
 
         success, output = _run_job_script("slow.py")
+
         assert success is False
         assert "timed out" in output.lower()
+        import psutil
+
+        from tests.waiting import wait_until
+
+        # The kill lands asynchronously on Windows; poll rather than assume.
+        wait_until(
+            lambda: not psutil.pid_exists(int(pid_file.read_text(encoding="utf-8"))),
+            what="the timed-out script process to exit",
+            timeout=5.0,
+        )
+
+    def test_frozen_runtime_workdir_and_sibling_import(self, cron_env, frozen_runtime):
+        from cron.scheduler_script import _run_job_script
+
+        (cron_env / "scripts" / "sibling.py").write_text(
+            'VALUE = "sibling-loaded"\n', encoding="utf-8"
+        )
+        (cron_env / "scripts" / "cwd.py").write_text(
+            'import os, sibling\nprint(sibling.VALUE)\nprint(os.getcwd())\n', encoding="utf-8"
+        )
+
+        success, output = _run_job_script("cwd.py", workdir=str(cron_env))
+
+        assert success is True
+        assert output.splitlines() == ["sibling-loaded", str(cron_env)]
 
 
 class TestBuildJobPromptWithScript:

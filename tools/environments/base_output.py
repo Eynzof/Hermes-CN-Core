@@ -16,6 +16,7 @@ from typing import IO, Callable, Protocol
 
 from hermes_constants import get_hermes_home
 from tools.environments.fd_wait import open_fd_waiter
+from tools.environments.output_decode import make_stream_decoder
 from tools.tool_output_truncate import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -182,11 +183,22 @@ def _new_output_collector(proc, bounded_capture: bool) -> _BoundedOutputCollecto
     effectively unbounded so internal consumers keep full-fidelity output."""
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS)
+    capture_limit = 50_000
     try:
-        from tools.tool_output_limits import get_max_bytes
-        capture_limit = get_max_bytes()
-    except Exception:
-        capture_limit = 50_000
+        from tools.tool_output_bound import executor_bounds_output
+        if executor_bounds_output.get():
+            from agent.token_budget import load_token_budget
+            budget = load_token_budget(None)
+            capture_limit = int(budget.capture_bytes or 5_000_000)
+        else:
+            from tools.tool_output_limits import get_max_bytes
+            capture_limit = get_max_bytes()
+    except Exception:  # health: allow BLE001 -- budget read failed; the legacy tool_output cap is the fallback
+        try:
+            from tools.tool_output_limits import get_max_bytes
+            capture_limit = get_max_bytes()
+        except Exception:
+            capture_limit = 50_000
     spill_path = None
     from tools.hosted_tool_policy import host_feature_enabled
     if not host_feature_enabled("tool_host_artifacts"):  # a hosted agent's output is never teed here
@@ -379,7 +391,7 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
     # baseline ``TextIOWrapper`` (which was constructed with ``encoding="utf-8", errors="replace"`` on
     # ``Popen``) so binary or mis-encoded output is preserved with U+FFFD substitution rather than
     # clobbering the whole buffer.
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder = make_stream_decoder()
     try:
         fd = stream.fileno()
     except Exception:  # mocks / in-memory adapters without a real descriptor

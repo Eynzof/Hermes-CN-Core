@@ -49,7 +49,7 @@ def test_single_tool_groups_render_without_a_count_heading():
                                         ("layoutpair_a", "First paired tool.")])
     defs += _register("mcp-layoutsolo", [("layoutsolo_only", "The only solo tool.")])
 
-    text, form = build_catalog_listing_with_form(defs, max_tokens=4000)
+    text, form = build_catalog_listing_with_form(defs, max_tokens=2000)
 
     assert text is not None and form == "full"
     assert text.splitlines()[1:] == [

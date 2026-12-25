@@ -81,7 +81,7 @@ async def _owned_private_copy(source: str) -> Optional[str]:
         raise
 
 
-def _discard_finished_copy(copying: "asyncio.Future[Optional[str]]") -> None:
+def _discard_finished_copy(copying: asyncio.Future[Optional[str]]) -> None:
     if not copying.cancelled() and copying.exception() is None and (kept := copying.result()):
         shutil.rmtree(os.path.dirname(kept), ignore_errors=True)
 

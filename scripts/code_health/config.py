@@ -40,7 +40,10 @@ METRIC_FIX = {
     " judged); fix the syntax, or report the measurer bug",
 }
 
-PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*")
+PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*",
+              # Untracked local skill checkout: shared upstream documentation, not product
+              # code (same reason ruff.toml extend-exclude lists it).
+              "python-memory-optimizer/*")
 TS_EXCLUDE = PY_EXCLUDE + ("*.d.ts", "*/dist/*", "*/build/*", "*/generated/*", "*.generated.ts")
 TESTS = ("tests/*", "*/tests/*", "tests-js/*", "*/conftest.py")
 # One-shot processes that serve a single profile (CI/release scripts, skill scripts run as a

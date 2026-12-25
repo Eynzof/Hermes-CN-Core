@@ -33,7 +33,8 @@ def test_focus_in_a_code_workspace_selects_the_coding_posture(project, source):
     assert 'coding' in policy.toolsets and 'terminal' not in policy.toolsets
 
 
-def test_surface_toolsets_still_fold_in_over_the_posture(project):
+def test_surface_toolsets_still_fold_in_over_the_posture(project, monkeypatch):
+    monkeypatch.setenv('HERMES_DESKTOP_UI_TOOLS', '1')  # CN fork (P-079): opt-in
     assert 'project' in create({'source': 'tui', 'cwd': str(project)}, FOCUS).toolsets
     gui = create({'source': 'gui', 'cwd': str(project)}, FOCUS).toolsets
     assert {'coding', 'desktop_ui', 'catalog'} <= set(gui)

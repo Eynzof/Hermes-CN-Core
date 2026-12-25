@@ -13,6 +13,7 @@ import pytest
 import uvicorn
 
 from hermes_cli import main_dashboard, web_server, web_server_lifecycle
+from tests.immediate_thread import ImmediateThread
 
 
 def _stub_uvicorn(monkeypatch):
@@ -105,14 +106,7 @@ class TestBrowserOpenUrl:
 
         opened = []
 
-        class _ImmediateThread:
-            def __init__(self, *, target, daemon):
-                self._target = target
-
-            def start(self):
-                self._target()
-
-        monkeypatch.setattr(web_server_lifecycle.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(web_server_lifecycle.threading, "Thread", ImmediateThread)
         monkeypatch.setattr(web_server_lifecycle.time, "sleep", lambda _s: None)
         monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url))
         monkeypatch.setenv("DISPLAY", ":0")

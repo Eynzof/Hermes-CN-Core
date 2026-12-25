@@ -57,6 +57,9 @@ def _stored(root, kind="videos"):
     return path
 
 
+# A bot token is ``<digits>:<rest>``, and a Windows directory name cannot contain that
+# colon, so the ``<root>/<token>/<kind>/<file>`` mount layout only exists on POSIX.
+@pytest.mark.platforms("posix")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_document", [False, True], ids=["video", "video-document"])
 @pytest.mark.parametrize("reported", [
@@ -79,6 +82,8 @@ async def test_local_server_file_is_read_from_the_mounted_root(tmp_path, as_docu
     msg.reply_text.assert_not_awaited()  # no "Couldn't download" reply
 
 
+# Same `<root>/<token>/...` mount layout as the test above: POSIX directory names only.
+@pytest.mark.platforms("posix")
 @pytest.mark.asyncio
 async def test_without_the_root_the_download_path_is_unchanged(tmp_path):
     """No ``local_bot_api_root``: the PTB download runs as before (and its failure is surfaced)."""
@@ -92,6 +97,8 @@ async def test_without_the_root_the_download_path_is_unchanged(tmp_path):
     msg.reply_text.assert_awaited_once()
 
 
+# Builds the same `<root>/<token>/...` tree: POSIX directory names only.
+@pytest.mark.platforms("posix")
 def test_mapping_bounds(tmp_path):
     root = tmp_path / "mount"
     stored = _stored(root)

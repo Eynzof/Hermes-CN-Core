@@ -279,10 +279,10 @@ def test_the_wrapper_is_written_here_only_when_this_create_made_the_local_profil
     _gateway(monkeypatch, {"ok": True, "receipt": _receipt(path=str(here))})
     assert create_through_gateway(request).alias_path is None  # this path, but nothing there: not ours
     _gateway(monkeypatch, _creating(here))
-    assert create_through_gateway(request).alias_path == "/bin/x"  # a discovered local owner made it here
+    assert create_through_gateway(request).alias_path == str(Path("/bin") / "x")  # a discovered local owner made it here
     shutil.rmtree(here)
     monkeypatch.setenv("HERMES_TUI_GATEWAY_URL", "wss://gw.invalid/api/ws")
-    assert create_through_gateway(request).alias_path == "/bin/x"  # any URL, as long as it landed here
+    assert create_through_gateway(request).alias_path == str(Path("/bin") / "x")  # any URL, as long as it landed here
     # Another machine, same layout: local x already existed, the gateway reports its own x at that path.
     _gateway(monkeypatch, {"ok": True, "receipt": _receipt(path=str(here))})
     assert create_through_gateway(request).alias_path is None
@@ -303,7 +303,7 @@ def test_the_wrapper_is_written_here_only_when_this_create_made_the_local_profil
     # This home's own gateway by URL: written (the loopback case above).
     shutil.rmtree(here)
     _gateway(monkeypatch, _creating(here))
-    assert create_through_gateway(request).alias_path == "/bin/x"
+    assert create_through_gateway(request).alias_path == str(Path("/bin") / "x")
     wrote.pop()
     monkeypatch.setenv("HERMES_TUI_GATEWAY_URL", "ws://127.0.0.1:9/api/ws?token=t")
     # Local x appeared during the request (a concurrent local create), but the gateway made its own elsewhere.
@@ -315,7 +315,7 @@ def test_the_wrapper_is_written_here_only_when_this_create_made_the_local_profil
     shutil.rmtree(here)
     here.mkdir()
     _gateway(monkeypatch, _creating(here))
-    assert create_through_gateway(request).alias_path == "/bin/x"
+    assert create_through_gateway(request).alias_path == str(Path("/bin") / "x")
     assert wrote == ["x", "x", "x"]
 
     shutil.rmtree(here)

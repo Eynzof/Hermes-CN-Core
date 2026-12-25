@@ -10,13 +10,7 @@ from hermes_state_runtime import (
 )
 from tui_gateway import server
 
-
-class _InlineThread:
-    def __init__(self, target, **_kwargs):
-        self.target = target
-
-    def start(self):
-        self.target()
+from tests.immediate_thread import ImmediateThread
 
 
 @pytest.mark.parametrize("ledger", ["unknown", "queued"])
@@ -29,7 +23,7 @@ def test_legacy_submit_refuses_while_canonical_ledger_holds_work(monkeypatch, tm
     monkeypatch.setattr(server, "_restart_completed_failed_agent_build", lambda *_a: False)
     turns = []
     monkeypatch.setattr(server, "_run_after_agent_ready", lambda *a: turns.append(a[1]))
-    monkeypatch.setattr(server.threading, "Thread", _InlineThread)
+    monkeypatch.setattr(server.threading, "Thread", ImmediateThread)
     created = server.handle_request({"id": "c", "method": "session.create", "params": {"source": "desktop"}})
     sid, key = created["result"]["session_id"], created["result"]["stored_session_id"]
     db.create_session(key, "cli")

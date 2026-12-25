@@ -44,4 +44,11 @@ async def test_the_classic_chat_view_reads_no_plugin_manager(monkeypatch):
 
     view = GatewayChatView(Peer(), {'stored_session_id': 'sid'})
     view._read_line = read_line
-    assert await view.run() == 0
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    # A headless app session: the PromptSession the view builds needs an output, and this
+    # host has no Windows console for the win32 one.
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        assert await view.run() == 0

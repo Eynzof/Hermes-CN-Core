@@ -40,7 +40,16 @@ def scan(root: Path) -> list[list[str]]:
         if path.name == "_old_updater.py":
             continue
         module = ".".join(path.relative_to(root).with_suffix("").parts)
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        except SyntaxError as exc:
+            # The shipped tree contains Python 3.15 syntax (PEP 810 ``lazy import``). This scan
+            # must run on the interpreter the source targets, otherwise it fails on files that
+            # are valid 3.15 and the manifest silently loses every shim in them.
+            raise SystemExit(
+                f"{path}: cannot parse with Python {sys.version.split()[0]} ({exc.msg}); "
+                "this guard must run on Python 3.15+ (see .python-version, or `just check`)"
+            ) from exc
         found += [[module, fn.name] for fn in ast.walk(tree)
                   if isinstance(fn, ast.FunctionDef) and _calls_gate(fn)]
     return sorted(found + [list(item) for item in _LAZY_EXPORTS] if found else [])

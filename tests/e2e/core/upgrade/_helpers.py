@@ -18,7 +18,6 @@ Every Hermes process these suites spawn runs:
 from __future__ import annotations
 
 import os
-import pwd
 import shutil
 import signal
 import subprocess
@@ -28,8 +27,14 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 WORKTREE = Path(__file__).resolve().parents[4]
-REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-UID = os.getuid()
+if sys.platform == "win32":  # this suite runs on Linux; keep the helper importable everywhere
+    REAL_HOME = Path.home()
+    UID = -1  # no uid here; only a Linux bwrap path uses it, and -1 matches no directory
+else:
+    import pwd
+
+    REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    UID = os.getuid()
 
 
 def _home_resetting_profile_scripts() -> tuple[Path, ...]:
@@ -50,7 +55,12 @@ def _home_resetting_profile_scripts() -> tuple[Path, ...]:
 # (host_path, sandbox_path) masks for login-shell probes: /dev/null over each HOME-resetting script.
 LOGIN_SHELL_RO_BINDS = tuple((Path("/dev/null"), s) for s in _home_resetting_profile_scripts())
 
-_ENV_ALLOW = ("LANG", "LC_ALL", "TZ", "TERM", "SHELL", "USER", "LOGNAME", "TMPDIR", "SSL_CERT_FILE")
+_ENV_ALLOW = ("LANG", "LC_ALL", "TZ", "TERM", "SHELL", "USER", "LOGNAME", "TMPDIR", "SSL_CERT_FILE",
+              # Windows: a child without SYSTEMROOT/PATH cannot initialize Winsock
+              # (`import _overlapped` on 3.15 -> OSError WinError 10106 "requested service
+              # provider"), so every spawned `python -m hermes_cli.main` died before it parsed
+              # its argv. These name host locations (the OS, the interpreter dir), not user data.
+              "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")
 _SHIMMED = ("systemctl", "launchctl", "sudo", "loginctl", "journalctl")
 
 
@@ -103,6 +113,25 @@ def write_shims(bin_dir: Path) -> Path:
     return log
 
 
+def _windows_home_env(home: Path) -> dict[str, str]:
+    """The home variables a native-Windows child actually reads ({} elsewhere).
+
+    Windows resolves the home directory from USERPROFILE, never from HOME: with only HOME set, a
+    spawned ``hermes`` cannot find a home at all ("Could not determine home directory") and exits
+    before any test's subject runs. Same block as scripts/ci/prompt_surface.py, so both callers
+    pin the sandbox home the same way.
+    """
+    if os.name != "nt":
+        return {}
+    return {
+        "USERPROFILE": str(home),
+        "HOMEDRIVE": home.drive,
+        "HOMEPATH": str(home)[len(home.drive):],
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+    }
+
+
 def isolated_env(
     root: Path,
     *,
@@ -118,6 +147,7 @@ def isolated_env(
     write_shims(shim_dir)
     env = {k: os.environ[k] for k in _ENV_ALLOW if k in os.environ}
     env.setdefault("LANG", "C.UTF-8")
+    env.update(_windows_home_env(home))
     env.update(
         HOME=str(home),
         HERMES_HOME=str(hermes_home),

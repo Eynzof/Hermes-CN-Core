@@ -208,6 +208,16 @@ def test_run_stdio_malware_check_times_out_fail_open():
     asyncio.run(_test())
 
 
+def _same_launcher(actual, expected) -> bool:
+ """A bare name resolves through PATHEXT on Windows (``python3.EXE``, ``uvx.CMD``);
+ the file is the same one. Elsewhere the resolved string must match exactly."""
+ resolved = Path(actual)
+ wanted = Path(expected)
+ if os.name != "nt":
+  return actual == str(wanted)
+ return resolved.parent == wanted.parent and resolved.stem.lower() == wanted.stem.lower()
+
+
 def _toolchain_bin(root, *names):
     root.mkdir(parents=True)
     for name in names:
@@ -397,7 +407,7 @@ def test_bare_python3_steps_past_the_managed_runtime_to_the_user_hit(tmp_path, m
     finally:
         reset_hermes_home_override(token)
 
-    assert command == str(user_exe)
+    assert _same_launcher(command, user_exe)
     # The user's dir is already on the child PATH, so it keeps its place: main's
     # invariant (test_resolve_stdio_command_keeps_the_child_path_order) is that a
     # resolved command never reorders the child's PATH.
@@ -422,7 +432,7 @@ def test_bare_python3_keeps_the_managed_hit_when_the_user_has_none(tmp_path, mon
     finally:
         reset_hermes_home_override(token)
 
-    assert command == str(managed_exe)
+    assert _same_launcher(command, managed_exe)
 
 
 def test_first_user_which_hit_follows_the_child_env_pathext(tmp_path):
@@ -461,7 +471,7 @@ def test_bare_launcher_commands_keep_the_managed_first_resolution(tmp_path, monk
 
     command, _env = _resolve_stdio_command("uvx", {"PATH": os.pathsep.join([str(user_bin)])})
 
-    assert command == str(uv_dir / "uvx")
+    assert _same_launcher(command, uv_dir / "uvx")
 
 
 def test_tail_server_stderr_scopes_to_the_named_server(tmp_path, monkeypatch):

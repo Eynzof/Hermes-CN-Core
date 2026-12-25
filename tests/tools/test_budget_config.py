@@ -82,10 +82,11 @@ class TestResolveThreshold:
 
     @patch("tools.registry.registry")
     def test_default_budget_unchanged_for_100k_tool(self, mock_registry):
-        """Default budget keeps 100K registry tools at 100K (no behavior change)."""
+        """Default budget caps a 100K registry tool at the 2,000-token default."""
         mock_registry.get_max_result_size.return_value = 100_000
-        cfg = BudgetConfig()  # default_result_size == 100_000
-        assert cfg.resolve_threshold("web_search") == 100_000
+        cfg = BudgetConfig()
+        assert cfg.default_result_size == DEFAULT_RESULT_SIZE_CHARS
+        assert cfg.resolve_threshold("web_search") == cfg.default_result_size
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +125,7 @@ class TestMcpPrefixThreshold:
 
     def test_default_mcp_threshold_is_tighter_than_generic(self):
         from tools.budget_config import DEFAULT_MCP_RESULT_SIZE_CHARS
-        assert DEFAULT_MCP_RESULT_SIZE_CHARS < DEFAULT_RESULT_SIZE_CHARS
+        assert DEFAULT_MCP_RESULT_SIZE_CHARS <= DEFAULT_RESULT_SIZE_CHARS
         assert DEFAULT_BUDGET.resolve_threshold("mcp_composio_search_tools") == DEFAULT_MCP_RESULT_SIZE_CHARS
 
     def test_non_mcp_tools_keep_generic_default(self):

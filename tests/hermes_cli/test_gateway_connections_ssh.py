@@ -197,6 +197,8 @@ def test_control_dir_stays_under_the_root_when_sun_path_fits():
     assert default_control_dir(Path("/srv/h")) == Path("/srv/h/gateway-ssh")
 
 
+# The subject is the SSH control-dir fallback, which runs as the invoking user (os.getuid).
+@pytest.mark.platforms("posix")
 def test_control_dir_falls_back_to_the_short_dir_for_a_deep_root(tmp_path):
     assert default_control_dir(tmp_path / ("d" * 120)) == short_control_dir()
 

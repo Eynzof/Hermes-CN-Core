@@ -24,7 +24,12 @@ def test_spawn_via_env_runs_command_in_requested_cwd(tmp_path):
             time.sleep(0.2)
 
         assert session.exited and session.exit_code == 0, session.output_buffer
-        assert session.output_buffer.strip() == str(workdir.resolve())
+        # `pwd -P` answers in the shell's own spelling: Git Bash reports /c/Users/... for
+        # C:\Users\... on Windows, so compare both spellings of the requested directory.
+        from tools.environments.local import _windows_to_msys_path
+
+        requested = str(workdir.resolve())
+        assert session.output_buffer.strip() in (requested, _windows_to_msys_path(requested))
     finally:
         registry.kill_all()
         env.cleanup()

@@ -17,6 +17,14 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import worktree_ops
+def _age_entry(path, stamp):
+    """Age a directory entry; Windows cannot set times on a link without following it."""
+    try:
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+    except NotImplementedError:
+        os.utime(path, (stamp, stamp))
+
+
 
 
 def _git(args, cwd):
@@ -63,7 +71,7 @@ def _idle(path, hours=100):
     git_dir = Path(_git(["rev-parse", "--absolute-git-dir"], path))
     for item in [*path.rglob("*"), git_dir / "HEAD", git_dir / "logs" / "HEAD", path]:
         if item.exists():
-            os.utime(item, (stamp, stamp), follow_symlinks=False)
+            _age_entry(item, stamp)
 
 
 def _archives(repo):

@@ -482,6 +482,11 @@ def _windows_script_argv(argv: list[str]) -> list[str]:
     if kind is None or not os.path.isfile(argv[0]):
         return argv
     if kind == "python":
+        from tools.runtime_compat import is_frozen_runtime
+        if is_frozen_runtime():
+            # Frozen runtime: sys.executable IS the Hermes CLI, so the script needs the
+            # hidden ``__run-script`` worker (#161).
+            return [sys.executable, "__run-script", *argv]
         return [sys.executable, *argv]
     # Resolved inside the caller's try: no Git for Windows raises RuntimeError carrying the
     # installer's own actionable guidance, which is a better diagnostic than any we could add.

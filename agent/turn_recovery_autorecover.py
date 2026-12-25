@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from agent.error_classifier import TRANSIENT_REASONS
+lazy from agent.error_classifier import TRANSIENT_REASONS
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -26,14 +26,14 @@ _LADDER_CAP_S = 60.0
 _RETRY_AFTER_CAP_S = 120.0
 
 # How the user stops the wait on this surface; the ladder text must say so plainly.
-_STOP_HINTS = {
-    "cli": "press Esc to stop",
-    "tui": "press Esc to stop",
-    "desktop": "press Esc to stop",
-    "api_server": "cancel the request to stop",
-    "cron": "",
+_STOP_HINT_KEYS = {
+    "cli": "gateway.errors.recovery_stop_hint_esc",
+    "tui": "gateway.errors.recovery_stop_hint_esc",
+    "desktop": "gateway.errors.recovery_stop_hint_esc",
+    "api_server": "gateway.errors.recovery_stop_hint_api",
+    "cron": "gateway.errors.recovery_stop_hint_none",
 }
-_DEFAULT_STOP_HINT = "send /stop to cancel"
+_DEFAULT_STOP_HINT_KEY = "gateway.errors.recovery_stop_hint_default"
 
 
 def auto_recovery_cycles(agent: Any) -> int:
@@ -62,8 +62,10 @@ def ladder_eligible(agent: Any, classified: Any) -> bool:
 
 
 def ladder_notice(agent: Any, *, wait_s: float, cycle: int, total: int) -> str:
-    hint = _STOP_HINTS.get(str(getattr(agent, "platform", "") or "").lower(), _DEFAULT_STOP_HINT)
-    text = f"⏳ Provider temporarily unavailable — retrying automatically in {wait_s:.0f}s (cycle {cycle}/{total})"
+    from agent.i18n import t
+    platform = str(getattr(agent, "platform", "") or "").lower()
+    hint = t(_STOP_HINT_KEYS.get(platform, _DEFAULT_STOP_HINT_KEY))
+    text = t("gateway.errors.recovery_wait", wait_s=round(wait_s), cycle=cycle, total=total)
     return f"{text}; {hint}" if hint else text
 
 
@@ -82,9 +84,8 @@ def auto_recover_after_exhaustion(
     total = auto_recovery_cycles(agent)
     used = int(getattr(_retry, "auto_recovery_cycles_used", 0) or 0)
     if used >= total:
-        agent._emit_diagnostic_status(
-            f"⏳ Automatic recovery gave up after {total} cycles — the provider is still unavailable."
-        )
+        from agent.i18n import t
+        agent._emit_diagnostic_status(t("gateway.errors.recovery_gave_up", total=total))
         return None
     cycle = used + 1
     _retry.auto_recovery_cycles_used = cycle

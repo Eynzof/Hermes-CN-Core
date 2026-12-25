@@ -5,16 +5,13 @@ Tests cover:
 - ``_dedup_output`` — single-line and multi-line block deduplication
 - ``_truncate_lines`` — head/tail truncation with fold marker
 - ``_token_filter_output`` — full pipeline integration
-- ``_maybe_export_output_async`` — oversized output export
 - ``_save_original_output`` — original save to temp file
 - ``_build_session_output_block`` — metadata block assembly
 """
 from __future__ import annotations
 
 
-import os
 import shutil
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,11 +19,9 @@ import pytest
 
 from tools.terminal_post_process import (
     _DEFAULT_DEDUP_THRESHOLD,
-    _DEFAULT_EXPORT_CHARS,
     TerminalOutputResult,
     _build_session_output_block,
     _dedup_output,
-    _maybe_export_output_async,
     _save_original_output,
     _token_filter_output,
     _truncate_lines,
@@ -198,35 +193,6 @@ class TestTokenFilterOutput:
         )
         # original_path should be set when filter is active
         assert result.original_output == "test\noutput"
-
-# =========================================================================
-# _maybe_export_output_async
-# =========================================================================
-
-class TestMaybeExportOutput:
-    def test_under_limit_no_export(self):
-        text = "short output"
-        result, path = _maybe_export_output_async(text, output_limit=100)
-        assert result == text
-        assert path is None
-
-    def test_over_limit_exports(self):
-        text = "x" * 5000
-        result, path = _maybe_export_output_async(text, output_limit=100)
-        assert path is not None
-        assert "[Output too large" in result
-        assert "exported to file:" in result
-        # Clean up
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-
-    def test_exactly_at_limit(self):
-        text = "x" * _DEFAULT_EXPORT_CHARS
-        result, path = _maybe_export_output_async(text, output_limit=_DEFAULT_EXPORT_CHARS)
-        assert result == text
-        assert path is None
 
 # =========================================================================
 # _save_original_output

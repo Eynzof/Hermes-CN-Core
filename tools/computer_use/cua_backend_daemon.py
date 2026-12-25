@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from tools.computer_use import cua_backend_driver as _driver
 from tools.computer_use.permissions import CUA_DRIVER_BUNDLE_ID
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
+from hermes_cli._subprocess_compat import windows_hide_flags
 
 logger = logging.getLogger("tools.computer_use.cua_backend")
 
@@ -170,7 +171,8 @@ class _EmbeddedCuaDaemon:
         env = self._sanitized_env()
         command = _embedded_daemon_spawn_command(self._command, self._serve_args(), platform=sys.platform)
         popen_kwargs: dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                            text=True, encoding="utf-8", errors="replace", env=env)
+                                            text=True, encoding="utf-8", errors="replace", env=env,
+                                            creationflags=windows_hide_flags())
         if sys.platform == "darwin":
             # `open` hands the daemon to LaunchServices: it is launchd's child, never in our tree, so there is no
             # group of ours to own. The daemon's own --embedded lifetime is the only bound there.

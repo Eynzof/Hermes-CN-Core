@@ -25,7 +25,6 @@ is the agent itself: ``fake_acp_agent.py --acp --stdio --state <dir>``.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import signal
@@ -335,6 +334,8 @@ class Agent:
     def _claim_turn(self) -> int:
         """Next scripted turn index, shared across every process of the scenario (file lock)."""
         with open(self.state_dir / "turn.counter", "a+", encoding="utf-8") as fh:
+            import fcntl  # POSIX-only lock; imported here so the fake imports on Windows too
+
             fcntl.flock(fh, fcntl.LOCK_EX)
             fh.seek(0)
             index = int(fh.read().strip() or 0)

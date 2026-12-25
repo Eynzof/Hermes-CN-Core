@@ -3,6 +3,10 @@ import json
 from pathlib import Path
 import subprocess
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "sandbox" / "pick-release-tags.sh"
 
@@ -15,7 +19,7 @@ def _git(cwd, *args):
 
 def _pick(repo, *args, check=True):
     return subprocess.run(
-        ["bash", str(SCRIPT), *args, "--repo", str(repo)],
+        [_BASH, str(SCRIPT), *args, "--repo", str(repo)],
         check=check, capture_output=True, text=True,
     )
 

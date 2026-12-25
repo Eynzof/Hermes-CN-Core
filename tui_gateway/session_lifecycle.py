@@ -506,6 +506,17 @@ def _lock_vault_managers(session: dict) -> None:
         logging.getLogger(__name__).debug("vault manager lock on session end failed", exc_info=True)
 
 
+def _clear_session_activations(session_id: object, session_key: object) -> None:
+    """Drop the session's tool-search activations (per-process state, best effort)."""
+    try:
+        from agent.tool_search_activation import reset_session_activation
+        reset_session_activation(session_id)
+        if session_key and session_key != session_id:
+            reset_session_activation(session_key)
+    except Exception:  # health: allow BLE001, S110 -- activation state is per-process; finalization still completes
+        pass
+
+
 def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> None:
     """Best-effort finalize hook + memory commit; mirrors the CLI exit path so a force-quit mid-turn (double
     Ctrl-C, terminal close, SIGHUP) loses nothing."""
@@ -551,6 +562,7 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
 
     session_key = session.get("session_key")
     session_id = getattr(agent, "session_id", None) or session_key
+    _clear_session_activations(session_id, session_key)
     # Returned to the client by ``session.close`` (the TUI shows them after its /new reset); reaper paths have no client.
     session["_end_msgs"] = _notify_session_boundary("on_session_finalize", session_id, _session_source(session)) or []
     # End the state.db row so it doesn't linger as a ghost in /resume. Use session_id (agent.session_id), not

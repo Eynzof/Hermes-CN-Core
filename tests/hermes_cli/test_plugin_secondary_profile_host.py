@@ -88,7 +88,9 @@ def test_assets_and_plugin_list_are_the_secondary_profiles_own(daemon):
     _beta_plugin(daemon)
 
     asset = daemon.client.get(ASSET, headers=daemon.beta_ticket())
-    assert (asset.status_code, asset.text) == (200, "export {}\n")
+    # The asset is served byte-for-byte from the plugin's own index.js, whose newline
+    # is whatever wrote it.
+    assert (asset.status_code, asset.text.strip()) == (200, "export {}")
     assert NAME in listed(daemon)
 
 

@@ -14,6 +14,10 @@ from scripts.releases import lanes as lane_set
 from tests.ci.desktop_release_roles import gate
 from tests.ci.workflow_steps import is_checkout
 
+from tests import shells
+
+_BASH = shells.bash()
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -423,7 +427,7 @@ def test_docker_recovery_refuses_to_replace_a_divergent_version_tag(tmp_path):
     env_path = os.pathsep.join((bindir.as_posix(), Path(sys.executable).parent.as_posix(),
                                 os.environ.get("PATH", "")))
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c",
+        [_BASH, "-e", "-o", "pipefail", "-c",
          step["run"].replace("/tmp/digests", digest_dir.as_posix())], cwd=tmp_path,
         env={**os.environ, "PATH": env_path,
              "IMAGE_NAME": "owner/repo", "RELEASE_TAG": "0.21.5",

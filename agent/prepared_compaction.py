@@ -1,11 +1,15 @@
-"""Opt-in prepared compaction (``compression.prepare_ahead``, default off).
+"""Prepared compaction (``compression.prepare_ahead``, default on since P-078).
 
-When the provider-reported prompt size comes within ``PREPARE_BAND_RATIO`` of
-the compaction trigger, the turn loop (before a tool batch runs, and at turn
+Two-line async compaction (MiniMax-Code M4): when the provider-reported prompt
+size reaches the soft line (``effective_soft_tokens``: ``soft_threshold`` of the
+effective input window, or ``soft_threshold_no_retrieval`` when the session has
+no ``session_search`` tool), the turn loop (before a tool batch runs, and at turn
 end) starts ONE background pass. The pass plans the same window
 ``ContextCompressor.compress`` would plan and runs the existing summariser on a
 copy of the compressor and of that window's messages. The live transcript and
-compressor are untouched, so the prompt cache is too.
+compressor are untouched, so the prompt cache is too. The synchronous trigger
+(hard line, ``hard_threshold``) only blocks when no prepared summary is ready;
+``prepare_ahead: false`` restores the legacy threshold: 0.50 path.
 
 At the next automatic threshold compaction ``compress`` takes the completed
 summary if the messages it covers are still the same messages: same session,
@@ -51,9 +55,42 @@ from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-# Start a pass once the real prompt count is within this fraction of the
-# compaction trigger (a band below ``threshold_tokens``).
-PREPARE_BAND_RATIO = 0.12
+def retrieval_available(agent: Any) -> bool:
+    """True when the session can look up archived turns on demand (``session_search``)."""
+    try:
+        from agent.tool_search_activation import reachable_tool_names
+        return "session_search" in reachable_tool_names(agent)
+    except TypeError:
+        return False
+
+
+def effective_soft_tokens(agent: Any, compressor: Any) -> int:
+    """Token count where the background prepared pass starts (the two-line soft line).
+
+    A fraction of the compressor's effective input window (context minus the output
+    reservation, the same arithmetic ``_compute_threshold_tokens`` uses). Without
+    ``session_search`` retrieval the soft line rises to ``soft_threshold_no_retrieval``
+    (clamped strictly below the hard line) so compaction never races ahead of the
+    model's only recovery path."""
+    ctx = getattr(compressor, "context_length", 0) or 0
+    if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
+        return 0
+    window_fn = getattr(compressor, "_effective_input_window", None)
+    try:
+        effective_window = window_fn(ctx, getattr(compressor, "max_tokens", None)) if callable(window_fn) else ctx
+    except Exception:  # health: allow BLE001 -- the raw window is the fallback; the threshold math still applies
+        effective_window = ctx
+    if not isinstance(effective_window, int) or effective_window <= 0:
+        return 0
+    hard = min(0.99, max(0.05, float(getattr(compressor, "_hard_threshold_percent", 0.92) or 0.92)))
+    hard_tokens = int(effective_window * hard)
+    if retrieval_available(agent):
+        ratio = float(getattr(compressor, "_soft_threshold_percent", 0.60) or 0.60)
+    else:
+        ratio = float(getattr(compressor, "_soft_threshold_no_retrieval_percent", 0.85) or 0.85)
+        ratio = min(ratio, max(0.0, hard - 0.02))
+    soft = int(effective_window * max(0.0, min(ratio, hard)))
+    return min(soft, max(0, hard_tokens - max(1, int(effective_window * 0.02))))
 # Minimum pause after a failed pass (the summariser's own cooldown applies when longer).
 _FAILED_PASS_BACKOFF_SECONDS = 60.0
 # Background passes running across the process (a cancelled pass frees its slot as it unwinds; its
@@ -198,14 +235,19 @@ def _mismatch(window: _Window, messages: list[dict[str, Any]], session_id: str, 
     return None
 
 
-def _worker_copy(compressor: Any) -> Any:
+def _worker_copy(compressor: Any, agent: Any = None) -> Any:
     """A compressor copy whose writes stay off the live one: no durable row, private attempt
     telemetry, no host cancel consult (those belong to a foreground attempt), and the per-call
-    fallback fields cleared as a compaction attempt clears them."""
+    fallback fields cleared as a compaction attempt clears them. The prepared path also caps the
+    summary budget at min(0.2 * soft_tokens, 25_000) tokens."""
     worker = copy.copy(compressor)
     worker._session_db = None
     worker._compression_cancelled_check = None
     worker._last_aux_model_failure_error = worker._last_aux_model_failure_model = None
+    if agent is not None:
+        soft = effective_soft_tokens(agent, compressor)
+        if soft > 0:
+            worker._prepared_summary_cap = min(int(0.2 * soft), 25_000)
     worker._begin_compression_telemetry(current_tokens=None)
     return worker
 
@@ -239,6 +281,26 @@ class PreparedCompaction:
         # attempt record is emitted.
         self.spliced_attempt_id: Optional[str] = None
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
+        self.counters: dict[str, int] = {
+            "started": 0, "completed": 0, "spliced": 0, "cancelled": 0,
+            "failed": 0, "skipped_busy": 0, "wasted_tokens": 0,
+        }
+
+    def _bump(self, key: str, delta: int = 1) -> None:
+        self.counters[key] = int(self.counters.get(key, 0)) + int(delta)
+
+    @staticmethod
+    def _tokens_of(entry: Any) -> int:
+        telemetry = getattr(entry, "telemetry", None)
+        if not isinstance(telemetry, dict):
+            return 0
+        total = 0
+        for key in ("aux_prompt_tokens", "aux_output_reservation"):
+            try:
+                total += max(0, int(telemetry.get(key) or 0))
+            except (TypeError, ValueError):
+                pass
+        return total
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -246,6 +308,7 @@ class PreparedCompaction:
         with self._lock:
             taken, self._taken = self._taken, None
         if taken is not None:
+            self._bump("wasted_tokens", self._tokens_of(taken))
             _record("discarded", reason="compaction_aborted", wait_seconds=taken.waited)
 
     def discard(self, reason: str, code: str = "session_boundary") -> None:
@@ -260,6 +323,8 @@ class PreparedCompaction:
                 self._boundaries += 1
         if entry is not None or pending is not None:
             _record("discarded", reason=code)
+        if entry is not None:
+            self._bump("wasted_tokens", self._tokens_of(entry))
         dropped = entry or (pending.window if pending is not None else None)
         if dropped is not None:
             logger.info(
@@ -318,7 +383,9 @@ class PreparedCompaction:
         if reason is not None or entry is None:
             if entry is not None or pending is not None:
                 logger.info("prepared compaction: splice miss session=%s reason=%s", session_id, reason)
-                if reason.code != "discarded_while_waiting":  # the discard() that woke the wait counted it
+                if entry is not None:
+                    self._bump("wasted_tokens", self._tokens_of(entry))
+                if reason is not None and reason.code != "discarded_while_waiting":  # the discard() that woke the wait counted it
                     _record("discarded", reason=reason.code, wait_seconds=waited)
             return None
         logger.info(
@@ -386,9 +453,20 @@ class PreparedCompaction:
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
         tokens = compressor.last_prompt_tokens
-        band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
-        if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
+        soft_tokens = effective_soft_tokens(agent, compressor)
+        if tokens <= 0 or soft_tokens <= 0 or tokens < soft_tokens:
             return True
+        mode = getattr(compressor, "_prepare_ahead_mode", None)
+        if mode == "auto":
+            last_tokens = int(getattr(compressor, "_last_compaction_prompt_tokens", 0) or 0)
+            growth_ratio = float(getattr(compressor, "_min_prepare_growth_ratio", 0.15) or 0.0)
+            min_growth = max(2000, int(soft_tokens * max(0.0, growth_ratio)))
+            if tokens < last_tokens + min_growth:
+                return True
+            min_turns = max(0, int(getattr(compressor, "_min_prepare_turns", 2) or 0))
+            completed = int(getattr(compressor, "_assistant_turns_since_compaction", 0) or 0)
+            if completed < min_turns:
+                return True
         now = time.monotonic()
         return now < compressor._summary_failure_cooldown_until or now < self._retry_after
 
@@ -408,7 +486,7 @@ class PreparedCompaction:
             working, _, start, end = compressor._plan_compaction_window(messages)
             if start >= end:
                 return None
-            worker = _worker_copy(compressor)
+            worker = _worker_copy(compressor, agent)
             # Same handoff rehydration and window rows compress() uses (mutates only the worker).
             scan = worker._scan_window_handoffs(working, start, end, working[start:end])
             if scan.tail_start != end:
@@ -422,6 +500,7 @@ class PreparedCompaction:
             if not _slots.acquire(blocking=False):
                 if self._busy_window != (window.session_id, start, end):  # count refused passes, not tool batches
                     self._busy_window = (window.session_id, start, end)
+                    self._bump("skipped_busy")
                     _record("skipped_busy", origin=origin)
                 return None
             with self._lock:
@@ -436,6 +515,7 @@ class PreparedCompaction:
                 self._run_pass, name="compaction-prepare", args=(worker, copy.deepcopy(turns), focus, token, origin),
             )
             thread.start()
+            self._bump("started")
             _record("pass_started", origin=origin)
             return thread
         except Exception:
@@ -509,6 +589,12 @@ class PreparedCompaction:
                         )
             token.done.set()
             _slots.release()
+            if event == "pass_completed":
+                self._bump("completed")
+            elif event == "pass_cancelled":
+                self._bump("cancelled")
+            else:
+                self._bump("failed")
             _record(
                 event, origin=origin, reason=token.cancel_reason if event == "pass_cancelled" else None,
                 failure_class=failure_class,
@@ -538,9 +624,12 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
     telemetry = getattr(compressor, "_active_compression_telemetry", None)
     if state is not None:
         with state._lock:
-            if state._taken is prepared:
+            spliced = state._taken is prepared
+            if spliced:
                 state._taken = None
             state.spliced_attempt_id = telemetry.get("attempt_id") if isinstance(telemetry, dict) else None
+        if spliced:
+            state._bump("spliced")
     compressor._record_summary_success(prepared.body)
     for name, value in prepared.call_state.items():
         setattr(compressor, name, value)
@@ -553,6 +642,15 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
 
 def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) -> Optional[threading.Thread]:
     """Turn-loop hook; a no-op unless ``compression.prepare_ahead`` gave the compressor state."""
+    # Ledger maintenance runs on this (turn) thread, bound to the profile scope; the background
+    # pass itself never touches the DB.
+    try:
+        from agent.constraint_ledger import expire_due
+        _sid = getattr(agent, "session_id", None)
+        if _sid:
+            expire_due(str(_sid))
+    except Exception:
+        logger.debug("prepared compaction: constraint ledger expiry skipped", exc_info=True)
     compressor = getattr(agent, "context_compressor", None)
     state = getattr(compressor, "prepared_compaction", None)
     return state.maybe_prepare(agent, compressor, messages, origin) if state is not None else None

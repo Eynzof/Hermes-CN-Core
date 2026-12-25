@@ -6,6 +6,10 @@ import subprocess
 
 import pytest
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "install.sh"
@@ -47,7 +51,7 @@ NON_INTERACTIVE=true
 INSTALL_COMMIT=fixture
 run_stage "$STAGE"
 '''
-    result = subprocess.run(["bash", "-c", script, "stage-test", SCRIPT.as_posix()],
+    result = subprocess.run([_BASH, "-c", script, "stage-test", SCRIPT.as_posix()],
                             cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
     frame = _frame(result)
     assert frame["stage"] == stage
@@ -79,7 +83,7 @@ def test_real_single_stage_cli_reports_admission_or_execution_failure(tmp_path, 
 @pytest.mark.parametrize("flag", ["--hermes-home", "-HermesHome"])
 def test_manifest_accepts_the_desktop_home_argument(tmp_path, flag):
     home = tmp_path / "custom home"
-    result = subprocess.run(["bash", str(SCRIPT), "--manifest", flag, str(home)],
+    result = subprocess.run([_BASH, str(SCRIPT), "--manifest", flag, str(home)],
                             cwd=tmp_path, env=_env(tmp_path), capture_output=True,
                             text=True, encoding="utf-8", timeout=30, check=False)
     assert result.returncode == 0, result.stderr
@@ -92,7 +96,7 @@ def test_manifest_accepts_the_desktop_home_argument(tmp_path, flag):
 printf '%s\\n' "$INSTALL_DIR"
 bash -c 'printf "%s\\n" "$HERMES_HOME"'
 '''
-    resolved = subprocess.run(["bash", "-c", script, "home-test", SCRIPT.as_posix()],
+    resolved = subprocess.run([_BASH, "-c", script, "home-test", SCRIPT.as_posix()],
                               cwd=tmp_path, env=env, capture_output=True,
                               text=True, encoding="utf-8", timeout=30, check=False)
     assert resolved.returncode == 0, resolved.stderr

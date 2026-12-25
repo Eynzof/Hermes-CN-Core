@@ -855,3 +855,20 @@ def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monk
             payload = json.loads(capture.read_text())
             assert payload["hook_event_name"] == "post_tool_call"
             assert payload["extra"]["kanban_task_id"] == expected
+
+
+# ── frozen runtime (CN desktop) script argv ──────────────────────────────────
+# The frozen runtime has no python.exe: sys.executable IS the Hermes CLI, so a .py hook must be
+# launched through the hidden ``__run-script`` worker instead of ``python script.py``.
+def test_windows_script_argv_frozen_runtime_uses_run_script(tmp_path, monkeypatch):
+    script = _write_script(tmp_path, "hook.py", "print('x')\n")
+    monkeypatch.setattr(shell_hooks.sys, "frozen", True, raising=False)
+    assert shell_hooks._windows_script_argv([str(script), "--flag"]) == [
+        sys.executable, "__run-script", str(script), "--flag",
+    ]
+
+
+def test_windows_script_argv_source_checkout_keeps_plain_python(tmp_path, monkeypatch):
+    script = _write_script(tmp_path, "hook.py", "print('x')\n")
+    monkeypatch.delattr(shell_hooks.sys, "frozen", raising=False)
+    assert shell_hooks._windows_script_argv([str(script)]) == [sys.executable, str(script)]

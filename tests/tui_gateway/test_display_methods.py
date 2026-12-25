@@ -11,6 +11,8 @@ import pytest
 from hermes_cli.dashboard_auth import ws_tickets
 
 
+# bot_desktop.install imports fcntl (POSIX-only) to hold the install lock.
+@pytest.mark.platforms("posix")
 def test_install_worker_keeps_the_requested_profile_scope(tmp_path, monkeypatch):
     from hermes_constants import get_hermes_home
     from tools.bot_desktop import install, runtime
@@ -267,6 +269,8 @@ def test_a_takeover_counts_as_use_of_an_idle_screen(monkeypatch, tmp_path, _fres
     assert seen_idle and seen_idle[0] < 60, f"the new lease was visible against a stale stamp: {seen_idle}"
 
 
+# bot_desktop.install imports fcntl (POSIX-only) to hold the install lock.
+@pytest.mark.platforms("posix")
 def test_install_sudo_card_ignores_a_client_supplied_session_id(monkeypatch):
     """The sudo card is app-level: it goes to the connection that clicked Install (copy_context
     pins the transport) with an EMPTY session. Honouring params.session_id let a caller route the

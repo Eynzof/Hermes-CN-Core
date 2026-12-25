@@ -813,9 +813,18 @@ class TestBrowserExec:
         cli = _fake_cli(tmp_path, 'code=$(cat)\necho "got:$code"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
         result = json.loads(bu_cli.browser_exec('print("hi")'))
+        from tools.browser_use_compact import COMPACT_HELPERS_PREAMBLE
+
         assert result["success"] is True
         assert result["exit_code"] == 0
-        assert 'got:print("hi")' in result["output"]
+        # browser_exec pipes the code behind its compact perception preamble (fork P-0xx):
+        # the helper block rides in front of the caller's script, once per call.
+        assert result["output"].startswith("got:")
+        piped = result["output"].split("got:", 1)[1]
+        # The helper block rides in front of the caller's script. Compare the ends, not the
+        # bytes: a POSIX /bin/sh `echo` (dash) expands the backslashes inside the preview.
+        assert piped.rstrip().endswith('print("hi")')
+        assert COMPACT_HELPERS_PREAMBLE.splitlines()[1] in piped
         assert "session" not in result
 
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")
@@ -1080,6 +1089,7 @@ class TestTimeoutProcessGroupKill:
             bu_cli._run_cli_killing_process_group(["x"], "code", {}, 5)
 
 
+@pytest.mark.platforms("posix")  # POSIX /bin/sh fake-CLI fixtures (same reason as the file's host skips)
 class TestExecHybridPrivateUrlRouting:
     """With a cloud provider configured and ``browser.auto_local_for_private_urls`` on, a browser_exec
     call carrying a private URL runs on the hybrid LOCAL sidecar or is refused; it never reaches the

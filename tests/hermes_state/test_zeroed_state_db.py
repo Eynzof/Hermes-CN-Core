@@ -21,6 +21,7 @@ def test_is_zeroed_state_db_and_quarantine(tmp_path):
     assert q.read_bytes() == bytes(1024)
 
 
+@pytest.mark.platforms("posix")  # os.mkfifo: a FIFO has no Windows equivalent
 @pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="POSIX only")
 def test_is_zeroed_never_probes_special_files(tmp_path):
     """A FIFO at the state.db path must be rejected without any blocking read.

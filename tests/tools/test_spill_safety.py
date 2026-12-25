@@ -132,3 +132,19 @@ def test_open_exclusive_streaming_write(tmp_path):
         fh.write("chunk1")
         fh.write("chunk2")
     assert target.read_text(encoding="utf-8") == "chunk1chunk2"
+
+
+def test_spill_safety_write_text_exclusive_is_byte_lossless_for_newlines(tmp_path):
+    """The bounded-output envelope rejects a spill whose size differs from the text it
+    wrote; ``open_exclusive`` must not translate newlines (``newline=""``)."""
+    target = tmp_path / "lossless.txt"
+    text = "line one\nline two\r\nline three\n"
+    write_text_exclusive(target, text, overwrite=True)
+    assert target.read_bytes() == text.encode("utf-8")
+
+
+def test_spill_safety_open_exclusive_default_keeps_lf_bytes(tmp_path):
+    target = tmp_path / "raw.txt"
+    with open_exclusive(target) as fh:
+        fh.write("a\nb\n")
+    assert target.read_bytes() == b"a\nb\n"

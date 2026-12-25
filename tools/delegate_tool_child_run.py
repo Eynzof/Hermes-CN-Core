@@ -676,6 +676,14 @@ def _build_result_entry(
 
     _cost = getattr(child, "session_estimated_cost_usd", 0.0)
     _cost_status = getattr(child, "session_cost_status", None)
+    _delegation_budget_exit = (
+        result.get("turn_exit_reason") == "budget_exhausted"
+        and (bool(getattr(child, "_delegation_request_budget_enforced", False))
+             or int(getattr(child, "_delegation_token_budget", 0) or 0) > 0)
+    )
+    if _delegation_budget_exit:
+        status = "completed" if usable_summary else "failed"
+        exit_reason = "budget_exhausted"
     # Result entry contract: see the _run_single_child docstring.
     entry: dict[str, Any] = {
         "task_index": task_index,
@@ -687,7 +695,7 @@ def _build_result_entry(
         "exit_reason": exit_reason,
         # A budget-exhausted child still returns a summary (status stays
         # "completed"), so the parent needs this explicit flag.
-        "truncated": exit_reason == "max_iterations",
+        "truncated": exit_reason in ("max_iterations", "budget_exhausted"),
         "tokens": {
             "input": _num(getattr(child, "session_prompt_tokens", 0)),
             "output": _num(getattr(child, "session_completion_tokens", 0)),
@@ -751,15 +759,72 @@ def _is_image_url(ref: str) -> bool:
     return ref.startswith(("http://", "https://", "data:image/"))
 
 
-def _build_child_goal_message(goal: str, images: list[str], child) -> Any:
-    """The child's first user message when a task forwards ``images``.
+def _ledger_block_for_child(child: Any) -> str:
+    """The parent session's active constraint-ledger block for the child brief ("" when none)."""
+    session_id = str(getattr(child, "_delegate_parent_session_id", "")
+                     or getattr(child, "_parent_session_id", "") or "")
+    if not session_id:
+        return ""
+    try:
+        from agent.constraint_ledger import active_entries, render_ledger_block
+        return render_ledger_block(active_entries(session_id, max_tokens=500))
+    except Exception:
+        logger.debug("delegate_task: constraint ledger block unavailable", exc_info=True)
+        return ""
 
+
+_BRIEF_HEADING = "## User request (verbatim)\n"
+
+
+def parent_user_words(agent: Any) -> str:
+    """The turn's verbatim user text, or "" when the agent carries none.
+
+    A delegate child prefers the words it inherited at spawn (``_delegate_user_words``):
+    its own ``_current_turn_user_text`` is the briefed goal, so re-reading it would nest
+    each generation's brief inside the next one instead of forwarding what the user wrote.
+    Only a real ``str`` counts: an unset attribute, ``None`` or a test double's mock
+    attribute is not user text and must never reach the child brief."""
+    for attr in ("_delegate_user_words", "_current_turn_user_text"):
+        value = getattr(agent, attr, "")
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _child_brief_prefix(child: Any, user_words: Any = None, ledger_block: Any = None) -> str:
+    """Verbatim triggering user words (bounded ~1,000 chars) + ≤500-token active ledger block."""
+    words = user_words if user_words is not None else getattr(child, "_delegate_user_words", "")
+    words = (words if isinstance(words, str) else "").strip()
+    if len(words) > 1000:
+        words = words[:1000].rstrip() + "\n[user words truncated]"
+    block = ledger_block if ledger_block is not None else _ledger_block_for_child(child)
+    block = str(block or "").strip()
+    parts: list[str] = []
+    if words:
+        # A nested child's parent already briefed it with this heading: re-wrapping would
+        # stack "## User request (verbatim)" twice and hand the grandchild a doubled brief.
+        parts.append(words if words.startswith(_BRIEF_HEADING) else _BRIEF_HEADING + words)
+    if block:
+        parts.append(block)
+    return "\n\n".join(parts)
+
+
+def _apply_child_brief(goal: str, child: Any, *, user_words: Any = None, ledger_block: Any = None) -> str:
+    prefix = _child_brief_prefix(child, user_words, ledger_block)
+    return (prefix + "\n\n" + goal) if prefix else goal
+
+
+def _build_child_goal_message(goal: str, images: list[str], child, *,
+                              user_words: Any = None, ledger_block: Any = None) -> Any:
+    """The child's first user message when a task forwards ``images``.
     Routing reuses the inbound-image policy (``agent.image_routing``, honouring ``agent.image_input_mode``): a
     vision-capable child gets an OpenAI-style content list (text part + one ``image_url`` part per image; local files
     as data URLs behind the read guard, http(s)/data URLs verbatim); otherwise the goal gains ``[Image attached …]``
     hint lines for ``vision_analyze``. Any failure degrades to the text-only goal so image plumbing never breaks a
-    spawn — logged at warning since the caller asked for the images.
+    spawn — logged at warning since the caller asked for the images. The verbatim triggering user words and the
+    parent's active constraint-ledger block (≤500 tokens) are prepended when present; absent inputs omit headings.
     """
+    goal = _apply_child_brief(goal, child, user_words=user_words, ledger_block=ledger_block)
     try:
         # data: URLs ride as image parts only — their base64 never goes into the text hint or a text-mode goal.
         data_urls = [s for s in images if s.startswith("data:image/")]
@@ -1003,7 +1068,12 @@ class _ChildRun:
         from tools.delegate_tool_progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else _brief
-        user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        if resume:
+            user_message: Any = task_text
+        elif _images:
+            user_message = _build_child_goal_message(task_text, _images, child)
+        else:
+            user_message = _apply_child_brief(task_text, child)
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()

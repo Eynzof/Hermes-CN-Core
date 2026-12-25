@@ -930,7 +930,7 @@ class TestSkillViewCollisionDetection:
 
         result = json.loads(raw)
         assert result["success"] is True
-        assert result["path"] == os.path.join("creative", "sketch", "SKILL.md")
+        assert result["path"] == "creative/sketch/SKILL.md"  # bundle paths are POSIX on every host
         assert "REAL SKETCH SKILL" in result["content"]
 
 

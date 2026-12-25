@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 from agent.vault_backends.base import LoginBackend
-from agent.vault_store import VaultItemMeta
+lazy from agent.vault_store import VaultItemMeta
 
 
 def _store():

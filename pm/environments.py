@@ -556,21 +556,37 @@ def activate_dependencies(project_root: Path) -> None:
     site.addsitedir(str(selected))
     sys.path[:] = [str(project_root.resolve()), str(selected),
                    *[entry for entry in sys.path if Path(entry).resolve() != selected.resolve()]]
-    os.environ["PYTHONPATH"] = os.pathsep.join([str(project_root.resolve()), str(selected)])
+    # Keep the caller's own PYTHONPATH entries after ours: a task runner (or a developer) that
+    # exports PYTHONPATH=src expects the terminal's children to keep it, and the terminal strips
+    # ONLY the Hermes-owned entries back out (local_pythonpath.py). Assigning ours alone silently
+    # deleted theirs — a measured benchmark run then had to re-discover `PYTHONPATH=src` by hand
+    # (hermes_defection.md H-3/H-7: two failed `python -m pytest` calls per pytest task).
+    _own = [str(project_root.resolve()), str(selected)]
+    _prior = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+              if entry and entry not in _own]
+    os.environ["PYTHONPATH"] = os.pathsep.join([*_own, *_prior])
     os.environ.pop("VIRTUAL_ENV", None)
     # The venv's own `hermes`/`hermes-acp` console scripts are editable installs bound to
     # the build-time source snapshot, not this checkout (#124627): a child that resolves
     # `hermes` off PATH must hit the checkout's own launcher first, never the venv's copy.
     # A sealed payload's launchers live in <payload>/bin instead.
     directories = [payload_command_dir(project_root) or project_root.resolve() / ".hermes" / "bin"]
-    # A sealed payload's Windows venv redirectors never go on PATH: a shipped venv's still
-    # names the build machine, and a generation built since names PM's writable Python copy,
-    # which cannot start the package's executables (see venv_command).
-    if not (os.name == "nt" and _payload_manifest(project_root.resolve()) is not None):
-        directories.append(venv_bin_dir(environment))
     prefix = [str(path) for path in directories if path.is_dir()]
     if prefix:
         os.environ["PATH"] = os.pathsep.join([*prefix, os.environ.get("PATH", "")])
+    # A sealed payload's Windows venv redirectors never go on PATH: a shipped venv's still
+    # names the build machine, and a generation built since names PM's writable Python copy,
+    # which cannot start the package's executables (see venv_command).
+    # Everywhere else the venv bin dir goes LAST, never in front: it carries a `python` of its
+    # own, and a front position shadowed the user's (and a task runner's) interpreter — the
+    # terminal then ran Hermes' 3.15 venv instead of the project's 3.9 and failed on imports it
+    # did not have (hermes_defection.md H-3/H-6/H-7; same #83797 shadowing hermes_cli/main.py
+    # documents). Appended, it stays the fallback that makes a bare `hermes` or `python` resolve
+    # on a machine that has neither.
+    if not (os.name == "nt" and _payload_manifest(project_root.resolve()) is not None):
+        venv_dir = venv_bin_dir(environment)
+        if venv_dir.is_dir():
+            os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(venv_dir)])
 
 
 def activation_environment(project_root: Path) -> dict[str, str]:

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 from tools.delegate_tool_child_run import (
     _ChildRun, _attach_child, _build_child_goal_message, _close_child, _detach_child, _build_result_entry, _dump_subagent_timeout_diagnostic, _fabricated_entry,
     _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _start_heartbeat, _validate_child_output_schema,
+    parent_user_words,
 )
 from tools.delegate_tool_config import (
     _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_child_timeout, _get_max_async_children, _get_max_concurrent_children,
@@ -677,7 +678,7 @@ def _build_children(
         pin_child_service_tier(child, route.creds)
         # Verbatim triggering user words (captured from the turn that started the delegation,
         # never re-read from the transcript) + parent session for the constraint-ledger brief.
-        child._delegate_user_words = str(getattr(parent_agent, "_current_turn_user_text", "") or "")
+        child._delegate_user_words = parent_user_words(parent_agent)
         child._delegate_parent_session_id = str(getattr(parent_agent, "session_id", "") or "")
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route

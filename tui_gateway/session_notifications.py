@@ -864,9 +864,16 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
     delegations = []
     hand_back = deferred.append if deferred is not None else registry.completion_queue.put
     for index, event in enumerate(events):
-        if event.get("type", "completion") != "completion":
+        etype = event.get("type", "completion")
+        if etype != "completion":
             _notif_dispatch_completions(sid, session, completions, registry, deferred)
             completions = []
+        if etype != "async_delegation" and delegations:
+            # Consecutive delegations render as one state block, delivered where the queue put
+            # them: a block held to the end of the pass would reach the model after completions
+            # that finished later (the queue order is the delivery order).
+            _notif_dispatch_delegation_batch(sid, session, delegations, registry, deferred)
+            delegations = []
         try:
             routed = _notif_handle_event(sid, session, event, emitted, registry, fmt, deferred, completions,
                                          owned=owned, delegations=delegations)

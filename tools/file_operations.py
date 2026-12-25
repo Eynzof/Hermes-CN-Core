@@ -2186,13 +2186,19 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
         from tools.fuzzy_match import boundary_note, fuzzy_find_and_replace
         correction_notes = []
+        # Models send bare-LF old/new strings (read_file shows the CR stripped), so on a CRLF
+        # file an exact anchor could only ever match through a similarity strategy — which
+        # picks the wrong span. Match on LF-normalized text and put the file's own ending back
+        # on the result below; a CR-bearing old_string is the caller being explicit: keep it.
+        file_ending = _detect_line_ending(content)
+        match_content, match_old, match_new = content, old_string, new_string
+        if file_ending == "\r\n" and "\r" not in old_string:
+            match_content = content.replace("\r\n", "\n")
+            match_new = new_string.replace("\r\n", "\n")
         new_content, match_count, strategy, error = fuzzy_find_and_replace(
-            content, old_string, new_string, replace_all, correction_notes=correction_notes)
+            match_content, match_old, match_new, replace_all, correction_notes=correction_notes)
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
-        # Models send bare-LF old/new strings; normalize the substituted region to
-        # the file's ending so CRLF files stay consistent.
-        file_ending = _detect_line_ending(content)
         if file_ending:
             new_content = _normalize_line_endings(new_content, file_ending)
         write_result = self.write_file(path, new_content, pre_content=raw_content)

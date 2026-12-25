@@ -16,7 +16,14 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from tools.async_delegation import _new_delegation_id, record_unit_child
-from tools.delegate_tool_child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
+from tools.delegate_tool_child_run import (
+    _attach_child,
+    _close_child,
+    _detach_child,
+    _fabricated_entry,
+    _signal_child_stop,
+    parent_user_words,
+)
 from tools.delegate_tool_progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, describe_subagent_failure, format_batch_tag,
 )
@@ -478,7 +485,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
         progress_fn=lambda: _batch_progress_token(child_agents),
         max_queued_children=_get_max_queued_children(),
         release_slot_on_human_wait=_get_release_slot_on_human_wait(),
-        user_words=str(getattr(unit.parent_agent, "_current_turn_user_text", "") or ""),
+        user_words=parent_user_words(unit.parent_agent),
         **routing,
     )
 

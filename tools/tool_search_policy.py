@@ -26,6 +26,7 @@ from toolsets import CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
 # tests/tools/test_tool_first_class.py pins the relationship.
 FIRST_CLASS_TOOL_NAMES = (
     "terminal", "read_file", "write_file", "patch", "search_files", "clarify",
+    "execute_code", "delegate_task", "skill_view",
 )
 
 # Session-gated GUI toolsets: only relevant in legacy mode (and for out_of_scope_reason).

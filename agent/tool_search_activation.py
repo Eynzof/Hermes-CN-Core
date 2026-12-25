@@ -112,7 +112,12 @@ def second_class_gate(session_key: Any, name: str, *, config: Any = None,
                       require_search_first: Optional[bool] = None) -> Optional[str]:
     """None when *name* may be called in this session; otherwise the gate message text.
 
-    ``require_search_first: false`` turns the gate off (tiering/catalog stay active)."""
+    ``require_search_first: false`` turns the gate off (tiering/catalog stay active).
+    A call without a session identity (empty ``session_key``: stateless display/RPC callers,
+    the same calls ``_record_activation`` never activates for) is never refused: there is no
+    activation table to consult, so the gate would refuse every deferred name forever."""
+    if not normalize_session_key(session_key):
+        return None
     if require_search_first is None:
         if config is not None:
             require_search_first = bool(getattr(config, "require_search_first", True))
@@ -120,7 +125,7 @@ def second_class_gate(session_key: Any, name: str, *, config: Any = None,
             try:
                 from tools.tool_search import load_config_readonly
                 require_search_first = bool(load_config_readonly().require_search_first)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- an unreadable config keeps the gate on (the safe default)
                 require_search_first = True
     if not require_search_first:
         return None
@@ -144,8 +149,9 @@ def direct_call_gate(
     while the bridge is the session's tool surface. ``enabled_tools`` carries the session's
     declared tool names: a name declared inline (eager session, or a frozen window's note)
     is callable directly, and the bridge is active only when one of ``BRIDGE_TOOL_NAMES``
-    is declared (``None`` = unknown, treat as bridged). Returns None when the call may
-    proceed. A lookup failure fails open: the allow-list / unknown-name paths still answer.
+    is declared (``None`` = unknown, no listing was ever sent: not gated). Returns None when
+    the call may proceed. A lookup failure fails open: the allow-list / unknown-name paths
+    still answer.
     """
     try:
         from tools.tool_search import (
@@ -163,7 +169,11 @@ def direct_call_gate(
                     "tool_hidden")
         declared_names = set(enabled_tools) if enabled_tools is not None else None
         declared = declared_names is not None and function_name in declared_names
-        bridge_active = declared_names is None or bool(declared_names & set(BRIDGE_TOOL_NAMES))
+        # Unknown surface (None): fail open. The gate exists to stop a model calling a name
+        # the bridge hid from *its* tools[]; a caller that cannot name the session's tools
+        # (plugins, evals, direct API users) never received a listing, so refusing it would
+        # break calls that upstream dispatch has always answered.
+        bridge_active = declared_names is not None and bool(declared_names & set(BRIDGE_TOOL_NAMES))
         if not declared and bridge_active and is_deferrable_tool_name(function_name, gate_cfg):
             gate = second_class_gate(session_key, function_name, config=gate_cfg)
             if gate:

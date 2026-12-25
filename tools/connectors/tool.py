@@ -160,6 +160,9 @@ registry.register(
     ),
     check_fn=lambda: gateway_config.connectors_available(),
     emoji="🔗",
+    # Never deferred (upstream invariant, tests/tools/test_connectors_tool.py): the connectors
+    # lifecycle tool is the one door the model must find without a tool_search round-trip.
+    first_class=True,
 )
 
 # Registry dispatch has no card callback, so it answers with the CLI pointer.

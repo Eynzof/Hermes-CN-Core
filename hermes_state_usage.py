@@ -502,6 +502,19 @@ class SessionUsageMixin:
             out[field] = float(value) if field == "cost_usd" else int(value)
         return out
 
+    def count_user_turns(self, session_ids) -> int:
+        """Active ``user`` rows across *session_ids* — the turn count the token ledger reports."""
+        ids = [str(sid) for sid in (session_ids or ()) if sid]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        row = self._read_one(
+            f"SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) "
+            "AND role = 'user' AND COALESCE(active, 1) = 1",
+            ids,
+        )
+        return int((row[0] if row else 0) or 0)
+
     def session_lineage_ids(self, session_id: str) -> list[str]:
         """The session plus all descendant session ids (breadth-first, cycle-safe, depth cap 10)."""
         if not session_id:

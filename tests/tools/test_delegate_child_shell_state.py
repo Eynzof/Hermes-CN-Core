@@ -43,12 +43,16 @@ def _sh(command: str, task_id: str, *, child: bool) -> str:
 
 
 @pytest.fixture(params=["gateway-session", "cli"])
-def tasks(request, child_env):
+def tasks(request, child_env, monkeypatch):
     """A parent that exported PARENT_SET, then spawned two children (and one grandchild)."""
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools.terminal_tool import clear_session_cwd, clear_task_env_overrides
     from tools.terminal_tool_lifecycle import cleanup_all_environments
 
+    # Carrying exports between commands is what this file's contract is about (child
+    # isolation of shell state); the local shell only carries them in persistent mode,
+    # which is opt-in (terminal.local_persistent / TERMINAL_LOCAL_PERSISTENT).
+    monkeypatch.setenv("TERMINAL_LOCAL_PERSISTENT", "true")
     tokens = None
     session_key = f"agent:main:local:dm:repro-{uuid.uuid4().hex[:8]}"
     if request.param == "gateway-session":

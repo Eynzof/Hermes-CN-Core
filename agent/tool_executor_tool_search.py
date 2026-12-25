@@ -69,6 +69,12 @@ def _unwrap_tool_search_call(
         # parameter schema from provider-native tool-call validation.
         scope_block = _ts.validate_deferred_call_args(underlying, underlying_args)
         if scope_block is None:
+            # The model reached for this name through the bridge: record the activation so the
+            # unwrapped dispatch below (and later direct calls) pass the second-class gate.
+            key = session_key_of(agent)
+            if key:
+                from agent.tool_search_activation import activate
+                activate(key, [underlying])
             return underlying, underlying_args, None
         if flatten_probe:
             probe = json.loads(scope_block)

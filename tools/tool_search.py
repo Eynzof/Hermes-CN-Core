@@ -691,6 +691,12 @@ def _record_activation(session_key: Optional[str], names: list[str]) -> list[str
     return activate(session_key, names)
 
 
+def record_session_activation(session_key: Optional[str], names: list[str]) -> list[str]:
+    """Public form of the bridge's activation record for a call accepted outside
+    tool_search/tool_describe (an explicit ``tool_call`` naming the tool)."""
+    return _record_activation(session_key, names)
+
+
 def _activation_fields(new_names: list[str]) -> dict[str, Any]:
     """``activated`` always present (so callers can assert emptiness); ``next`` when useful."""
     payload: dict[str, Any] = {"activated": list(new_names)}
@@ -972,11 +978,10 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
         return None, {}, unavailable
     if not is_deferrable_tool_name(name, config):
         return None, {}, not_deferrable_error(name, session_tool_names)
-    if session_key is not None:
-        from agent.tool_search_activation import second_class_gate
-        gate = second_class_gate(session_key, name, config=config)
-        if gate:
-            return None, {}, gate
+    # No activation gate here: an explicit ``tool_call`` naming a deferred tool is the model
+    # reaching for it through the bridge (the name came from a listing, a describe, or the
+    # conversation). The gate guards *bare-name* direct calls whose name the bridge hid from
+    # tools[]; the dispatcher records the activation for the accepted call instead.
     return name, raw_args, None
 
 

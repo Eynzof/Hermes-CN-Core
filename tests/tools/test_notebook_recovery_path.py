@@ -27,11 +27,19 @@ def test_notebook_recovery_hint_opens_original_file(tmp_path, reader):
     elif reader == 'text':
         text = extract_document_text(str(path))
     else:
-        # Real public entry point, including configured local byte transport.
+        # Real public entry point, including configured local byte transport. The extracted
+        # document is paged like any other read, so follow the pages to reach the hint.
+        import re
+
         from tools.file_tools import read_file_tool
         result = json.loads(read_file_tool(str(path), task_id='notebook-hint-recovery'))
         assert result.get('extracted_document'), result
         text = result['content']
+        while result.get('truncated'):
+            result = json.loads(read_file_tool(
+                str(path), task_id='notebook-hint-recovery',
+                offset=int(re.search(r'offset=(\d+)', result['hint']).group(1))))
+            text += "\n" + result['content']
     hint = next(line for line in text.splitlines() if 'full output: jq' in line)
     command = hint.split('full output: ', 1)[1].removesuffix(']')
     argv = shlex.split(command)

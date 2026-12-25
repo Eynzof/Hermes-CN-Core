@@ -39,8 +39,12 @@ def test_a_running_child_shows_its_rows_so_far(receipt):
     for name, goal in (('leaf_running', 'LEAF_GOAL'), ('child_running', 'CHILD_GOAL')):
         reply = receipt[name]
         assert reply['available'] and reply['running'], (name, reply)
-        # The pending tool-call turn has no text, so the display rows hold only the goal until it ends.
-        assert _shown(reply)[0] == ('user', goal) and not any(m['role'] == 'tool' for m in reply['rows']), reply
+        # The pending tool-call turn has no text, so the display rows hold only the child's
+        # first user message until it ends. That message is the delegated brief: the verbatim
+        # user request ahead of the goal (tools/delegate_tool_child_run.py::_child_brief_prefix).
+        first_role, first_text = _shown(reply)[0]
+        assert first_role == 'user' and first_text.endswith(goal), reply
+        assert not any(m['role'] == 'tool' for m in reply['rows']), reply
 
 
 def test_the_cursor_then_brings_the_result_and_the_answer(receipt):

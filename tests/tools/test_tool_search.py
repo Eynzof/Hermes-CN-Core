@@ -120,10 +120,15 @@ class TestClassification:
         from tools.tool_search_policy import default_first_class_names
         from toolsets import _HERMES_CORE_TOOLS
 
+        from tools.registry import registry
+
         discover_builtin_tools()
         second_class = set(_HERMES_CORE_TOOLS) - set(default_first_class_names())
         assert second_class
         for name in sorted(second_class):
+            entry = registry.get_entry(name)
+            if entry is not None and entry.first_class is True:
+                continue  # an explicit author pin (the connectors door) beats the whitelist
             assert is_deferrable_tool_name(name), name
 
     def test_bridge_tools_never_defer(self):

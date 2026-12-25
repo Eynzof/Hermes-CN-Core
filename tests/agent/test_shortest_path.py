@@ -273,7 +273,9 @@ def test_sp10_listing_budget_and_single_search(tmp_path):
             ),
             budget=Budget(
                 max_main_requests=3, max_tool_calls=2, max_gate_refusals=0,
-                max_surface_tokens=6000,
+                # 6000 → 6300: execute_code / delegate_task / skill_view are first-class again
+                # (the prompt names them outright), which costs ~1.7k tokens over a 9-tool surface.
+                max_surface_tokens=6300,
             ),
             extra_toolsets=("mcp-sp10",),
  config_extra=_BRIDGE_ON_CONFIG + _S4 + "listing_max_tokens: 400" + _NL,
@@ -281,7 +283,7 @@ def test_sp10_listing_budget_and_single_search(tmp_path):
         result = run_scenario(scenario, tmp_path)
         calls, _results = all_tool_events(result.main)
         assert sum(1 for name, _ in calls.values() if name == "tool_search") == 1
-        assert result.metrics["surface_tokens_peak"] <= 6000
+        assert result.metrics["surface_tokens_peak"] <= 6300
         assert result.metrics["gate_refusals"] == 0
     finally:
         _deregister(names)

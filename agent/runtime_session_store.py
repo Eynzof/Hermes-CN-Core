@@ -425,6 +425,38 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._session(session_id)
         return self._apply('session.row_role', {'row_id': int(row_id)})['value']
 
+    # Token-ledger reads (agent/session_token_ledger.py). A worker owns exactly one session row and
+    # may read no other, so its lineage is itself and its usage split is its own row's aggregate.
+    def session_lineage_ids(self, session_id):
+        self._session(session_id)
+        return [session_id]
+
+    def count_user_turns(self, session_ids):
+        ids = [str(sid) for sid in (session_ids or ()) if sid]
+        own = self.scope['session_id']
+        if own not in ids:
+            return 0
+        self._session(own)
+        return int(self._apply('session.turn_count', {})['value'] or 0)
+
+    def session_usage_breakdown(self, session_id, *, include_children=True):
+        from hermes_state import SessionDB
+        if not session_id:
+            return {"main": SessionDB._empty_usage(), "aux": {}, "children": {},
+                    "total": SessionDB._empty_usage()}
+        row = self.get_session(session_id)
+        main = SessionDB._usage_dict({
+            "api_calls": row.get('api_call_count') or 0,
+            "input_tokens": row.get('input_tokens') or 0,
+            "output_tokens": row.get('output_tokens') or 0,
+            "cache_read_tokens": row.get('cache_read_tokens') or 0,
+            "cache_write_tokens": row.get('cache_write_tokens') or 0,
+            "reasoning_tokens": row.get('reasoning_tokens') or 0,
+            "cost_usd": row.get('actual_cost_usd') if (row.get('actual_cost_usd') or 0) > 0
+            else (row.get('estimated_cost_usd') or 0),
+        })
+        return {"main": main, "aux": {}, "children": {}, "total": dict(main)}
+
     def get_compression_failure_cooldown_row(self, session_id):
         row = self.get_session(session_id)
         return {'session_exists': True, 'cooldown_until': row.get('compression_failure_cooldown_until'),

@@ -1545,6 +1545,9 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     probe_err = ts.validate_deferred_call_args(underlying_name, underlying_args)
     if probe_err is not None:
         return probe_err, None
+    # An accepted bridge call is the model reaching for that tool by name: record it so the
+    # recursive dispatch below (and any later direct call) is not stopped by the activation gate.
+    ts.record_session_activation(session_key, [underlying_name])
     return None, (underlying_name, underlying_args)
 
 
@@ -1768,15 +1771,17 @@ def handle_function_call(
     # Second-class gate for programmatic/external callers (execute_code RPC, session kernel,
     # MCP host, plugins): a deferred tool is not callable before tool_search/tool_describe
     # activates it in this session. Bridge calls were handled above and never gate here;
-    # recursive tool_call dispatch arrives with the tool already activated.
+    # recursive tool_call dispatch arrives with the tool already activated. Names owned by
+    # the agent loop keep their own refusal below (they are never dispatched from here).
     from agent.tool_search_activation import direct_call_gate
-    _gate_refusal = direct_call_gate(
-        function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
-    )
-    if _gate_refusal is not None:
-        _gate_message, _gate_error_type = _gate_refusal
-        return _emit(tool_error(_gate_message), status="blocked",
-                     error_type=_gate_error_type, error_message=_gate_message)
+    if function_name not in _AGENT_LOOP_TOOLS:
+        _gate_refusal = direct_call_gate(
+            function_name, session_key=ids.session_id or ids.task_id or "", enabled_tools=enabled_tools,
+        )
+        if _gate_refusal is not None:
+            _gate_message, _gate_error_type = _gate_refusal
+            return _emit(tool_error(_gate_message), status="blocked",
+                         error_type=_gate_error_type, error_message=_gate_message)
 
     original_args = dict(function_args)
     if not skip_tool_request_middleware:

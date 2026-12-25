@@ -70,13 +70,7 @@ def _count_turns(session_db: Any, lineage: list[str]) -> int:
     if session_db is None or not lineage:
         return 0
     try:
-        marks = ",".join("?" * len(lineage))
-        row = session_db._read_one(
-            f"SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) "
-            "AND role = 'user' AND COALESCE(active, 1) = 1",
-            lineage,
-        )
-        return int((row[0] if row else 0) or 0)
+        return int(session_db.count_user_turns(lineage) or 0)
     except Exception:  # health: allow BLE001 -- the turn count is advisory; an unreadable db yields 0
         return 0
 

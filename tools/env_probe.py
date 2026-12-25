@@ -35,6 +35,9 @@ _PROBE_GEN = 0  # bumped on reset so a stale worker can't publish into the fresh
 _PROBE_WAIT_TIMEOUT = 10.0  # healthy runtime ~0.5s
 # Kept for compatibility with tests that wait on the most recent probe's completion.
 _PROBE_DONE = threading.Event()
+# The most recent slot's worker thread (None until one starts / after a reset). Kept
+# module-level for callers that inspect the single-worker contract; each slot owns its own.
+_PROBE_THREAD: Optional[threading.Thread] = None
 
 # (effective env, effective PATH) for the probe currently running in this context.
 _PROBE_ENV: ContextVar[Optional[tuple[dict[str, str], str]]] = ContextVar("env_probe_env", default=None)
@@ -270,6 +273,7 @@ def _slot_for(key: tuple[str, str]) -> _ProbeSlot:
 
 def _ensure_slot_started(slot: _ProbeSlot, effective_env: dict[str, str], effective_path: str) -> None:
     """Start the probe worker for *slot* if it isn't running and hasn't finished."""
+    global _PROBE_THREAD
     with _CACHE_LOCK:
         if slot.done.is_set() or (slot.thread is not None and slot.thread.is_alive()):
             return
@@ -277,6 +281,7 @@ def _ensure_slot_started(slot: _ProbeSlot, effective_env: dict[str, str], effect
         slot.thread = threading.Thread(
             target=_probe_worker, args=(slot, effective_env, effective_path),
             name="env-probe", daemon=True)
+        _PROBE_THREAD = slot.thread
         slot.thread.start()
 
 
@@ -361,8 +366,9 @@ def warm_environment_probe_async() -> None:
 
 def _reset_cache_for_tests() -> None:
     """Test helper — clear the cache between probe scenarios."""
-    global _PROBE_GEN
+    global _PROBE_GEN, _PROBE_THREAD
     with _CACHE_LOCK:
         _probe_cache.clear()
         _PROBE_DONE.clear()
+        _PROBE_THREAD = None
         _PROBE_GEN += 1

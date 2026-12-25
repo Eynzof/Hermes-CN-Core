@@ -109,7 +109,10 @@ def _publish_tool_snapshot(
         # Record the generation (the one read BEFORE the build: a registration that landed during it may
         # be missing from these definitions) and selection even when unchanged, so an in-flight older
         # caller can't clobber.
-        agent._tool_snapshot_generation = max(published_gen, snapshot_generation)
+        # ``built_generation`` too: a build that lazily imports tool modules (P-045) registers
+        # tools while it runs, and those tools ARE in these definitions — recording the pre-build
+        # counter alone would read the import as a later registration and lose the freeze.
+        agent._tool_snapshot_generation = max(published_gen, snapshot_generation, built_generation)
         agent._tool_snapshot_selection = selection
         # Same name set: nothing to publish, unless the caller is content_aware
         # (explicit reload, compaction) and the serialized schema bytes moved.
@@ -251,9 +254,15 @@ def _pinned_snapshot_key(session_id) -> tuple:
 
 
 def _record_pinned_snapshot(agent, session_id) -> None:
-    """Remember what the pin just written was built against (see ``_PINNED_SNAPSHOTS``)."""
+    """Remember what the pin just written was built against (see ``_PINNED_SNAPSHOTS``).
+
+    The generation recorded is the registry's LIVE one: the agent's snapshot generation is read
+    before its build, and a build that lazily imports tool modules (P-045) registers tools while
+    it runs — comparing against the pre-build value would read that import as a later
+    registration and drop the freeze on the next restore."""
+    from tools.registry import registry
     key = _pinned_snapshot_key(session_id)
-    generation = getattr(agent, "_tool_snapshot_generation", None)
+    generation = registry._generation
     selection = getattr(agent, "_tool_snapshot_selection", None)
     with _agent_tools_lock:
         _PINNED_SNAPSHOTS.pop(key, None)
@@ -354,13 +363,16 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     fresh_defs = _agent_tool_defs(agent)
     fresh = {_def_name(t): t for t in fresh_defs}
     registered_names = set(registry.get_all_tool_names())
+    # Read the pin's own-process state BEFORE any lazy import below: get_entry() imports a tool
+    # module on demand (P-045), which registers its tools and bumps registry._generation — the
+    # very value ``_pin_restore_held`` compares to decide this is the same conversation.
+    pinned_here, held = _pin_restore_held(agent, registered_names)
     # A carried built-in may not have been imported on this surface yet (lazy tool discovery,
     # P-045): get_entry() imports its module before the lookup, get_all_entries() cannot see it.
     carried = {_def_name(d) for d in pinned_defs
                if _def_name(d) not in fresh
                and (_def_name(d) in registered_names or registry.get_entry(_def_name(d)) is not None)}
     carried &= _config_permitted_names(agent) if carried else set()
-    pinned_here, held = _pin_restore_held(agent, registered_names)
     if pinned_here:  # same conversation: the synthesized bridge keeps its slot, as in _merge_preserving_prefix
         from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
         carried |= {_def_name(d) for d in pinned_defs if _def_name(d) in BRIDGE_TOOL_NAMES}
@@ -383,6 +395,11 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     adopt_session_delegation_mode(agent)  # the restored delegate_task decides joined vs background from here on
     if not same_code or merged != list(pinned):
         persist_agent_tool_names(agent)
+    else:
+        # The restore IS this agent's snapshot: record the registry generation as it now stands,
+        # after the lazy lookups above (P-045) registered their modules, so the between-turns
+        # refresh sees "nothing was registered since" and keeps a check_fn flip out of the array.
+        agent._tool_snapshot_generation = registry._generation
     return changed
 
 

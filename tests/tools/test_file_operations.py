@@ -289,17 +289,18 @@ class TestShellFileOpsHelpers:
         # cannot block the read; it still reports a plain byte count.
         assert len(commands) == 1
         probe = commands[0]
-        # The fork's Windows shell layer runs file ops through PowerShell, so
-        # ``/dev/null`` redirects arrive at the shell already translated
-        # (P-016/P-050 Windows shell saga; see ``ShellFileOperations._exec``).
-        # The MSYS path form below is the point of this test; the redirect form
-        # follows the Windows convention.
+        # Only a PowerShell backend rewrites ``/dev/null`` to ``$null``
+        # (``ShellFileOperations._needs_powershell_null_redirects``, P-058/P-073: the
+        # Windows default shell is Git Bash, a POSIX shell where ``2>$null`` is an
+        # "ambiguous redirect"). The MSYS path form below is the point of this test.
         assert probe.startswith(
             "if [ -f '/c/Users/alice/notes.txt' ]; "
-            "then wc -c < '/c/Users/alice/notes.txt' 2>$null; "
+            "then wc -c < '/c/Users/alice/notes.txt' 2>/dev/null; "
         )
-        assert "head -c 1000 '/c/Users/alice/notes.txt' 2>$null | base64" in probe
-        assert "sed -n '1,400p' '/c/Users/alice/notes.txt' 2>$null | cut -b1-8001" in probe
+        assert "head -c 1000 '/c/Users/alice/notes.txt' 2>/dev/null | base64" in probe
+        # The compound probe fetches one whole read page (the backend's 2000-line ceiling;
+        # the tool page itself is 400 lines) clamped per line.
+        assert "sed -n '1,2000p' '/c/Users/alice/notes.txt' 2>/dev/null | cut -b1-8001" in probe
         assert "wc -l < '/c/Users/alice/notes.txt'" in probe
         # The existence branch now also tests ``-L``: upstream widened it so a
         # DANGLING symlink reports "not a regular file" instead of "missing"
@@ -936,9 +937,20 @@ class TestEscapeNativeToolArg:
 
     @pytest.mark.platforms("windows")
     def test_posix_path_untouched_on_windows(self, mock_env):
-        """Multi-segment POSIX paths (/home/x, /tmp/y) are not drive paths."""
+        """Multi-segment POSIX paths (/home/x) are not drive paths and stay verbatim."""
         ops = self._ops(mock_env)
-        assert ops._escape_native_tool_arg("/tmp/workdir") == "'/tmp/workdir'"
+        assert ops._escape_native_tool_arg("/home/alice/workdir") == "'/home/alice/workdir'"
+
+    @pytest.mark.platforms("windows")
+    def test_posix_tmp_path_uses_the_git_bash_temp_mount(self, mock_env):
+        """Git Bash mounts the Windows temp dir at /tmp, so a /tmp argument names a real
+        host directory (``msys_to_windows_path``) and is handed to the native binary that way."""
+        import os
+        import tempfile
+
+        ops = self._ops(mock_env)
+        expected = os.path.join(os.environ.get("TEMP") or tempfile.gettempdir(), "workdir")
+        assert ops._escape_native_tool_arg("/tmp/workdir") == f"'{expected.replace(os.sep, '/')}'"
 
     @pytest.mark.platforms("windows")
     def test_rg_content_search_uses_native_form(self, mock_env):

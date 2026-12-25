@@ -2155,6 +2155,10 @@ DEFAULT_CONFIG = {
             # registered tool becomes second-class (discoverable via tool_search).
             "first_class": [
                 "terminal", "read_file", "write_file", "patch", "search_files", "clarify",
+                # The prompt names these three outright (skills index, delegation guidance,
+                # the sandbox entry point `execute_code`), and delegate_task is owned by the
+                # agent loop: a model told to call them by name must find them in tools[].
+                "execute_code", "delegate_task", "skill_view",
             ],
             # Gate: a second-class tool cannot be invoked until tool_search/tool_describe has
             # mentioned it in this session (Call tool_search first). Set false to keep the

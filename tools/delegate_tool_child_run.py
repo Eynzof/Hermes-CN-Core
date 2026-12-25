@@ -773,17 +773,37 @@ def _ledger_block_for_child(child: Any) -> str:
         return ""
 
 
+_BRIEF_HEADING = "## User request (verbatim)\n"
+
+
+def parent_user_words(agent: Any) -> str:
+    """The turn's verbatim user text, or "" when the agent carries none.
+
+    A delegate child prefers the words it inherited at spawn (``_delegate_user_words``):
+    its own ``_current_turn_user_text`` is the briefed goal, so re-reading it would nest
+    each generation's brief inside the next one instead of forwarding what the user wrote.
+    Only a real ``str`` counts: an unset attribute, ``None`` or a test double's mock
+    attribute is not user text and must never reach the child brief."""
+    for attr in ("_delegate_user_words", "_current_turn_user_text"):
+        value = getattr(agent, attr, "")
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def _child_brief_prefix(child: Any, user_words: Any = None, ledger_block: Any = None) -> str:
     """Verbatim triggering user words (bounded ~1,000 chars) + ≤500-token active ledger block."""
     words = user_words if user_words is not None else getattr(child, "_delegate_user_words", "")
-    words = str(words or "").strip()
+    words = (words if isinstance(words, str) else "").strip()
     if len(words) > 1000:
         words = words[:1000].rstrip() + "\n[user words truncated]"
     block = ledger_block if ledger_block is not None else _ledger_block_for_child(child)
     block = str(block or "").strip()
     parts: list[str] = []
     if words:
-        parts.append("## User request (verbatim)\n" + words)
+        # A nested child's parent already briefed it with this heading: re-wrapping would
+        # stack "## User request (verbatim)" twice and hand the grandchild a doubled brief.
+        parts.append(words if words.startswith(_BRIEF_HEADING) else _BRIEF_HEADING + words)
     if block:
         parts.append(block)
     return "\n\n".join(parts)

@@ -135,7 +135,9 @@ def build_dynamic_description(probes=None) -> dict:
             "Execute shell commands in bash (Git Bash / MSYS) or PowerShell on Windows. "
             '`shell="auto"` (the default) picks one per command'
             if probes.is_windows
-            else "Execute shell commands in bash or PowerShell — "
+            # The leading sentence is the tool_search catalog line (≤80 chars, no clipping), so
+            # the "auto" rule rides in a second sentence instead of an em-dash clause.
+            else "Execute shell commands in bash or PowerShell. "
             '`shell="auto"` (the default) picks one per command'
         )
     elif shell_type == "pwsh":

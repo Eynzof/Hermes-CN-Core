@@ -46,7 +46,7 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
     assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
-def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
+def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_path):
     calls = []
 
     class FakeEnv:
@@ -57,6 +57,8 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
             return {"output": "ok", "returncode": 0}
 
     task_id = "acp-session-1"
+    explicit = tmp_path / "explicit-workdir"
+    explicit.mkdir()
     monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
     monkeypatch.setattr(terminal_tool, "_last_activity", {})
     monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace/acp"}})
@@ -71,16 +73,16 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
         terminal_tool.terminal_tool(
             command="pwd",
             task_id=task_id,
-            workdir="/explicit/workdir",
+            workdir=str(explicit),
         )
     )
 
     assert result["exit_code"] == 0
     assert len(calls) == 1
-    assert calls[0] | {"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True} == calls[0]
+    assert calls[0] | {"timeout": 60, "cwd": str(explicit), "bounded_capture": True} == calls[0]
 
 
-def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
+def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch, tmp_path):
     """A per-command ``workdir`` must not hijack the durable session cwd.
 
     Regression: the post-command dual-write recorded ``env.cwd`` (stamped to
@@ -99,6 +101,8 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
             return {"output": "ok", "returncode": 0}
 
     task_id = "acp-session-2"
+    one_off = tmp_path / "one-off"
+    one_off.mkdir()
     monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
     monkeypatch.setattr(terminal_tool, "_last_activity", {})
     monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace/acp"}})
@@ -114,10 +118,10 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
         lambda session_key, cwd: recorded.append((session_key, cwd)),
     )
 
-    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir="/one/off/dir")
+    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir=str(one_off))
 
     # The transient workdir must NOT have been recorded as the session cwd.
-    assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
+    assert all(cwd != str(one_off) for _, cwd in recorded), recorded
 
 
 

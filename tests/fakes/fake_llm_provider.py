@@ -69,6 +69,18 @@ class ToolCall:
     text: str | None = None
 
 
+def advertised_tool_call(body: dict[str, Any], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """``{"name", "arguments"}`` for a scripted model to call *name*, as *body*'s ``tools[]``
+    advertises it: through the ``tool_call`` bridge when that bridge is the only door to a
+    deferred second-class tool, directly when the session lists the tool itself (a small
+    toolset under the budget-gated ``auto`` default ships every tool inline)."""
+    functions = [tool.get("function") or {} for tool in body.get("tools") or () if isinstance(tool, dict)]
+    advertised = {fn.get("name") for fn in functions}
+    if name not in advertised and "tool_call" in advertised:
+        return {"name": "tool_call", "arguments": {"calls": [{"name": name, "arguments": arguments}]}}
+    return {"name": name, "arguments": arguments}
+
+
 @dataclass
 class Error:
     """An HTTP error response (429/500/400 ...)."""

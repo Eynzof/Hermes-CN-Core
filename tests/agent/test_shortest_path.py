@@ -441,7 +441,10 @@ def test_sp06_compaction_preserves_planted_fact_and_answer(tmp_path):
     # The sentinel sits at the far end so the compressor's deterministic quote of the
     # compacted user message (a short prefix) does not carry it into the summary;
     # only the aux summariser's planted fact survives compaction.
-    big = f"{fact} " + ("padding " * 3000) + sentinel
+    # The padding is ~1,600 tokens past the threshold: the trigger is a token count and the
+    # host's own environment block (a Windows shell paragraph, longer temp paths) moves the
+    # prompt by a few hundred tokens, so the scenario must not sit on the line.
+    big = f"{fact} " + ("padding " * 4000) + sentinel
     filler = "filler words here " * 120
     turns = (big, filler, "filler turn three", "please recall the planted fact")
 
@@ -513,7 +516,9 @@ def test_sp12_auto_prepare_ahead_skips_short_session(tmp_path):
 
 
 def test_sp12_auto_prepare_ahead_compacts_once_past_hard_line(tmp_path):
-    big = "x" * 40000
+    # ~2,700 tokens past the cap, so the host's own environment block (~300 tokens: the Windows
+    # shell paragraph and longer temp paths) cannot move the scenario off the hard line.
+    big = "x" * 52000
 
     def policy(body):
         blob = json.dumps(body)

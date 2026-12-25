@@ -57,16 +57,16 @@ def _normalize_expiry(value: Any) -> Optional[str]:
 def _open_db(read_only: bool = False):
     from hermes_constants import get_hermes_home
     from hermes_state import SessionDB
+    try:
+        from agent.runtime_session_store import is_worker_process
+        if is_worker_process():
+            # A managed worker opens NO canonical SQLite, read or write: the owner's own turns own
+            # the ledger (its writes and its compaction block), so a worker answers 0 / [] — the
+            # missing-row semantics — instead of the owner's file.
+            return None
+    except Exception:  # health: allow BLE001, S110 -- an unknown runtime keeps the direct handle
+        pass
     db_path = get_hermes_home() / "state.db"
-    if not read_only:
-        try:
-            from agent.runtime_session_store import is_worker_process
-            if is_worker_process():
-                # A managed worker opens no writable canonical SQLite: the owner's own turns own
-                # these ledger writes, so a worker answers 0 (missing-row semantics) instead.
-                return None
-        except Exception:  # health: allow BLE001, S110 -- an unknown runtime keeps the direct handle
-            pass
     if read_only and not db_path.exists():
         return None
     return SessionDB(db_path=db_path, read_only=read_only)

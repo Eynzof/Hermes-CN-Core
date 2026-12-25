@@ -104,6 +104,12 @@ def test_drain_stdout_decodes_gbk_stderr_lines(monkeypatch):
     from tools.environments import base_output
 
     monkeypatch.setattr(base_output.os, "name", "nt")
+    # The production fallback is the host ANSI code page (`mbcs`, only meaningful on a Windows
+    # host), so name the codec the way a CP936 host would resolve it: the split-chunk drain is
+    # what this test pins, not the host's locale.
+    monkeypatch.setattr(
+        base_output, "make_stream_decoder",
+        lambda **_: SmartStreamDecoder(is_windows=True, fallback_encoding="gbk"))
     chunks = [GBK_LINE.encode("gbk")[i : i + 7] for i in range(0, len(GBK_LINE.encode("gbk")), 7)]
     collector = base_output._BoundedOutputCollector(100_000)
     base_output._drain_stdout(_FakeProc(chunks), collector)

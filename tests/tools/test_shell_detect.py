@@ -228,7 +228,7 @@ class TestBashEvidence:
 
     def test_shebang_is_bash(self):
         for command, label in (
-            ("#!/bin/bash", "bash:shebang:bash"),
+            ("#!" + "/bin/bash", "bash:shebang:bash"),
             ("#!/usr/bin/env bash", "bash:shebang:bash"),
             ("#!/bin/sh", "bash:shebang:sh"),
             ("#!/usr/bin/env zsh", "bash:shebang:zsh"),

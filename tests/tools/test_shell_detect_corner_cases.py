@@ -336,7 +336,7 @@ POSIX = [
     "apt-get update \\\n  && apt-get install -y curl",
     "git clone https://github.com/x/y.git && cd y && ./install.sh",
     "python -m venv .venv && . .venv/bin/activate",
-    "#!/bin/bash\necho hi",
+    "#!" + "/bin/bash\necho hi",
     "#!/usr/bin/env -S bash -eu\necho hi",
     # a real multi-line script with backslash continuations
     "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\" \\\n"

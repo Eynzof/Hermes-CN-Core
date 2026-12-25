@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 from hermes_dir_acl import make_user_dir
 
 from agent.image_eviction_policy import image_dimensions_from_bytes
+from tools.computer_use import ax_diff, batch_zoom
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
 from tools.computer_use.cua_backend_parse import _positive_int
 
@@ -275,6 +276,7 @@ def release_computer_use_session(session_id: str) -> bool:
     grants are not touched here: they live in the shared store and die with ``approval.gate.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
+    ax_diff.clear_session_ax_state(session_id)
     # The session's backends on the user's computer (``#<device task>`` keys) go with it.
     head, _, scope = sid.partition("@")
     with _backend_lock:
@@ -303,6 +305,7 @@ def _shutdown_backend_atexit() -> None:
         _backends.clear(), _backend_call_locks.clear(), _backend_permission_modes.clear(), _backend_displays.clear()
     with _approval_lock:
         _escalation_warned.clear()
+    ax_diff.clear_session_ax_state()
     for backend, call_lock in unique.values():
         _stop_backend(backend, call_lock, lambda e: logger.debug("cua-driver atexit teardown failed: %s", e))
 
@@ -332,10 +335,13 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
     if (err := _reject_unsafe(action, args)) is not None:
         return err
-    scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
-        ["bring_to_front"] if args.get("bring_to_front") or (action == "focus_app" and args.get("raise_window")) else [])
-    for scope in scopes:
-        if (err := _request_approval(scope, args)) is not None:
+    batch_steps: list[dict[str, Any]] = []
+    if action == "batch":
+        err, batch_steps = batch_zoom.plan_batch(args, _ACTIONS, _reject_unsafe)
+        if err is not None:
+            return err
+    for scope, approval_args in batch_zoom.collect_approvals(action, args, _ACTIONS, batch_steps):
+        if (err := _request_approval(scope, approval_args)) is not None:
             return err
     # Acquire separately so startup errors retain the install hint; the stack
     # releases the admitted call lock on every dispatch return or exception.
@@ -440,7 +446,27 @@ def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_)
     # pid/window_id forwarded only when given so older backends keep their defaults.
     cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
     fence()
+    ax_diff.record_ax_map(cap, session_id, backend)
+    ax_diff.record_full_frame(cap, session_id, backend)
     return _capture_response(cap, session_id=session_id)
+
+
+def _do_batch(backend, action, args, fence=lambda: None, session_id=None, **_):
+    return batch_zoom.do_batch(
+        backend,
+        args,
+        actions=_ACTIONS,
+        reject_unsafe=_reject_unsafe,
+        input_target_mismatch=_input_target_mismatch,
+        input_target_id_refusal=_input_target_id_refusal,
+        text_response=_text_response,
+        fence=fence,
+        session_id=session_id,
+    )
+
+
+def _do_zoom(backend, action, args, fence=lambda: None, session_id=None, **_):
+    return batch_zoom.do_zoom(args, max_vision_dim=_MAX_VISION_DIM, session_id=session_id)
 
 def _do_listing(backend, action, args, key, **_):
     return json.dumps({key: (items := getattr(backend, action)()), "count": len(items)})
@@ -477,6 +503,13 @@ _ACTIONS: dict[str, _ActionSpec] = {
         else backend.focus_app(args["app"], raise_window=bool(args.get("raise_window")))), destructive=True,
         summarize=lambda a, args, fg: f"focus {args.get('app', '')!r}" + (" (raise)" if args.get("raise_window") else "")),
     "capture": _ActionSpec(_do_capture),
+    "zoom": _ActionSpec(_do_zoom),
+    "batch": _ActionSpec(
+        _do_batch,
+        input=True,
+        destructive=True,
+        summarize=lambda a, args, fg: f"batch of {len(args.get('steps') or [])} step(s){fg}",
+    ),
     "wait": _ActionSpec(lambda backend, action, args, **_: _text_response(backend.wait(float(args.get("seconds", 1.0))))),
     "list_apps": _ActionSpec(partial(_do_listing, key="apps")),
     "list_windows": _ActionSpec(partial(_do_listing, key="windows")),
@@ -514,10 +547,22 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
     # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
     # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
-    res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
-                                                 if spec.input else dict(fence=fence, session_id=session_id)))
-    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
-                                                                         session_id=session_id)
+    delivery_kwargs = (
+        dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
+        if spec.input else dict(fence=fence, session_id=session_id)
+    )
+    if action == "batch":
+        res = spec.handler(backend, action, args, fence=fence, session_id=session_id, **delivery_kwargs)
+    else:
+        res = spec.handler(backend, action, args, **delivery_kwargs)
+    diff_text = ""
+    if action not in ax_diff.DIFF_SKIP_ACTIONS and not ax_diff.result_looks_like_error(res):
+        if not isinstance(res, ActionResult) or res.ok:
+            diff_text = ax_diff.post_action_ax_diff(backend, session_id, fence)
+    if isinstance(res, (str, dict)):
+        return ax_diff.attach_diff(res, diff_text)
+    out = _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence, session_id=session_id)
+    return ax_diff.attach_diff(out, diff_text)
 
 # ── Response shaping ────────────────────────────────────────────────────────
 def _classify_action_result(res: ActionResult) -> dict[str, Any]:
@@ -754,6 +799,8 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
+    ax_diff.record_ax_map(cap, session_id, backend)
+    ax_diff.record_full_frame(cap, session_id, backend)
     resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.

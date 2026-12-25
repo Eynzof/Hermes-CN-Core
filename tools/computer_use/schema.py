@@ -32,6 +32,8 @@ _PROPERTIES: dict[str, Any] = {
             "list_apps",
             "list_windows",
             "focus_app",
+            "batch",
+            "zoom",
         ],
         "description": (
             "Which action to perform. `capture` is free (no side effects). All other actions "
@@ -185,6 +187,34 @@ _PROPERTIES: dict[str, Any] = {
         "description": (
             "If true, take a follow-up capture after the action and include it in the response. "
             "Saves a round-trip when you need to verify an action's effect."
+        ),
+    },
+    "steps": {
+        "type": "array",
+        "maxItems": 15,
+        "items": {
+            "type": "object",
+            "description": (
+                "One computer_use call: same fields as a normal call (action + its params: "
+                "element, coordinate, text, keys, value, direction, amount, app, window_id, ...). "
+                "Nested 'batch' is not allowed."
+            ),
+        },
+        "description": (
+            "For action='batch': ordered steps executed sequentially. Unsafe steps and approvals "
+            "are checked for every step up front (fail-closed); the batch stops at the first "
+            "failed or unverified step."
+        ),
+    },
+    "region": {
+        "type": "array",
+        "items": {"type": "number"},
+        "minItems": 4,
+        "maxItems": 4,
+        "description": (
+            "For action='zoom': [x1, y1, x2, y2] in window coordinates of the last full capture. "
+            "Crops that region from the latest full-res frame and returns an explicit "
+            "coordinate-mapping transform (origin_x, origin_y, scale_x, scale_y) back to window space."
         ),
     },
 }

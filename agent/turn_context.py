@@ -180,6 +180,11 @@ def consume_skills_index_note(agent: Any) -> str:
     return _pop_turn_note(agent, "_skills_index_note")
 
 
+def consume_mcp_tools_note(agent: Any) -> str:
+    """Pop the cumulative MCP/registry tools delta staged inside a frozen compaction window."""
+    return _pop_turn_note(agent, "_mcp_tools_note")
+
+
 def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
     """Record the ask of a multimodal turn before injected context is appended to its parts: the
     persisted row flattens parts into one string, so ``previous_message`` reads the ask from here.
@@ -1039,7 +1044,8 @@ def _merge_gateway_notes(
     _turn_notes = "\n\n".join(
         part for part in (spoken_note, consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent)) if part
+                          consume_skills_index_note(agent),
+                          consume_mcp_tools_note(agent)) if part
     )
     if not _turn_notes:
         return plugin_user_context

@@ -24,12 +24,12 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_cli import config as hermes_config
 from hermes_cli.config_defaults import DEFAULT_CONFIG
-from tools.registry import tool_error
+from tools.registry import registry as _tool_registry, tool_error
 from tools.toolsets import _HERMES_CORE_TOOLS, CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
 from tools.tool_search_catalog import (
     BRIDGE_TOOL_NAMES, CHARS_PER_TOKEN, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
@@ -361,10 +361,27 @@ class ToolSearchConfig:
     listing_max_tools_per_group: int = 40
     # None = curated default; an explicit list replaces it wholesale ([] = defer no core tools).
     defer_tools: Optional[frozenset] = None
+    # Opt-in first-class whitelist; None keeps the 1.0 E3-safe policy (core tools stay direct).
+    first_class_tools: Optional[frozenset] = None
+    # Surface-wide budget: applies to the WHOLE tools[] array; 0 disables surface demotion.
+    surface_budget_tokens: int = 10_000
+    surface_context_ratio: float = 0.10
+    # Per-source / per-tool exposure overrides: direct | deferred | codemode | hidden.
+    exposure: dict[str, str] = field(default_factory=dict)
+    always_load: frozenset = frozenset()
+    hidden: frozenset = frozenset()
 
     @property
     def effective_defer_tools(self) -> frozenset:
         return _DEFAULT_DEFERRED_TOOLS if self.defer_tools is None else self.defer_tools
+
+    @property
+    def effective_first_class_tools(self) -> frozenset:
+        """Direct core/pinned names protected from surface-budget demotion."""
+        defer = self.effective_defer_tools
+        if self.first_class_tools is not None:
+            return (self.first_class_tools | self.always_load) - defer
+        return (_core_tool_names() - defer) | self.always_load
 
     @classmethod
     def from_raw(cls, raw: Any) -> ToolSearchConfig:
@@ -382,6 +399,30 @@ class ToolSearchConfig:
                 "(e.g. [todo_list, computer_use]; [] keeps every tool eager) - "
                 "using the curated default set.", defer_raw)
             defer_raw = None
+
+        def _optional_name_set(key: str) -> Optional[frozenset]:
+            val = raw.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, (list, tuple, set)):
+                logger.warning("tools.tool_search.%s is %r, expected a YAML list of tool names - ignored.", key, val)
+                return None
+            return frozenset(str(n).strip() for n in val if str(n).strip())
+
+        exposure: dict[str, str] = {}
+        raw_exposure = raw.get("exposure")
+        if isinstance(raw_exposure, dict):
+            for key, value in raw_exposure.items():
+                mode = str(value or "").strip().lower()
+                name_key = str(key).strip()
+                if not name_key:
+                    continue
+                if mode in ("direct", "deferred", "codemode", "hidden"):
+                    exposure[name_key] = mode
+                else:
+                    logger.warning(
+                        "tools.tool_search.exposure[%r] is %r; expected direct|deferred|codemode|hidden - ignored.",
+                        key, value)
         return cls(
             enabled=_tri_state(raw.get("enabled", "auto")),
             threshold_pct=max(0.0, min(100.0, _safe_float(raw.get("threshold_pct"), 5.0))),
@@ -392,7 +433,14 @@ class ToolSearchConfig:
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
             listing_max_tools_per_group=_clamped_int(raw.get("listing_max_tools_per_group"), 40, 0, 10000),
             defer_tools=(frozenset(str(n).strip() for n in defer_raw if str(n).strip())
-                         if isinstance(defer_raw, (list, tuple, set)) else None))
+                         if isinstance(defer_raw, (list, tuple, set)) else None),
+            first_class_tools=_optional_name_set("first_class"),
+            surface_budget_tokens=_clamped_int(raw.get("surface_budget_tokens"), 10_000, 0, 1_000_000),
+            surface_context_ratio=max(0.0, min(1.0, _safe_float(raw.get("surface_context_ratio"), 0.10))),
+            exposure=exposure,
+            always_load=_optional_name_set("always_load") or frozenset(),
+            hidden=_optional_name_set("hidden") or frozenset(),
+        )
 
 
 _TRI_STATE_ALIASES = {"true": "on", "1": "on", "yes": "on", "false": "off", "0": "off", "no": "off"}
@@ -454,19 +502,101 @@ _DIRECT_SURFACE_TOOLSETS = CLIENT_SURFACE_TOOLSETS | TOOLSET_SESSION_PLATFORMS.k
 _DEFAULT_DEFERRED_TOOLS: frozenset[str] = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"])
 
 
-def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
-    """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
-    user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
-    plugin tool). Bridge names never defer."""
-    if name in BRIDGE_TOOL_NAMES:
-        return False
-    if defer_tools is not None and name in defer_tools:
-        return True
+def exposure_for_tool(name: str, config: Any = None) -> Optional[str]:
+    """Exposure override for one tool (exact tool name > toolset > mcp server name), or None."""
+    exposure = getattr(config, "exposure", None)
+    if not isinstance(exposure, dict) or not exposure:
+        return None
+    if name in exposure:
+        return exposure[name]
+    toolset = _registry_toolset(name)
+    if toolset:
+        if toolset in exposure:
+            return exposure[toolset]
+        if toolset.startswith("mcp-") and toolset[4:] in exposure:
+            return exposure[toolset[4:]]
+    return None
+
+
+def classify_tool_name(name: str, config: Any = None) -> str:
+    """Return ``"bridge" | "first_class" | "second_class" | "hidden"`` for one tool name.
+
+    Precedence: bridge > hidden > exposure override > always_load > defer list > opt-in
+    first_class whitelist > default 1.0 E3-safe policy (core & GUI surfaces direct, MCP &
+    plugins deferred). Accepts either a ``ToolSearchConfig``, a legacy defer-name collection,
+    or ``None``."""
+    if not name or name in BRIDGE_TOOL_NAMES:
+        return "bridge"
+    if isinstance(config, ToolSearchConfig):
+        if name in config.hidden:
+            return "hidden"
+        mode = exposure_for_tool(name, config)
+        if mode == "hidden":
+            return "hidden"
+        if mode == "direct":
+            return "first_class"
+        if mode in ("deferred", "codemode"):
+            return "second_class"
+        if name in config.always_load:
+            return "first_class"
+        if name in config.effective_defer_tools:
+            return "second_class"
+        if config.first_class_tools is not None:
+            if name in config.first_class_tools:
+                return "first_class"
+            if name not in _core_tool_names() and _registry_entry(name) is None:
+                return "first_class"
+            return "second_class"
+    elif config is not None and name in config:
+        return "second_class"
     if name in _core_tool_names():
+        return "first_class"
+    toolset = _registry_toolset(name)
+    if toolset is not None and (toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS):
+        return "second_class"
+    return "first_class"
+
+
+def is_hidden_tool_name(name: str, config: Any = None) -> bool:
+    """True when *name* is hidden by config (``hidden`` list or ``exposure: hidden``)."""
+    if not name:
         return False
-    toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
-    return toolset is not None and (
-        toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS)
+    cfg = config if isinstance(config, ToolSearchConfig) else load_config_readonly()
+    return name in cfg.hidden or exposure_for_tool(name, cfg) == "hidden"
+
+
+def hidden_tool_names(config: Any = None) -> frozenset[str]:
+    """Every tool name hidden in this session (explicit list + hidden exposure sources)."""
+    cfg = config if isinstance(config, ToolSearchConfig) else load_config_readonly()
+    names: set[str] = set(cfg.hidden)
+    if any(mode == "hidden" for mode in cfg.exposure.values()):
+        try:
+            for entry in _tool_registry.get_all_entries():
+                if exposure_for_tool(entry.name, cfg) == "hidden":
+                    names.add(entry.name)
+        except Exception:  # health: allow BLE001 -- registry scan is best-effort; explicit keys still apply
+            logger.debug("hidden_tool_names registry scan failed", exc_info=True)
+        for key, mode in cfg.exposure.items():
+            if mode == "hidden":
+                names.add(str(key))
+    return frozenset(names)
+
+
+def effective_surface_budget(config: Any, context_length: Optional[int]) -> int:
+    """Whole-surface token cap: ``min(surface_budget_tokens, ratio * window)``; 0 = disabled."""
+    cap = int(getattr(config, "surface_budget_tokens", 0) or 0)
+    if cap <= 0:
+        return 0
+    ratio = float(getattr(config, "surface_context_ratio", 0.0) or 0.0)
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0:
+        cap = min(cap, int(context_length * ratio))
+    return max(0, cap)
+
+
+def is_deferrable_tool_name(name: str, defer_tools: Any = None) -> bool:
+    """True if a tool is deferred behind the bridge under *defer_tools* (a ``ToolSearchConfig``,
+    a legacy defer-name collection, or ``None`` for registry/core classification)."""
+    return classify_tool_name(name, defer_tools) == "second_class"
 
 
 def _tool_def_names(tool_defs: Iterable[dict[str, Any]]) -> Iterable[str]:
@@ -481,21 +611,22 @@ def session_tool_names(tool_defs: Iterable[dict[str, Any]]) -> frozenset[str]:
     return frozenset(n for n in _tool_def_names(tool_defs) if n)
 
 
-def classify_tools(tool_defs: list[dict[str, Any]], defer_tools: Optional[frozenset] = None,
+def classify_tools(tool_defs: list[dict[str, Any]], defer_tools: Any = None,
                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split a tool-defs list into (visible, deferrable); bridge tools are dropped (re-added
-    after classification)."""
+    """Split a tool-defs list into (visible, deferrable); bridge and hidden tools are dropped."""
     visible: list[dict[str, Any]] = []
     deferrable: list[dict[str, Any]] = []
     for td, name in zip(tool_defs, _tool_def_names(tool_defs)):
-        if name not in BRIDGE_TOOL_NAMES:
-            (deferrable if is_deferrable_tool_name(name, defer_tools) else visible).append(td)
+        tier = classify_tool_name(name, defer_tools)
+        if tier in ("bridge", "hidden"):
+            continue
+        (deferrable if tier == "second_class" else visible).append(td)
     return visible, deferrable
 
 
 def _deferrable_in(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deferrable subset of pre-assembly ``tool_defs`` under the read-only user config."""
-    return classify_tools(tool_defs, load_config_readonly().effective_defer_tools)[1]
+    return classify_tools(tool_defs, load_config_readonly())[1]
 
 
 def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
@@ -509,15 +640,16 @@ def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
 
 
 def should_activate(config: ToolSearchConfig, deferrable_tokens: int,
-                    context_length: Optional[int], *, connections_granted: bool = False) -> bool:
+                    context_length: Optional[int], *, connections_granted: bool = False,
+                    surface_tokens: int = 0) -> bool:
     """``"off"`` never activates; ``"on"``/``"auto"`` activate whenever any deferrable tool
-    exists ("auto" is reserved for a future budget-gated mode — do not distinguish them
-    without that design). ``context_length`` is kept for caller compatibility."""
+    exists, connectors are in scope, or the whole-surface token budget is exceeded."""
     if config.enabled == "off":
         return False
-    if deferrable_tokens > 0:
+    if deferrable_tokens > 0 or connections_granted:
         return True
-    return connections_granted
+    surface_budget = effective_surface_budget(config, context_length)
+    return surface_budget > 0 and surface_tokens > surface_budget
 
 
 def listing_token_budget(config: ToolSearchConfig, context_length: Optional[int]) -> int:
@@ -613,8 +745,10 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         ),
         _bridge_schema(
             TOOL_CALL_NAME,
-            "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per "
-            "invocation (batch independent calls; results come back in order). Arguments match "
+            # [CN-fork] P-152: same rule as local_batch_error; "batch independent calls" got every batch refused.
+            "Invoke a deferred tool: `calls` is an array holding exactly one {name, arguments}. For "
+            f"several calls, issue several `{TOOL_CALL_NAME}`s in the same response; only connectors__ names "
+            "may share one array (results come back in order). Arguments match "
             f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual.",
             {
                 "calls": {
@@ -627,7 +761,7 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                         },
                         "required": ["name", "arguments"],
                     },
-                    "description": "One or more independent deferred tool invocations.",
+                    "description": "Exactly one entry; several only when every name starts with connectors__.",
                 },
             },
             ["calls"],
@@ -646,6 +780,54 @@ class AssemblyResult:
     # 0 = passthrough; 1 = bridge + per-tool listing; 2 = bare bridge / server summary only.
     tier: int = 0
     listing_form: str = "none"  # "full" | "names" | "mixed" | "groups" | "none"
+    surface_tokens: int = 0
+    surface_budget: int = 0
+    hidden_count: int = 0
+    visible_names: tuple[str, ...] = ()
+    deferred_names: tuple[str, ...] = ()
+    bridge_active: bool = False
+
+
+def _assembly_split(
+    tool_defs: list[dict[str, Any]], config: ToolSearchConfig,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """``(visible, deferrable, hidden_names)`` under *config*'s classification + exposure."""
+    visible: list[dict[str, Any]] = []
+    deferrable: list[dict[str, Any]] = []
+    hidden: list[str] = []
+    for td, name in zip(tool_defs, _tool_def_names(tool_defs)):
+        tier = classify_tool_name(name, config)
+        if tier == "hidden":
+            hidden.append(name)
+        elif tier == "second_class":
+            deferrable.append(td)
+        elif tier != "bridge":
+            visible.append(td)
+    return visible, deferrable, hidden
+
+
+def _apply_surface_budget(
+    visible: list[dict[str, Any]], deferrable: list[dict[str, Any]], config: ToolSearchConfig, surface_budget: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Demote non-whitelisted visible tools into *deferrable* until *visible* fits *surface_budget*."""
+    if surface_budget <= 0:
+        return visible, deferrable
+    protected = set(config.effective_first_class_tools) | set(config.always_load)
+
+    def _whitelisted(name: str) -> bool:
+        return name in protected or exposure_for_tool(name, config) == "direct"
+
+    out_visible = list(visible)
+    out_deferrable = list(deferrable)
+    for name in sorted((n for n in _tool_def_names(out_visible) if n and not _whitelisted(n)), reverse=True):
+        if estimate_tokens_from_schemas(out_visible) <= surface_budget:
+            break
+        moved = next((td for td in out_visible if _fn(td).get("name", "") == name), None)
+        if moved is None:
+            continue
+        out_visible.remove(moved)
+        out_deferrable.append(moved)
+    return out_visible, out_deferrable
 
 
 def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optional[int] = None,
@@ -655,19 +837,39 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     config = config or load_config()
     incoming = [td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
                 if name not in BRIDGE_TOOL_NAMES]
-    visible, deferrable = classify_tools(incoming, config.effective_defer_tools)
-    connections_granted = connections_in_scope(incoming)
-    if not deferrable:
-        if should_activate(config, 0, context_length, connections_granted=connections_granted):
-            return AssemblyResult(tool_defs=incoming + bridge_tool_schemas(0, connections_granted=connections_granted),
-                                  activated=True, tier=2)
-        return AssemblyResult(tool_defs=incoming, activated=False)
+    visible, deferrable, hidden_names = _assembly_split(incoming, config)
+    hidden_set = set(hidden_names)
+    non_hidden = [td for td, name in zip(incoming, _tool_def_names(incoming)) if name not in hidden_set]
+    connections_granted = connections_in_scope(non_hidden)
     deferrable_tokens = estimate_tokens_from_schemas(deferrable)
-    if not should_activate(config, deferrable_tokens, context_length):
+    surface_tokens = estimate_tokens_from_schemas(non_hidden)
+    surface_budget = effective_surface_budget(config, context_length)
+    if not should_activate(
+        config, deferrable_tokens, context_length,
+        connections_granted=connections_granted, surface_tokens=surface_tokens,
+    ):
+        names = tuple(n for n in _tool_def_names(non_hidden) if n)
         return AssemblyResult(
-            tool_defs=incoming, activated=False, deferred_count=len(deferrable),
+            tool_defs=non_hidden, activated=False, deferred_count=len(deferrable),
             deferred_tokens=deferrable_tokens,
-            threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0)
+            threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0,
+            surface_tokens=surface_tokens, surface_budget=surface_budget,
+            hidden_count=len(hidden_names), visible_names=names,
+            deferred_names=tuple(n for n in _tool_def_names(deferrable) if n), bridge_active=False)
+    visible, deferrable = _apply_surface_budget(visible, deferrable, config, surface_budget)
+    deferrable_tokens = estimate_tokens_from_schemas(deferrable)
+    if not deferrable:
+        if connections_granted:
+            visible_names = tuple(n for n in _tool_def_names(visible) if n)
+            return AssemblyResult(
+                tool_defs=visible + bridge_tool_schemas(0, connections_granted=connections_granted),
+                activated=True, tier=2, surface_tokens=surface_tokens, surface_budget=surface_budget,
+                hidden_count=len(hidden_names), visible_names=visible_names, bridge_active=True)
+        names = tuple(n for n in _tool_def_names(non_hidden) if n)
+        return AssemblyResult(
+            tool_defs=non_hidden, activated=False, surface_tokens=surface_tokens,
+            surface_budget=surface_budget, hidden_count=len(hidden_names),
+            visible_names=names, bridge_active=False)
     listing, listing_form = None, "none"
     listing_budget = listing_token_budget(config, context_length)
     if config.listing != "off":
@@ -684,7 +886,11 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     return AssemblyResult(
         tool_defs=visible + bridge, activated=True, deferred_count=len(deferrable),
         deferred_tokens=deferrable_tokens, threshold_tokens=listing_budget,
-        tier=tier, listing_form=listing_form)
+        tier=tier, listing_form=listing_form, surface_tokens=surface_tokens,
+        surface_budget=surface_budget, hidden_count=len(hidden_names),
+        visible_names=tuple(n for n in _tool_def_names(visible) if n),
+        deferred_names=tuple(n for n in _tool_def_names(deferrable) if n),
+        bridge_active=True)
 
 
 def is_bridge_tool(name: str) -> bool:
@@ -831,8 +1037,7 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
         elif unavailable := session_unavailable_error(name, session_names):
             # A core tool absent here, deferred or not: tool_search cannot surface it.
             errors[name] = unavailable
-        elif _registry_entry(name) is not None and not is_deferrable_tool_name(
-            name, load_config_readonly().effective_defer_tools):
+        elif _registry_entry(name) is not None and not is_deferrable_tool_name(name, config):
             # Registered but bridge/core/GUI-surface: a real name, wrong door.
             errors[name] = not_deferrable_error(name, session_names)
         else:
@@ -852,9 +1057,9 @@ def scoped_deferrable_names(tool_defs: list[dict[str, Any]]) -> frozenset[str]:
     """Deferrable names in the *pre-assembly* ``tool_defs`` of the session scope — the
     universe ``tool_call`` may reach. Gates bridge dispatch AND the executor unwrap so a
     restricted session cannot invoke an out-of-scope tool via the bridge."""
-    defer_tools = load_config_readonly().effective_defer_tools
+    cfg = load_config_readonly()
     return frozenset(n for n in _tool_def_names(tool_defs)
-                     if n and is_deferrable_tool_name(n, defer_tools))
+                     if n and is_deferrable_tool_name(n, cfg))
 
 
 def out_of_scope_reason(name: str) -> Optional[str]:
@@ -914,10 +1119,13 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
 
     name = entries[0]["name"]
     raw_args = entries[0]["arguments"]
+    cfg = load_config_readonly()
+    if is_hidden_tool_name(name, cfg):
+        return None, {}, f"Tool '{name}' is hidden in this session. Use the remaining tools."
     unavailable = session_unavailable_error(name, session_tool_names)
     if unavailable:
         return None, {}, unavailable
-    if not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
+    if not is_deferrable_tool_name(name, cfg):
         return None, {}, not_deferrable_error(name, session_tool_names)
     return name, raw_args, None
 
@@ -935,13 +1143,18 @@ __all__ = [
     "bridge_tool_schemas",
     "build_catalog",
     "build_catalog_listing_with_form",
+    "classify_tool_name",
     "classify_tools",
     "dispatch_tool_describe",
     "dispatch_tool_search",
+    "effective_surface_budget",
     "estimate_tokens_from_schemas",
+    "exposure_for_tool",
+    "hidden_tool_names",
     "is_bridge_tool",
     "is_connector_name",
     "is_deferrable_tool_name",
+    "is_hidden_tool_name",
     "listing_token_budget",
     "load_config",
     "normalize_tool_call_entries",

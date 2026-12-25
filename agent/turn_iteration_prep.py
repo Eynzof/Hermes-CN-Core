@@ -49,6 +49,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     """Append the opt-in one-shot warning to the newest tool result."""
     import os
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from agent.tool_search_activation import reachable_tool_names
 
     # Cancellation results still need persistence, but must not urge more work.
     if getattr(agent, "_interrupt_requested", False):
@@ -58,7 +59,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     kanban_worker = (
         bool(os.environ.get("HERMES_KANBAN_TASK"))
         and is_dispatcher_owned_worker_context()
-        and "kanban_complete" in getattr(agent, "valid_tool_names", ())
+        and "kanban_complete" in reachable_tool_names(agent)
     )
     if ratio is None and kanban_worker:
         ratio = 0.9
@@ -163,7 +164,8 @@ def prepare_iteration(
             logger.debug("step_callback error (iteration %s): %s", api_call_count, _step_err)
 
     # Tool-calling iterations for the skill nudge; resets whenever skill_manage is used.
-    if agent._skill_nudge_interval > 0 and "skill_manage" in agent.valid_tool_names:
+    from agent.tool_search_activation import reachable_tool_names
+    if agent._skill_nudge_interval > 0 and "skill_manage" in reachable_tool_names(agent):
         agent._iters_since_skill += 1
 
     # Nous agent keys live ~1 h and a single turn can run for hours: adopt the keepalive's fresh

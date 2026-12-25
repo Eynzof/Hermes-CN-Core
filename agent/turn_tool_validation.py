@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from agent.message_metadata import append_message
@@ -36,6 +36,7 @@ class ToolValidationVerdict:
     action: str
     result: Optional[dict[str, Any]]
     mixed_invalid_batch: bool
+    blocked_results: dict[int, str] = field(default_factory=dict)
 
 
 def _preview_name(name: str) -> str:
@@ -94,6 +95,104 @@ def _partial_exit(agent, messages, conversation_history, api_call_count, final_r
     }, "truncated", True)
 
 
+def _unavailable_window_tool(agent: Any, raw_name: str) -> str:
+    """Name of a tool that was in the frozen tools[] snapshot but left the live registry ("" otherwise)."""
+    from agent.mcp_tools_delta import unavailable_in_window
+    if unavailable_in_window(agent, raw_name):
+        return raw_name
+    from agent.tool_executor import _canonical_tool_name
+    canonical = _canonical_tool_name(raw_name)
+    return canonical if canonical and unavailable_in_window(agent, canonical) else ""
+
+
+def _hidden_window_tool(agent: Any, raw_name: str) -> str:
+    """Name of a tool hidden in this session (hidden list / exposure: hidden), else ""."""
+    hidden = set(getattr(agent, "_window_hidden_tools", None) or ())
+    if raw_name in hidden:
+        return raw_name
+    try:
+        from agent.tool_executor import _canonical_tool_name
+        canonical = _canonical_tool_name(raw_name)
+    except Exception:  # health: allow BLE001 -- canonical alias lookup is best-effort; raw name is still checked
+        canonical = raw_name
+    if canonical in hidden:
+        return canonical
+    try:
+        from tools.deferral import is_hidden_tool_name
+        if is_hidden_tool_name(raw_name):
+            return raw_name
+        if canonical and is_hidden_tool_name(canonical):
+            return canonical
+    except Exception:  # health: allow BLE001 -- hidden-name lookup failed; fall through to normal routing
+        logger.debug("hidden tool lookup failed", exc_info=True)
+    return ""
+
+
+def _accepted_window_added(agent: Any) -> set[str]:
+    """Note-listed eager-mode tools that are still in the session's scoped live registry."""
+    added: set[str] = {str(n) for n in (getattr(agent, "_window_added_tools", None) or ()) if n}
+    if not added:
+        return set()
+    try:
+        from tools import schemas as tool_schemas
+        from tools.deferral import hidden_tool_names, session_tool_names
+        from tools.registry import registry
+
+        raw_defs = tool_schemas.get_tool_definitions(
+            enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or []
+        scoped = set(session_tool_names(raw_defs))
+        live = set(registry.get_all_tool_names())
+        return (added & scoped & live) - set(hidden_tool_names())
+    except Exception:  # health: allow BLE001 -- scoped registry unavailable; accept nothing
+        return set()
+
+
+def _collect_window_blocks(agent: Any, tool_calls: list[Any]) -> dict[int, str]:
+    """Non-strike refusals for tools hidden by config or removed after tools[] was frozen."""
+    from tools.registry import tool_error
+
+    blocked: dict[int, str] = {}
+    for tc in tool_calls:
+        raw_name = tc.function.name
+        if hidden := _hidden_window_tool(agent, raw_name):
+            blocked[id(tc)] = tool_error(
+                f"Tool '{hidden}' is hidden in this session. Use the remaining tools."
+            )
+        elif gone := _unavailable_window_tool(agent, raw_name):
+            blocked[id(tc)] = tool_error(
+                f"Tool '{gone}' is currently unavailable (removed after this compaction window's tools[] was frozen). "
+                "Use the remaining tools."
+            )
+    return blocked
+
+
+def _repair_and_route_tool_calls(
+    agent: Any, assistant_message: Any, tool_calls: list[Any], valid_names: set[str], blocked_gate: dict[int, str],
+) -> set[int]:
+    """Route deferred calls and auto-repair misspelled names; sync native replay blocks."""
+    repaired_ids: set[int] = set()
+    for tc in tool_calls:
+        if id(tc) in blocked_gate or tc.function.name in valid_names:
+            continue
+        if _route_deferred_call(agent, tc):
+            repaired_ids.add(id(tc))
+            continue
+        repaired = agent._repair_tool_call(tc.function.name)
+        if repaired:
+            agent._vprint(f"{agent.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'",
+                          force=True, diagnostic=True)
+            tc.function.name = repaired
+            repaired_ids.add(id(tc))
+    if repaired_ids and (provider_data := getattr(assistant_message, "provider_data", None)):
+        from agent.tool_call_batches import replace_native_tool_blocks
+        replace_native_tool_blocks(provider_data, {coalesce_tool_call_id(tc): [tc] for tc in tool_calls
+                                                   if id(tc) in repaired_ids})
+    return repaired_ids
+
+
 def validate_tool_calls(
     agent: Any, assistant_message: Any, finish_reason: str, *, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
@@ -106,10 +205,15 @@ def validate_tool_calls(
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     tool_calls = assistant_message.tool_calls
-    valid_names = agent.valid_tool_names
+    valid_names = set(agent.valid_tool_names) | _accepted_window_added(agent)
+    blocked_gate = _collect_window_blocks(agent, tool_calls)
+    _mixed_invalid_batch = False
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
-        return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch)
+        return ToolValidationVerdict(
+            action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch,
+            blocked_results=dict(blocked_gate),
+        )
 
     # Uniquify duplicate tool-call ids BEFORE any downstream consumer: the
     # pre-API sanitizer keeps only the first call/result per id, and the desktop
@@ -127,40 +231,36 @@ def validate_tool_calls(
     agent._uniquify_tool_call_ids(tool_calls, taken=taken)
 
     # Repair mismatched tool names before validating (model hallucinations).
-    repaired_ids = set()
-    for tc in tool_calls:
-        if tc.function.name not in valid_names:
-            if _route_deferred_call(agent, tc):
-                repaired_ids.add(id(tc))
-                continue
-            repaired = agent._repair_tool_call(tc.function.name)
-            if repaired:
-                agent._vprint(f"{agent.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'",
-                              force=True, diagnostic=True)
-                tc.function.name = repaired
-                repaired_ids.add(id(tc))
-    # Signed-thinking turns replay the native sidecar blocks, not tool_calls: every rename must reach them.
-    if repaired_ids and (provider_data := getattr(assistant_message, "provider_data", None)):
-        from agent.tool_call_batches import replace_native_tool_blocks
-        replace_native_tool_blocks(provider_data, {coalesce_tool_call_id(tc): [tc] for tc in tool_calls
-                                                   if id(tc) in repaired_ids})
+    repaired_ids = _repair_and_route_tool_calls(agent, assistant_message, tool_calls, valid_names, blocked_gate)
     # Counted here, before any exit or normalization, so every emitted call is seen once as the model sent it.
     from hermes_cli.observability.shared_metrics_model import record_tool_call_quality
     record_tool_call_quality(agent, tool_calls, repaired_ids)
-    invalid_tool_calls = [tc.function.name for tc in tool_calls if tc.function.name not in valid_names]
-    # Mixed batch: error-result ONLY the invalid calls and run the valid
+    invalid_tool_calls = [
+        tc.function.name for tc in tool_calls
+        if id(tc) not in blocked_gate and tc.function.name not in valid_names
+    ]
+    runnable_calls = [
+        tc for tc in tool_calls
+        if id(tc) not in blocked_gate and tc.function.name in valid_names
+    ]
+    # Non-punitive window/hidden blocks with no runnable or invalid calls: answer directly without advancing strikes.
+    if blocked_gate and not runnable_calls and not invalid_tool_calls:
+        agent._invalid_tool_retries = 0
+        append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
+        _append_tool_error_results(messages, tool_calls, lambda tc: blocked_gate[id(tc)])
+        return _verdict("continue")
+    # Mixed batch: error-result ONLY the invalid/blocked calls and run the valid
     # ones; voiding the turn discards real work. Strikes advance only when a
     # turn has NO valid call, so a degenerate model still halts at 3.
-    _mixed_invalid_batch = bool(invalid_tool_calls) and any(
-        tc.function.name in valid_names for tc in tool_calls
-    )
+    _mixed_invalid_batch = bool(invalid_tool_calls or blocked_gate) and bool(runnable_calls)
     if _mixed_invalid_batch:
         agent._invalid_tool_retries = 0
-        _n_valid = sum(1 for tc in tool_calls if tc.function.name in valid_names)
-        agent._buffer_vprint(
-            f"⚠️  Unknown tool '{_preview_name(invalid_tool_calls[0])}' in batch — erroring that call, "
-            f"executing {_n_valid} valid call(s)"
-        )
+        _n_valid = len(runnable_calls)
+        if invalid_tool_calls:
+            agent._buffer_vprint(
+                f"⚠️  Unknown tool '{_preview_name(invalid_tool_calls[0])}' in batch — erroring that call, "
+                f"executing {_n_valid} valid call(s)"
+            )
     elif invalid_tool_calls:
         agent._invalid_tool_retries += 1
         # Return helpful error to model — model can agent-correct next turn
@@ -181,7 +281,9 @@ def validate_tool_calls(
         _append_tool_error_results(
             messages, tool_calls,
             lambda tc: (
-                _invalid_tool_name_error_content(tc.function.name, valid_names)
+                blocked_gate[id(tc)]
+                if id(tc) in blocked_gate
+                else _invalid_tool_name_error_content(tc.function.name, valid_names)
                 if tc.function.name not in valid_names
                 else "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
             ),

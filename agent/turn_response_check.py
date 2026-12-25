@@ -150,6 +150,10 @@ def check_api_response(
             return _verdict(_iv.action, _iv.result)
 
     agent._turn_received_provider_response = True
+    # First accepted response in this compaction window: freeze tools[] so mid-window MCP or
+    # registry changes ride a trailing user-message note instead of breaking the cached prefix.
+    from agent.mcp_tools_delta import freeze_window_tools  # health: allow PLC0415 -- keep turn response check light on import
+    freeze_window_tools(agent)
     # The reasoning this accepted request carried (a one-shot override or an omission included): a
     # voice turn's same-runtime review fork resends it (voice_turn_route.end_voice_turn_route).
     agent._accepted_wire_reasoning = getattr(agent, "_wire_reasoning_config", None)

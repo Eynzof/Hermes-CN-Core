@@ -635,7 +635,7 @@ def publish_record(
             # authenticate against would degrade to a silent "attach refused forever".
             _write_private_text(token_path(role), token)
         atomic_json_write(record_path(role), record.to_json(), mode=0o600)
-    except OSError:
+    except Exception:
         logger.warning("host %s record could not be published; discovery will not find it", role, exc_info=True)
         return None
     _invalidate_attach_cache()

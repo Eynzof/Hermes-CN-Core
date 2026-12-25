@@ -679,3 +679,150 @@ elif args[0] == "-d":
         f"--force --sign - --entitlements {scripts / 'macos-runtime.entitlements.plist'} {main}",
         f"--force --sign - --options runtime --entitlements {scripts / 'macos-node.entitlements.plist'} {node}",
     }
+
+
+_REQUIRED_WIN32_PYWIN32_MODULES = (
+    "ntsecuritycon",
+    "pywintypes",
+    "win32api",
+    "win32con",
+    "win32event",
+    "win32file",
+    "win32gui",
+    "win32job",
+    "win32security",
+    "win32timezone",
+    "winerror",
+)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("platform,arch", [("win32", "x64"), ("darwin", "arm64"), ("linux", "x64")])
+def test_runtime_workflow_freezes_windows_pywin32_hidden_imports_only_on_win32(tmp_path, platform, arch):
+    """Frozen Windows runtimes must explicitly bundle pywin32 hidden imports (including
+    ``win32timezone``, which pywin32 C extensions import dynamically inside
+    ``win32file.GetFileInformationByHandle``), without adding them to POSIX builds."""
+    build_env_script = _workflow_step_script("build", "Verify platform backends importable (build env)")
+    assert 'sys.platform == "win32"' in build_env_script
+    for mod in _REQUIRED_WIN32_PYWIN32_MODULES:
+        assert f'"{mod}"' in build_env_script, f"build-env import gate missing {mod}"
+
+    args_out = tmp_path / "pyinstaller-args.json"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "pyinstaller").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "pathlib.Path(os.environ['PYINSTALLER_ARGS_OUT']).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "name = sys.argv[sys.argv.index('--name') + 1]\n"
+        "(pathlib.Path('dist') / name).mkdir(parents=True, exist_ok=True)\n",
+        encoding="utf-8",
+    )
+    (tools / "pyinstaller").chmod(0o755)
+    (tools / "python").write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    (tools / "python").chmod(0o755)
+    (tools / "git").write_text("#!/bin/sh\necho 0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+    (tools / "git").chmod(0o755)
+
+    script = _workflow_step_script("build", "Build self-contained executable")
+    replacements = {
+        "${{ matrix.platform }}": platform,
+        "${{ matrix.arch }}": arch,
+        "${{ steps.meta.outputs.kernel_version }}": "1.0.3",
+        "${{ steps.meta.outputs.runtime_version }}": "1.0.3-cn.12",
+    }
+    for old, new in replacements.items():
+        script = script.replace(old, new)
+
+    env = {
+        **os.environ,
+        "PATH": f"{tools}:{os.environ.get('PATH', '')}",
+        "PYINSTALLER_ARGS_OUT": str(args_out),
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    argv = json.loads(args_out.read_text(encoding="utf-8-sig"))
+    hidden_imports = {
+        argv[index + 1]
+        for index in range(len(argv) - 1)
+        if argv[index] == "--hidden-import"
+    }
+    if platform == "win32":
+        missing = sorted(set(_REQUIRED_WIN32_PYWIN32_MODULES) - hidden_imports)
+        assert not missing, f"win32 PyInstaller command missing --hidden-import for: {missing}"
+    else:
+        leaked = sorted(set(_REQUIRED_WIN32_PYWIN32_MODULES) & hidden_imports)
+        assert not leaked, f"{platform} PyInstaller command must not include win32 hidden imports: {leaked}"
+
+
+def test_runtime_workflow_has_windows_frozen_pywin32_smoke_gate():
+    """The release workflow must run a real frozen-exe Windows pywin32 + host_rendezvous smoke
+    gate before zipping the artifact so missing implicit pywin32 modules fail the build."""
+    workflow = yaml.safe_load(_workflow_text())
+    steps = workflow["jobs"]["build"]["steps"]
+    names = [step.get("name") for step in steps]
+    gate_name = "Verify frozen Windows pywin32 and host rendezvous"
+    assert gate_name in names, f"release-runtime.yml missing {gate_name!r} step"
+    gate_index = names.index(gate_name)
+    assert names.index("Build self-contained executable") < gate_index < names.index("Zip artifact")
+
+    gate_step = steps[gate_index]
+    assert gate_step.get("if") == "matrix.platform == 'win32'"
+    script = gate_step["run"]
+    assert "__run-script scripts/smoke_runtime_windows_pywin32.py" in script
+    assert "|| true" not in script
+    assert not gate_step.get("continue-on-error")
+    assert (_repo_root() / "scripts" / "smoke_runtime_windows_pywin32.py").is_file()
+
+
+def test_smoke_runtime_no_respawn_verifies_dashboard_rendezvous(tmp_path):
+    """Dashboard respawn smoke must verify non-empty host-serve.token and consistent host-serve.json."""
+    from scripts.smoke_runtime_no_respawn import verify_dashboard_rendezvous
+
+    lock_dir = tmp_path / "gateway-locks"
+    lock_dir.mkdir()
+    token = "smoke-session-token-1234"
+    fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    record = {
+        "role": "serve",
+        "pid": 4242,
+        "host": "127.0.0.1",
+        "port": 9119,
+        "protocolVersion": 1,
+        "tokenFingerprint": fingerprint,
+    }
+
+    # Missing both files fails.
+    with pytest.raises(RuntimeError, match="host-serve.token"):
+        verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)
+
+    # 0-byte leftover token (the exact cn.11 failure symptom) fails.
+    (lock_dir / "host-serve.token").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="empty"):
+        verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)
+
+    # Non-empty token without host-serve.json fails.
+    (lock_dir / "host-serve.token").write_text(token, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="host-serve.json"):
+        verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)
+
+    # Mismatched fingerprint fails.
+    (lock_dir / "host-serve.json").write_text(
+        json.dumps({**record, "tokenFingerprint": "deadbeef00000000"}), encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="tokenFingerprint"):
+        verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)
+
+    # Valid non-empty token + matching record succeeds.
+    (lock_dir / "host-serve.json").write_text(json.dumps(record), encoding="utf-8")
+    verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)

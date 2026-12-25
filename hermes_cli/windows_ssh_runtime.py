@@ -124,7 +124,8 @@ def _verify_security(handle) -> None:
 
 
 def _open(path: Path, access: int, creation: int, flags: int, share: int = 0):
-    win32file = _win32().win32file
+    w = _win32()
+    win32con, win32file = w.win32con, w.win32file
     handle = win32file.CreateFile(str(path), access, share, _security_attributes(), creation, flags, None)
     try:
         actual = win32file.GetFinalPathNameByHandle(handle, 0).removeprefix("\\\\?\\")
@@ -135,7 +136,12 @@ def _open(path: Path, access: int, creation: int, flags: int, share: int = 0):
         _verify_security(handle)
         return handle
     except BaseException:
-        win32file.CloseHandle(handle)
+        try:
+            win32file.CloseHandle(handle)
+        finally:
+            if creation == win32con.CREATE_NEW:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
         raise
 
 
@@ -169,11 +175,18 @@ def _write_new(path: Path, data: bytes, share: int = 0) -> None:
     win32con, win32file = w.win32con, w.win32file
     handle = _open(path, win32con.GENERIC_WRITE | win32con.READ_CONTROL, win32con.CREATE_NEW,
                    win32con.FILE_ATTRIBUTE_NORMAL | _OPEN_REPARSE_POINT, share)
+    wrote = False
     try:
         win32file.WriteFile(handle, data)
         win32file.FlushFileBuffers(handle)
+        wrote = True
     finally:
-        win32file.CloseHandle(handle)
+        try:
+            win32file.CloseHandle(handle)
+        finally:
+            if not wrote:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
 
 
 def write_private_file(path: Path, data: bytes) -> None:
@@ -219,11 +232,7 @@ def upload_token(ownership_id: str, spawn_nonce: str, token: bytes) -> dict[str,
         raise ValueError("invalid session token")
     _ensure_scope(ownership_id)
     path = _token_path(ownership_id, spawn_nonce)
-    try:
-        _write_new(path, token)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    _write_new(path, token)
     return {"path": str(path)}
 
 
@@ -292,8 +301,13 @@ def write_lock(ownership_id: str, payload: dict[str, Any]) -> None:
     data = _lock_record(ownership_id, payload)
     temporary = directory / f".{os.urandom(8).hex()}.lock.tmp"
     _write_new(temporary, data)
-    win32file.MoveFileEx(str(temporary), str(_lock_path(ownership_id)),
-                         _MOVE_REPLACE_EXISTING | _MOVE_WRITE_THROUGH)
+    try:
+        win32file.MoveFileEx(str(temporary), str(_lock_path(ownership_id)),
+                             _MOVE_REPLACE_EXISTING | _MOVE_WRITE_THROUGH)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def remove_artifact(path: Path) -> bool:

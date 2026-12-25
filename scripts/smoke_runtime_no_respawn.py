@@ -6,6 +6,8 @@ Run by a separate Python, not by the runtime: ``python scripts/smoke_runtime_no_
 started the next one and exited, without end. Each command here must exit on its own, and afterwards no process of this
 binary may exist for a full minute. A chain is cut by renaming the binary, which needs no process to be killed.
 """
+import hashlib
+import json
 import os
 import socket
 import subprocess
@@ -17,6 +19,34 @@ from pathlib import Path
 
 SETTLE, WATCH, LIMIT = 20, 60, 25
 IDLE_EXIT = 8  # seconds; the auto-started session owner must be gone well inside SETTLE
+
+
+def verify_dashboard_rendezvous(lock_dir: Path, *, port: int, pid: int) -> None:
+    """Assert the live dashboard published a non-empty host-serve.token and consistent host-serve.json."""
+    token_path = lock_dir / "host-serve.token"
+    record_path = lock_dir / "host-serve.json"
+    if not token_path.is_file():
+        raise RuntimeError(f"dashboard did not publish {token_path}")
+    token = token_path.read_text(encoding="utf-8-sig").strip()
+    if not token:
+        raise RuntimeError(f"dashboard published an empty {token_path}")
+    if not record_path.is_file():
+        raise RuntimeError(f"dashboard did not publish {record_path}")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise RuntimeError(f"{record_path} is not valid JSON: {exc}") from exc
+    if not isinstance(record, dict):
+        raise RuntimeError(f"{record_path} must contain a JSON object")
+    expected_fp = hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()[:16]
+    if record.get("role") != "serve" or record.get("port") != port or record.get("pid") != pid:
+        raise RuntimeError(
+            f"{record_path} identity mismatch: expected role=serve port={port} pid={pid}, got {record!r}"
+        )
+    if record.get("tokenFingerprint") != expected_fp:
+        raise RuntimeError(
+            f"{record_path} tokenFingerprint mismatch: expected {expected_fp!r}, got {record.get('tokenFingerprint')!r}"
+        )
 
 
 def running(binary: Path) -> dict[int, str]:
@@ -57,8 +87,16 @@ def main() -> int:
             time.sleep(0.2)
         return found
 
-    home = tempfile.mkdtemp(prefix="hermes-respawn-smoke-")
-    env = {**os.environ, "HERMES_HOME": os.path.join(home, ".hermes"), "PYTHONUTF8": "1"}
+    home = os.path.realpath(tempfile.mkdtemp(prefix="hermes-respawn-smoke-"))
+    lock_dir = os.path.join(home, "gateway-locks")
+    env = {
+        **os.environ,
+        "HERMES_HOME": os.path.join(home, ".hermes"),
+        "HERMES_GATEWAY_LOCK_DIR": lock_dir,
+        "PYTHONUTF8": "1",
+    }
+    env.pop("HERMES_DESKTOP", None)
+    env.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
     # Since v1.0 the dashboard auto-starts a session owner (``gateway run --sessions-only --idle-exit``) that leaves
     # on its own once no client uses it, after ``gateway.unmanaged_idle_exit_seconds`` (600 by default). A short
     # window keeps the rule this check enforces: every process this binary starts must exit by itself in time.
@@ -98,6 +136,7 @@ def main() -> int:
                 if dashboard.poll() is not None or time.monotonic() > deadline:
                     print(f"the dashboard did not come up: {exc}\n{Path(log.name).read_text('utf-8', 'replace')[-3000:]}")
                     return 1
+        verify_dashboard_rendezvous(Path(lock_dir), port=port, pid=dashboard.pid)
         watch(10)
     finally:
         dashboard.terminate()

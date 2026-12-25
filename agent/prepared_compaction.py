@@ -754,6 +754,16 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
 
 def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) -> Optional[threading.Thread]:
     """Turn-loop hook; a no-op unless ``compression.prepare_ahead`` gave the compressor state."""
+    # Ledger expiry sweep runs on this (turn) thread, bound to the profile scope; the background
+    # pass itself never writes to state.db.
+    try:
+        from agent.constraint_ledger import expire_due
+
+        _sid = getattr(agent, "session_id", None)
+        if _sid:
+            expire_due(str(_sid))
+    except Exception:
+        logger.debug("prepared compaction: constraint ledger expiry skipped", exc_info=True)
     compressor = getattr(agent, "context_compressor", None)
     state = getattr(compressor, "prepared_compaction", None)
     if state is None:

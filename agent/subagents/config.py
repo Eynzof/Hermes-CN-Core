@@ -86,6 +86,33 @@ def _get_oneshot_max_children() -> int:
     )
 
 
+def _get_coordinator_max_summary_tokens() -> int:
+    """delegation.coordinator_max_summary_tokens: coordinator per-report token cap (0 = disabled)."""
+    return _knob(
+        "coordinator_max_summary_tokens", lambda v: max(0, int(v)), 4000,
+        "delegation.coordinator_max_summary_tokens=%r is not a valid integer; using default 4000",
+    )
+
+
+def _get_report_head_tail_ratio() -> float:
+    """delegation.report_head_tail_ratio: head share for coordinator report trimming (default 0.5)."""
+    raw = _load_config().get("report_head_tail_ratio", 0.5)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.1, min(0.9, value))
+
+
+def _get_report_batch_window_seconds() -> float:
+    """delegation.report_batch_window_seconds: rolling batch window for coordinator report batching."""
+    raw = _load_config().get("report_batch_window_seconds", 60)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 60.0
+
+
 def _get_prefix_stagger_seconds() -> float:
     """delegation.prefix_stagger_seconds: longest a batch sibling waits for the first child's response to start so
     its request reads the shared prompt cache (0 = off, the default). See agent/subagents/prefix_gate.py."""

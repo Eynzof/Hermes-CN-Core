@@ -541,6 +541,24 @@ CREATE TABLE IF NOT EXISTS turn_failures (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_failures_turn
     ON turn_failures(session_id, turn_id);
+
+-- CN fork (P-178): external persistent constraint ledger (authenticated user
+-- corrections, hard constraints, and open questions that survive compaction).
+CREATE TABLE IF NOT EXISTS constraint_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    space_key TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('correction','constraint','open_question')),
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    expires_when TEXT,
+    supersedes_id INTEGER,
+    closed_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_constraint_ledger_session_status
+    ON constraint_ledger (session_id, status);
 """
 
 # These state_meta indexes read ``value``; create_state_meta_value_indexes builds them after _reconcile_columns.

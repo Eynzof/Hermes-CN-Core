@@ -919,6 +919,16 @@ def finalize_turn(
         review_skills=_should_review_skills, vetoed=vetoed,
     )
 
+    # External constraint ledger: deterministic post-turn extraction from authenticated user text
+    # (compression.ledger_extraction). Never raises; tool-role/assistant prose never enters.
+    from agent.constraint_ledger import maybe_extract_from_turn
+    maybe_extract_from_turn(
+        getattr(agent, "session_id", None),
+        {"role": "user", "content": original_user_message},
+        enabled=bool(getattr(agent, "_compression_ledger_extraction", True)),
+        vetoed=bool(vetoed),
+    )
+
     # compression.prepare_ahead (default on): near the trigger, write the next compaction summary
     # between turns. No-op otherwise; never raises. Not after a vetoed turn (no model calls), nor after a
     # stopped one: Stop cancels the turn's pending pass and must not start a fresh summary request. ``stopped``

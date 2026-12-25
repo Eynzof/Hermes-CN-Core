@@ -137,4 +137,6 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         prepare_ahead=prepare_ahead,
         min_prepare_turns=min_prepare_turns,
         min_prepare_growth_ratio=min_prepare_growth_ratio,
+        ledger_extraction=is_truthy_value(cfg.get("ledger_extraction"), default=True),
+        ledger_max_tokens=max(50, min(4000, _parse_config_int(cfg.get("ledger_max_tokens", 500), 500))),
     )

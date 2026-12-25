@@ -829,15 +829,54 @@ def _is_image_url(ref: str) -> bool:
     return ref.startswith(("http://", "https://", "data:image/"))
 
 
-def _build_child_goal_message(goal: str, images: list[str], child) -> Any:
+def _ledger_block_for_child(child: Any) -> str:
+    """The parent session's active constraint-ledger block for the child brief ("" when none)."""
+    session_id = str(getattr(child, "_delegate_parent_session_id", "")
+                     or getattr(child, "_parent_session_id", "") or "")
+    if not session_id:
+        return ""
+    try:
+        from agent.constraint_ledger import active_entries, render_ledger_block
+        return render_ledger_block(active_entries(session_id, max_tokens=500))
+    except Exception:
+        logger.debug("delegate_task: constraint ledger block unavailable", exc_info=True)
+        return ""
+
+
+def _child_brief_prefix(child: Any, user_words: Any = None, ledger_block: Any = None) -> str:
+    """Verbatim triggering user words (bounded ~1,000 chars) + <=500-token active ledger block."""
+    words = user_words if user_words is not None else getattr(child, "_delegate_user_words", "")
+    words = str(words or "").strip()
+    if len(words) > 1000:
+        words = words[:1000].rstrip() + "\n[user words truncated]"
+    block = ledger_block if ledger_block is not None else _ledger_block_for_child(child)
+    block = str(block or "").strip()
+    parts: list[str] = []
+    if words:
+        parts.append("## User request (verbatim)\n" + words)
+    if block:
+        parts.append(block)
+    return "\n\n".join(parts)
+
+
+def _apply_child_brief(goal: str, child: Any, *, user_words: Any = None, ledger_block: Any = None) -> str:
+    prefix = _child_brief_prefix(child, user_words, ledger_block)
+    return (prefix + "\n\n" + goal) if prefix else goal
+
+
+def _build_child_goal_message(
+    goal: str, images: list[str], child, *, user_words: Any = None, ledger_block: Any = None,
+) -> Any:
     """The child's first user message when a task forwards ``images``.
 
     Routing reuses the inbound-image policy (``agent.image_routing``, honouring ``agent.image_input_mode``): a
     vision-capable child gets an OpenAI-style content list (text part + one ``image_url`` part per image; local files
     as data URLs behind the read guard, http(s)/data URLs verbatim); otherwise the goal gains ``[Image attached …]``
     hint lines for ``vision_analyze``. Any failure degrades to the text-only goal so image plumbing never breaks a
-    spawn — logged at warning since the caller asked for the images.
+    spawn — logged at warning since the caller asked for the images. The verbatim triggering user words and the
+    parent's active constraint-ledger block (<=500 tokens) are prepended when present; absent inputs omit headings.
     """
+    goal = _apply_child_brief(goal, child, user_words=user_words, ledger_block=ledger_block)
     try:
         # data: URLs ride as image parts only — their base64 never goes into the text hint or a text-mode goal.
         data_urls = [s for s in images if s.startswith("data:image/")]
@@ -1078,7 +1117,12 @@ class _ChildRun:
         from agent.subagents.progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else _brief
-        user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        if resume:
+            user_message: Any = task_text
+        elif _images:
+            user_message = _build_child_goal_message(task_text, _images, child)
+        else:
+            user_message = _apply_child_brief(task_text, child)
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()

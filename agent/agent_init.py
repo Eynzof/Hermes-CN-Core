@@ -1769,12 +1769,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     _selected_engine = _select_context_engine(_agent_cfg)
     if _selected_engine is not None:
         agent.context_compressor = _selected_engine
-        # External engines own compaction policy — the host threshold (and its Codex
-        # autoraise) never reaches the plugin, so drop the notice.
+        # External engines own compaction policy — host threshold/autoraise never reach them (#44439).
         agent._compression_threshold_autoraised = None
-        # External engines own compaction policy: the host compression threshold (including the Codex
-        # gpt-5.5 autoraise above) only configures the built-in ContextCompressor and never reaches the
-        # plugin, so the autoraise notice would announce a change that does not apply. (#44439)
         from agent.model_metadata import get_model_context_length
 
         _plugin_ctx_len = get_model_context_length(
@@ -1811,6 +1807,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             prepare_ahead=cs.prepare_ahead,
             min_prepare_turns=getattr(cs, "min_prepare_turns", 2),
             min_prepare_growth_ratio=getattr(cs, "min_prepare_growth_ratio", 0.15),
+            ledger_max_tokens=getattr(cs, "ledger_max_tokens", 500),
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
@@ -1821,13 +1818,11 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor
-    # Micro-compaction has no pre-compress checkpoint hook; suppress it while the gate is
-    # armed (mirrors native_compaction.py).
+    # Micro-compaction has no pre-compress checkpoint hook; suppress it while the gate is armed.
     if cs.checkpoint_required and cs.micro_compact:
         logger.warning(
-            "compression.checkpoint_required is enabled: post-turn "
-            "micro-compaction is disabled for this agent so every lossy "
-            "rewrite passes through the checkpoint-gated compressor."
+            "compression.checkpoint_required is enabled: post-turn micro-compaction is disabled "
+            "for this agent so every lossy rewrite passes through the checkpoint-gated compressor."
         )
         cs.micro_compact = False
     for _attr, _value in (
@@ -1837,6 +1832,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     ):
         if hasattr(_cc, _attr):
             setattr(_cc, _attr, _value)
+    agent._compression_ledger_extraction = bool(getattr(cs, "ledger_extraction", True))
+    agent._compression_ledger_max_tokens = int(getattr(cs, "ledger_max_tokens", 500))
     if cs.prepare_ahead is not False and cs.prepare_ahead is not None and isinstance(_cc, ContextCompressor):
         from agent.prepared_compaction import PreparedCompaction
         _cc.prepared_compaction = PreparedCompaction()

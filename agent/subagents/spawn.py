@@ -550,6 +550,10 @@ def _build_children(
                 _close_child(built, "Failed to close child after a refused sibling")
             return [], str(exc)
         pin_child_service_tier(child, route.creds)
+        # Verbatim triggering user words (captured from the turn that started the delegation,
+        # never re-read from the transcript) + parent session for the constraint-ledger brief.
+        child._delegate_user_words = str(getattr(parent_agent, "_current_turn_user_text", "") or "")
+        child._delegate_parent_session_id = str(getattr(parent_agent, "session_id", "") or "")
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
         if _task_schema is not None:

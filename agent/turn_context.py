@@ -1382,6 +1382,8 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    # Authenticated user text of THIS turn, captured for child briefs and constraint-ledger extraction.
+    agent._current_turn_user_text = _memory_query_text(original_user_message)
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 

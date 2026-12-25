@@ -80,11 +80,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "storage": "hermes-home",
     },
     "agent": {
-        # Turn cap. null = unlimited (default; caps caused silent mid-task truncation). Positive int
-        # caps; "none"/"unlimited"/"inf"/0/-1 also mean unlimited (resolve_turn_limit).
+        # Turn cap. null = unlimited; positive int caps; "none"/"unlimited"/"inf"/0/-1 also unlimited.
         "max_turns": None,
-        # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
-        # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
+        "role": "", "coordinator_mode": False,  # opt-in coordinator mode ("coordinator" / True)
+        # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted (null = off).
         "budget_warning_ratio": None,
         # Wall-clock budget (seconds) per run. null = off. When set: one-time wrap-up notice at 80%
         # elapsed; implicit provider stale timeouts capped to remaining budget. CLI equivalent:
@@ -650,16 +649,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "proactive_prune_min_reclaim_tokens": 4096,
         # Runway (tokens) the prompt must regrow before a committed prune may rearm; 0 = trigger size.
         "proactive_prune_rearm_tokens": 0,
-        # micro_compact: opt-in — after each turn fold the oldest un-absorbed exchange into a
-        # rolling summary, amortizing compression cost. Off by default because every pass rewrites
-        # sent history and breaks the prompt-cache prefix EVERY turn; enable only if the amortized
-        # stall beats the cached-prefix discount. See apps/docs/content/en/developer-guide/micro-compaction.md.
+        # micro_compact: opt-in — after each turn fold the oldest un-absorbed exchange into a rolling
+        # summary (breaks prompt cache every turn; see developer-guide/micro-compaction.md).
         "micro_compact": False,
-        # Cadence: run a pass every Nth completed turn (1 = one cache break per turn, 5 = a fifth of
-        # the breaks). Clamped >= 1; ignored unless micro_compact is true.
-        "micro_compact_every_n_turns": 1,
-        # Once the rolling summary exceeds this many tokens, the next pass re-summarizes it.
-        "micro_compact_defrag_threshold_tokens": 2000,
+        "micro_compact_every_n_turns": 1,  # cadence in completed turns (>= 1)
+        "micro_compact_defrag_threshold_tokens": 2000,  # re-summarize rolling summary past this
+        "ledger_extraction": True, "ledger_max_tokens": 500,  # external constraint ledger (P-178)
         # Gateway session-hygiene force-compress threshold, by message count.
         "hygiene_hard_message_limit": 5000,
         # Max seconds the gateway waits for pre-agent hygiene compression WITHOUT forward progress.
@@ -1362,11 +1357,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Optional child token ceiling (prompt+completion tokens; 0 = off).
         "child_token_budget": 0,
         "child_budget_notice": True,
-        # Hard per-summary char ceiling on subagent results, layered on the dynamic budget (each
-        # summary is sized to the parent's remaining context headroom; trimmed text spills to
-        # ~/.hermes/cache/delegation/ with a head+tail window + read_file offset footer, nothing
-        # lost). 0 disables the ceiling; the dynamic budget still applies.
-        "max_summary_chars": 24000,
+        "max_summary_chars": 24000,  # hard per-summary char ceiling (0 disables; dynamic budget still applies)
+        # Coordinator report cap (tokens, 0 disables), 50/50 trim ratio, and turn-boundary batch window (s).
+        "coordinator_max_summary_tokens": 4000, "report_head_tail_ratio": 0.5, "report_batch_window_seconds": 60,
         # Inactivity cap per child (seconds, floor 30) — time with NO progress, not total runtime. 0 = no cap:
         # children fail only from real errors (API, tools, iteration budget). A progressing child (including one
         # waiting on a multi-minute completion) restarts the window; a frozen one is caught.

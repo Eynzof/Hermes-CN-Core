@@ -1187,6 +1187,8 @@ compression:
   prepare_ahead: auto                               # Prepare the next summary in the background ("auto" | true | false) — see below
   min_prepare_turns: 2                              # Auto-gate: minimum assistant turns since the last compaction before preparing
   min_prepare_growth_ratio: 0.15                    # Auto-gate: minimum prompt regrowth fraction since the last compaction before preparing
+  ledger_extraction: true                           # Deterministic post-turn constraint-ledger extraction from authenticated user turns
+  ledger_max_tokens: 500                            # Max token budget for the injected <constraint_ledger> block (50-4000)
   hygiene_hard_message_limit: 5000                  # Gateway safety valve — see below
   hygiene_timeout_seconds: 30                       # Max seconds of NO summary-model output before hygiene compression is cut off
   hygiene_total_ceiling_seconds: 600                # Absolute cap on the hygiene wait even while tokens are still streaming
@@ -3412,7 +3414,12 @@ delegation:
   auto_resume: false                        # Opt-in: the gateway resumes children stopped by a limit (at its reset) or a restart/crash, at most twice each, silently (no completion while it waits; see delegate_task list), until you stop it, /stop or /new. Spends tokens unattended. Off = you continue them.
   auto_resume_deadline_minutes: 360         # With auto_resume: give up this long after a child's first stop and send the parent one failure.
   gateway_mode: auto                        # Gateway sessions: auto | inline | background. auto = join children inside the turn (one answer) on a messaging chat whose display.interim_assistant_messages is off. See Subagent Delegation → Messaging chats without interim messages.
+  coordinator_max_summary_tokens: 4000      # Coordinator-mode per-report cap in tokens (~16,000 chars; 0 disables)
+  report_head_tail_ratio: 0.5               # Coordinator-mode head/tail trim split (0.5 = 50/50; solo callers keep 75/25)
+  report_batch_window_seconds: 60           # Rolling window (seconds) for turn-boundary coordinator report batching
 ```
+
+**Coordinator mode (`agent.role` / `agent.coordinator_mode`):** Opt-in via `agent.role: coordinator` or `agent.coordinator_mode: true` (default solo: `agent.role: ""`, `agent.coordinator_mode: false`). Coordinator parents apply `delegation.coordinator_max_summary_tokens` with a `delegation.report_head_tail_ratio` (50/50) head/tail split and child session pointers, while multi-report turn-boundary completions are ordered (`awaiting_human` / `failed` / `review_failed` → `completed` → `running`) and deduplicated by delegation id.
 
 **Delegation strategy (`backend`):** `delegation.backend` picks the strategy plugin that decides each subagent's route. `default` follows the keys below (or the parent's route when they are empty). Plugin strategies such as `model_map` (a named model per task) and `profile_routes` (a Hermes agent per task) read their settings from `delegation.backends.<backend name>`. A backend whose plugin is missing or disabled fails closed: `delegate_task` returns a tool error naming it and the fix (`/delegation default`, or `hermes config set delegation.backend default`) instead of running children on another route. A backend route without its own `fallback_providers` uses `delegation.fallback_providers`. See [Subagent Delegation → Delegation strategies](features/delegation.md#delegation-strategies-delegationbackend).
 

@@ -145,6 +145,20 @@ class ProactivePruneMixin:
     # The host skips this prune for a session with no store row (batch runs): their originals live nowhere else.
     prune_needs_session_store = True
 
+    def _reset_proactive_prune_rearm(self) -> None:
+        """Fully rearm the proactive prune and let a future lockout warn again."""
+        self._proactive_prune_rearm_tokens = self._proactive_prune_cold_credit = 0
+        self._last_reclaim_block_warn = None
+
+    def _billed_basis_over_threshold(self, current_tokens: int | None) -> bool:
+        """Whether a provider-billed reading says the session is over threshold."""
+        threshold = int(getattr(self, "threshold_tokens", 0) or 0)
+        return (
+            current_tokens is not None
+            and threshold > 0
+            and current_tokens >= threshold
+        )
+
     def would_proactively_prune(self, current_tokens: int | None = None) -> bool:
         """Configured on AND above its trigger: the two state-free preconditions
         ``prune_tool_results_only`` checks first, published so the host can tell a withheld prune
@@ -248,8 +262,9 @@ class ProactivePruneMixin:
             return messages, 0
         if cold_cache:  # Nothing to protect: keep the warm runway and credit the reclaim to the next warm gate.
             next_rearm_tokens, cold_credit = self._proactive_prune_rearm_tokens, self._proactive_prune_cold_credit + reclaimed
-        else:  # Require a full trigger-sized regrowth before the next cache-breaking rewrite.
-            next_rearm_tokens, cold_credit = after + max(reclaimed, self.proactive_prune_tokens, gate), 0
+        else:  # Require a full regrowth before the next cache-breaking rewrite: configured runway or trigger size.
+            rearm_runway = getattr(self, "proactive_prune_rearm_tokens", 0) or self.proactive_prune_tokens
+            next_rearm_tokens, cold_credit = after + max(reclaimed, rearm_runway, gate), 0
         if session_db and session_id:
             _cc_ = _cc()
             from persistence.core.errors import HeldRowRewritten

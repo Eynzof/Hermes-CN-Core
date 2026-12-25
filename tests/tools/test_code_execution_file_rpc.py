@@ -22,8 +22,8 @@ CALLS = {
                      "limit": 4, "offset": 2, "output_mode": "count", "context": 3, "order": "modified"},
     "patch": {"path": "output", "old_string": "old", "new_string": "new", "replace_all": True,
               "mode": "replace", "patch": None, "cross_profile": False},
-    # [CN-fork] P-049: token_kill / max_lines are part of the sandbox terminal stub.
-    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp", "token_kill": True, "max_lines": None},
+    # [CN-fork] P-049/P-174: token_kill / max_lines / shell are part of the sandbox terminal stub.
+    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp", "token_kill": True, "max_lines": None, "shell": None},
 }
 
 

@@ -11,6 +11,7 @@ from Hermes and touches the harness only through the helpers module it is given.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import io
 import logging
 import os
@@ -152,6 +153,19 @@ def make_cdp(cdp: Callable[..., Any], log_path: str) -> Callable[..., Any]:
     return tracked_cdp
 
 
+def _install_compact_helpers(helpers: Any) -> None:
+    """Load sibling ``browser_use_compact.py`` by path and attach compact perception/locator helpers."""
+    compact_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_use_compact.py")
+    if not os.path.isfile(compact_path):
+        return
+    spec = importlib.util.spec_from_file_location("hermes_browser_use_compact", compact_path)
+    if spec is None or spec.loader is None:
+        return
+    compact_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compact_mod)
+    compact_mod.install(helpers)
+
+
 def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
     """Rebind the helpers on the ``browser_harness.helpers`` module before ``browser_harness.run`` star-imports
     them, so the agent's code, the harness's step tracer and recorder all see these. Activation is for
@@ -167,6 +181,7 @@ def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
                                                              activate_hidden=check)
     if activate != ACTIVATE_NEVER and _is_harness_helper(helpers.new_tab):
         helpers.new_tab = make_new_tab(helpers.new_tab, helpers.cdp, activate=check)
+    _install_compact_helpers(helpers)
 
 
 _HARNESS_MODULE_ARGS = ["-m", "browser_harness.run"]

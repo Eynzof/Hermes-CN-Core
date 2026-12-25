@@ -41,6 +41,11 @@ _MCP_VERBS = {"install": "添加", "enable": "启用", "disable": "停用", "rem
 # The refusal says the limit is deliberate and rules out the ways around it: told only not to retry this
 # tool, the model went on to install through the terminal or by editing config.yaml.
 NO_CARD_DETOURS = "不要用终端、hermes 命令、改 config.yaml 或其他工具代替用户{verb}，也不需要再检查配置。"
+# [CN-fork] P-172: when connectors are unavailable in a session, explicitly rule out terminal/config workarounds.
+CONNECTORS_UNAVAILABLE_IN_SESSION_MSG = (
+    "Connectors are not available in this session. "
+    "Do not work around this via terminal, hermes CLI commands, or config edits — tell the user directly."
+)
 
 
 def card_unrenderable(connection_callback: Optional[Callback]) -> bool:

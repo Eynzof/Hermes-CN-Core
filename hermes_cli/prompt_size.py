@@ -18,8 +18,9 @@ _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DO
 # header, or two when it is a one-skill category's only row; headers never start with ``- ``.
 _SKILL_LINE_PREFIX = "- "
 
-# Posture-demoted categories render all visible skill names on one shared line.
-_NAMES_ONLY_LINE_RE = re.compile(r"^  .+ \[names only\]: (?P<names>.+)$")
+# Posture-demoted categories and budget-overflow remainders render visible skill names on one shared line:
+# either ``  <category> [names only]: a, b`` or ``    [names only]: a, b`` under a category heading.
+_NAMES_ONLY_LINE_RE = re.compile(r"^\s+(?:.+ )?\[names only\]: (?P<names>.+)$")
 
 # Cap the human-readable "Skills by size" table; ``--json`` always has them all.
 _SKILLS_TABLE_LIMIT = 20

@@ -76,11 +76,6 @@ _EXEMPT_DIRS = (
 # (path, command) -> why. Keep this list short and justified — the default
 # answer for a new call site is a managed-aware helper, not a new exemption.
 _ALLOWED: dict[tuple[str, str], str] = {
-    ("agent/environment_probe.py", "uv"): (
-        "Reports the environment the MODEL sees in the terminal tool. The model "
-        "can only run what is on that subshell's PATH, which local.py populates "
-        "with the managed dirs — so PATH is the correct question to ask here."
-    ),
     ("hermes_cli/main_tui_launch.py", "node"): (
         "PM-composed launch context: `which(node)` runs against the PATH "
         "pm.ensure('node'|'pnpm') just composed (store dirs first), not the ambient one."

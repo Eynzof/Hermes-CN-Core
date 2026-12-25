@@ -1,6 +1,7 @@
 """Failed exclusive archive writes clean up only the file they created."""
 
 import errno
+import os
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
@@ -9,10 +10,11 @@ from tools.results import PRUNED_SUBDIR, _write_to_spillover
 
 def test_failed_exclusive_write_removes_partial_archive(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    real_fdopen = os.fdopen
 
     @contextmanager
-    def partial_write(path, mode):
-        with open(path, mode) as handle:
+    def partial_fdopen(fd, mode, *args, **kwargs):
+        with real_fdopen(fd, mode, *args, **kwargs) as handle:
             def fail_after_prefix(data):
                 handle.write(data[:3])
                 handle.flush()
@@ -20,7 +22,7 @@ def test_failed_exclusive_write_removes_partial_archive(tmp_path, monkeypatch):
 
             yield Mock(write=fail_after_prefix)
 
-    with patch("tools.results.open", partial_write, create=True):
+    with patch("utils.spill_safety.os.fdopen", partial_fdopen):
         assert _write_to_spillover("original", "partial.txt", PRUNED_SUBDIR, exclusive=True) is None
     assert list((tmp_path / PRUNED_SUBDIR).iterdir()) == []
 

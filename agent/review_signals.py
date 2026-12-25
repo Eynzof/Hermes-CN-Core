@@ -33,10 +33,12 @@ class ReviewSignals(dict):
 def skill_review_due(agent: Any) -> bool:
     """The skill-review trigger: enough tool-calling iterations since the last skill review (or
     ``skill_manage`` call) and the agent can manage skills at all."""
+    from agent.tool_search_activation import reachable_tool_names
+
     return (
         agent._skill_nudge_interval > 0
         and agent._iters_since_skill >= agent._skill_nudge_interval
-        and "skill_manage" in agent.valid_tool_names
+        and "skill_manage" in reachable_tool_names(agent)
     )
 
 

@@ -19,7 +19,6 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 ``terminal_tool_result`` (foreground result post-processing).
 """
 
-import functools
 import json
 import logging
 import os
@@ -193,38 +192,20 @@ TERMINAL_FILE_TOOLS_HINT = " Do not use it to read, search or edit text files (c
 TERMINAL_FILE_TOOL_NAMES = frozenset({"read_file", "search_files", "patch", "write_file"})
 TERMINAL_EXECUTE_CODE_HINT = "; for several files or counts, call them in parallel or loop in execute_code"
 
-# [CN-fork P-016/P-019/P-058] On Windows the local shell may be PowerShell (no usable Git Bash, or
-# HERMES_SHELL_TYPE=pwsh/powershell). The model must be told, or it writes bash that fails.
-_PWSH_DESCRIPTION_NOTE = {
-    "pwsh": " Local commands run in PowerShell 7 (pwsh) on Windows: use PowerShell syntax and cmdlets, not bash.",
-    "powershell": (" Local commands run in Windows PowerShell 5.1: use PowerShell syntax and cmdlets, not bash;"
-                   " PS7-only operators (&&, ||, ??, ?.) are down-levelled automatically when possible."),
-}
+# [CN-fork P-174/P-175] Per-call shell mode + auto detection; re-exported so
+# ``tools.terminal_tool.<name>`` stays the facade import/patch target.
+from tools.terminal_tool_shell_mode import (
+    SHELL_PROPERTY,
+    build_dynamic_description as _build_dynamic_terminal_description,
+    detect_shell_for_description as _detect_shell_for_description,
+    interactive_shell_command as _interactive_shell_command,
+    merge_shell_result_fields as _merge_shell_result_fields,
+    resolve_shell_mode as _resolve_shell_mode,
+    shell_execute_kwargs as _shell_execute_kwargs,
+    shell_probes as _shell_probes,
+)
 
-
-@functools.lru_cache(maxsize=1)
-def _detect_shell_for_description() -> str:
-    """``pwsh``/``powershell``/``bash`` as ``terminal_backends.local._resolve_shell`` picks it
-    (never raises: unknown HERMES_SHELL_TYPE values describe as bash and fail at execution)."""
-    try:
-        from terminal_backends.local import _IS_WINDOWS, _resolve_shell
-        if not _IS_WINDOWS:
-            return "bash"
-        return _resolve_shell()[0]
-    except Exception:
-        return "bash"
-
-
-def _build_dynamic_terminal_description() -> dict | None:
-    """Schema override naming the real shell when it is PowerShell; None keeps the static schema.
-    Only the local backend runs PowerShell, so other backends keep the plain description."""
-    try:
-        if _get_env_config().get("env_type", "local") != "local":
-            return None
-    except Exception:
-        pass
-    note = _PWSH_DESCRIPTION_NOTE.get(_detect_shell_for_description())
-    return {"description": TERMINAL_TOOL_DESCRIPTION + note} if note else None
+_SHELL_MODE_FACADE = (_detect_shell_for_description, _shell_probes)
 
 # Environment lifecycle state.
 _active_environments: dict[str, Any] = {}
@@ -1383,6 +1364,10 @@ class _ExecPlan:
     # Set when a foreground `cmd &` (the trailing `&` its only backgrounding) is run as
     # terminal(command="cmd", background=true) instead of being refused: the command to run.
     auto_background_command: Optional[str] = None
+    # [CN-fork P-174/P-175] Resolved shell mode ("bash"/"pwsh"; None = sandbox default) and
+    # the shell `auto` picked on a two-shell host (reported in the result metadata).
+    shell_mode: Optional[str] = None
+    shell_notice: Optional[str] = None
 
 
 _PROMOTED_NOTE = (
@@ -1396,6 +1381,7 @@ _PROMOTED_NOTE = (
 def _plan_execution(
     command: Any, *, task_id: Optional[str], timeout: Optional[int],
     background: bool, _host_local: bool, allow_promotion: bool = False,
+    shell: Optional[str] = None,
 ) -> _ExecPlan:
     """Resolve backend, env-cache key, image, cwd and timeout for one call.
 
@@ -1484,6 +1470,7 @@ def _plan_execution(
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
         backends=frozenset({env_type}) if _host_local else _task_backends(env_type, overrides),
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
+        **_resolve_shell_mode(shell, env_type, command).plan_fields(),
     )
 
 
@@ -1607,6 +1594,7 @@ def _run_foreground(
                 extra_kwargs["output_callback"] = lambda chunk: emit_foreground_output(tool_call_id, chunk)
         except Exception:
             pass
+    extra_kwargs.update(_shell_execute_kwargs(plan, env_type))
     if env_type == "local" and (promote_on_timeout or wait_for_pattern):
         extra_kwargs["promote_on_timeout"] = bool(promote_on_timeout or wait_for_pattern)
         if wait_for_pattern:
@@ -1655,7 +1643,7 @@ def _run_foreground(
         sid = result["yielded_session_id"]
         reason = (f"matched wait_for_pattern ({result.get('matched_pattern')!r})" if result.get("pattern_matched")
                   else f"exceeded the {effective_timeout}s foreground timeout")
-        return json.dumps({
+        return _merge_shell_result_fields(json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
             "status": "promoted", "session_id": sid, "pid": result.get("pid"),
             "timed_out": bool(result.get("timed_out")), "pattern_matched": bool(result.get("pattern_matched")),
@@ -1664,24 +1652,25 @@ def _run_foreground(
             "hint": (f"The command {reason} and was NOT killed — it is now a tracked background process "
                      f"(session_id={sid}). Use process_manage(action='poll'/'log'/'wait', session_id=...) "
                      "to check on it, action='wait' with pattern=... to wait for a signal, or action='kill'."),
-        }, ensure_ascii=False)
+        }, ensure_ascii=False), plan)
     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
-        return json.dumps({
+        return _merge_shell_result_fields(json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
             "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
-        }, ensure_ascii=False)
+        }, ensure_ascii=False), plan)
     if metered:
         record_terminal_outcome(command, env_type, result)
     if "elapsed_seconds" not in result:
         result["elapsed_seconds"] = round(time.monotonic() - _foreground_t0, 2)
-    return finalize_foreground_result(
+    return _merge_shell_result_fields(finalize_foreground_result(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
         token_kill=token_kill, rtk_rewritten=rtk_rewritten, max_lines=max_lines,
-    )
+        workspace_root=str(plan.config.get("cwd") or plan.cwd or ""),
+    ), plan)
 
 
 # Floor for the pre-exec guard's share of the command deadline: a short command timeout
@@ -1779,19 +1768,6 @@ def _normalize_terminal_mode(mode: Optional[str], interactive: bool, background:
     return background, interactive
 
 
-def _interactive_shell_command() -> str:
-    """[CN-fork P-061] Default persistent shell for ``mode='interactive'`` without a command."""
-    import sys
-    if sys.platform == "win32":
-        try:
-            from terminal_backends.local import _resolve_shell
-            shell_type = _resolve_shell()[0]
-        except Exception:
-            shell_type = "powershell"
-        return {"bash": "bash -i", "pwsh": "pwsh -NoLogo -NoExit"}.get(shell_type, "powershell -NoLogo -NoExit")
-    return "bash -i"
-
-
 def _continue_background_session(process_id: str, command: str, timeout: int,
                                  wait_for_pattern: Optional[str] = None,
                                  inactivity_timeout: Optional[int] = None) -> str:
@@ -1841,6 +1817,7 @@ def terminal_tool(
     wait_for_pattern: Optional[str] = None,
     inactivity_timeout: Optional[int] = None,
     process_id: Optional[str] = None,
+    shell: Optional[str] = None,
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
@@ -1881,11 +1858,11 @@ def terminal_tool(
         return _continue_background_session(str(process_id), "" if command is None else str(command),
                                             cont_timeout, wait_for_pattern, inactivity_timeout)
     if interactive and not command:
-        command = _interactive_shell_command()
+        command = _interactive_shell_command(shell)
     try:
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
-            allow_promotion=bool(promote_on_timeout or wait_for_pattern),
+            allow_promotion=bool(promote_on_timeout or wait_for_pattern), shell=shell,
         )
         if interactive:
             if plan.env_type != "local":
@@ -1962,10 +1939,11 @@ def terminal_tool(
                     heartbeat_seconds=heartbeat,
                     persist_on_release=persist_on_release,
                     auto_backgrounded=auto_bg is not None and plan.promoted_from_foreground_timeout is None,
+                    shell_mode=plan.shell_mode,
                 )
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
-                return _metered(None if _host_local else plan, result)
+                return _metered(None if _host_local else plan, _merge_shell_result_fields(result, plan))
             return _metered(None if _host_local else plan, _run_foreground(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
@@ -2004,6 +1982,7 @@ TERMINAL_SCHEMA = {
         "type": "object",
         "properties": {
             "command": {"type": "string"},
+            "shell": SHELL_PROPERTY,
             "background": {
                 "type": "boolean",
                 "description": "Only for commands that must keep running after this call returns; returns a session_id.",
@@ -2179,6 +2158,7 @@ def _handle_terminal(args, **kw):
         wait_for_pattern=args.get("wait_for_pattern") or None,
         inactivity_timeout=args.get("inactivity_timeout"),
         process_id=args.get("process_id") or None,
+        shell=args.get("shell"),
     )
 
 

@@ -24,8 +24,8 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
-    TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
-    get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
+    TIER_LOCAL, _normalize_skill_description, clip_skill_description, extract_skill_conditions,
+    extract_skill_description, get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
     iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
     skill_matches_platform, skill_matches_platform_list,
 )
@@ -1183,9 +1183,10 @@ _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
 # v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
-# duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
+# duplicate-name resolution; v5 stores descriptions clipped at a word boundary; v6 adds ``description_long``
+# (unclipped normalized description for the budgeted catalog renderer). Older snapshots are rebuilt.
 # ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
-_SKILLS_SNAPSHOT_VERSION = 5
+_SKILLS_SNAPSHOT_VERSION = 6
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1251,7 +1252,8 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     entry = {
         "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
         "rel": skill_file.relative_to(skills_dir).as_posix(),
-        "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
+        "description": description, "description_long": _normalize_skill_description(frontmatter),
+        "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
         "requires_apps": _requires_apps_list(frontmatter),
     }
@@ -1296,14 +1298,14 @@ def _skill_should_show(
 def _plugin_skill_prompt_rows(
     disabled: set[str], available_tools: set[str] | None, available_toolsets: set[str] | None,
     session_platform: str | None,
-) -> list[tuple[str, str]]:
-    """``(qualified_name, description)`` for every skill registered by an ENABLED plugin
+) -> list[tuple[str, str, str]]:
+    """``(qualified_name, short_desc, long_desc)`` for every skill registered by an ENABLED plugin
     (``ctx.register_skill``), filtered through the same offer-time gates as on-disk skills.
     Plugin skills live in the plugin-manager registry — never under the profile skills tree —
     so the disk scans above cannot see them; this is their one path into ``<available_skills>``.
     The qualified ``plugin:skill`` name is exactly what ``skill_view`` resolves, and disabling
     or unloading a plugin removes its registry entries, so enablement gating is inherent."""
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, str]] = []
     try:
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
         discover_plugins()  # idempotent; joins an in-flight discovery (same call skills_list makes)
@@ -1318,8 +1320,9 @@ def _plugin_skill_prompt_rows(
             if not _skill_should_show(extract_skill_conditions(frontmatter), available_tools,
                                       available_toolsets, session_platform):
                 continue
-            desc = clip_skill_description(str(meta.get("description") or "").strip()) or extract_skill_description(frontmatter)
-            rows.append((name, desc))
+            raw_desc = str(meta.get("description") or "").strip() or _normalize_skill_description(frontmatter)
+            desc = clip_skill_description(raw_desc) if raw_desc else extract_skill_description(frontmatter)
+            rows.append((name, desc, raw_desc or desc))
     except Exception:
         logger.debug("Plugin skill prompt rows unavailable", exc_info=True)
     return rows
@@ -1389,82 +1392,72 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[t
     return rows
 
 
-def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]]) -> None:
+def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple]]) -> None:
     """Index rows under each entry's ``load_name`` (what skill_view accepts)."""
     from agent.skill_utils import TIER_PROJECT
     for entry in (e for e in visible_entries if e["load_name"]):
         desc = entry.get("description", "")
+        long_desc = entry.get("description_long") or desc
         if entry["tier"] == TIER_PROJECT:
             desc = f"[project] {desc}".strip()
+            long_desc = f"[project] {long_desc}".strip()
         category = entry.get("category") or "general"
-        skills_by_category.setdefault(category, []).append((entry["load_name"], desc))
+        skills_by_category.setdefault(category, []).append((entry["load_name"], desc, long_desc))
 
 
 def _render_skills_index(
-    skills_by_category: dict[str, list[tuple[str, str]]],
+    skills_by_category: dict[str, list[tuple]],
     compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
 ) -> str:
-    """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
-    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
-    if not skills_by_category:
-        return ""
-    # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
-    # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
-    demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
-    hidden_note = (
-        "\n(Categories marked [names only] are outside the current coding "
-        "context, so their descriptions are omitted — the skills work "
-        "normally and load with skill_view(name) as usual.)"
-    ) if demoted else ""
-    if unloadable:
-        hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
-                        "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
-                        "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
-    index_lines = []
-    for category in sorted(skills_by_category):
-        entries = skills_by_category[category]
-        if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
-            continue
-        rows: dict[str, str] = {}
-        for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(name, desc)
-        # A one-skill category is a single top-level row: its header would only repeat what the row
-        # says (a skill at the top of the tree is its own category, so the name printed twice).
-        indent = "  " if len(rows) == 1 else "    "
-        if len(rows) > 1:
-            index_lines.append(f"  {category}:")
-        index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
-    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
-    if is_single_query_session():
-        return (
-            ONESHOT_SKILLS_LOAD_GUIDANCE
-            + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
-            + hidden_note
-        )
-    return (
-        "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-        "\n"
-        "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
-        + hidden_note
+    """Render the ## Skills block (delegates to the budgeted sibling; budget 0 = legacy bytes)."""
+    from agent.skills_index_budget import render_skills_index
+    return render_skills_index(
+        skills_by_category, compact_categories=compact_categories, available_tools=available_tools,
+        unloadable=unloadable, budget_tokens=0,
     )
+
+
+def _resolve_skills_catalog_budget() -> tuple[int, int, frozenset[str]]:
+    """Resolve ``(budget_tokens, desc_max_chars, pinned_names)`` for the budgeted skills index."""
+    from agent.skills_index_budget import build_budget, load_budget_config, pinned_skill_names
+
+    skills_cfg: dict[str, Any] = {}
+    explicit_keys: set[str] = set()
+    try:
+        from hermes_cli.config import load_config as _load_cfg, read_raw_config_readonly
+        skills_cfg = (_load_cfg() or {}).get("skills") or {}
+        raw = read_raw_config_readonly() or {}
+        raw_skills = raw.get("skills") if isinstance(raw, dict) else None
+        if isinstance(raw_skills, dict):
+            explicit_keys = set(raw_skills.keys())
+    except Exception:  # health: allow BLE001 -- an unreadable config renders with safe defaults
+        logger.debug("skills catalog budget config unavailable", exc_info=True)
+    catalog_cfg = load_budget_config(skills_cfg)
+    budget_tokens = 0
+    if catalog_cfg.enabled:
+        try:
+            from tools.deferral import _resolve_active_context_length
+            context_length = _resolve_active_context_length()
+        except Exception:  # health: allow BLE001 -- unknown context length falls back to catalog_max_tokens
+            context_length = 0
+        budget_tokens = build_budget(context_length, catalog_cfg)
+    index_limit = get_skill_desc_limit()
+    if "catalog_desc_max_chars" in explicit_keys and "index_desc_limit" not in explicit_keys:
+        desc_max_chars = catalog_cfg.desc_max_chars
+    else:
+        desc_max_chars = min(index_limit, catalog_cfg.desc_max_chars)
+    return budget_tokens, desc_max_chars, pinned_skill_names(skills_cfg)
+
+
+def _skills_usage_weights(skills_by_category: dict[str, list[tuple]]) -> dict[str, float]:
+    """Best-effort 30-day decayed usage weights for budgeted skill-index ranking."""
+    try:
+        from tools.skill_usage import decayed_usage_weights
+        all_names = [row[0] for entries in skills_by_category.values() for row in entries]
+        return decayed_usage_weights(all_names)
+    except Exception:  # health: allow BLE001 -- missing usage sidecar degrades to zero weights
+        logger.debug("skills usage weights unavailable", exc_info=True)
+        return {}
 
 
 def _oneshot_prompt_variant() -> bool:
@@ -1482,6 +1475,7 @@ def _build_skills_system_prompt_inner(
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
     plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
+    _budget_tokens, _desc_max_chars, _pinned_names = _resolve_skills_catalog_budget()
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).
@@ -1494,6 +1488,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
         _oneshot_prompt_variant(), tuple(plugin_rows), get_skill_desc_limit(),
+        _budget_tokens, _desc_max_chars, tuple(sorted(_pinned_names)),
     )
     snapshot = _load_skills_snapshot(skills_dir, manifest)
     app_gated = snapshot is not None and any(
@@ -1510,7 +1505,7 @@ def _build_skills_system_prompt_inner(
         return (skill_name in disabled
                 or not _skill_should_show(conditions, available_tools, available_toolsets, _platform_hint or None))
 
-    skills_by_category: dict[str, list[tuple[str, str]]] = {}
+    skills_by_category: dict[str, list[tuple]] = {}
     # Disk snapshot (fast path) vs. full scan: both yield (entry, is_compatible) pairs so labeling runs identically.
     if snapshot is not None:
         # Platforms and app presence are host facts that change without SKILL.md changing: re-evaluate both.
@@ -1543,11 +1538,12 @@ def _build_skills_system_prompt_inner(
     if plugin_rows:
         # Same category label skills_list gives registry skills; qualified names are already
         # namespaced (plugin:skill) so they cannot collide with on-disk load_names.
-        listed = {name for entries in skills_by_category.values() for name, _ in entries}
-        for name, desc in plugin_rows:
+        listed = {row[0] for entries in skills_by_category.values() for row in entries}
+        for row in plugin_rows:
+            name = row[0]
             if name not in listed:
                 listed.add(name)
-                skills_by_category.setdefault("plugin", []).append((name, desc))
+                skills_by_category.setdefault("plugin", []).append(row)
     if snapshot is None:  # persist for fast cold-start reuse (best-effort)
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
@@ -1559,7 +1555,13 @@ def _build_skills_system_prompt_inner(
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
+    from agent.skills_index_budget import render_skills_index as _render_budgeted_skills
+    weights = _skills_usage_weights(skills_by_category) if _budget_tokens > 0 else {}
+    result = _render_budgeted_skills(
+        skills_by_category, compact_categories=compact_categories, available_tools=available_tools,
+        unloadable=unloadable, pinned_names=_pinned_names, weights=weights,
+        budget_tokens=_budget_tokens, desc_max_chars=_desc_max_chars,
+    )
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)

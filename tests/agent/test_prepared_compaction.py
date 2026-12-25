@@ -135,15 +135,18 @@ def test_config_flag_reaches_the_compressor_through_the_loader(tmp_path, monkeyp
     from hermes_cli.config import DEFAULT_CONFIG, load_config_readonly
 
     agent = SimpleNamespace(model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True)
-    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] is True
-    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is True
-    # The gateway reads the user file with no defaults merged: an absent key is still on there.
-    assert _parse_compression_config(agent, {}).prepare_ahead is True
+    assert DEFAULT_CONFIG["compression"]["prepare_ahead"] == "auto"
+    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead == "auto"
+    # The gateway reads the user file with no defaults merged: an absent key defaults to "auto".
+    assert _parse_compression_config(agent, {}).prepare_ahead == "auto"
 
     home = tmp_path / "profile"
     home.mkdir()
-    (home / "config.yaml").write_text("compression:\n  prepare_ahead: false\n", encoding="utf-8")
+    (home / "config.yaml").write_text("compression:\n  prepare_ahead: true\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
+    assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is True
+
+    (home / "config.yaml").write_text("compression:\n  prepare_ahead: false\n", encoding="utf-8")
     assert _parse_compression_config(agent, load_config_readonly()).prepare_ahead is False
 
 

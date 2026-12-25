@@ -180,6 +180,11 @@ def consume_skills_index_note(agent: Any) -> str:
     return _pop_turn_note(agent, "_skills_index_note")
 
 
+def consume_mcp_tools_note(agent: Any) -> str:
+    """Pop the cumulative MCP/registry tools delta staged inside a frozen compaction window."""
+    return _pop_turn_note(agent, "_mcp_tools_note")
+
+
 def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
     """Record the ask of a multimodal turn before injected context is appended to its parts: the
     persisted row flattens parts into one string, so ``previous_message`` reads the ask from here.
@@ -703,6 +708,11 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     agent._turn_failed_file_mutations = {}
     agent._turn_file_mutation_paths = set()
     agent._tool_guardrails.reset_for_turn()
+    # Reset convergence state on each new user turn so follow-up read-only Q&A is never
+    # polluted by a previous turn's [converged] status.
+    _conv_tracker = getattr(agent, "_convergence_tracker", None)
+    if _conv_tracker is not None and hasattr(_conv_tracker, "reset"):
+        _conv_tracker.reset()
     _reset_consol = getattr(agent._memory_store, "reset_consolidation_failures", None)
     if callable(_reset_consol):
         _reset_consol()
@@ -1039,7 +1049,8 @@ def _merge_gateway_notes(
     _turn_notes = "\n\n".join(
         part for part in (spoken_note, consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent)) if part
+                          consume_skills_index_note(agent),
+                          consume_mcp_tools_note(agent)) if part
     )
     if not _turn_notes:
         return plugin_user_context
@@ -1371,6 +1382,8 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    # Authenticated user text of THIS turn, captured for child briefs and constraint-ledger extraction.
+    agent._current_turn_user_text = _memory_query_text(original_user_message)
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 

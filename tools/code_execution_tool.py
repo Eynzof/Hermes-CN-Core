@@ -11,6 +11,7 @@ per-call script ship, tool calls as request files polled via env.execute()
 scrubbing, interpreter/cwd), tools/code_execution_rpc.py (RPC servers).
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -28,12 +29,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
+from agent.model_metadata import CHARS_PER_TOKEN
+from agent.token_budget import load_token_budget
+from hermes_constants import get_hermes_dir
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
     _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
 )
 from tools.results import head_tail_split, truncation_notice
+from tools.tool_output_bound import bound_tool_output, executor_bounds_output
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +57,15 @@ MAX_SPILLED_STDOUT_BYTES = 5_000_000
 
 
 def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
-    """Cap stdout by bytes (40% head / 60% tail) with explicit truncation metadata: byte counts
-    ride alongside the textual marker because a client layer can miss or re-truncate it. The
-    omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun);
-    in a hosted scope it is spilled into *env*, the agent's own sandbox, never on this host."""
+    """Cap stdout with explicit truncation metadata and lossless spillover to cache/exec.
+
+    Inside ``executor_bounds_scope()`` (agent loop), oversized stdout uses the unified
+    ``<persisted-output>`` envelope from ``tools.tool_output_bound``. Direct calls outside
+    the executor keep the legacy 40/60 head/tail notice for backwards compatibility."""
     stdout_bytes = stdout_text.encode("utf-8", errors="replace")
     total = len(stdout_bytes)
+    if executor_bounds_output.get():
+        return _bound_stdout_for_executor(stdout_text, stdout_bytes, total, env, bound_tool_output)
     captured = min(total, MAX_STDOUT_BYTES)
     metadata: dict[str, Any] = {"stdout_truncated": total > captured, "stdout_bytes_captured": captured,
                                 "stdout_bytes_total": total, "stdout_bytes_omitted": total - captured}
@@ -76,6 +84,59 @@ def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[
         metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
                                f"script did run. FULL output saved to {spill_path} — page it "
                                f'with read_file(path="{spill_path}", offset=...) instead of re-running.')
+    return text, metadata
+
+
+def _bound_stdout_for_executor(
+    stdout_text: str, stdout_bytes: bytes, total: int, env: Any, bound_fn: Any,
+) -> tuple[str, dict[str, Any]]:
+    try:
+        budget = load_token_budget(None)
+        max_tokens = min(
+            budget.result_tokens if budget.result_tokens > 0 else 10**9,
+            max(1, (int(MAX_STDOUT_BYTES) + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN)),
+        )
+    except Exception:  # health: allow BLE001 -- token budget unavailable; MAX_STDOUT_BYTES applies
+        budget = None
+        max_tokens = max(1, (int(MAX_STDOUT_BYTES) + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN))
+    sanitized = _sanitize_output_text(stdout_text)
+    if len(sanitized) > MAX_SPILLED_STDOUT_BYTES:
+        sanitized = (
+            sanitized[:MAX_SPILLED_STDOUT_BYTES]
+            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]"
+        )
+    digest = hashlib.sha256(stdout_bytes).hexdigest()[:12]
+    try:
+        spill_dir = get_hermes_dir("cache/exec", "exec_spill")
+    except Exception:  # health: allow BLE001 -- fallback to default spillover home
+        spill_dir = None
+    bounded = bound_fn(
+        sanitized, tool_name="execute_code", tool_use_id=f"stdout-{digest}", env=env,
+        config=budget, threshold_override=max_tokens, spill_dir=spill_dir,
+    )
+    text = bounded.text
+    captured = min(total, len(text.encode("utf-8", errors="replace"))) if bounded.truncated else total
+    metadata: dict[str, Any] = {
+        "stdout_truncated": bounded.truncated,
+        "stdout_bytes_captured": captured,
+        "stdout_bytes_total": total,
+        "stdout_bytes_omitted": max(0, total - captured),
+    }
+    if bounded.truncated:
+        if bounded.spill_path:
+            metadata["stdout_spill_path"] = bounded.spill_path
+            metadata["full_output_path"] = bounded.spill_path
+            metadata["warning"] = (
+                "execute_code stdout was truncated (head/tail shown); the script did run. "
+                f"FULL output saved to {bounded.spill_path} — page it with "
+                f'read_file(path="{bounded.spill_path}", offset=...) instead of re-running.'
+            )
+        else:
+            metadata["warning"] = (
+                "execute_code stdout was truncated; the script did run, but only the "
+                "captured head/tail output is included. Re-run only with narrower output "
+                "if the omitted data is required."
+            )
     return text, metadata
 
 
@@ -161,10 +222,10 @@ _TOOL_STUBS = {
     "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = None, patch: str = None, cross_profile: bool = False',
         '"""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
-    # [CN-fork] P-049: token_kill (rtk rewrite) and max_lines (output post-process) reach sandbox scripts too.
-    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None",
-        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
-        '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines}'),
+    # [CN-fork] P-049/P-174: token_kill, max_lines, and per-call shell reach sandbox scripts too.
+    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None, shell: str = None",
+        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code". shell="auto" (default) picks bash or PowerShell from the command; "bash"/"pwsh" force one."""',
+        '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines, "shell": shell}'),
 }
 
 
@@ -274,6 +335,7 @@ def retry(fn, max_attempts=3, delay=2):
 
 _UDS_TRANSPORT_HEADER = '''\
 """Auto-generated Hermes tools RPC stubs."""
+import hashlib
 import json, os, socket, shlex, threading, time
 
 _sock = None
@@ -359,6 +421,7 @@ def _call(tool_name, args):
 
 _FILE_TRANSPORT_HEADER = '''\
 """Auto-generated Hermes tools RPC stubs (file-based transport)."""
+import hashlib
 import json, os, shlex, tempfile, threading, time
 
 _RPC_DIR = os.environ.get("HERMES_RPC_DIR") or os.path.join(tempfile.gettempdir(), "hermes_rpc")

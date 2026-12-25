@@ -1042,7 +1042,10 @@ _HELPERS_DIGEST = (
     "capture_screenshot() saves and prints a screenshot path, cdp('Domain.method', **kwargs) is raw CDP — "
     "cdp('Accessibility.getFullAXTree')['nodes'] lists every element's role/name/backendDOMNodeId (filter "
     "in Python before printing; it is thousands of nodes), then cdp('DOM.getBoxModel', backendNodeId=n) "
-    "gives click coordinates. ensure_real_tab() recovers from a stale/internal tab. Login walls: never guess "
+    "gives click coordinates. inspect_compact() prints one actionable line per element (refs e1..eN, "
+    "optional scope_selector, query_element(ref)); by_role/by_label/by_text(...) locators auto-wait on "
+    "the live AX tree (click/fill/input_value/wait_for/count). ensure_real_tab() recovers from a "
+    "stale/internal tab. Login walls: never guess "
     "credentials; see the vault note below if present, otherwise stop and ask the user."
 )
 

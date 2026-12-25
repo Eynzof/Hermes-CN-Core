@@ -86,6 +86,33 @@ def _get_oneshot_max_children() -> int:
     )
 
 
+def _get_coordinator_max_summary_tokens() -> int:
+    """delegation.coordinator_max_summary_tokens: coordinator per-report token cap (0 = disabled)."""
+    return _knob(
+        "coordinator_max_summary_tokens", lambda v: max(0, int(v)), 4000,
+        "delegation.coordinator_max_summary_tokens=%r is not a valid integer; using default 4000",
+    )
+
+
+def _get_report_head_tail_ratio() -> float:
+    """delegation.report_head_tail_ratio: head share for coordinator report trimming (default 0.5)."""
+    raw = _load_config().get("report_head_tail_ratio", 0.5)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.1, min(0.9, value))
+
+
+def _get_report_batch_window_seconds() -> float:
+    """delegation.report_batch_window_seconds: rolling batch window for coordinator report batching."""
+    raw = _load_config().get("report_batch_window_seconds", 60)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 60.0
+
+
 def _get_prefix_stagger_seconds() -> float:
     """delegation.prefix_stagger_seconds: longest a batch sibling waits for the first child's response to start so
     its request reads the shared prompt cache (0 = off, the default). See agent/subagents/prefix_gate.py."""
@@ -111,6 +138,110 @@ def _get_max_concurrent_children() -> int:
             "independently. High values multiply cost linearly.", result,
         )
     return result
+
+
+def _get_max_queued_children() -> int:
+    """delegation.max_queued_children: bounded FIFO admission queue size (0 = disabled)."""
+    return _knob(
+        "max_queued_children", lambda v: max(0, int(v)), 20,
+        "delegation.max_queued_children=%r is not a valid integer; using default 20",
+    )
+
+
+def _get_release_slot_on_human_wait() -> bool:
+    """delegation.release_slot_on_human_wait: release concurrency slot while waiting for a human."""
+    return is_truthy_value(_load_config().get("release_slot_on_human_wait", True), default=True)
+
+
+def _get_max_pending_human_escalations() -> int:
+    """delegation.max_pending_human_escalations: cap on awaiting-human units before dequeues pause."""
+    return _knob(
+        "max_pending_human_escalations", lambda v: max(1, int(v)), 5,
+        "delegation.max_pending_human_escalations=%r is not a valid integer; using default 5",
+    )
+
+
+def _get_child_soft_request_budget() -> int:
+    """delegation.child_soft_request_budget: completed child model calls before one-shot wrap-up notice."""
+    return _knob(
+        "child_soft_request_budget", lambda v: max(0, int(v)), 60,
+        "delegation.child_soft_request_budget=%r is not a valid integer; using default 60",
+    )
+
+
+def _get_child_hard_request_budget() -> int:
+    """delegation.child_hard_request_budget: hard child request ceiling (0 = disabled)."""
+    hard = _knob(
+        "child_hard_request_budget", lambda v: max(0, int(v)), 120,
+        "delegation.child_hard_request_budget=%r is not a valid integer; using default 120",
+    )
+    soft = _get_child_soft_request_budget()
+    if hard > 0 and soft > 0 and hard <= soft:
+        logger.warning(
+            "delegation.child_hard_request_budget=%d must be greater than child_soft_request_budget=%d; "
+            "raising the hard budget to %d", hard, soft, soft + 1)
+        hard = soft + 1
+    raw_max = _load_config().get("max_iterations")
+    if raw_max is not None:
+        try:
+            max_iter = int(raw_max)
+        except (TypeError, ValueError):
+            max_iter = 0
+        if hard > 0 and max_iter > 0:
+            hard = min(hard, max_iter)
+    return hard
+
+
+def _get_child_token_budget() -> int:
+    """delegation.child_token_budget: optional child prompt+completion token ceiling (0 = disabled)."""
+    return _knob(
+        "child_token_budget", lambda v: max(0, int(v)), 0,
+        "delegation.child_token_budget=%r is not a valid integer; using default 0",
+    )
+
+
+def _get_child_budget_notice() -> bool:
+    """delegation.child_budget_notice: whether to append the cache-safe soft-budget wrap-up notice."""
+    return is_truthy_value(_load_config().get("child_budget_notice", True), default=True)
+
+
+def delegation_budget_notice_text(completed: int, hard: int) -> str:
+    """Wrap-up notice for a delegated child that reached its soft request budget."""
+    hard_txt = str(hard) if hard > 0 else "unlimited"
+    remaining = max(0, hard - completed) if hard > 0 else 0
+    return (
+        f"Delegation request budget: {completed} of {hard_txt} model requests used "
+        f"({remaining} remaining). Wrap up now: finish the current step, record partial "
+        "findings clearly, and report your result instead of starting new investigations."
+    )
+
+
+def attach_child_budget(agent: Any) -> None:
+    """Install the child request/token budgets on a freshly built child agent."""
+    soft = _get_child_soft_request_budget()
+    hard = _get_child_hard_request_budget()
+    token_budget = _get_child_token_budget()
+    notice = _get_child_budget_notice()
+    if hard > 0:
+        try:
+            if getattr(agent, "iteration_budget", None) is not None:
+                agent.iteration_budget.max_total = min(int(agent.iteration_budget.max_total), hard)
+        except Exception:  # health: allow BLE001, S110 -- test doubles may lack numeric iteration_budget
+            pass
+        # _reset_per_turn_agent_state rebuilds iteration_budget from agent.max_iterations at
+        # the start of each turn, so clamp the durable cap too.
+        try:
+            current_max = int(getattr(agent, "max_iterations", 0) or 0)
+            if current_max <= 0 or hard < current_max:
+                agent.max_iterations = hard
+        except Exception:  # health: allow BLE001, S110 -- test doubles may lack numeric max_iterations
+            pass
+        agent._delegation_request_budget_enforced = True
+        agent._delegation_hard_request_budget = hard
+        if notice and soft > 0:
+            agent._delegation_soft_request_budget = min(soft, hard)
+    if token_budget > 0:
+        agent._delegation_token_budget = token_budget
 
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group

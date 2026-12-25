@@ -490,6 +490,9 @@ Permission mode and manifest (see
 computer_use:
   permission_mode: standard        # standard (default) | bounded
   capability_manifest: ""          # capability manifest path, required for bounded
+  semantic_diff: true              # attach a semantic AX diff after mutating actions and batches
+  ax_diff_max_lines: 50            # max diff lines before truncation
+  batch_max_steps: 15              # max steps accepted by action='batch'
 ```
 
 On Linux, native Wayland support remains an explicit opt-in. Hermes passes the

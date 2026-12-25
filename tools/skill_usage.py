@@ -389,6 +389,49 @@ def load_usage() -> dict[str, dict[str, Any]]:
         return {}
 
 
+def decayed_usage_weights(
+    names: Iterable[str],
+    *,
+    half_life_days: float = 30.0,
+    now: Optional[datetime] = None,
+) -> dict[str, float]:
+    """Read-only per-skill usage weight with exponential decay (one ``load_usage()`` call).
+
+    Weight = sum over the use / view events of ``count * 2 ** (-age_days / half_life_days)``,
+    where the event timestamp is the record's ``last_used_at`` / ``last_viewed_at`` and age is
+    measured from *now* (UTC now by default). Unknown or never-used skills weigh ``0.0``.
+    Side-effect free and deterministic for a fixed *now*; callers pass every candidate name once.
+    """
+    wanted = [str(name) for name in names]
+    if not wanted:
+        return {}
+    usage = load_usage()
+    ref = now if now is not None else datetime.now(UTC)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=UTC)
+    try:
+        half = float(half_life_days)
+    except (TypeError, ValueError):
+        half = 30.0
+    weights: dict[str, float] = {}
+    for name in wanted:
+        rec = usage.get(name)
+        weight = 0.0
+        if isinstance(rec, dict):
+            for count_key, ts_key in (("use_count", "last_used_at"), ("view_count", "last_viewed_at")):
+                count = _non_negative_int(rec.get(count_key))
+                stamp = _parse_iso_timestamp(rec.get(ts_key)) if count > 0 else None
+                if count <= 0 or stamp is None:
+                    continue
+                if half > 0:
+                    age_days = max(0.0, (ref - stamp).total_seconds() / 86400.0)
+                    weight += count * (2.0 ** (-age_days / half))
+                else:
+                    weight += float(count)
+        weights[name] = float(weight)
+    return weights
+
+
 def save_usage(data: dict[str, dict[str, Any]]) -> bool:
     """Write the usage map atomically; True when it committed."""
     path = _usage_file()

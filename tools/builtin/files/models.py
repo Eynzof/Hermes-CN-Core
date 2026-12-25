@@ -68,6 +68,8 @@ class PatchResult:
     """Result from patching a file."""
     success: bool = False
     diff: str = ""
+    # Compact changed line-range summary, e.g. "L42-L58 (+4/-2)" (see summarize_unified_diff).
+    changed_lines: Optional[str] = None
     files_modified: list[str] = field(default_factory=list)
     files_created: list[str] = field(default_factory=list)
     files_deleted: list[str] = field(default_factory=list)
@@ -84,7 +86,7 @@ class PatchResult:
 
     # Emission order is part of the output contract.
     _DICT_FIELDS: ClassVar[tuple] = (
-        "diff", "files_modified", "files_created", "files_deleted",
+        "diff", "changed_lines", "files_modified", "files_created", "files_deleted",
         "lint", "lsp_diagnostics", "error",
     )
 
@@ -301,9 +303,89 @@ def _has_bom(text: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 DEFAULT_READ_OFFSET = 1
-DEFAULT_READ_LIMIT = 2000
+# Balanced default slice for a bare read_file(path): keeps context compact while remaining
+# generous for desktop coding sessions. Callers can still pass limit=2000 (schema maximum).
+DEFAULT_READ_LIMIT = 800
 DEFAULT_SEARCH_OFFSET = 0
 DEFAULT_SEARCH_LIMIT = 50
+# Hard cap on search_files context lines to prevent wide context queries from flooding context.
+MAX_SEARCH_CONTEXT = 5
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def count_unified_diff_lines(diff: str) -> tuple[int, int]:
+    """Return ``(added, removed)`` content lines in a unified diff (excluding ``+++``/``---``)."""
+    if not diff:
+        return 0, 0
+    added = removed = 0
+    for ln in diff.splitlines():
+        if ln.startswith(("+++", "---")):
+            continue
+        if ln.startswith("+"):
+            added += 1
+        elif ln.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _extract_hunk_snippet(
+    header: str, body: list[str], *, max_context_lines: int,
+) -> list[str]:
+    leading: list[str] = []
+    for ln in body[:max_context_lines]:
+        if not ln.startswith(" "):
+            break
+        leading.append(ln)
+    trailing: list[str] = []
+    for ln in reversed(body[len(leading):][-max_context_lines:]):
+        if not ln.startswith(" "):
+            break
+        trailing.append(ln)
+    return [header, *leading, *(ln for ln in body if ln.startswith(("+", "-"))), *reversed(trailing)]
+
+
+def summarize_unified_diff(
+    diff: str, *, max_context_lines: int = 2, max_chars: int = 400,
+) -> tuple[str, str]:
+    """Compact (changed-line summary, bounded boundary snippet) for a unified diff.
+
+    Summary example: ``"L42-L58 (+4/-2), L120-L125 (+1/-1)"``. The snippet carries each
+    hunk header, its changed lines and up to *max_context_lines* boundary context lines,
+    capped at *max_chars*. Pure string work — no I/O, never raises on malformed input."""
+    if not diff:
+        return "", ""
+    lines = diff.splitlines()
+    summaries: list[str] = []
+    snippet_lines: list[str] = []
+    i = 0
+    while i < len(lines):
+        m = _HUNK_HEADER_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        new_start = int(m.group(3))
+        new_count = int(m.group(4) or 1)
+        j = i + 1
+        added = removed = 0
+        body: list[str] = []
+        while j < len(lines) and not lines[j].startswith(("@@ ", "--- ", "+++ ", "diff --git ")):
+            ln = lines[j]
+            if ln.startswith("+"):
+                added += 1
+            elif ln.startswith("-"):
+                removed += 1
+            body.append(ln)
+            j += 1
+        rng = f"L{new_start}" if new_count <= 1 else f"L{new_start}-L{new_start + new_count - 1}"
+        summaries.append(f"{rng} (+{added}/-{removed})")
+        if sum(len(s) + 1 for s in snippet_lines) < max_chars:
+            snippet_lines.extend(_extract_hunk_snippet(lines[i], body, max_context_lines=max_context_lines))
+        i = j
+    snippet = "\n".join(snippet_lines)
+    if len(snippet) > max_chars:
+        snippet = snippet[:max_chars].rstrip() + "…"
+    return ", ".join(summaries), snippet
 
 
 def _coerce_int(value: Any, default: int) -> int:

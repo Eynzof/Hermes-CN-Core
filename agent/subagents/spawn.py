@@ -363,6 +363,7 @@ def _build_child_agent(
     child._inherited_cache_scope = sibling_cache_scope(parent_agent)
     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
     _apply_child_compression_cap(child, delegation_cfg)
+    delegate_tool_config.attach_child_budget(child)
     # Ownership chain for action=list/steer/stop; weakref so a finished parent
     # can be collected while a detached child record lingers in the registry.
     try:
@@ -549,6 +550,18 @@ def _build_children(
                 _close_child(built, "Failed to close child after a refused sibling")
             return [], str(exc)
         pin_child_service_tier(child, route.creds)
+        # Verbatim triggering user words (captured from the turn that started the delegation,
+        # never re-read from the transcript; nested children inherit the root user's words
+        # without re-wrapping) + parent session for the constraint-ledger brief.
+        _inherited_words = getattr(parent_agent, "_delegate_user_words", None)
+        _raw_user_words = (
+            _inherited_words
+            if isinstance(_inherited_words, str) and _inherited_words.strip()
+            else getattr(parent_agent, "_current_turn_user_text", None)
+        )
+        child._delegate_user_words = _raw_user_words if isinstance(_raw_user_words, str) else ""
+        _raw_parent_sid = getattr(parent_agent, "session_id", None)
+        child._delegate_parent_session_id = _raw_parent_sid if isinstance(_raw_parent_sid, str) else ""
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
         if _task_schema is not None:

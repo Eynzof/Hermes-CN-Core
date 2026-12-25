@@ -1573,9 +1573,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             deliverable.append((evt, synth_text))
         if not deliverable:
             return True if acknowledged else None
+        from gateway.run_notifications_batch import order_pairs
+        deliverable = order_pairs(deliverable)
         if len(deliverable) == 1:
-            evt, synth_text = deliverable[0]
-            return await self._deliver_completion_notification(synth_text, evt)
+            return await self._deliver_completion_notification(deliverable[0][1], deliverable[0][0])
         # Check the entire group before claiming ANY row: an unavailable sibling must
         # not exhaust its budget just because the primary has a usable route.
         for evt, _text in deliverable:
@@ -1590,9 +1591,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         if not siblings:
             return await self._deliver_completion_notification(primary_text, primary_evt)
         header = (
-            f"[IMPORTANT: {len(blocks)} background subagent delegations "
-            "completed for this session. Treat these results as one "
-            "completion batch and send at most one consolidated user-facing "
+            f"[IMPORTANT: {len(blocks)} background subagent delegations completed for this session. "
+            "Treat these results as one completion batch and send at most one consolidated user-facing "
             "response. If a result does not change the current conclusion, absorb it silently.]"
         )
         consolidated = "\n\n".join([header, *blocks])

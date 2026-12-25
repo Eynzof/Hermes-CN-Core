@@ -49,6 +49,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     """Append the opt-in one-shot warning to the newest tool result."""
     import os
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from agent.tool_search_activation import reachable_tool_names
 
     # Cancellation results still need persistence, but must not urge more work.
     if getattr(agent, "_interrupt_requested", False):
@@ -58,7 +59,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     kanban_worker = (
         bool(os.environ.get("HERMES_KANBAN_TASK"))
         and is_dispatcher_owned_worker_context()
-        and "kanban_complete" in getattr(agent, "valid_tool_names", ())
+        and "kanban_complete" in reachable_tool_names(agent)
     )
     if ratio is None and kanban_worker:
         ratio = 0.9
@@ -96,6 +97,43 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     else:
         return False
     agent._iteration_budget_warning_injected = True
+    return True
+
+
+def _maybe_inject_delegation_budget_notice(agent: Any, messages: Any) -> bool:
+    """Append a delegated child's one-shot soft-budget wrap-up notice to the newest tool result.
+
+    Cache-safe: only the newest unpersisted tool-result row is mutated, never an earlier
+    cached row or the turn's user message.
+    """
+    if getattr(agent, "_interrupt_requested", False):
+        return False
+    soft = int(getattr(agent, "_delegation_soft_request_budget", 0) or 0)
+    if soft <= 0 or getattr(agent, "_delegation_budget_notice_sent", False):
+        return False
+    budget = getattr(agent, "iteration_budget", None)
+    completed = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+    if completed < soft:
+        return False
+    hard = int(getattr(agent, "_delegation_hard_request_budget", 0) or 0)
+    if hard > 0 and completed >= hard:
+        return False
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    if (not messages or not isinstance(messages[-1], dict)
+            or messages[-1].get("role") != "tool"
+            or messages[-1].get(_DB_PERSISTED_MARKER)):
+        return False
+    from agent.subagents.config import delegation_budget_notice_text
+    notice = delegation_budget_notice_text(completed, hard)
+    message = messages[-1]
+    content = message.get("content", "")
+    if isinstance(content, str):
+        message["content"] = content + f"\n\n{notice}"
+    elif isinstance(content, list) or content is None:
+        message["content"] = [*(content or []), {"type": "text", "text": notice}]
+    else:
+        return False
+    agent._delegation_budget_notice_sent = True
     return True
 
 
@@ -163,7 +201,8 @@ def prepare_iteration(
             logger.debug("step_callback error (iteration %s): %s", api_call_count, _step_err)
 
     # Tool-calling iterations for the skill nudge; resets whenever skill_manage is used.
-    if agent._skill_nudge_interval > 0 and "skill_manage" in agent.valid_tool_names:
+    from agent.tool_search_activation import reachable_tool_names
+    if agent._skill_nudge_interval > 0 and "skill_manage" in reachable_tool_names(agent):
         agent._iters_since_skill += 1
 
     # Nous agent keys live ~1 h and a single turn can run for hours: adopt the keepalive's fresh
@@ -185,6 +224,7 @@ def prepare_iteration(
 
     # Appended to the newest tool result; never a synthetic user/system row.
     _maybe_inject_iteration_budget_warning(agent, messages)
+    _maybe_inject_delegation_budget_notice(agent, messages)
 
     request_logger = getattr(agent, "logger", None) or logger  # same name as the origin module
     # Per-agent validation cursor skips re-parsing tool_call args already validated.
@@ -403,6 +443,15 @@ def begin_iteration(
                 f"the review tool loop before the next provider call.", diagnostic=True,
             )
         return _verdict("break")
+
+    _token_budget = int(getattr(agent, "_delegation_token_budget", 0) or 0)
+    if _token_budget > 0:
+        _spent = (int(getattr(agent, "session_prompt_tokens", 0) or 0)
+                  + int(getattr(agent, "session_completion_tokens", 0) or 0))
+        if _spent >= _token_budget:
+            agent._delegation_budget_exhausted = True
+            _turn_exit_reason = "budget_exhausted"
+            return _verdict("break")
 
     api_call_count += 1
     agent._api_call_count = api_call_count

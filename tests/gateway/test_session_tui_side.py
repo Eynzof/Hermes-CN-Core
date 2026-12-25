@@ -74,7 +74,7 @@ class DelegatingModel(BaseHTTPRequestHandler):
         message = {'role': 'assistant', 'content': 'CHILD_DONE'}
         if last.get('role') == 'tool':
             message['content'] = 'JOINED' if 'CHILD_DONE' in str(last.get('content')) else 'DETACHED'
-        elif 'DELEGATE_BG' in str(last.get('content')):
+        elif 'DELEGATE_BG' in str(last.get('content')) and 'CHILD_GOAL' not in str(last.get('content')):
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{
                 'id': 'bg-delegate', 'type': 'function', 'function': {
                     'name': 'delegate_task', 'arguments': json.dumps({'goal': 'CHILD_GOAL', 'background': True})}}]}

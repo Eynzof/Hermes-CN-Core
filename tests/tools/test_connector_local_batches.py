@@ -115,3 +115,30 @@ def test_dispatch_connector_batch_guard_echoes_first_entry(monkeypatch):
         middleware_trace=[], enabled_toolsets=None, disabled_toolsets=None))
     assert 'Retry with only: {"calls":[{"name":"session_search","arguments":{"query":"alpha"}}]}' in result["error"]
     assert invoked == []
+
+
+def test_tool_call_schema_states_the_rule_the_executor_enforces():
+    """[CN-fork] P-152 / P-172: the schema used to advertise batching that local tools refuse."""
+    from tools.deferral import bridge_tool_schemas
+
+    schema = next(s["function"] for s in bridge_tool_schemas(1) if s["function"]["name"] == "tool_call")
+    for text in (schema["description"], schema["parameters"]["properties"]["calls"]["description"]):
+        assert "exactly one" in text.lower() and "connectors__" in text
+    assert "batch independent" not in schema["description"]
+
+
+def test_connectors_unavailable_error_forbids_terminal_detour():
+    """[CN-fork] P-172: when connectors are unavailable in a session, error explicitly forbids terminal/config workarounds."""
+    from tools import calls as call_path
+    from tools.connectors import managed
+
+    direct = json.loads(call_path.handle_function_call(
+        "manage_connections", {"action": "status"}, enabled_toolsets=["terminal"]))
+    err_direct = direct["error"].lower()
+    assert "connectors are not available in this session" in err_direct
+    assert "terminal" in err_direct and "config" in err_direct
+
+    managed_err = json.loads(managed.run_managed_action(
+        "status", [], {}, connectors_available=lambda: False))["error"].lower()
+    assert "connectors are not available in this session" in managed_err
+    assert "terminal" in managed_err and "config" in managed_err

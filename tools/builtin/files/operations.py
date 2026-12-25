@@ -29,7 +29,7 @@ from agent.file_safety import get_write_denied_error
 from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
-    _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
+    _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination, summarize_unified_diff)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files import native as _native_io
@@ -1939,14 +1939,12 @@ class ShellFileOperations(FileOperations):
         verify_error = self._verify_patch_persisted(path, new_content)
         if verify_error is not None:
             return verify_error
-        # write_file already ran the lint delta on these bytes (pre = the raw read).
+        diff = self._unified_diff(content, new_content, path)
+        changed_lines, _ = summarize_unified_diff(diff)
         return PatchResult(
-            success=True, diff=self._unified_diff(content, new_content, path), files_modified=[path],
-            lint=write_result.lint,
-            note="\n".join(n for n in (*correction_notes, boundary_note([strategy])) if n) or None,
-            # From the internal write_file call, whose baseline was the pre-patch content.
-            lsp_diagnostics=write_result.lsp_diagnostics,
-            _writes=[(path, hashlib.sha256(data).hexdigest(), write_result._content_sha256)])
+            success=True, diff=diff, changed_lines=changed_lines or None, files_modified=[path],
+            lint=write_result.lint, note="\n".join(n for n in (*correction_notes, boundary_note([strategy])) if n) or None,
+            lsp_diagnostics=write_result.lsp_diagnostics, _writes=[(path, hashlib.sha256(data).hexdigest(), write_result._content_sha256)])
 
     def patch_v4a(self, patch_content: str) -> PatchResult:
         """Apply a V4A format patch (``*** Begin Patch`` / ``*** Update File:`` /

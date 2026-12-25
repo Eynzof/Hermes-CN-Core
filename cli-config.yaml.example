@@ -645,6 +645,24 @@ browser:
 # opt-in for interactive CLI/TUI/Desktop/ACP sessions, but default on for unattended
 # gateway/cron sessions where nobody is present to interrupt a model that
 # ignores loop warnings.
+# Exploration budget: nudges broad read/search streaks to focus or summarize.
+# hard_gate is opt-in (default false) so sessions are never blocked mid-task.
+exploration_budget:
+  enabled: true
+  soft_calls: 5
+  hard_calls: 10
+  search_repeat_limit: 2
+  file_read_repeat_limit: 2
+  reads_per_dir_limit: 6
+  hard_gate: false
+
+# Convergence gate: signals [converged] after an edit + passing verification command
+# (resets on each new user turn). hard_gate is opt-in (default false).
+convergence_gate:
+  enabled: true
+  max_calls: 2
+  hard_gate: false
+
 tool_loop_guardrails:
   warnings_enabled: true
   hard_stop_enabled: false
@@ -836,6 +854,8 @@ compression:
   # those cache breaks episodic (like a compression boundary) instead of
   # per-turn.
   proactive_prune_tokens: 0
+  # Runway (tokens) the prompt must regrow before another proactive prune may commit; 0 = trigger size.
+  proactive_prune_rearm_tokens: 0
 
   # The prune's summarize pass only touches tool results larger than this many
   # characters (clamped to >= 200 so a generated summary can't be
@@ -863,7 +883,22 @@ compression:
 # lost — the full result is on disk and readable with read_file.
 #
 # tool_budget:
-#   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
+#   mcp_result_size_chars: 50000   # legacy per-result spillover threshold for mcp_* tools
+#
+# token_budget:
+#   result_tokens: 12000           # per-result token cap (chars/4; 0 disables)
+#   turn_tokens: 48000             # per-turn aggregate token cap across all tool results
+#   preview_head_tokens: 500       # head preview tokens inside <persisted-output>
+#   preview_tail_tokens: 300       # tail preview tokens inside <persisted-output>
+#   mcp_result_tokens: 8000        # tighter token cap for mcp_* tools
+#   capture_bytes: 5000000         # raw capture window while executor owns bounding
+#   window_result_pct: 0.06        # context-window fraction for per-result cap
+#   window_turn_pct: 0.24          # context-window fraction for per-turn cap
+#   per_tool:
+#     skill_view: 24000            # per-tool token override (0 = uncapped/pinned)
+#
+# file_tools:
+#   patch_diff_mode: compact       # compact (default) | full | range
 
 # =============================================================================
 # Anthropic prompt caching TTL
@@ -1969,6 +2004,13 @@ delegation:
                                               # Stuck children are stopped by the inactivity guards instead.
   # max_concurrent_children: 10               # Max parallel child agents per batch (default: 10, floor: 1, no ceiling).
                                               # WARNING: values above 10 multiply API cost linearly.
+  # max_queued_children: 20                   # Bounded FIFO admission queue beyond max_concurrent_children (0 = disabled).
+  # release_slot_on_human_wait: true          # Release concurrency slot while awaiting human input.
+  # max_pending_human_escalations: 5          # Cap pending awaiting-human units before dequeues pause.
+  # child_soft_request_budget: 60             # Completed model calls before cache-safe wrap-up notice (0 = off).
+  # child_hard_request_budget: 120            # Hard request cap per child returning partial findings (0 = off).
+  # child_token_budget: 0                     # Optional child prompt+completion token ceiling (0 = off).
+  # child_budget_notice: true                 # Append wrap-up notice at soft request budget.
   # max_spawn_depth: 1                        # Delegation tree depth cap (floor: 1, no ceiling, default: 1 = flat).
                                               # Raise to 2 to allow workers to spawn their own subagents.
                                               # The runtime decides from depth which children may delegate.

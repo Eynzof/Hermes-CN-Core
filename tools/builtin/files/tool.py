@@ -27,9 +27,10 @@ from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.models import (
-    DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
+    DEFAULT_READ_LIMIT, MAX_SEARCH_CONTEXT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
+from tools.builtin.files.patch_compact import compact_patch_payload
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -54,9 +55,11 @@ logger = logging.getLogger(__name__)
 
 _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 
-# Read-size guard. Model-agnostic, so characters proxy tokens: 100K chars is
-# ~25-35K tokens across typical tokenisers. Configurable: file_read_max_chars.
-_DEFAULT_MAX_READ_CHARS = 100_000
+# Read-size guard. Model-agnostic, so characters proxy tokens: 48K chars is
+# ~12K tokens — balanced for desktop/coding sessions without flooding context.
+# Larger reads trim cleanly on a line boundary with a next_offset continuation.
+# Configurable: file_read_max_chars.
+_DEFAULT_MAX_READ_CHARS = 48_000
 _ARCHIVE_GUTTER_CHARS = 16  # '<n>|' line-number gutter plus newline, generously
 def _get_max_read_chars() -> int:
     """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid). No module
@@ -124,6 +127,20 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
 
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
+# A read returning more than this while leaving lines unread gets a one-line slice hint.
+_WIDE_READ_HINT_CHARS = 8_000
+
+
+def _note_wide_read_hint(result_dict: dict, read_chars: int, offset: int, end_line: int) -> None:
+    """One-line advisory when a read returned a wide slice that still leaves lines unread."""
+    total_lines = result_dict.get("total_lines")
+    if (read_chars > _WIDE_READ_HINT_CHARS and isinstance(total_lines, int)
+            and total_lines > end_line):
+        result_dict.setdefault("_hint", (
+            f"This read returned {read_chars:,} chars (lines {offset}-{end_line} of {total_lines}) "
+            "and every one of them is replayed on each later request. Read only the slice you "
+            f"need with offset/limit (e.g. offset={end_line + 1}, limit=120), or search_files for "
+            "the symbol first."))
 
 def _current_version_for_ops(
     resolved: str | None,
@@ -797,6 +814,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             end_line = offset + limit - 1
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
+        _note_wide_read_hint(result_dict, len(result.content or ""), offset, end_line)
         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
@@ -1196,6 +1214,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
+        if not result_dict.get("error"):
+            compact_patch_payload(result_dict, call_mode="patch" if shape is PatchShape.V4A else "replace")
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
@@ -1209,6 +1229,13 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
     """Search for content or files."""
     try:
         offset, limit = normalize_search_pagination(offset, limit)
+        try:
+            _raw_context = int(context)
+        except (TypeError, ValueError):
+            _raw_context = 0
+        _raw_context = max(0, _raw_context)
+        _context_clamped = _raw_context > MAX_SEARCH_CONTEXT
+        context = min(_raw_context, MAX_SEARCH_CONTEXT)
 
         # Pagination args (and order) are part of the key so paging through truncated
         # results doesn't trip the repeated-search guard.
@@ -1264,6 +1291,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         # present for a content search (an empty list when nothing matched) so code can iterate them,
         # beside the grouped keys existing cells already read.
         result_dict = result.to_dict(densify=True)
+        if _context_clamped:
+            result_dict["_note"] = (
+                f"context was clamped from {_raw_context} to {MAX_SEARCH_CONTEXT} lines. "
+                "For a larger block, read the file with read_file(offset=..., limit=...) at the matched line."
+            )
         if is_programmatic_read() and not result_dict.get("error"):
             if target == "files":
                 result_dict.setdefault("files", [])
@@ -1366,7 +1398,7 @@ READ_FILE_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed); negative reads the last N lines", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": 2000, "maximum": 2000}
         },
         "required": ["path"]
     }

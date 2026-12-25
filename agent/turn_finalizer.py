@@ -132,7 +132,24 @@ def _resolve_budget_fallback(
         api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0
     )
     preserved_verification_fallback = False
-    if (
+    _delegation_capped = bool(getattr(agent, "_delegation_request_budget_enforced", False)) and (
+        budget_exhausted or getattr(agent, "_delegation_budget_exhausted", False)
+    )
+    if _delegation_capped and not interrupted and not failed:
+        _turn_exit_reason = "budget_exhausted"
+        if final_response is None:
+            from session_rules.turns import flatten_message_text
+            partial = next(
+                (t for m in reversed(messages or [])
+                 if isinstance(m, dict) and m.get("role") == "assistant"
+                 and (t := flatten_message_text(m.get("content")).strip())),
+                "",
+            )
+            final_response = partial or (
+                f"Delegation request/token budget exhausted after {api_call_count} API call(s); "
+                "returning partial work."
+            )
+    elif (
         final_response is None and budget_exhausted and not interrupted and not failed
         and str(_turn_exit_reason) in {"unknown", "budget_exhausted"}
     ):
@@ -917,6 +934,16 @@ def finalize_turn(
         agent, original_user_message=original_user_message, final_response=final_response,
         interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
         review_skills=_should_review_skills, vetoed=vetoed,
+    )
+
+    # External constraint ledger: deterministic post-turn extraction from authenticated user text
+    # (compression.ledger_extraction). Never raises; tool-role/assistant prose never enters.
+    from agent.constraint_ledger import maybe_extract_from_turn
+    maybe_extract_from_turn(
+        getattr(agent, "session_id", None),
+        {"role": "user", "content": original_user_message},
+        enabled=bool(getattr(agent, "_compression_ledger_extraction", True)),
+        vetoed=bool(vetoed),
     )
 
     # compression.prepare_ahead (default on): near the trigger, write the next compaction summary

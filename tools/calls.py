@@ -15,7 +15,9 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any, Optional
 
+from agent.tool_search_activation import direct_call_gate
 from tools import context as tool_context, schemas
+from tools.connectors.run import CONNECTORS_UNAVAILABLE_IN_SESSION_MSG
 from tools.arg_coercion import coerce_tool_args, repair_tool_arg_keys_and_notify, unwrap_nested_arguments
 from tools.context import CallIds
 from tools.registry import registry, tool_error
@@ -73,6 +75,20 @@ _LEGACY_TOOL_ALIASES: dict[str, str] = {
 
 
 _READ_SEARCH_TOOLS = {"read_file", "search_files"}
+
+
+def _pre_route_refusal(
+    function_name: str, *, session_key: Any, enabled_tools: Optional[list[str]],
+) -> Optional[str]:
+    """Refusal JSON for hosted allowlist or hidden-tool config before routing."""
+    if refusal := tool_context.hosted_tool_refusal(function_name):
+        return tool_error(refusal)
+    if gate_refusal := direct_call_gate(
+        function_name, session_key=session_key, enabled_tools=enabled_tools,
+    ):
+        gate_msg, gate_type = gate_refusal
+        return tool_error(gate_msg, error_type=gate_type)
+    return None
 
 
 def _tool_result_observer_fields(tool_name: str, result: Any) -> tuple[str, Optional[str], Optional[str]]:
@@ -218,7 +234,7 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
         return tool_error(err or "tool_call could not be resolved"), None
     if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
         if not ts.connections_in_scope(current_defs):
-            return tool_error("Connectors are not available in this session."), None
+            return tool_error(CONNECTORS_UNAVAILABLE_IN_SESSION_MSG), None
         return None, (underlying_name, underlying_args, False)
     # Defense in depth: resolve_underlying_call only checks the global
     # registry; also require membership in the session-scoped catalog.
@@ -425,10 +441,10 @@ def handle_function_call(
     function_name = _LEGACY_TOOL_ALIASES.get(function_name, function_name)
     ids = CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id)
     start = time.monotonic()
-    if refusal := tool_context.hosted_tool_refusal(function_name):
-        # Callers outside the agent loop (execute_code RPC, the session kernel, the MCP bridge,
-        # connector batches) meet the same allowlist before bridges, connectors or the registry.
-        return tool_error(refusal)
+    if pre_refusal := _pre_route_refusal(
+        function_name, session_key=session_id or task_id, enabled_tools=enabled_tools,
+    ):
+        return pre_refusal
 
     def _emit(result: Any, **extra: Any) -> Any:
         """Emit post_tool_call with this call's identity fields; returns *result*."""
@@ -474,7 +490,7 @@ def handle_function_call(
     from tools.connectors.gateway.names import parse_connector_name
     if function_name == "manage_connections" or is_connector_name(function_name):
         if "manage_connections" not in _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True):
-            return _emit(tool_error("Connectors are not available in this session."))
+            return _emit(tool_error(CONNECTORS_UNAVAILABLE_IN_SESSION_MSG))
         if is_connector_name(function_name) and parse_connector_name(function_name) is None:
             return _emit(tool_error("Malformed connector tool name; expected connectors__<connector>__{tool}."))
 

@@ -105,6 +105,7 @@ tiers on the next assembly.
 
 ```yaml
 tools:
+  freeze_per_compaction_window: true  # freeze tools[] mid-window; deliver MCP changes as a trailing note
   tool_search:
     enabled: auto       # auto (default), on, or off
     threshold_pct: 5    # listing budget as a percentage of context
@@ -112,6 +113,11 @@ tools:
     max_search_limit: 25
     listing: auto       # embed a grouped name+description catalog manifest
     listing_max_tokens: 4000
+    surface_budget_tokens: 10000
+    surface_context_ratio: 0.10
+    exposure: {}        # per-tool or per-source overrides: direct | deferred | codemode | hidden
+    always_load: []     # tool names pinned direct (beats default defer and surface budget)
+    hidden: []          # tool names completely hidden from tools[], search, and direct calls
     defer:              # replace the curated default; [] keeps every tool eager
       - computer_use
       - session_search

@@ -393,6 +393,40 @@ def get_all_tool_names() -> list[str]:
     return registry.get_all_tool_names()
 
 
+def deferred_tool_names(
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
+    quiet_mode: bool = True,
+) -> frozenset[str]:
+    """Tool names reachable on demand behind the Tool Search bridge for this session scope."""
+    try:
+        from tools.deferral import (  # health: allow PLC0415 -- deferral imports tools.schemas transitively
+            _resolve_active_context_length,
+            assemble_tool_defs,
+            load_config_readonly,
+        )
+
+        cfg = load_config_readonly()
+        if cfg.enabled == "off":
+            return frozenset()
+        raw_defs = get_tool_definitions(
+            enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets,
+            quiet_mode=quiet_mode,
+            skip_tool_search_assembly=True,
+        ) or []
+        if not raw_defs:
+            return frozenset()
+        assembly = assemble_tool_defs(
+            raw_defs,
+            context_length=_resolve_active_context_length(),
+            config=cfg,
+        )
+        return frozenset(assembly.deferred_names) if assembly.activated else frozenset()
+    except Exception:  # health: allow BLE001 -- fail closed to empty set; visible tools still apply
+        return frozenset()
+
+
 def get_toolset_for_tool(tool_name: str) -> Optional[str]:
     return registry.get_toolset_for_tool(tool_name)
 

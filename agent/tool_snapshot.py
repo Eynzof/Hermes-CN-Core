@@ -8,6 +8,7 @@ import threading
 from collections import OrderedDict
 from typing import Optional
 
+from agent.tool_search_activation import sync_deferred_tool_names
 from tools.user_device.schema import apply_device_parameter
 
 logger = logging.getLogger("tools.mcp.client")
@@ -153,7 +154,17 @@ def refresh_agent_mcp_tools(
     from tools.schemas import get_tool_definitions
     from tools.registry import registry
     from tools.toolsets import agent_tool_surface, tool_selection_key
+    from agent.mcp_tools_delta import (  # health: allow PLC0415 -- keep tool_snapshot import light
+        freeze_per_compaction_window_enabled,
+        is_window_frozen,
+        stage_tools_index_note,
+        unfreeze_window_tools,
+    )
     enabled, disabled = _resolve_refresh_toolsets(agent, enabled_override, disabled_override)
+    if not preserve_prefix:
+        # Explicit reload / compaction boundary / pre-first-turn rebuild: the cached prefix is
+        # already broken by the caller, so a rebuilt array starts a fresh compaction window.
+        unfreeze_window_tools(agent)
     # Generation captured BEFORE the slow get_tool_definitions call (a slower caller holding an
     # OLDER set must not clobber a newer one); definitions computed OUTSIDE the lock.
     snapshot_generation = registry._generation
@@ -165,6 +176,11 @@ def refresh_agent_mcp_tools(
     # Post-build families re-appended on LOCALS only; live attributes untouched until publish.
     staged_engine_names = _reinject_post_build_tools(agent, new_defs, new_names)
     _reinject_authorized_dynamic_tools(agent, new_defs, new_names)
+    if preserve_prefix and is_window_frozen(agent) and freeze_per_compaction_window_enabled():
+        # Mid-window registry change: tools[] stays frozen and the difference rides the
+        # cumulative trailing user-message note instead of rewriting the cached request prefix.
+        stage_tools_index_note(agent, new_defs)
+        return set()
     # Registry membership is read OUTSIDE ``_agent_tools_lock``: taking ``registry._lock``
     # under the tools lock would be the first nesting of the two.
     prefix_registered: Optional[set] = None
@@ -192,6 +208,7 @@ def refresh_agent_mcp_tools(
         if getattr(agent, "_delegation_backend", None) != backend_before:
             persist_agent_tool_names(agent)  # only the backend moved (two backends build one schema): pin it
         return set()
+    sync_deferred_tool_names(agent, enabled, disabled)
     persist_agent_tool_names(agent)  # re-pin so a rebuild after agent-cache eviction restores this order
     return added
 

@@ -159,10 +159,14 @@ def run_tool_round(
     agent._uniquify_tool_call_ids(assistant_message.tool_calls, taken=taken)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
-    # matching result) while only valid ones dispatch.
+    # matching result) while only valid, unblocked ones dispatch.
+    _window_added = set(getattr(agent, "_window_added_tools", None) or ())
+    _accepted_names = set(agent.valid_tool_names) | _window_added
+    _blocked_ids = set(_tvv.blocked_results)
     _invalid_batch_calls = [
-        tc for tc in assistant_message.tool_calls if tc.function.name not in agent.valid_tool_names
-    ] if _tvv.mixed_invalid_batch else []
+        tc for tc in assistant_message.tool_calls
+        if id(tc) in _blocked_ids or tc.function.name not in _accepted_names
+    ] if (_tvv.mixed_invalid_batch or _blocked_ids) else []
 
     assistant_msg, duplicate_previous_interim = stage_tool_call_message(
         agent, assistant_message=assistant_message, finish_reason=finish_reason, messages=messages
@@ -175,19 +179,19 @@ def run_tool_round(
     )
     append_message(messages, assistant_msg)
 
-    # Mixed batch: error-result invalid calls and drop them from execution.
+    # Mixed batch: error-result invalid/blocked calls and drop them from execution.
     if _invalid_batch_calls:
         for tc in _invalid_batch_calls:
             append_message(messages, {
                 "role": "tool",
                 "name": tc.function.name,
                 "tool_call_id": coalesce_tool_call_id(tc),
-                "content": _invalid_tool_name_error_content(
-                    tc.function.name, agent.valid_tool_names
-                ),
+                "content": _tvv.blocked_results.get(id(tc))
+                or _invalid_tool_name_error_content(tc.function.name, agent.valid_tool_names),
             })
         assistant_message.tool_calls = [
-            tc for tc in assistant_message.tool_calls if tc.function.name in agent.valid_tool_names
+            tc for tc in assistant_message.tool_calls
+            if id(tc) not in _blocked_ids and tc.function.name in _accepted_names
         ]
 
     # Persist the tool-call turn before any tool side effects so resume sees the executed

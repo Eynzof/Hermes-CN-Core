@@ -119,7 +119,7 @@ def _file_items(block: str, sources: Sequence[dict[str, Any]]) -> list[_Item]:
 
 
 def _skill_items(section: str) -> list[_Item]:
-    from hermes_cli.prompt_size import _compute_skills_breakdown
+    from hermes_cli.prompt_size import _NAMES_ONLY_LINE_RE, _compute_skills_breakdown
     block = _skills_block(section)
     if not block:
         return []
@@ -130,6 +130,11 @@ def _skill_items(section: str) -> list[_Item]:
         if row.startswith("- "):
             name = row[2:].partition(": ")[0].strip()
             lines[name], categories[name] = row, category if line.startswith("    ") else name
+        elif (compact_match := _NAMES_ONLY_LINE_RE.match(line)) is not None:
+            head = line.split("[names only]:", 1)[0].strip()
+            row_cat = head or category
+            for name in (n.strip() for n in compact_match.group("names").split(",") if n.strip()):
+                categories.setdefault(name, row_cat)
         elif line.startswith("  ") and row.endswith(":"):
             category = row[:-1]
     items = []

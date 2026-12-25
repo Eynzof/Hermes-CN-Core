@@ -25,6 +25,7 @@ logger = logging.getLogger("run_agent")
 
 _NOTE_PREFIX = "[System: The skills available in this conversation changed after its system prompt was built."
 _ADDED_HEAD = "Now available (load with skill_view(name) when relevant, like the skills listed in the system prompt):"
+_CHANGED_HEAD = "Descriptions updated (re-read before relying on the old summary; load with skill_view(name)):"
 _REMOVED_HEAD = "No longer available:"
 _ACCURATE_AGAIN = " The skills listed in the system prompt are accurate again; earlier skill-change notes are superseded."
 _ROW = "    - "
@@ -32,7 +33,18 @@ _ROW = "    - "
 _BLOCK_RE = re.compile(r"<available_skills>\n?(.*?)</available_skills>", re.DOTALL)
 _NAMES_ONLY_RE = re.compile(r"\[names only\]:\s*(.+)$")
 
-_Delta = tuple[frozenset, frozenset]
+# (added rows {name: normalized_row}, removed names, changed rows {name: normalized_row})
+_Delta = tuple[dict[str, str], frozenset, dict[str, str]]
+
+
+def _norm_row(line: str, name: str = "") -> str:
+    """Canonical row text: stripped ``- name: desc`` (``""`` for bare ``- name`` / names-only)."""
+    text = line.strip() if isinstance(line, str) else ""
+    if not text:
+        return ""
+    if name and text == f"- {name}":
+        return ""
+    return text
 
 
 def _row_name(line: str) -> str:
@@ -43,7 +55,7 @@ def _row_name(line: str) -> str:
 
 def index_entries(prompt: Any) -> dict[str, str]:
     """``{name: index row}`` for every skill in ``prompt``'s ``<available_skills>`` block; names-only
-    category rows (focus mode) map to ``""``. ``{}`` without a block."""
+    category rows (focus mode or budget overflow) map to ``""``. ``{}`` without a block."""
     match = _BLOCK_RE.search(prompt) if isinstance(prompt, str) else None
     entries: dict[str, str] = {}
     for line in match.group(1).splitlines() if match else ():
@@ -55,14 +67,24 @@ def index_entries(prompt: Any) -> dict[str, str]:
     return entries
 
 
-def _render(added: dict[str, str], removed: set[str]) -> str:
-    if not added and not removed:
+def _row_line(name: str, row: str) -> str:
+    text = _norm_row(row, name)
+    if text.startswith("- "):
+        return _ROW + text[2:]
+    return _ROW + (text or name)
+
+
+def _render(added: dict[str, str], removed: set[str], changed: dict[str, str] | None = None) -> str:
+    changed = changed or {}
+    if not added and not removed and not changed:
         return f"{_NOTE_PREFIX}{_ACCURATE_AGAIN}]"
     parts = [_NOTE_PREFIX]
     if added:
         # Rows re-indented to _ROW: a one-skill category's row sits at category depth in the index,
         # and _parse reads names back only from _ROW lines.
-        parts += [_ADDED_HEAD, *(_ROW + (added[name].lstrip() or f"- {name}")[2:] for name in sorted(added))]
+        parts += [_ADDED_HEAD, *(_row_line(name, added[name]) for name in sorted(added))]
+    if changed:
+        parts += [_CHANGED_HEAD, *(_row_line(name, changed[name]) for name in sorted(changed))]
     if removed:
         parts.append(f"{_REMOVED_HEAD} {', '.join(sorted(removed))}")
     return "\n".join(parts) + "]"
@@ -71,19 +93,30 @@ def _render(added: dict[str, str], removed: set[str]) -> str:
 def _parse(note: str) -> _Delta:
     """Inverse of :func:`_render` for the text that follows ``_NOTE_PREFIX``."""
     lines = note.split("\n")
-    added: set[str] = set()
-    if _ADDED_HEAD in lines[1:2]:
-        for line in lines[2:]:
-            if not line.startswith(_ROW):
-                break
-            added.add(_row_name(line.removesuffix("]")))
+    added: dict[str, str] = {}
+    changed: dict[str, str] = {}
     removed: set[str] = set()
+    section = None
     for line in lines[1:]:
+        if line == _ADDED_HEAD:
+            section = "added"
+            continue
+        if line == _CHANGED_HEAD:
+            section = "changed"
+            continue
         if line.startswith(_REMOVED_HEAD):
             tail = line[len(_REMOVED_HEAD):].removesuffix("]")
             removed = {n.strip() for n in tail.split(",") if n.strip()}
-            break
-    return frozenset(added), frozenset(removed)
+            section = None
+            continue
+        if section in ("added", "changed") and line.startswith(_ROW):
+            raw = line.removesuffix("]")
+            name = _row_name(raw)
+            if name:
+                (added if section == "added" else changed)[name] = _norm_row(raw, name)
+            continue
+        section = None
+    return added, frozenset(removed), changed
 
 
 def _announced(conversation_history: Any) -> _Delta:
@@ -96,7 +129,29 @@ def _announced(conversation_history: Any) -> _Delta:
         text = (sidecar if isinstance(sidecar, str) else "") + "\n" + flatten_message_text(msg.get("content"))
         if _NOTE_PREFIX in text:
             return _parse(text.rsplit(_NOTE_PREFIX, 1)[1])
-    return frozenset(), frozenset()
+    return {}, frozenset(), {}
+
+
+def _normalized_entries(entries: dict[str, str]) -> dict[str, str]:
+    return {name: _norm_row(row, name) for name, row in entries.items()}
+
+
+def _full_diff(stored: dict[str, str], current: dict[str, str]) -> tuple[dict[str, str], set[str], dict[str, str]]:
+    added = {name: row for name, row in current.items() if name not in stored}
+    removed = set(stored) - set(current)
+    changed = {name: current[name] for name in stored.keys() & current.keys() if stored[name] != current[name]}
+    return added, removed, changed
+
+
+def _model_known(stored: dict[str, str], delta: _Delta) -> dict[str, str]:
+    """What the model believes it can load: the prompt's index amended by the told delta."""
+    added, removed, changed = delta
+    known = dict(stored)
+    for name in removed:
+        known.pop(name, None)
+    known.update(added)
+    known.update(changed)
+    return known
 
 
 def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) -> bool:
@@ -109,30 +164,35 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     back from the transcript; those modes skip it, like the surface-switch note."""
     if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
         return False
-    stored = index_entries(prompt)
-    if not stored:
+    raw_stored = index_entries(prompt)
+    if not raw_stored:
         return False
     try:
         from agent.system_prompt import _skills_prompt
-        current = index_entries(_skills_prompt(agent))
+        raw_current = index_entries(_skills_prompt(agent))
     except Exception:
         logger.debug("skills index delta: current index unavailable", exc_info=True)
         return False
+    stored = _normalized_entries(raw_stored)
+    current = _normalized_entries(raw_current)
     told = getattr(agent, "_skills_index_told", None)
     key = hash(prompt)
-    told_added, told_removed = told[1] if isinstance(told, tuple) and told[0] == key else _announced(conversation_history)
+    if isinstance(told, tuple) and len(told) >= 2 and told[0] == key and isinstance(told[1], tuple) and len(told[1]) == 3:
+        told_delta = told[1]
+    else:
+        told_delta = _announced(conversation_history)
     # What the model believes it can load: the prompt's index as amended by the newest note. A rebuilt
     # prompt (compaction) that now lists what an earlier note announced needs no further note.
-    if (set(stored) | told_added) - told_removed == set(current):
-        agent._skills_index_told = (key, (told_added, told_removed))
+    if _model_known(stored, told_delta) == current:
+        added, removed, changed = _full_diff(stored, current)
+        agent._skills_index_told = (key, (added, frozenset(removed), changed))
         return False
-    added = {name: row for name, row in current.items() if name not in stored}
-    removed = set(stored) - set(current)
-    agent._skills_index_told = (key, (frozenset(added), frozenset(removed)))
-    agent._skills_index_note = _render(added, removed)
+    added, removed, changed = _full_diff(stored, current)
+    agent._skills_index_told = (key, (added, frozenset(removed), changed))
+    agent._skills_index_note = _render(added, removed, changed)
     logger.info(
-        "Session %s: skills changed (+%d/-%d) since the system prompt was built; delivering the "
+        "Session %s: skills changed (+%d/~%d/-%d) since the system prompt was built; delivering the "
         "change as a turn note (prefix cache preserved).",
-        getattr(agent, "session_id", None), len(added), len(removed),
+        getattr(agent, "session_id", None), len(added), len(changed), len(removed),
     )
     return True

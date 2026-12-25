@@ -1458,6 +1458,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        "catalog_budget_pct": 2.0,  # [CN-fork] P-170: % of context for skill index (0 disables budgeting)
+        "catalog_max_tokens": 5000,  # absolute token cap for skill index (0 restores legacy order)
+        "catalog_desc_max_chars": 1024,  # max chars per budgeted skill description (60..2048)
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
@@ -1996,46 +1999,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Working-set core tools stay eager, while the explicit ``defer`` list below
     # may include cold, event-triggered built-ins as well as plugin/MCP tools.
     "tools": {
+        "freeze_per_compaction_window": True,  # [CN-fork] P-169: freeze tools[] mid-window; MCP changes ride turn notes
         "tool_search": {
-            # Tiered: tier 0 (no deferred tools) = everything eager; tier 1 = bridge + a
-            # name+description manifest when it fits the budget (degrades to names-only); tier 2
-            # (over budget even names-only, e.g. ~3,300-tool APIs) = bare bridge + a
-            # one-line-per-server summary (name + tool count). "auto"|"on" = activate when at least
-            # one deferred tool exists ("auto" is an alias of "on" today, reserved for a future
-            # budget-gated mode; keep it the default so explicit "on"/"off" pins are unaffected).
-            # "off" = pass-through, no bridge.
+            # Tiered disclosure ("auto"|"on" = bridge when any tool defers; "off" = passthrough).
             "enabled": "auto",
-            # Listing budget as % of the model's context length; effective budget = min(this % of
-            # context, listing_max_tokens). Range 0..100.
-            "threshold_pct": 5,
-            # Hits per query when the model omits `limit`. Range 1..max_search_limit.
-            "search_default_limit": 5,
-            # Hard upper bound the model may request via `limit` (per query). Range 1..50.
-            "max_search_limit": 25,
-            # Catalog listing embedded in the bridge description (name + first sentence ≤60 chars,
-            # grouped by server/toolset). "auto" = include when it fits (falls back to names-only,
-            # then bare tier-2 bridge); "on" = same rendering, explicit intent; "off" = always the
-            # bare bridge.
-            "listing": "auto",
-            # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
-            # Range 200..60000.
-            "listing_max_tokens": 4000,
-            # CN fork (P-089): servers with more tools than this are listed as one
-            # summary line (name, tool count, common topics) instead of every tool
-            # name, so a large MCP server stays lazily loaded. 0 = no cap.
-            "listing_max_tools_per_group": 40,
-            # Tools replaced by the bridge by default. This list intentionally includes cold,
-            # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
-            # tool eager. The runtime fallback in tools/deferral.py derives from this value.
+            "threshold_pct": 5,  # listing budget as % of context (0..100)
+            "search_default_limit": 5,  # default hits per query (1..max_search_limit)
+            "max_search_limit": 25,  # upper bound on per-query `limit` (1..50)
+            "listing": "auto",  # "auto"|"on" embeds catalog manifest in tool_search; "off" = bare bridge
+            "listing_max_tokens": 4000,  # absolute listing token cap (200..60000)
+            "listing_max_tools_per_group": 40,  # [CN-fork] P-089: summarize servers with >N tools (0 = no cap)
+            # Curated default deferred tools; an explicit list replaces it wholesale ([] = all eager).
             "defer": [
                 "computer_use", "session_search", "image_generate",
                 "todo_list", "process_manage", "cronjob_manage", "browser_vault", "text_to_speech",
                 "manage_connections",  # [CN-fork] P-152
-                # Desktop GUI surface (desktop_ui, project and catalog toolsets)
                 "drive_preview", "gui_tour", "desktop_preview", "annotate_preview", "manage_catalog",
                 "show_tip", "desktop_project", "close_terminal",
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
+            "surface_budget_tokens": 10000,  # [CN-fork] P-171: whole-surface token cap (0 disables)
+            "surface_context_ratio": 0.10,  # whole-surface context fraction
+            "exposure": {},  # per-tool/per-source override: direct | deferred | codemode | hidden
+            "always_load": [],  # tool names pinned direct
+            "hidden": [],  # tool names completely hidden from tools[], search, and direct calls
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires

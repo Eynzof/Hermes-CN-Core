@@ -235,6 +235,27 @@ class UsageAnalytics(Protocol):
         """Per-call usage rows with a task of the sessions grouped by (``model``, ``task``, ``billing_provider``), ordered by input plus output tokens descending, ties unordered: the four token sums, ``estimated_cost``, ``sessions`` (distinct), ``api_calls`` and ``last_used_at``. ``[]`` on a store that predates the task dimension."""
         ...
 
+    def usage_daily_breakdown(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+        """[CN-fork] P-183: sessions grouped by local calendar day (``day``, ``YYYY-MM-DD``), ordered by day, with all token sums (including ``cache_write_tokens``) and ``api_calls`` coalesced to 0."""
+        ...
+
+    def usage_by_model_provider(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+        """[CN-fork] P-183: sessions with a non-empty model grouped by (``model``, ``provider``), ordered by input plus output tokens descending, with all five token sums and ``api_calls`` coalesced to 0."""
+        ...
+
+    def top_usage_sessions(self, *, started_after: float, limit: int = 50) -> list[dict[str, JsonValue]]:
+        """[CN-fork] P-183: bounded top sessions in the window ordered by input plus output tokens descending, then ``api_calls`` and ``started_at`` descending, carrying desktop analytics fields with numeric counts coalesced to 0."""
+        ...
+
+    def usage_window_totals(
+        self,
+        *,
+        started_after: float,
+        started_before: Optional[float] = None,
+    ) -> dict[str, JsonValue]:
+        """[CN-fork] P-183: single-row totals over ``started_at > started_after`` (and ``started_at <= started_before`` when bounded) with all numeric sums coalesced to 0 plus derived ``total_tokens``, ``total_cache_write`` and ``avg_tokens_per_session``."""
+        ...
+
     # ── insights reads: sessions started at or after ``started_since`` ────────
 
     def insight_sessions(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:

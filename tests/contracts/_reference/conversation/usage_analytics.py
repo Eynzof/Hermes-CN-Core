@@ -91,7 +91,12 @@ class InMemoryUsageAnalytics:
         for stored in self._backend.scope_store(scope).get("sessions", {}).values():
             record = self._backend.sessions._record(scope, stored, resolve_tool_pin=False)
             row = {name: getattr(record, name) for name in _SESSION_COLUMNS[1:]}
-            row.update(id=str(record.session_id), created_source=record.created_source, reasoning_tokens=record.reasoning_tokens)
+            row.update(
+                id=str(record.session_id),
+                created_source=record.created_source,
+                reasoning_tokens=record.reasoning_tokens,
+                title=record.title,
+            )
             row.update({name: stored[name] for name in _ROW_COUNTERS if name in stored})
             rows.append(row)
         return rows
@@ -237,6 +242,89 @@ class InMemoryUsageAnalytics:
             }
             for (model, task, provider), rows in _group(calls, lambda row: (row["model"], row["task"], row["billing_provider"])).items()
         ])
+
+    def usage_daily_breakdown(self, *, started_after: float) -> list[dict[str, Any]]:
+        days = _group(self._started_after(started_after), lambda row: time.strftime("%Y-%m-%d", time.localtime(row["started_at"])))
+        return [
+            {
+                "day": day,
+                **{name: _sum_or_zero(row[name] for row in rows) for name in _TOKENS},
+                "estimated_cost": _sum_or_zero(row["estimated_cost_usd"] for row in rows),
+                "actual_cost": _sum_or_zero(row["actual_cost_usd"] for row in rows),
+                "sessions": len(rows),
+                "api_calls": _sum_or_zero(row["api_call_count"] for row in rows),
+            }
+            for day, rows in sorted(days.items())
+        ]
+
+    def usage_by_model_provider(self, *, started_after: float) -> list[dict[str, Any]]:
+        grouped = _group(
+            (row for row in self._started_after(started_after) if row["model"]),
+            lambda row: (row["model"], row["billing_provider"] or ""),
+        )
+        rows = [
+            {
+                "model": model,
+                "provider": provider,
+                **{name: _sum_or_zero(row[name] for row in group_rows) for name in _TOKENS},
+                "estimated_cost": _sum_or_zero(row["estimated_cost_usd"] for row in group_rows),
+                "sessions": len(group_rows),
+                "api_calls": _sum_or_zero(row["api_call_count"] for row in group_rows),
+            }
+            for (model, provider), group_rows in grouped.items()
+        ]
+        return sorted(
+            rows,
+            key=lambda row: (-(row["input_tokens"] + row["output_tokens"]), -row["api_calls"], row["model"], row["provider"]),
+        )
+
+    def top_usage_sessions(self, *, started_after: float, limit: int = 50) -> list[dict[str, Any]]:
+        bounded_limit = max(1, min(int(limit), 200))
+        rows = [
+            {
+                "session_id": row["id"],
+                "title": row["title"],
+                "model": row["model"],
+                "provider": row["billing_provider"] or "",
+                "started_at": row["started_at"],
+                "ended_at": row["ended_at"],
+                **{name: row[name] or 0 for name in _TOKENS},
+                "api_calls": row["api_call_count"] or 0,
+            }
+            for row in self._started_after(started_after)
+        ]
+        rows.sort(
+            key=lambda row: (-(row["input_tokens"] + row["output_tokens"]), -row["api_calls"], -row["started_at"], row["session_id"]),
+        )
+        return rows[:bounded_limit]
+
+    def usage_window_totals(
+        self,
+        *,
+        started_after: float,
+        started_before: Optional[float] = None,
+    ) -> dict[str, Any]:
+        rows = [
+            row for row in self._started_after(started_after)
+            if started_before is None or row["started_at"] <= started_before
+        ]
+        total_input = _sum_or_zero(row["input_tokens"] for row in rows)
+        total_output = _sum_or_zero(row["output_tokens"] for row in rows)
+        total_tokens = total_input + total_output
+        total_sessions = len(rows)
+        return {
+            "total_input": total_input,
+            "total_output": total_output,
+            "total_tokens": total_tokens,
+            "total_cache_read": _sum_or_zero(row["cache_read_tokens"] for row in rows),
+            "total_cache_write": _sum_or_zero(row["cache_write_tokens"] for row in rows),
+            "total_reasoning": _sum_or_zero(row["reasoning_tokens"] for row in rows),
+            "total_estimated_cost": _sum_or_zero(row["estimated_cost_usd"] for row in rows),
+            "total_actual_cost": _sum_or_zero(row["actual_cost_usd"] for row in rows),
+            "total_sessions": total_sessions,
+            "total_api_calls": _sum_or_zero(row["api_call_count"] for row in rows),
+            "avg_tokens_per_session": total_tokens / total_sessions if total_sessions else 0,
+        }
 
     # ── insights reads ────────────────────────────────────────────────────────
 

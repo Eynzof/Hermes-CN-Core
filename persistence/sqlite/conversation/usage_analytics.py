@@ -298,6 +298,117 @@ class SQLiteUsageAnalytics:
                     raise
                 return []  # a store from before the task dimension
 
+    def usage_daily_breakdown(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            return [dict(r) for r in conn.execute("""
+                SELECT date(started_at, 'unixepoch', 'localtime') AS day,
+                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                       COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost,
+                       COALESCE(SUM(actual_cost_usd), 0) AS actual_cost,
+                       COUNT(*) AS sessions,
+                       COALESCE(SUM(api_call_count), 0) AS api_calls
+                FROM sessions
+                WHERE started_at > ?
+                GROUP BY day
+                ORDER BY day
+            """, (started_after,)).fetchall()]
+
+    def usage_by_model_provider(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            return [dict(r) for r in conn.execute("""
+                SELECT model,
+                       COALESCE(billing_provider, '') AS provider,
+                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                       COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost,
+                       COUNT(*) AS sessions,
+                       COALESCE(SUM(api_call_count), 0) AS api_calls
+                FROM sessions
+                WHERE started_at > ? AND model IS NOT NULL AND model != ''
+                GROUP BY model, COALESCE(billing_provider, '')
+                ORDER BY COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) DESC,
+                         COALESCE(SUM(api_call_count), 0) DESC,
+                         model ASC,
+                         provider ASC
+            """, (started_after,)).fetchall()]
+
+    def top_usage_sessions(self, *, started_after: float, limit: int = 50) -> list[dict[str, JsonValue]]:
+        bounded_limit = max(1, min(int(limit), 200))
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            return [dict(r) for r in conn.execute("""
+                SELECT id AS session_id,
+                       title,
+                       model,
+                       COALESCE(billing_provider, '') AS provider,
+                       started_at,
+                       ended_at,
+                       COALESCE(input_tokens, 0) AS input_tokens,
+                       COALESCE(output_tokens, 0) AS output_tokens,
+                       COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+                       COALESCE(cache_write_tokens, 0) AS cache_write_tokens,
+                       COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                       COALESCE(api_call_count, 0) AS api_calls
+                FROM sessions
+                WHERE started_at > ?
+                ORDER BY COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) DESC,
+                         COALESCE(api_call_count, 0) DESC,
+                         started_at DESC,
+                         id ASC
+                LIMIT ?
+            """, (started_after, bounded_limit)).fetchall()]
+
+    def usage_window_totals(
+        self,
+        *,
+        started_after: float,
+        started_before: Optional[float] = None,
+    ) -> dict[str, JsonValue]:
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            if started_before is None:
+                row = dict(conn.execute("""
+                    SELECT COALESCE(SUM(input_tokens), 0) AS total_input,
+                           COALESCE(SUM(output_tokens), 0) AS total_output,
+                           COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read,
+                           COALESCE(SUM(cache_write_tokens), 0) AS total_cache_write,
+                           COALESCE(SUM(reasoning_tokens), 0) AS total_reasoning,
+                           COALESCE(SUM(estimated_cost_usd), 0) AS total_estimated_cost,
+                           COALESCE(SUM(actual_cost_usd), 0) AS total_actual_cost,
+                           COUNT(*) AS total_sessions,
+                           COALESCE(SUM(api_call_count), 0) AS total_api_calls
+                    FROM sessions
+                    WHERE started_at > ?
+                """, (started_after,)).fetchone())
+            else:
+                row = dict(conn.execute("""
+                    SELECT COALESCE(SUM(input_tokens), 0) AS total_input,
+                           COALESCE(SUM(output_tokens), 0) AS total_output,
+                           COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read,
+                           COALESCE(SUM(cache_write_tokens), 0) AS total_cache_write,
+                           COALESCE(SUM(reasoning_tokens), 0) AS total_reasoning,
+                           COALESCE(SUM(estimated_cost_usd), 0) AS total_estimated_cost,
+                           COALESCE(SUM(actual_cost_usd), 0) AS total_actual_cost,
+                           COUNT(*) AS total_sessions,
+                           COALESCE(SUM(api_call_count), 0) AS total_api_calls
+                    FROM sessions
+                    WHERE started_at > ? AND started_at <= ?
+                """, (started_after, started_before)).fetchone())
+        total_tokens = (row["total_input"] or 0) + (row["total_output"] or 0)
+        total_sessions = row["total_sessions"] or 0
+        row["total_tokens"] = total_tokens
+        row["avg_tokens_per_session"] = total_tokens / total_sessions if total_sessions else 0
+        return row
+
     # ── insights reads ────────────────────────────────────────────────────────
 
     def insight_sessions(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:

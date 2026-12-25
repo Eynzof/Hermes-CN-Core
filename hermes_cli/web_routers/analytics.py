@@ -15,7 +15,7 @@ from hermes_cli.config import get_config_path, read_raw_config
 from hermes_cli.web_deps import late
 from hermes_cli.web_routers._common import corrupt_store_as_status, http_failure
 from hermes_cli.web_server_profiles import (
-    _approval_mode_of, _aux_task_summary, _aux_usage_rows, _broadcast_gateway_session_info, _is_other_profile, _merge_aux_into_by_model,
+    _approval_mode_of, _aux_task_summary, _aux_usage_rows, _broadcast_gateway_session_info, _is_other_profile,
 )
 from hermes_cli.web_models import RawConfigUpdate
 
@@ -77,48 +77,108 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
         return await asyncio.to_thread(_run)
 
 
+_TOP_SESSIONS_LIMIT = 50
+_USAGE_AUX_COUNTERS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "estimated_cost",
+    "api_calls",
+)
+
+
+def _merge_aux_into_usage_by_model(
+    by_model: list[dict[str, Any]],
+    aux_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fold auxiliary usage into ``(model, provider)`` rows for ``GET /api/analytics/usage``.
+
+    Main-session rows already counted their sessions, so folding aux usage onto an existing
+    ``(model, provider)`` row adds counters only; an aux-only pair gets a fresh row carrying
+    zero-initialized token fields and its own distinct session count.
+    """
+    if not aux_rows:
+        return by_model
+    merged: dict[tuple[str, str], dict[str, Any]] = {
+        (row.get("model") or "unknown", row.get("provider") or ""): row
+        for row in by_model
+    }
+    for aux in aux_rows:
+        model = aux.get("model") or "unknown"
+        provider = aux.get("billing_provider") or ""
+        key = (model, provider)
+        target: dict[str, Any] | None = merged.get(key)
+        if target is None:
+            target = {
+                "model": model,
+                "provider": provider,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "estimated_cost": 0,
+                "sessions": aux.get("sessions") or 0,
+                "api_calls": 0,
+            }
+            merged[key] = target
+        for counter in _USAGE_AUX_COUNTERS:
+            target[counter] = (target.get(counter) or 0) + (aux.get(counter) or 0)
+        aux_tasks: list[dict[str, Any]] = target.setdefault("aux_tasks", [])
+        aux_tasks.append({
+            "task": aux.get("task") or "",
+            "input_tokens": aux.get("input_tokens") or 0,
+            "output_tokens": aux.get("output_tokens") or 0,
+            "estimated_cost": aux.get("estimated_cost") or 0,
+            "api_calls": aux.get("api_calls") or 0,
+        })
+    return sorted(
+        merged.values(),
+        key=lambda row: (
+            -((row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)),
+            -(row.get("api_calls") or 0),
+            row.get("model") or "",
+            row.get("provider") or "",
+        ),
+    )
+
+
 def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
     from agent.insights import InsightsEngine
 
     persistence = _open_session_db_for_profile(profile, read_only=True)
     try:
-        cutoff = time.time() - (days * 86400)
+        window_seconds = days * 86400
+        cutoff = time.time() - window_seconds
         analytics = persistence.usage_analytics
         # Local calendar day, per-row (DST-correct), the same day /insights uses (agent/insights.py).
-        daily = analytics.daily_usage(started_after=cutoff)
+        daily = analytics.usage_daily_breakdown(started_after=cutoff)
 
-        by_model = analytics.session_usage_by_model(started_after=cutoff)
+        by_model = analytics.usage_by_model_provider(started_after=cutoff)
 
         # Fold in auxiliary usage (vision, compression, ...) from session_model_usage.
         # Aux calls never touch the sessions counters, so this is add-only — no double count.
         # Without it the models list shows only the main agent model even when aux models are actively
         # burning tokens (issue #23270).
         aux_rows = _aux_usage_rows(persistence, cutoff)
-        by_model = _merge_aux_into_by_model(by_model, aux_rows)
+        by_model = _merge_aux_into_usage_by_model(by_model, aux_rows)
 
-        totals = analytics.session_usage_totals(started_after=cutoff)
+        top_sessions = analytics.top_usage_sessions(started_after=cutoff, limit=_TOP_SESSIONS_LIMIT)
+        totals = analytics.usage_window_totals(started_after=cutoff)
+        previous_totals = analytics.usage_window_totals(
+            started_after=cutoff - window_seconds,
+            started_before=cutoff,
+        )
         usage = InsightsEngine(None, persistence=persistence).get_usage_breakdown(days=days)
-
-        # CN fork: the Desktop analytics page compares against the previous equal-length window.
-        # The storage interface only filters by ``started_after``, so the previous window is the
-        # 2x-window totals minus this window's.
-        previous_totals: dict = {}
-        try:
-            wider = analytics.session_usage_totals(started_after=cutoff - (days * 86400))
-            if isinstance(wider, dict) and isinstance(totals, dict):
-                for key, value in wider.items():
-                    current = totals.get(key, 0)
-                    if isinstance(value, (int, float)) and isinstance(current, (int, float)) \
-                            and not isinstance(value, bool):
-                        previous_totals[key] = value - current
-        except Exception:
-            previous_totals = {}
 
         return {
             "comparison": {"previous_totals": previous_totals},
             "daily": daily,
             "by_model": by_model,
             "by_task": _aux_task_summary(aux_rows),  # "what is compression costing me"
+            "top_sessions": top_sessions,
             "totals": totals,
             "period_days": days,
             "skills": usage["skills"],

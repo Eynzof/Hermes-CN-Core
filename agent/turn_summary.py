@@ -10,6 +10,7 @@ into one dim line: ``⋯ 12.4s · edited 2 files +18 -3 · read 4 files · ran 3
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,8 +74,12 @@ class TurnTally:
         return sum(sum(nouns.values()) for nouns in self.verbs.values()) + self.other_tools
 
 
+# Compact changed_lines delta token, e.g. "L42-L58 (+4/-2)".
+_CHANGED_LINES_DELTA_RE = re.compile(r"\(\+(\d+)/-(\d+)\)")
+
+
 def _extract_line_deltas(tool_name: str, result: Any) -> tuple[int, int] | None:
-    """(added, removed) from a tool result that already reports a diff, else None.
+    """(added, removed) from a tool result that reports a diff or compact line counts, else None.
     Never shells out to git or re-reads files; ``+++``/``---`` headers excluded."""
     if tool_name not in _DIFF_RESULT_TOOLS:
         return None
@@ -90,16 +95,25 @@ def _extract_line_deltas(tool_name: str, result: Any) -> tuple[int, int] | None:
             return None
     if not isinstance(payload, dict):
         return None
+    if isinstance(payload.get("lines_added"), int) and isinstance(payload.get("lines_removed"), int):
+        added_i, removed_i = payload["lines_added"], payload["lines_removed"]
+        return (added_i, removed_i) if (added_i or removed_i) else None
     diff = payload.get("diff")
-    if not isinstance(diff, str) or not diff.strip():
-        return None
-    body = [ln for ln in diff.splitlines() if not ln.startswith(("+++", "---"))]
-    added = sum(ln.startswith("+") for ln in body)
-    removed = sum(ln.startswith("-") for ln in body)
-    # A diff with no +/- content lines tells us nothing: unknown, not "+0 -0".
-    if added == 0 and removed == 0:
-        return None
-    return added, removed
+    if isinstance(diff, str) and diff.strip():
+        body = [ln for ln in diff.splitlines() if not ln.startswith(("+++", "---"))]
+        added = sum(ln.startswith("+") for ln in body)
+        removed = sum(ln.startswith("-") for ln in body)
+        if added or removed:
+            return added, removed
+    changed = payload.get("changed_lines")
+    if isinstance(changed, str) and changed:
+        pairs = _CHANGED_LINES_DELTA_RE.findall(changed)
+        if pairs:
+            added = sum(int(a) for a, _ in pairs)
+            removed = sum(int(r) for _, r in pairs)
+            if added or removed:
+                return added, removed
+    return None
 
 
 class TurnSummaryCollector:

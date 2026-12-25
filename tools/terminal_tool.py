@@ -1680,7 +1680,7 @@ def _run_foreground(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
-        token_kill=token_kill, rtk_rewritten=rtk_rewritten, max_lines=max_lines,
+        token_kill=token_kill, rtk_rewritten=rtk_rewritten, max_lines=max_lines, workspace_root=str(plan.config.get("cwd") or plan.cwd or ""),
     )
 
 

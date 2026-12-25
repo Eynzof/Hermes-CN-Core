@@ -68,7 +68,7 @@ class TestResolveThreshold:
         assert result == 42
 
 
-    @patch("tools.results.registry")
+    @patch("tools.registry.registry")
     def test_registry_value_capped_at_default(self, mock_registry):
         """A scaled-down budget caps an oversized registry value (#23767).
 
@@ -80,12 +80,13 @@ class TestResolveThreshold:
         assert cfg.resolve_threshold("web_search") == 30_000
 
 
-    @patch("tools.results.registry")
+    @patch("tools.registry.registry")
     def test_default_budget_unchanged_for_100k_tool(self, mock_registry):
-        """Default budget keeps 100K registry tools at 100K (no behavior change)."""
+        """Default budget caps a 100K registry tool at the calibrated token default."""
         mock_registry.get_max_result_size.return_value = 100_000
-        cfg = BudgetConfig()  # default_result_size == 100_000
-        assert cfg.resolve_threshold("web_search") == 100_000
+        cfg = BudgetConfig()
+        assert cfg.default_result_size == DEFAULT_RESULT_SIZE_CHARS
+        assert cfg.resolve_threshold("web_search") == cfg.default_result_size
 
 
 # ---------------------------------------------------------------------------

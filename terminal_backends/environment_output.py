@@ -362,11 +362,25 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS, control_marker=control_marker)
     scrubber = ExactValueStreamScrubber()  # bound to this profile here, not on the drain thread
+    capture_limit = 50_000
     try:
-        from tools.results import get_max_bytes
-        capture_limit = get_max_bytes()
-    except Exception:
-        capture_limit = 50_000
+        from tools.tool_output_bound import executor_bounds_output  # health: allow PLC0415 -- avoids circular import during terminal_backends bootstrap
+
+        if executor_bounds_output.get():
+            from agent.token_budget import load_token_budget  # health: allow PLC0415 -- avoids circular import during terminal_backends bootstrap
+
+            capture_limit = int(load_token_budget(None).capture_bytes or 5_000_000)
+        else:
+            from tools.results import get_max_bytes  # health: allow PLC0415 -- avoids circular import during terminal_backends bootstrap
+
+            capture_limit = get_max_bytes()
+    except Exception:  # health: allow BLE001 -- budget read failed; legacy tool_output cap is the fallback
+        try:
+            from tools.results import get_max_bytes  # health: allow PLC0415 -- avoids circular import during terminal_backends bootstrap
+
+            capture_limit = get_max_bytes()
+        except Exception:  # health: allow BLE001 -- final safety floor
+            capture_limit = 50_000
     spill_path = None
     from tools.context import host_feature_enabled
     if not host_feature_enabled("tool_host_artifacts"):  # a hosted agent's output is never teed here

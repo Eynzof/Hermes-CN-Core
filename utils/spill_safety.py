@@ -16,7 +16,13 @@ from typing import IO
 # health: allow HX018 -- hermes_dir_acl is where Hermes creates user directories; beyond the stdlib and pywin32 it imports only hermes_constants, which utils may import
 from hermes_dir_acl import make_user_dir
 
-__all__ = ["ensure_owned_private_dir", "ensure_spill_dir", "open_exclusive", "write_text_exclusive"]
+__all__ = [
+    "ensure_owned_private_dir",
+    "ensure_spill_dir",
+    "open_exclusive",
+    "write_bytes_exclusive",
+    "write_text_exclusive",
+]
 
 # O_NOFOLLOW is POSIX-only; on Windows O_EXCL alone already refuses every pre-existing path.
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -59,12 +65,8 @@ def ensure_owned_private_dir(path: str | os.PathLike) -> str:
     return os.fspath(path)
 
 
-def open_exclusive(path: Path, *, private: bool = True, overwrite: bool = False,
-                   encoding: str = "utf-8", errors: str = "strict") -> IO[str]:
-    """Open ``path`` for writing via exclusive create; never follows a link. ``overwrite=True``
-    first unlinks an existing path (``lstat``-checked, so only the link itself is removed and
-    directories are refused), then creates exclusively — the overwrite path cannot be
-    redirected through a symlink either."""
+def _open_exclusive_fd(path: Path, *, private: bool = True, overwrite: bool = False) -> int:
+    """Create ``path`` via ``O_CREAT | O_EXCL`` without following symlinks and return its fd."""
     path = Path(path)
     if overwrite:
         try:
@@ -76,9 +78,22 @@ def open_exclusive(path: Path, *, private: bool = True, overwrite: bool = False,
                 raise OSError(f"refusing to overwrite a directory: {path}")
             os.unlink(path)
     mode = 0o600 if private else 0o666  # non-private honors umask
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
+    if os.name == "nt" and os.path.lexists(path):
+        # Windows has no O_NOFOLLOW; refuse any existing directory entry (including a dangling
+        # symlink) up front so CreateFile cannot redirect the write to another target.
+        raise OSError(f"refusing to write through an existing path: {path}")
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
+
+
+def open_exclusive(path: Path, *, private: bool = True, overwrite: bool = False,
+                   encoding: str = "utf-8", errors: str = "strict", newline: str | None = "") -> IO[str]:
+    """Open ``path`` for writing via exclusive create; never follows a link. ``overwrite=True``
+    first unlinks an existing path (``lstat``-checked, so only the link itself is removed and
+    directories are refused), then creates exclusively — the overwrite path cannot be
+    redirected through a symlink either."""
+    fd = _open_exclusive_fd(path, private=private, overwrite=overwrite)
     try:
-        return os.fdopen(fd, "w", encoding=encoding, errors=errors)
+        return os.fdopen(fd, "w", encoding=encoding, errors=errors, newline=newline)
     except Exception:
         os.close(fd)
         raise
@@ -90,3 +105,18 @@ def write_text_exclusive(path: Path, text: str, *, private: bool = True, overwri
     with open_exclusive(path, private=private, overwrite=overwrite, encoding=encoding,
                         errors=errors) as fh:
         fh.write(text)
+
+
+def write_bytes_exclusive(path: Path, data: bytes, *, private: bool = True, overwrite: bool = False) -> None:
+    """``Path.write_bytes`` equivalent that refuses to follow symlinks and writes exact bytes."""
+    path = Path(path)
+    fd = _open_exclusive_fd(path, private=private, overwrite=overwrite)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise

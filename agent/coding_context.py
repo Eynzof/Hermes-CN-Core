@@ -247,6 +247,16 @@ def _detect_profile(mode: str, platform: str, cwd: Path) -> ContextProfile:
     git_root = _git_root(cwd)
     if git_root is not None and git_root != _home() and _has_code_files(git_root):
         return CODING_PROFILE
+    # Standalone (non-git, manifest-less) code workspace holding source files.
+    # $HOME itself, the shared temp root itself, and filesystem roots never qualify;
+    # prose-only directories have no _CODE_EXTENSIONS files and stay general.
+    resolved = cwd.resolve()
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        temp_root = None
+    if resolved not in (_home(), temp_root) and resolved.parent != resolved and _has_code_files(resolved):
+        return CODING_PROFILE
     return GENERAL_PROFILE
 
 

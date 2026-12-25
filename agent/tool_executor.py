@@ -208,12 +208,16 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) 
     """Flush tool-call progress to the session DB before projecting it to any UI: tool side
     effects can kill/restart the process before turn-end persistence runs."""
     from agent.conversation_loop import _maybe_inject_run_budget_wrapup
-    from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
+    from agent.turn_iteration_prep import (
+        _maybe_inject_delegation_budget_notice,
+        _maybe_inject_iteration_budget_warning,
+    )
 
     # Persist exactly the checkpoint text the next model call will see, before stamping
     # this tool result as durable. Already-written rows must never be rewritten later.
     _maybe_inject_run_budget_wrapup(agent, messages)
     _maybe_inject_iteration_budget_warning(agent, messages)
+    _maybe_inject_delegation_budget_notice(agent, messages)
     try:
         persisted = agent._flush_messages_to_session_db(messages) is not False
         if not persisted:
@@ -1125,9 +1129,9 @@ def _commit_tool_result(
             function_result = agent._append_guardrail_observation(
                 function_name, function_args, function_result, failed=is_error, tool_call_id=tool_call_id,
             )
-            # [CN-fork P-017] Dedup: flag consecutive identical tool calls across API iterations. Appended
-            # after the guardrail saw the raw result, so the reminder never reads as a changed result.
-            function_result = _apply_dedup_reminder(agent, function_name, function_args, function_result)
+            # [CN-fork P-017/P-093/P-100] Dedup reminder + exploration budget + convergence gate.
+            from agent.tool_executor_gates import apply_tool_gates
+            function_result = apply_tool_gates(agent, function_name, function_args, function_result)
         if is_error:
             logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, error_preview(function_result))
         elif success_log_chars is not None:
@@ -1691,18 +1695,8 @@ def _delegate_spinner_label(function_args: dict) -> str:
 
 
 def _apply_dedup_reminder(agent, function_name: str, function_args, result):
-    """[CN-fork P-017] Append the ToolDedupTracker reminder when this call repeats the
-    previous step's identical call. Best effort: a missing tracker or tracker error is a no-op."""
-    tracker = getattr(agent, "_tool_dedup_tracker", None)
-    if tracker is None or not isinstance(result, str):
-        return result
-    try:
-        dedup = tracker.check_and_register(function_name, function_args)
-    except Exception:
-        logger.debug("tool dedup check failed for %s", function_name, exc_info=True)
-        return result
-    reminder = getattr(dedup, "reminder_text", None)
-    return result + reminder if reminder else result
+    from agent.tool_executor_gates import apply_dedup_reminder
+    return apply_dedup_reminder(agent, function_name, function_args, result)
 
 
 def _agent_swarm_spinner_label(function_args: dict) -> str:

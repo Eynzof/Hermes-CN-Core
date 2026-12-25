@@ -30,6 +30,7 @@ def test_plain_manual_compress_splices_the_prepared_summary(tmp_path, monkeypatc
     from tests.fixtures.storage_seed import seed_messages, seed_session
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("compression:\n  prepare_ahead: true\n", encoding="utf-8")
     gate, calls = threading.Event(), []
 
     def _summary_model(**_kw):

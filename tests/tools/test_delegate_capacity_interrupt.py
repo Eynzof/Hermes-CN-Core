@@ -110,7 +110,7 @@ def registry_state(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
     (tmp_path / "config.yaml").write_text(
-        "delegation:\n  max_concurrent_children: 1\n  worktree_isolation: false\n",
+        "delegation:\n  max_concurrent_children: 1\n  max_queued_children: 0\n  worktree_isolation: false\n",
         encoding="utf-8",
     )
     async_delegation._reset_for_tests()

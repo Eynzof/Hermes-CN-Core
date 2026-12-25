@@ -2265,6 +2265,8 @@ class ContextCompressor(
         self._reset_real_usage_pairing()
         self._last_compression_telemetry = self._active_compression_telemetry = None
         self._compression_telemetry_seed = None
+        self._last_compaction_prompt_tokens = 0
+        self._assistant_turns_since_compaction = 0
         self._reset_proactive_prune_rearm()
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
@@ -2727,10 +2729,18 @@ class ContextCompressor(
         api_mode: str = "", abort_on_summary_failure: bool = False, max_tokens: int | None = None,
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
-        proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        proactive_prune_min_reclaim_tokens: int = 4096, proactive_prune_rearm_tokens: int = 0,
+        min_tail_user_messages: int = 1, tail_mode: str = "lean",
+        custom_providers: list | None = None, prepare_ahead: bool | str = False,
+        min_prepare_turns: int = 2, min_prepare_growth_ratio: float = 0.15,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
+        from agent.compression_config import init_compressor_prepare_state
+        init_compressor_prepare_state(
+            self, prepare_ahead=prepare_ahead, min_prepare_turns=min_prepare_turns,
+            min_prepare_growth_ratio=min_prepare_growth_ratio,
+            proactive_prune_rearm_tokens=proactive_prune_rearm_tokens,
+        )
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
         # Per-model context_length overrides live in custom_providers; without them deferred
@@ -2821,6 +2831,7 @@ class ContextCompressor(
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
+        self._assistant_turns_since_compaction = getattr(self, "_assistant_turns_since_compaction", 0) + 1
         self._apply_real_prompt_verdict()
         # Consume the flag once real usage arrives even without prompt_tokens, so it can't stay armed.
         self._verify_compaction_cleared_threshold = self.awaiting_real_usage_after_compression = False
@@ -3171,34 +3182,6 @@ class ContextCompressor(
                 result, prune_boundary, protect_tail_tokens, call_id_to_tool, min_prune_chars, spared,
             )
         return result, pruned
-
-    def _reset_proactive_prune_rearm(self) -> None:
-        """Fully rearm the proactive prune and let a future lockout warn again.
-
-        Every path that zeroes the rearm mark (compaction, session
-        reset/end/rebind, model recalibration) is a reclamation or a fresh
-        start, so the over-threshold no-op dedup key must not survive it —
-        otherwise an identical lockout after a full compaction (rearm back
-        at 0) would be silent (#101889).
-        """
-        self._proactive_prune_rearm_tokens = self._proactive_prune_cold_credit = 0
-        self._last_reclaim_block_warn = None
-
-    def _billed_basis_over_threshold(self, current_tokens: int | None) -> bool:
-        """Whether a provider-billed reading says the session is over threshold.
-
-        ``current_tokens`` is the provider's ``prompt_tokens`` (or the
-        overhead-aware fallback estimate): it counts the system prompt and tool
-        schemas, which the message-only estimate behind
-        ``_proactive_prune_rearm_tokens`` does not. Used to stop schema
-        overhead from parking the prune rearm gate above a real request that is
-        already over ``threshold_tokens`` (#101889).
-        """
-        return (
-            current_tokens is not None
-            and self.threshold_tokens > 0
-            and current_tokens >= self.threshold_tokens
-        )
 
     def _warn_reclamation_no_op(
         self,
@@ -5002,6 +4985,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         # supersede/defrag content it lacks; the next micro pass rehydrates from the batch marker.
         self._reset_micro_compact_cursor_state()
         self._reset_proactive_prune_rearm()
+        prompt_tokens = int(getattr(self, "last_prompt_tokens", 0) or 0)
+        if prompt_tokens > 0:
+            self._last_compaction_prompt_tokens = prompt_tokens
+        self._assistant_turns_since_compaction = 0
         return compressed
 
     def compress(

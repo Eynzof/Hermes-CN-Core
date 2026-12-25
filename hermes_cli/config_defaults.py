@@ -2557,35 +2557,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # capture_after mode: som = screenshot + overlays; ax = elements only, no PNG (faster);
         # vision = pixels only.
         "capture_after_mode": "som",
-        # Bound cua-driver's accessibility-tree WALK on every capture (get_window_state max_elements).
-        # _DEFAULT_MAX_ELEMENTS in tools/computer_use/tool.py caps the SURFACED element list at 100 and
-        # spills the rest to a cache file, so an unbounded walk pays for nodes the model never sees:
-        # measured on macOS (cua-driver 0.28.2, M-series) a 1,444-node Chrome window went 540 ms -> 83 ms
-        # and a 456-node Finder window 6.9 s -> 0.6 s at 200, with the returned elements a prefix of the
-        # unbounded walk. 0 omits max_elements: driver default (250 nodes on Cua >= 0.35), not unlimited.
-        # ~400 keeps the full first 100 visible elements on a pathological tree, at ~1.4 s on Finder;
-        # the walk's cost grows with the bound, so keep it in the low hundreds. This caps the nodes
-        # COLLECTED, not the walk's wall clock: a target whose AX surface exceeds the driver's own 20 s
-        # walk timeout still fails at every bound (measured; a depth bound does not help there either).
+        # Bound cua-driver's AX walk per capture (0 = driver default, not unlimited).
+        # Caps nodes collected so dense trees stay fast while _DEFAULT_MAX_ELEMENTS surfaces 100.
         "ax_max_elements": 200,
-        # Disable cua-driver's cursor overlay, which can peg a core when idle (macOS redraw loop;
-        # Linux/WSL2 idle spin). None = auto (off on macOS + headless/ WSL2 Linux, on elsewhere);
-        # True = always disable; False = always enable.
-        # The overlay shows where agent actions land but can peg a core when idle (macOS vImage redraw loop
-        # #47032; Linux/WSL2 idle spin #28152). cua-driver ≥ 0.6.x supports --no-overlay; Hermes also calls
-        # set_agent_cursor_enabled(false) after start_session when this is on.
+        # Disable cua-driver's cursor overlay (None = auto: off on macOS + headless/WSL2 Linux).
         "no_overlay": None,
-        # standard = cua-driver's own approval boundary; bounded = no runtime prompts, anything
-        # outside capability_manifest fails closed. `unrestricted` is NOT accepted here: it stays on
-        # the per-session YOLO toggle so config can't bypass approvals.
+        # standard = cua-driver's own approval boundary; bounded = capability_manifest only (fail-closed).
         "permission_mode": "standard",
-        # Path (~ ok) to the reviewed manifest for permission_mode bounded; passed as
-        # --capability-manifest. See cua.ai/docs/reference/cua-driver/permission-modes
+        # Path (~ ok) to the reviewed manifest for permission_mode bounded (--capability-manifest).
         "capability_manifest": "",
-        # macOS only: allow an UNSIGNED CuaDriver.app for the private-session daemon. False fails
-        # closed unless signed with the official com.trycua.driver identity. Only for local driver
-        # development from source.
+        # macOS only: allow an unsigned CuaDriver.app for local driver development from source.
         "allow_unsigned_driver": False,
+        "semantic_diff": True,       # post-action semantic AX diff (~/+/- lines)
+        "batch_max_steps": 15,       # max steps accepted by action='batch'
+        "ax_diff_max_lines": 50,     # max diff lines before truncation
     },
     # Egress credential-injection proxy (iron-proxy) for remote terminal sandboxes (Docker today):
     # the sandbox sees opaque tokens and iron-proxy swaps in real credentials at egress, so a

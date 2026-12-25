@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import logging
 import os
 import signal
 import socket
@@ -600,3 +601,37 @@ def test_restart_cleanup_never_deletes_a_gateway_that_claimed_the_lock_mid_clean
         sleeper.kill()
         claimer.wait(timeout=10)
         sleeper.wait(timeout=10)
+
+
+def test_publish_record_logs_warning_and_writes_no_json_when_token_write_raises_non_oserror(
+    host_dir, monkeypatch, caplog,
+):
+    """Non-OSError token-write failures (e.g. missing win32timezone / pywintypes.error) must not
+    escape to best-effort DEBUG logging or leave a tokenless host record on disk."""
+    def _boom(_path, _text):
+        raise ModuleNotFoundError("No module named 'win32timezone'")
+
+    monkeypatch.setattr(hr, "_write_private_text", _boom)
+
+    with caplog.at_level(logging.WARNING, logger=hr.logger.name):
+        result = hr.publish_record(
+            hr.ROLE_SERVE,
+            host="127.0.0.1",
+            port=9119,
+            profiles=("default",),
+            token="live-session-token",
+        )
+
+    assert result is None
+    assert not hr.record_path(hr.ROLE_SERVE).exists()
+    assert not hr.token_path(hr.ROLE_SERVE).exists()
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "could not be published" in r.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert isinstance(warnings[0].exc_info[1], ModuleNotFoundError)
+    assert "win32timezone" in str(warnings[0].exc_info[1])
+
+
+def test_publish_record_still_raises_value_error_for_unknown_role(host_dir):
+    with pytest.raises(ValueError, match="unknown host role"):
+        hr.publish_record("unknown-role", host="127.0.0.1", port=9119, token="tok")

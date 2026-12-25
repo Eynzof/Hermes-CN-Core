@@ -416,3 +416,64 @@ def test_insight_message_stats_over_rows_and_over_none(backend, scope_a):
     # CONTRACT: over no rows the count is 0 and the per-role sums None.
     assert stats(started_since=C, source="nope") == none
     assert stats(started_since=FAR) == none
+
+
+# ── CN-fork desktop analytics reads (P-183) ───────────────────────────────────
+
+
+def test_desktop_usage_analytics_reads_match_reference(backend, scope_a):
+    store = backend.open(scope_a)
+    daily_breakdown, by_model_provider, top_sessions, window_totals = _reads(
+        store,
+        "usage_daily_breakdown",
+        "usage_by_model_provider",
+        "top_usage_sessions",
+        "usage_window_totals",
+    )
+    _seed_sessions(backend, scope_a, store)
+    first, second = (time.strftime("%Y-%m-%d", time.localtime(C + offset)) for offset in (100, 86400))
+
+    # CONTRACT: daily breakdown includes cache_write_tokens and coalesces sums to 0.
+    assert daily_breakdown(started_after=C) == [
+        {"day": first, "input_tokens": 30, "output_tokens": 15, "cache_read_tokens": 2, "cache_write_tokens": 0,
+         "reasoning_tokens": 3, "estimated_cost": 0.75, "actual_cost": 0, "sessions": 4, "api_calls": 2},
+        {"day": second, "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 0, "cache_write_tokens": 0,
+         "reasoning_tokens": 0, "estimated_cost": 0.0, "actual_cost": 0.4, "sessions": 1, "api_calls": 1},
+    ]
+    assert daily_breakdown(started_after=FAR) == []
+
+    # CONTRACT: by_model_provider splits by (model, provider), drops empty/unset models, coalesces sums to 0.
+    assert by_model_provider(started_after=C) == [
+        {"model": "m-a", "provider": "p-2", "input_tokens": 20, "output_tokens": 10, "cache_read_tokens": 0,
+         "cache_write_tokens": 0, "reasoning_tokens": 0, "estimated_cost": 0.25, "sessions": 1, "api_calls": 1},
+        {"model": "m-a", "provider": "p-1", "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 2,
+         "cache_write_tokens": 0, "reasoning_tokens": 3, "estimated_cost": 0.5, "sessions": 1, "api_calls": 1},
+        {"model": "m-b", "provider": "p-1", "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 0,
+         "cache_write_tokens": 0, "reasoning_tokens": 0, "estimated_cost": 0.0, "sessions": 1, "api_calls": 1},
+    ]
+    assert by_model_provider(started_after=FAR) == []
+
+    # CONTRACT: top_usage_sessions orders by input+output tokens desc, api_calls desc, started_at desc, bounded by limit.
+    top = top_sessions(started_after=C, limit=3)
+    assert [row["session_id"] for row in top] == ["s-a2", "s-a1", "s-b"]
+    assert top[0]["provider"] == "p-2"
+    assert top[1]["cache_read_tokens"] == 2
+    assert top[1]["reasoning_tokens"] == 3
+    assert top_sessions(started_after=FAR) == []
+
+    # CONTRACT: window_totals coalesces all sums to 0, derives total_tokens & avg_tokens_per_session, supports upper bound.
+    assert window_totals(started_after=C) == {
+        "total_input": 37, "total_output": 18, "total_tokens": 55, "total_cache_read": 2, "total_cache_write": 0,
+        "total_reasoning": 3, "total_estimated_cost": 0.75, "total_actual_cost": 0.4, "total_sessions": 5,
+        "total_api_calls": 3, "avg_tokens_per_session": 11.0,
+    }
+    assert window_totals(started_after=C - 20, started_before=C) == {
+        "total_input": 101, "total_output": 11, "total_tokens": 112, "total_cache_read": 0, "total_cache_write": 0,
+        "total_reasoning": 0, "total_estimated_cost": 0.0, "total_actual_cost": 0.0, "total_sessions": 2,
+        "total_api_calls": 2, "avg_tokens_per_session": 56.0,
+    }
+    assert window_totals(started_after=FAR) == {
+        "total_input": 0, "total_output": 0, "total_tokens": 0, "total_cache_read": 0, "total_cache_write": 0,
+        "total_reasoning": 0, "total_estimated_cost": 0, "total_actual_cost": 0, "total_sessions": 0,
+        "total_api_calls": 0, "avg_tokens_per_session": 0,
+    }

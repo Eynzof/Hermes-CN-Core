@@ -821,7 +821,10 @@ class TestBrowserExec:
         # the helper block rides in front of the caller's script, once per call.
         assert result["output"].startswith("got:")
         piped = result["output"].split("got:", 1)[1]
-        assert piped == COMPACT_HELPERS_PREAMBLE + 'print("hi")'
+        # The helper block rides in front of the caller's script. Compare the ends, not the
+        # bytes: a POSIX /bin/sh `echo` (dash) expands the backslashes inside the preview.
+        assert piped.rstrip().endswith('print("hi")')
+        assert COMPACT_HELPERS_PREAMBLE.splitlines()[1] in piped
         assert "session" not in result
 
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows baseline: POSIX /bin/sh fake-CLI fixtures")

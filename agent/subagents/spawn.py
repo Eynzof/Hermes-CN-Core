@@ -551,8 +551,14 @@ def _build_children(
             return [], str(exc)
         pin_child_service_tier(child, route.creds)
         # Verbatim triggering user words (captured from the turn that started the delegation,
-        # never re-read from the transcript) + parent session for the constraint-ledger brief.
-        _raw_user_words = getattr(parent_agent, "_current_turn_user_text", None)
+        # never re-read from the transcript; nested children inherit the root user's words
+        # without re-wrapping) + parent session for the constraint-ledger brief.
+        _inherited_words = getattr(parent_agent, "_delegate_user_words", None)
+        _raw_user_words = (
+            _inherited_words
+            if isinstance(_inherited_words, str) and _inherited_words.strip()
+            else getattr(parent_agent, "_current_turn_user_text", None)
+        )
         child._delegate_user_words = _raw_user_words if isinstance(_raw_user_words, str) else ""
         _raw_parent_sid = getattr(parent_agent, "session_id", None)
         child._delegate_parent_session_id = _raw_parent_sid if isinstance(_raw_parent_sid, str) else ""

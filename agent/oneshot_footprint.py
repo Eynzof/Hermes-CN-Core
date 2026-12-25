@@ -72,6 +72,8 @@ def agent_is_oneshot(agent: Any) -> bool:
 
 def oneshot_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """*tools* with ``delegate_task`` swapped for its one-shot variant (no live-control parameters)."""
+    if not any((tool.get("function") or {}).get("name") == "delegate_task" for tool in tools):
+        return list(tools)
     from tools.delegate_task_tool import oneshot_delegate_function
     return [
         {**tool, "function": oneshot_delegate_function(tool["function"])}

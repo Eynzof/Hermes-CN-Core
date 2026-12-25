@@ -93,6 +93,11 @@ def _open_reader(source: Any) -> Iterator[Any]:
     if holder is not None:
         yield holder
         return
+    from agent.runtime_session_store import is_worker_process  # health: allow PLC0415 -- leaf worker guard
+
+    if is_worker_process():
+        yield None
+        return
     db_path: Path | None = None
     if isinstance(source, (str, Path)):
         db_path = Path(source)

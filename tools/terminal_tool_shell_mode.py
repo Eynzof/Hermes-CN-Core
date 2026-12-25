@@ -160,10 +160,10 @@ def build_dynamic_description(probes=None) -> Optional[dict]:
 
     if len(available) > 1:
         platform_env = (
-            "Run shell commands in bash (Git Bash / MSYS) or PowerShell on Windows — "
+            "Run shell commands in bash (Git Bash / MSYS) or PowerShell on Windows. "
             '`shell="auto"` (the default) picks one per command.'
             if probes.is_windows
-            else "Run shell commands in bash or PowerShell — "
+            else "Run shell commands in bash or PowerShell. "
             '`shell="auto"` (the default) picks one per command.'
         )
     elif shell_type == "pwsh":
@@ -174,8 +174,8 @@ def build_dynamic_description(probes=None) -> Optional[dict]:
         )
     elif shell_type == "powershell":
         platform_env = (
-            "Run PowerShell commands on a Windows PowerShell environment "
-            "(PS7-only operators &&, ||, ??, ?. are down-levelled automatically when possible)."
+            "Run PowerShell commands on a Windows PowerShell environment. "
+            "PS7-only operators &&, ||, ??, ?. are down-levelled automatically when possible."
         )
     elif probes.is_windows:
         platform_env = "Run shell commands in a bash (Git Bash / MSYS) environment on Windows."

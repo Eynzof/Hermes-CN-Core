@@ -20,9 +20,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent.model_metadata import CHARS_PER_TOKEN
 from tools.budget_config import DEFAULT_BUDGET, BudgetConfig
 from tools.spill_safety import ensure_spill_dir, write_bytes_exclusive
+
+# Same rough estimate as agent.model_metadata.CHARS_PER_TOKEN; kept local so
+# tools.terminal_tool -> tools.tool_output_bound stays free of heavy agent.model_metadata imports.
+CHARS_PER_TOKEN = 4
 
 logger = logging.getLogger(__name__)
 

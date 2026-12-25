@@ -59,9 +59,19 @@ def _normalize_expiry(value: Any) -> Optional[str]:
     return str(value).strip() or None
 
 
+def _is_compute_worker() -> bool:
+    """True in a compute-only managed worker, which must never open canonical state.db."""
+    from agent.runtime_session_store import is_worker_process
+
+    return bool(is_worker_process())
+
+
 @contextmanager
 def _store_holder(*, read_only: bool = False) -> Iterator[Any]:
     """Yield the SQLite StoreHolder for the current profile's state.db (None when missing)."""
+    if _is_compute_worker():
+        yield None
+        return
     from hermes_constants import get_hermes_home
     from hermes_state_turns import _holder
     from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
@@ -164,7 +174,7 @@ def add_entry(
 
 def close_entry(session_id: str, entry_id: int, reason: str = "closed") -> int:
     """Close an active entry (returns rows changed; 0 when missing or already closed)."""
-    if not session_id:
+    if not session_id or _is_compute_worker():
         return 0
     from hermes_constants import get_hermes_home
 
@@ -188,7 +198,7 @@ def close_entry(session_id: str, entry_id: int, reason: str = "closed") -> int:
 
 def expire_due(session_id: str, now: Optional[datetime] = None) -> int:
     """Mark active entries whose ``expires_when`` has passed as expired (returns rows changed)."""
-    if not session_id:
+    if not session_id or _is_compute_worker():
         return 0
     from hermes_constants import get_hermes_home
 

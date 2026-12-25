@@ -19,8 +19,6 @@ import hashlib
 import re
 from typing import Callable, Optional
 
-from tools.results import _write_to_spillover
-
 # ``mvn``, ``mvn.cmd``, ``mvnw`` (wrapper) at a command position — the first word of a shell
 # segment (after ``;``, ``&&``, ``||``, ``|``, ``(`` or a leading ``VAR=value`` assignment).
 _MAVEN_PROGRAM_NAMES = frozenset({"mvn", "mvn.cmd", "mvn.bat", "mvnw", "mvnw.cmd", "mvnw.bat"})
@@ -144,6 +142,8 @@ def digest_maven_output(
 
 def _spill_via_store(text: str) -> Optional[str]:
     """Write the untouched log through the shared spillover store; ``None`` on any failure."""
+    from tools.results import _write_to_spillover  # health: allow PLC0415 -- keep terminal_tool import light
+
     name = "mvn-" + hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12] + ".log"
     return _write_to_spillover(text, name)
 

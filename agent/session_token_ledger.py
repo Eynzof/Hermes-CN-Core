@@ -50,6 +50,10 @@ def _empty_usage() -> dict[str, Any]:
 def _verification_events(lineage: list[str]) -> list[dict[str, Any]]:
     if not lineage:
         return []
+    from agent.runtime_session_store import is_worker_process
+
+    if is_worker_process():
+        return []
     path = get_hermes_home() / "verification_evidence.db"
     if not path.exists():
         return []

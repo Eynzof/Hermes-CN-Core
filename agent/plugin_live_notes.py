@@ -67,7 +67,7 @@ def keep_after_turn_budget(agent: Any, batch: list[dict]) -> None:
     setattr(agent, _IN_BATCH, {})
     for message in batch:
         notes = in_batch.get(message.get("tool_call_id"))
-        if notes and notes not in flatten_message_text(message.get("content")):
+        if notes and not flatten_message_text(message.get("content")).rstrip().endswith(notes):
             _append(message, notes)
 
 

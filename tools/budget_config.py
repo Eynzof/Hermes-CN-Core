@@ -22,7 +22,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from agent.model_metadata import CHARS_PER_TOKEN
+# Same rough estimate as agent.model_metadata.CHARS_PER_TOKEN; kept local so this
+# pure-data module stays free of heavy agent.model_metadata / auth imports.
+CHARS_PER_TOKEN: int = 4
 
 # Legacy module alias kept for callers/tests referencing the shared estimator.
 _CHARS_PER_TOKEN: int = CHARS_PER_TOKEN

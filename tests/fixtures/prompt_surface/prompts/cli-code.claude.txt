@@ -46,6 +46,7 @@ If a skill has issues, fix it with skill_manage(action='patch').
 After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, had wrong commands, or needed pitfalls you discovered, update it before finishing.
 
 <available_skills>
+  - artifacts: Publish and version HTML pages, docs, slides, and assets.
   autonomous-ai-agents:
     - claude-code: Delegate coding to Claude Code CLI (features, PRs).
     - codex: Delegate coding to OpenAI Codex CLI (features, PRs).

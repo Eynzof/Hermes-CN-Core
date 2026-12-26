@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 385
+   "undecided": 397
   },
   "rpc": {
    "authority": 122,
@@ -22,6 +22,7 @@
  "generated_by": "scripts/gen_serve_handler_ledger.py",
  "refs": "#145171 (EP-1)",
  "handlers": [
+  {"current_path": "hermes_cli.web_routers.artifacts:delete_artifact", "decision": "undecided", "handler": "DELETE /api/artifacts/{slug}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:remove_credential_pool_entry", "decision": "undecided", "handler": "DELETE /api/credentials/pool/{provider}/{index}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.cron:delete_cron_job", "decision": "undecided", "handler": "DELETE /api/cron/jobs/{job_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.dashboard_ui:delete_agent_plugin", "decision": "undecided", "handler": "DELETE /api/dashboard/agent-plugins/{name:path}", "kind": "http", "ref": ""},
@@ -52,6 +53,11 @@
   {"current_path": "hermes_cli.web_routers.actions:get_action_status", "decision": "undecided", "handler": "GET /api/actions/{name}/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.analytics:get_models_analytics", "decision": "undecided", "handler": "GET /api/analytics/models", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.analytics:get_usage_analytics", "decision": "undecided", "handler": "GET /api/analytics/usage", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:list_artifacts", "decision": "undecided", "handler": "GET /api/artifacts", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:get_artifact", "decision": "undecided", "handler": "GET /api/artifacts/{slug}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:list_artifact_versions", "decision": "undecided", "handler": "GET /api/artifacts/{slug}/versions", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:get_artifact_version_content", "decision": "undecided", "handler": "GET /api/artifacts/{slug}/versions/{version}/content", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:stream_artifact_version_file", "decision": "undecided", "handler": "GET /api/artifacts/{slug}/versions/{version}/files/{file_path:path}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_elevenlabs_voices", "decision": "undecided", "handler": "GET /api/audio/elevenlabs/voices", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_client_voice_config", "decision": "undecided", "handler": "GET /api/audio/voice-config", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_gemini_live_models", "decision": "undecided", "handler": "GET /api/audio/voice-live/gemini/models", "kind": "http", "ref": ""},
@@ -92,6 +98,7 @@
   {"current_path": "hermes_cli.web_routers.files:stream_managed_file", "decision": "undecided", "handler": "GET /api/files/stream", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_default_cwd", "decision": "undecided", "handler": "GET /api/fs/default-cwd", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_download", "decision": "undecided", "handler": "GET /api/fs/download", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.report_export:export_report_preflight", "decision": "undecided", "handler": "GET /api/fs/export-report/preflight", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_git_root", "decision": "undecided", "handler": "GET /api/fs/git-root", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_list", "decision": "undecided", "handler": "GET /api/fs/list", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_read_data_url", "decision": "undecided", "handler": "GET /api/fs/read-data-url", "kind": "http", "ref": ""},
@@ -224,9 +231,13 @@
   {"current_path": "fastapi.applications:FastAPI.setup.<locals>.redoc_html", "decision": "undecided", "handler": "GET HEAD /redoc", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:stream_managed_file", "decision": "undecided", "handler": "HEAD /api/files/stream", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_download", "decision": "undecided", "handler": "HEAD /api/fs/download", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:patch_artifact_metadata", "decision": "undecided", "handler": "PATCH /api/artifacts/{slug}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:edit_artifact_version", "decision": "undecided", "handler": "PATCH /api/artifacts/{slug}/edit", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.profiles:rename_profile_endpoint", "decision": "undecided", "handler": "PATCH /api/profiles/{name}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:rename_session_endpoint", "decision": "undecided", "handler": "PATCH /api/sessions/{session_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ui_preferences:patch_ui_preferences; surface: ui_preferences", "decision": "undecided", "handler": "PATCH /api/ui-preferences", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:publish_artifact", "decision": "undecided", "handler": "POST /api/artifacts", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.artifacts:reindex_artifacts", "decision": "undecided", "handler": "POST /api/artifacts/reindex", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:speak_text", "decision": "undecided", "handler": "POST /api/audio/speak", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:stt_lease", "decision": "undecided", "handler": "POST /api/audio/stt-lease", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:transcribe_audio_upload", "decision": "undecided", "handler": "POST /api/audio/transcribe", "kind": "http", "ref": ""},
@@ -262,6 +273,7 @@
   {"current_path": "hermes_cli.web_routers.files:issue_file_ticket; surface: browser_files", "decision": "undecided", "handler": "POST /api/files/ticket", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:upload_managed_file", "decision": "undecided", "handler": "POST /api/files/upload", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:upload_managed_file_stream", "decision": "undecided", "handler": "POST /api/files/upload-stream", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.report_export:export_report", "decision": "undecided", "handler": "POST /api/fs/export-report", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_rename", "decision": "undecided", "handler": "POST /api/fs/rename", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:fs_write_text", "decision": "undecided", "handler": "POST /api/fs/write-text", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.gateway_connections:save_connection; surface: gateway_connections", "decision": "undecided", "handler": "POST /api/gateway-connections", "kind": "http", "ref": ""},

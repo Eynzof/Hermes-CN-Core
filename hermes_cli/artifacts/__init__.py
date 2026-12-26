@@ -1,0 +1,60 @@
+"""Dual-track artifact library storage, versioning, FTS5 indexing, and Track 1 scanner.
+
+Modules:
+  - ``models``: frozen enums/dataclasses, path/slug validation, MIME and HTML meta extraction
+  - ``index``: independent SQLite WAL + FTS5 index (``<HERMES_HOME>/artifacts/index.db``)
+  - ``store``: disk-truth manifest/version storage, optimistic locking, Deko-style ``edit_version``
+  - ``scanner``: read-only bilingual incremental scanner over ``state.db``
+"""
+
+from .index import ArtifactIndex
+from .models import (
+    ARTIFACT_KINDS,
+    ARTIFACT_SOURCES,
+    DEFAULT_ENTRY_FILES,
+    ArtifactEditConflictError,
+    ArtifactError,
+    ArtifactFileEntry,
+    ArtifactKind,
+    ArtifactNotFoundError,
+    ArtifactPathError,
+    ArtifactSource,
+    ArtifactValidationError,
+    ArtifactVersionConflictError,
+    ArtifactVersionSummary,
+    content_type_header,
+    extract_html_search_summary,
+    guess_mime_type,
+    validate_kind,
+    validate_rel_path,
+    validate_slug,
+    validate_source,
+)
+from .scanner import scan_state_db
+from .store import ArtifactStore
+
+__all__ = [
+    "ARTIFACT_KINDS",
+    "ARTIFACT_SOURCES",
+    "DEFAULT_ENTRY_FILES",
+    "ArtifactEditConflictError",
+    "ArtifactError",
+    "ArtifactFileEntry",
+    "ArtifactIndex",
+    "ArtifactKind",
+    "ArtifactNotFoundError",
+    "ArtifactPathError",
+    "ArtifactSource",
+    "ArtifactStore",
+    "ArtifactValidationError",
+    "ArtifactVersionConflictError",
+    "ArtifactVersionSummary",
+    "content_type_header",
+    "extract_html_search_summary",
+    "guess_mime_type",
+    "scan_state_db",
+    "validate_kind",
+    "validate_rel_path",
+    "validate_slug",
+    "validate_source",
+]

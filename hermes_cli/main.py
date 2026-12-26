@@ -315,11 +315,8 @@ from hermes_cli.subcommands.codex_runtime import build_codex_runtime_parser
 from hermes_cli.subcommands.egress import build_egress_parser
 from hermes_cli.subcommands.migrate import build_migrate_parser
 from hermes_cli.subcommands.checkpoints import build_checkpoints_parser
+from hermes_cli.subcommands import register_standalone_subcommands
 from hermes_cli.subcommands.bundles import build_bundles_parser
-from hermes_cli.subcommands.curator import build_curator_parser
-from hermes_cli.subcommands.pets import build_pets_parser
-from hermes_cli.subcommands.clipboard import build_clipboard_parser
-from hermes_cli.subcommands.journey import build_journey_parser
 from hermes_cli.subcommands.computer_use import build_computer_use_parser
 from hermes_cli.subcommands.sessions import build_sessions_parser, cmd_sessions_lazy
 from hermes_cli.subcommands.completion import build_completion_parser
@@ -3350,10 +3347,7 @@ def _build_cli_parser():
     _register_plugin_cli_commands(subparsers)
     _register_internal_worker_subcommands(subparsers)  # [CN-fork] P-069
 
-    build_curator_parser(subparsers)
-    build_pets_parser(subparsers)
-    build_clipboard_parser(subparsers)
-    build_journey_parser(subparsers)
+    register_standalone_subcommands(subparsers)
     build_memory_parser(subparsers, cmd_memory=cmd_memory)
     build_tools_parser(subparsers, cmd_tools=cmd_tools)
     build_computer_use_parser(subparsers)

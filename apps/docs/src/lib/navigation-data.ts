@@ -181,6 +181,15 @@ const navigation: NavigationConfig = {
                 },
                 {
                   type: 'category',
+                  label: 'artifacts',
+                  key: 'skills-bundled-artifacts',
+                  collapsed: true,
+                  items: [
+                    'user-guide/skills/bundled/artifacts/artifacts-artifacts',
+                  ],
+                },
+                {
+                  type: 'category',
                   label: 'autonomous-ai-agents',
                   key: 'skills-bundled-autonomous-ai-agents',
                   collapsed: true,

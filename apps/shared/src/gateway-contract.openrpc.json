@@ -5975,6 +5975,73 @@
         "title": "ArgumentMode",
         "type": "string"
       },
+      "ArtifactEventPayload": {
+        "additionalProperties": false,
+        "description": "``hermes_cli/web_routers/artifacts.py``: artifact lifecycle event (created/updated/deleted).",
+        "properties": {
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "page",
+              "markdown",
+              "slides",
+              "files",
+              "svg",
+              "code",
+              "image",
+              "pdf",
+              "link"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "published",
+              "auto"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "current_version": {
+            "title": "Current Version",
+            "type": "integer"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "title",
+          "kind",
+          "source",
+          "current_version",
+          "updated_at"
+        ],
+        "title": "ArtifactEventPayload",
+        "type": "object"
+      },
       "AttachedImageResult": {
         "additionalProperties": false,
         "description": "``methods_prompt.py::_attached_image_result``: the image is queued for the next turn.",
@@ -57048,6 +57115,42 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ApprovalCancelledPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "artifact.created",
+      "summary": "A new artifact was published to the artifact library.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/ArtifactEventPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "artifact.deleted",
+      "summary": "An artifact was deleted from the artifact library.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/ArtifactEventPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "artifact.updated",
+      "summary": "An artifact received a new version or metadata update.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/ArtifactEventPayload"
           }
         }
       ]

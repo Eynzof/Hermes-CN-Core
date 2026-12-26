@@ -674,3 +674,74 @@ class CloudAgentTokenRequest(BaseModel):
     answered 401 to, so the answer is never that pass again."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     rejectedToken: Optional[str] = Field(None, max_length=16384)
+
+
+class ReportExportBody(BaseModel):
+    """A previewed Markdown report to export: *content* is the exact text the user approved."""
+    path: str
+    content: str
+    formats: list[str] = Field(default_factory=lambda: ["md", "docx", "pdf"])
+    session_id: Optional[str] = None
+
+
+class ArtifactFileInput(BaseModel):
+    """One file entry inside ``POST /api/artifacts`` ``files`` payload."""
+    model_config = ConfigDict(populate_by_name=True)
+    as_: Optional[str] = Field(default=None, alias="as")
+    path: Optional[str] = None
+    content: Optional[str] = None
+    content_base64: Optional[str] = None
+
+
+class ArtifactPublishBody(BaseModel):
+    """``POST /api/artifacts`` body for creating or publishing a new artifact version."""
+    slug: Optional[str] = None
+    base_version: Optional[int] = None
+    title: str
+    kind: Literal["page", "markdown", "slides", "files", "svg", "code", "image", "pdf", "link"] = "page"
+    source: Literal["published", "auto"] = "published"
+    icon: Optional[str] = None
+    summary: Optional[str] = None
+    project: Optional[str] = None
+    session_id: Optional[str] = None
+    session_title: Optional[str] = None
+    label: Optional[str] = None
+    entry_file: Optional[str] = None
+    content: Optional[str] = None
+    content_base64: Optional[str] = None
+    files: Optional[list[ArtifactFileInput]] = None
+    mode: Literal["patch", "replace"] = "patch"
+    remove: list[str] = Field(default_factory=list)
+    language: Optional[str] = None
+    url: Optional[str] = None
+    file_path: Optional[str] = None
+    content_hash: Optional[str] = None
+
+
+class ArtifactTextEdit(BaseModel):
+    """One targeted exact-match replacement inside ``PATCH /api/artifacts/{slug}/edit``."""
+    old_text: str
+    new_text: str
+
+
+class ArtifactEditBody(BaseModel):
+    """``PATCH /api/artifacts/{slug}/edit`` body for optimistic-locked Deko-style edits."""
+    base_version: int
+    path: Optional[str] = None
+    edits: list[ArtifactTextEdit]
+    title: Optional[str] = None
+    label: Optional[str] = None
+    project: Optional[str] = None
+
+
+class ArtifactMetadataPatchBody(BaseModel):
+    """``PATCH /api/artifacts/{slug}`` body for updating metadata without bumping version."""
+    title: Optional[str] = None
+    project: Optional[str] = None
+    summary: Optional[str] = None
+    icon: Optional[str] = None
+
+
+class ArtifactReindexBody(BaseModel):
+    """``POST /api/artifacts/reindex`` body."""
+    full: bool = False

@@ -701,6 +701,7 @@ async def get_status(profile: Optional[str] = None,
         # where a client must not offer the removal (the merge would keep the entry). None on a
         # package-managed install, whose config.yaml PUT /api/config refuses to write.
         status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
+        status["capabilities"] = {"artifacts": True, "report_export": True}
 
         # Whether browser.use_real_profile can work here (a supported default Chromium is installed
         # and has a profile), and if not why; false on a headless host such as a cloud agent.

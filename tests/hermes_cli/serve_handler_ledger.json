@@ -2,10 +2,10 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 397
+   "undecided": 400
   },
   "rpc": {
-   "authority": 122,
+   "authority": 123,
    "keep-host-wide": 1,
    "undecided": 185
   },
@@ -148,6 +148,7 @@
   {"current_path": "hermes_cli.web_routers.cn_media:stream_media_file", "decision": "undecided", "handler": "GET /api/media/file", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.files:proxy_remote_media", "decision": "undecided", "handler": "GET /api/media/proxy", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:get_memory_status", "decision": "undecided", "handler": "GET /api/memory", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.memory_pending:list_pending_memory", "decision": "undecided", "handler": "GET /api/memory/pending", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.memory_providers:get_memory_provider_config", "decision": "undecided", "handler": "GET /api/memory/providers/{name}/config", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.memory_providers:get_memory_provider_runtime_status", "decision": "undecided", "handler": "GET /api/memory/providers/{name}/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.memory_oauth:memory_oauth_status", "decision": "undecided", "handler": "GET /api/memory/providers/{provider}/oauth/status", "kind": "http", "ref": ""},
@@ -319,6 +320,8 @@
   {"current_path": "hermes_cli.web_routers.mcp:add_mcp_server", "decision": "undecided", "handler": "POST /api/mcp/servers", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.mcp:auth_mcp_server", "decision": "undecided", "handler": "POST /api/mcp/servers/{name:path}/auth", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.mcp:test_mcp_server", "decision": "undecided", "handler": "POST /api/mcp/servers/{name}/test", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.memory_pending:approve_pending_memory", "decision": "undecided", "handler": "POST /api/memory/pending/{pending_id}/approve", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.memory_pending:discard_pending_memory", "decision": "undecided", "handler": "POST /api/memory/pending/{pending_id}/discard", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.memory_providers:setup_memory_provider", "decision": "undecided", "handler": "POST /api/memory/providers/{name}/setup", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.memory_oauth:start_memory_oauth", "decision": "undecided", "handler": "POST /api/memory/providers/{provider}/oauth/start", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:reset_memory", "decision": "undecided", "handler": "POST /api/memory/reset", "kind": "http", "ref": ""},
@@ -435,6 +438,7 @@
   {"current_path": "authority; standalone: legacy server.dispatch", "decision": "authority", "handler": "approval.pending", "kind": "rpc", "ref": ""},
   {"current_path": "authority; standalone: legacy server.dispatch", "decision": "authority", "handler": "approval.received", "kind": "rpc", "ref": ""},
   {"current_path": "authority; standalone: legacy server.dispatch", "decision": "authority", "handler": "approval.respond", "kind": "rpc", "ref": ""},
+  {"current_path": "authority; standalone: legacy server.dispatch", "decision": "authority", "handler": "approval.save_rule", "kind": "rpc", "ref": ""},
   {"current_path": "legacy fallback; standalone: legacy server.dispatch", "decision": "undecided", "handler": "billing.auto_reload", "kind": "rpc", "ref": "D3"},
   {"current_path": "legacy fallback; standalone: legacy server.dispatch", "decision": "undecided", "handler": "billing.charge", "kind": "rpc", "ref": "D3"},
   {"current_path": "legacy fallback; standalone: legacy server.dispatch", "decision": "undecided", "handler": "billing.charge_status", "kind": "rpc", "ref": "D3"},

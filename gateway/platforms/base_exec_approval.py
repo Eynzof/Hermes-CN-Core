@@ -15,10 +15,36 @@ No imports from ``gateway.platforms.base`` or ``gateway.run`` — both import th
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import re
 from typing import Any, Optional
 
 from agent.i18n import t
+
+_FILE_WRITE_PATTERNS = frozenset({"protected_instruction_file", "ssh_config_write", "shell_rc_write"})
+_APPROVAL_KIND: contextvars.ContextVar[str] = contextvars.ContextVar("exec_approval_kind", default="command")
+
+
+def approval_kind_of(approval_data: dict) -> str:
+    """Render kind for *approval_data*: ``'file_write'`` for guarded file writes, else ``'command'``."""
+    kind = approval_data.get("kind")
+    if not kind and approval_data.get("pattern_key") in _FILE_WRITE_PATTERNS:
+        return "file_write"
+    return "command"
+
+
+def approval_kind() -> str:
+    return _APPROVAL_KIND.get()
+
+
+@contextmanager
+def approval_kind_scope(kind: str):
+    token = _APPROVAL_KIND.set(kind)
+    try:
+        yield
+    finally:
+        _APPROVAL_KIND.reset(token)
 
 # Bare strings; adapters add their own bold/HTML around them.
 EA_HEADER_TEXT = "Hermes wants to run a command that needs your OK"
@@ -129,6 +155,13 @@ def render_exec_approval(adapter: Any, command: str, description: str, smart_den
     """``(card text, truncated)`` for ``adapter``'s markup. A preview that cannot hold the whole command
     says so in the card: where the full command was sent just before it (``full_command_shown``), or
     that only Deny is offered because it could not be (#62359)."""
+    text, truncated, _ = _render_card(adapter, command, description, smart_denied, full_command_shown)
+    return text, truncated
+
+
+def _render_card(adapter: Any, command: str, description: str, smart_denied: bool,
+                 full_command_shown: bool) -> tuple[str, bool, str]:
+    """Return the fitted reason separately: the command may itself contain the reason."""
     if adapter._EA_REASON_BUDGET:
         description = adapter._ea_fit(str(description or ""), adapter._EA_REASON_BUDGET)
     key = "truncated_full_above" if full_command_shown else "truncated_deny_only"
@@ -158,7 +191,24 @@ def render_exec_approval(adapter: Any, command: str, description: str, smart_den
             f"{code_open}{adapter._ea_escape(preview)}{code_close}"
             f"{adapter._EA_REASON_LABEL}{adapter._ea_escape(description)}{notice}"
             f"{adapter._ea_deadline_line()}")
-    return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated
+    return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated, description
+
+
+def with_why(description: str, why: str) -> str:
+    """The flagged reason with the optional ``why`` line (which policy asked) as its tail."""
+    return f"{description}\n{why}" if why else description
+
+
+def card_reason_with_why(adapter: Any, command: str, description: str, why: str, smart_denied: bool) -> str:
+    """The card's reason, carrying ``why`` only when the card still shows the whole command and the
+    whole line. The explanation is budgeted last: it never costs command preview (a cut preview can
+    leave the card Deny-only) or the flagged reason. Adapters that render their own card (no shared
+    ``_EA_HEADER`` on the class) get the line as the reason's tail."""
+    full = with_why(description, why)
+    if not why or getattr(type(adapter), "_EA_HEADER", None) is None:
+        return full
+    _, truncated, fitted = _render_card(adapter, command, full, smart_denied, True)
+    return full if not truncated and fitted == full else description
 
 
 async def card_shows_whole_command(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str],
@@ -194,7 +244,11 @@ async def send_full_command(adapter: Any, chat_id: str, command: str, metadata: 
     """Send the whole command as a fenced block (the adapter's ``send`` splits it to fit) before a
     card whose preview is truncated. False when it cannot be shown verbatim and whole, or a chunk failed."""
     if "```" in command:  # it would close the fence early and the rest would render as markdown
-        return False
+        if approval_kind() == "command":  # a command is copied and compared by the character: never altered
+            return False
+        # A file's text is prose, often with a fenced example. Most formatters and the splitter know only the ``` fence,
+        # not a longer one, so its own runs are split by an invisible U+200C (WhatsApp strips U+200B).
+        command = re.sub(r"`{3,}", lambda run: "\u200c".join(run.group()), command)
     content = f"```\n{command}\n```"
     if send_cannot_prove_whole(adapter, chat_id, content):
         return False

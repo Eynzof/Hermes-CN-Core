@@ -686,8 +686,18 @@ def _classic_cli_fields(authority, ref, live, agent, policy):
         row = store.sessions.get(stored_id)
     yolo = bool(policy is not None and getattr(policy, 'yolo', False))
     with contextlib.suppress(Exception):
-        from approval.gate import is_session_yolo_enabled
-        yolo = yolo or is_session_yolo_enabled(live.route)
+        from approval.gate import _launch_yolo_applied, _lock as _approval_lock, is_session_yolo_enabled
+        routing = getattr(getattr(authority, 'runner', None), 'session_store', None)
+        entry = routing.lookup_by_session_key(live.route) if routing is not None else None
+        with _approval_lock:
+            live_applied = live.route in _launch_yolo_applied
+        persisted_yolo = getattr(entry, 'yolo', None)
+        if live_applied:
+            yolo = is_session_yolo_enabled(live.route)
+        elif persisted_yolo is not None:
+            yolo = bool(persisted_yolo)
+        else:
+            yolo = yolo or is_session_yolo_enabled(live.route)
     api_mode = getattr(agent, 'api_mode', None) if agent is not None else None
     if api_mode is None and policy is not None:
         with contextlib.suppress(Exception):

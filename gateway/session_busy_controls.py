@@ -146,7 +146,7 @@ async def yolo_config(connection, ref, params, write):
         raise AuthorityRefusal('invalid_params')
     authorize(connection, ref, params, 'session:control' if write else 'session:read')
     from gateway.session_policy import policy_for_source
-    from approval.gate import is_session_yolo_enabled
+    from approval.gate import _launch_yolo_applied, _lock as _approval_lock, is_session_yolo_enabled
     from approval.yolo import restore_gateway_yolo, toggle_session_yolo
     live = connection.authority.sessions[ref.session_id]
     runner = connection.authority.runner
@@ -154,8 +154,11 @@ async def yolo_config(connection, ref, params, write):
     store = getattr(runner, 'session_store', None)
     entry = await runner.async_session_store.lookup_by_session_key(live.route) if store is not None else None
     restore_gateway_yolo(live.route, getattr(entry, 'yolo', None), launch=bool(policy is not None and policy.yolo))
+    with _approval_lock:
+        live_applied = live.route in _launch_yolo_applied
     # After a restart only the persisted copy is set until the next turn re-arms it: still ON.
-    persisted = getattr(entry, 'yolo', False) is True
+    # Once live state was restored or toggled in this process, live state is authoritative even if disk write failed.
+    persisted = (getattr(entry, 'yolo', False) is True) and not live_applied
     enabled = is_session_yolo_enabled(live.route) or persisted
     if write:
         persist = (lambda on: store.set_session_yolo(live.route, on)) if store is not None else None
@@ -163,6 +166,9 @@ async def yolo_config(connection, ref, params, write):
         enabled = await asyncio.to_thread(
             toggle_session_yolo, live.route, None if value is None else _YOLO_WORDS[str(value).strip().lower()],
             persisted=persisted, persist=persist)
+        if getattr(live, 'event_stream', None) is not None:
+            from gateway.session_local import publish_local_session_info
+            publish_local_session_info(connection.authority, ref, {'yolo': enabled})
     return {'key': 'yolo', 'value': '1' if enabled else '0', 'scope': 'session'}
 
 

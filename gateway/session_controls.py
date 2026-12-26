@@ -299,7 +299,8 @@ class AuthorityConnection:
                     'prompt.receipt': self.receipt, 'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
                     'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
-                    'approval.respond': self.respond, 'clarify.respond': self.respond_clarify}
+                    'approval.respond': self.respond, 'approval.save_rule': self.save_rule,
+                    'clarify.respond': self.respond_clarify}
         from gateway.session_busy_controls import handlers as busy_handlers
         handlers.update(busy_handlers(self))
         from gateway.session_queued_controls import handlers as queued_handlers
@@ -1145,6 +1146,16 @@ class AuthorityConnection:
             raise AuthorityRefusal("invalid_params")
         return await self.authority.respond(self.actor, ref, params["execution_generation"],
                                             params["prompt_id"], {"choice": params["choice"]})
+
+    async def save_rule(self, ref, params):
+        from approval.expired_rules import save_rule as save_expired_rule
+        from gateway.session_busy_controls import authorize
+        request_id = params.get("request_id")
+        if set(params) - {"session_id", "profile", "request_id"} or not isinstance(request_id, str) or not request_id:
+            raise AuthorityRefusal("invalid_params")
+        authorize(self, ref, params, "session:approve")
+        live = self.authority.sessions[ref.session_id]
+        return await asyncio.to_thread(save_expired_rule, live.route, request_id)
 
     async def respond_clarify(self, ref, params):
         if set(params) != {"session_id", "execution_generation", "prompt_id", "answer"}:

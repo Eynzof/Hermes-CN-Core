@@ -36,6 +36,14 @@ optional_env:
     description: "Allow all QQ users without an allowlist (true/false)"
     prompt: "Allow All QQ Users"
     password: false
+  - name: QQ_DM_POLICY
+    description: "Direct-message policy: open, allowlist, pairing (default) or disabled"
+    prompt: "QQ DM Policy"
+    password: false
+  - name: QQ_GROUP_POLICY
+    description: "Group-chat policy: open, allowlist, pairing (default) or disabled"
+    prompt: "QQ Group Policy"
+    password: false
   - name: QQBOT_HOME_CHANNEL
     description: "Default QQ channel/group for cron delivery and notifications"
     prompt: "QQ Home Channel"

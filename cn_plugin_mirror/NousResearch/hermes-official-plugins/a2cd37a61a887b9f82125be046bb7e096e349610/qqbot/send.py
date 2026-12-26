@@ -207,7 +207,13 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
     from gateway.platforms._shared import get_scoped_secret
     from .constants import FILE_UPLOAD_TIMEOUT
     extra = pconfig.extra or {}
-    markdown_support = bool(extra.get("markdown_support", True))
+    raw_md = str(get_scoped_secret("QQ_MARKDOWN_SUPPORT", "") or "").strip().lower()
+    if raw_md in {"true", "1", "yes", "on"}:
+        markdown_support = True
+    elif raw_md in {"false", "0", "no", "off"}:
+        markdown_support = False
+    else:
+        markdown_support = bool(extra.get("markdown_support", True))
     appid = extra.get("app_id") or get_scoped_secret("QQ_APP_ID", "")
     secret = pconfig.token or extra.get("client_secret") or get_scoped_secret("QQ_CLIENT_SECRET", "")
     if not appid or not secret:

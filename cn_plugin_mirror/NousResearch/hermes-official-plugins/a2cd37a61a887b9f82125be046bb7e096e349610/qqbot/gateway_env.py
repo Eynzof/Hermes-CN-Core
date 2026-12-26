@@ -40,6 +40,19 @@ def _home_channel() -> dict | None:
     }
 
 
+_TRUTHY = frozenset({"true", "1", "yes", "on"})
+_FALSY = frozenset({"false", "0", "no", "off"})
+
+
+def _parse_bool_env(raw: str) -> bool | None:
+    lowered = raw.strip().lower()
+    if lowered in _TRUTHY:
+        return True
+    if lowered in _FALSY:
+        return False
+    return None
+
+
 def env_enablement() -> dict:
     """``platforms.qqbot.extra`` seed from env once QQ_APP_ID and QQ_CLIENT_SECRET are set."""
     app_id = _env("QQ_APP_ID")
@@ -50,18 +63,23 @@ def env_enablement() -> dict:
     for key, env in (("allow_from", "QQ_ALLOWED_USERS"), ("group_allow_from", "QQ_GROUP_ALLOWED_USERS")):
         if value := _env(env).strip():
             seed[key] = value
+    for key, env in (("dm_policy", "QQ_DM_POLICY"), ("group_policy", "QQ_GROUP_POLICY")):
+        if value := _env(env).strip().lower():
+            seed[key] = value
+    if (md_support := _parse_bool_env(_env("QQ_MARKDOWN_SUPPORT"))) is not None:
+        seed["markdown_support"] = md_support
     if home := _home_channel():
         seed["home_channel"] = home
     return seed
 
 
-# Authorization env names (``PlatformEntry`` fields). QQ's dm/group policy is YAML-only (no env var):
-# ``own_policy_env`` of two blank names still marks QQ as an own-policy platform, so the gateway's
-# open-policy startup refusal reads ``platforms.qqbot.extra`` and wants QQ_ALLOW_ALL_USERS.
+# Authorization env names (``PlatformEntry`` fields). ``own_policy_env`` marks QQ as an own-policy
+# platform whose DM/group policies can be controlled via QQ_DM_POLICY / QQ_GROUP_POLICY (or YAML),
+# so the gateway's open-policy startup refusal inspects both env and ``platforms.qqbot.extra``.
 AUTHZ = {
     "allowed_users_env": "QQ_ALLOWED_USERS",
     "allow_all_env": "QQ_ALLOW_ALL_USERS",
-    "own_policy_env": ("", ""),
+    "own_policy_env": ("QQ_DM_POLICY", "QQ_GROUP_POLICY"),
     "group_allowed_chats_env": "QQ_GROUP_ALLOWED_USERS",
     "allowlist_suppresses_pairing": True,
 }

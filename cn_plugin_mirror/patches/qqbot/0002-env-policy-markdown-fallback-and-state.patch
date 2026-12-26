@@ -1,0 +1,751 @@
+diff --git a/qqbot/adapter.py b/qqbot/adapter.py
+index f64d9550dae..780f9c749a7 100644
+--- a/qqbot/adapter.py
++++ b/qqbot/adapter.py
+@@ -105,6 +105,22 @@ class QQCloseError(Exception):
+         super().__init__(f"WebSocket closed (code={self.code}, reason={self.reason})")
+ 
+ 
++class QQAuthError(RuntimeError):
++    """Raised when QQ Bot credentials or token are rejected by the Open Platform."""
++
++
++class QQAPIError(RuntimeError):
++    """QQ Bot REST API HTTP >= 400 error carrying status_code, qq_code, and api_message."""
++
++    def __init__(self, status_code: int, path: str, *, qq_code: Any = None, api_message: Any = None):
++        self.status_code = status_code
++        self.path = path
++        self.qq_code = qq_code
++        self.api_message = str(api_message or "")
++        code_info = f" (QQ code {qq_code})" if qq_code is not None else ""
++        super().__init__(f"QQ Bot API error [{status_code}] {path}{code_info}: {api_message}")
++
++
+ 
+ 
+ def check_qq_requirements() -> bool:
+@@ -141,15 +157,39 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+     _TYPING_INPUT_SECONDS = 60  # input_notify duration reported to QQ
+     _TYPING_DEBOUNCE_SECONDS = 50  # refresh before it expires
+ 
+-    # WS close codes that are unrecoverable → stop reconnecting.
+-    _FATAL_CLOSE_CODES = {
+-        4001: "invalid opcode", 4002: "invalid payload", 4010: "invalid shard",
+-        4011: "sharding required", 4012: "invalid API version", 4013: "invalid intent",
+-        4014: "intent not authorized", 4914: "offline/sandbox-only", 4915: "banned"}
++    # WS close codes that are unrecoverable → stop reconnecting and report fatal error.
++    _FATAL_CLOSE_CODES: dict[int, tuple[str, str]] = {
++        4001: ("qq_invalid_opcode", "QQ gateway rejected opcode (4001)."),
++        4002: ("qq_invalid_payload", "QQ gateway rejected payload (4002)."),
++        4004: ("qq_auth_failed", "QQ authentication failed (4004). Check QQ_APP_ID and QQ_CLIENT_SECRET."),
++        4010: ("qq_invalid_shard", "QQ gateway rejected shard configuration (4010)."),
++        4011: ("qq_sharding_required", "QQ gateway requires sharding (4011)."),
++        4012: ("qq_invalid_api_version", "QQ gateway rejected API version (4012)."),
++        4013: ("qq_invalid_intent", "QQ gateway rejected intent bitmask (4013)."),
++        4014: (
++            "qq_intent_not_authorized",
++            "QQ bot intent is not authorized (4014). Check bot permissions on QQ Open Platform (q.qq.com).",
++        ),
++        4914: (
++            "qq_bot_offline_or_sandbox",
++            "QQ bot is offline or restricted to sandbox only (4914). Publish or enable the bot on QQ Open Platform (q.qq.com).",
++        ),
++        4915: ("qq_bot_banned", "QQ bot is banned (4915). Check bot status on QQ Open Platform (q.qq.com)."),
++    }
+     # WS close codes that invalidate the session → clear it and re-identify on
+     # the next Hello. 4009 (connection timeout) is deliberately absent: it is
+     # resumable per the QQ protocol and must keep session state.
+     _SESSION_INVALID_CLOSE_CODES = {4006, 4007} | set(range(4900, 4914))
++    DEGRADED_STATUS_CODE = "qq_ws_disconnected"
++    DEGRADED_STATUS_MESSAGE = "QQ WebSocket disconnected; reconnecting in the background"
++    _ws_ready: bool = False
++    _handshake_timeout: float = CONNECT_TIMEOUT_SECONDS
++    _MD_DENY_HINTS = (
++        "not allow", "disallow", "forbid", "permission", "denied", "unauthor",
++        "not support", "unsupported", "template", "disable", "privilege", "invalid",
++        "not permit", "not enabled", "refused", "rejected", "banned",
++        "无权限", "不支持", "不允许", "未开通", "权限", "模板",
++    )
+ 
+     @property
+     def _log_tag(self) -> str:
+@@ -163,30 +203,90 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                 fut.set_exception(RuntimeError(reason))
+         self._pending_responses.clear()
+ 
+-    def _mark_transport_disconnected(self) -> None:
+-        """Mark QQ WS down without stopping the reconnect loop (base's _running
+-        doubles as lifecycle flag; the listener must survive transient drops)."""
+-        if self.has_fatal_error:
++    @property
++    def send_path_degraded(self) -> bool:
++        return not getattr(self, "_ws_ready", False)
++
++    def _mark_transport_disconnected(self, exc: Optional[BaseException] = None) -> None:
++        """Mark QQ WS down as ``retrying`` (``qq_ws_disconnected``) without stopping the reconnect loop."""
++        self._ws_ready = False
++        if self.has_fatal_error or not self._running:
+             return
+-        self._write_runtime_status_safe(
+-            "disconnected", platform_state="disconnected", error_code=None, error_message=None)
++        shown = describe_connect_proxy_error(exc, _ws_proxy()) if exc else None
++        detail = shown or (str(exc) if exc else "") or "connection lost"
++        self.DEGRADED_STATUS_CODE = "qq_ws_disconnected"
++        self.DEGRADED_STATUS_MESSAGE = f"QQ WebSocket disconnected, retrying: {detail}"
++        self._mark_degraded()
++
++    @classmethod
++    def _classify_fatal_error(cls, exc: BaseException) -> Optional[tuple[str, str]]:
++        """Return ``(error_code, message)`` for non-retryable auth or gateway close faults, else None."""
++        if isinstance(exc, QQAuthError):
++            return ("qq_auth_failed", str(exc))
++        if isinstance(exc, QQCloseError) and exc.code in cls._FATAL_CLOSE_CODES:
++            code, default_msg = cls._FATAL_CLOSE_CODES[exc.code]
++            reason = f" ({exc.reason})" if exc.reason else ""
++            return (code, f"{default_msg}{reason}")
++        return None
++
++    @classmethod
++    def _is_markdown_permission_error(cls, exc: BaseException) -> bool:
++        """True when QQ rejected a ``msg_type=2`` send with HTTP 400/403 for lacking markdown permission."""
++        text = str(exc).lower()
++        if isinstance(exc, QQAPIError):
++            if exc.status_code not in (400, 403):
++                return False
++        elif "[400]" not in text and "[403]" not in text:
++            return False
++        if "markdown" in text or "msg_type" in text:
++            return any(hint in text for hint in cls._MD_DENY_HINTS)
++        return False
+ 
+     @property
+     def is_connected(self) -> bool:
+-        """Return True only when the QQ WebSocket transport is usable."""
+-        return bool(self._running and self._ws and not self._ws.closed)
++        """Return True only when the QQ WebSocket transport is usable and READY."""
++        return bool(self._running and self._ws_ready and self._ws and not self._ws.closed)
+ 
+     def __init__(self, config: PlatformConfig):
+         super().__init__(config, Platform(PLATFORM_NAME))
+ 
+         extra = config.extra or {}
++
++        def _env_or_extra_str(env_key: str, extra_key: str, default: str) -> str:
++            env_val = str(_resolve_qq_secret(env_key, "") or "").strip()
++            if env_val:
++                return env_val.lower()
++            extra_val = str(extra.get(extra_key) or "").strip()
++            return extra_val.lower() if extra_val else default
++
++        def _env_or_extra_bool(env_key: str, extra_key: str, default: bool) -> bool:
++            env_val = str(_resolve_qq_secret(env_key, "") or "").strip().lower()
++            if env_val in {"true", "1", "yes", "on"}:
++                return True
++            if env_val in {"false", "0", "no", "off"}:
++                return False
++            if extra_key in extra and extra[extra_key] is not None:
++                val = extra[extra_key]
++                if isinstance(val, str):
++                    lowered = val.strip().lower()
++                    if lowered in {"true", "1", "yes", "on"}:
++                        return True
++                    if lowered in {"false", "0", "no", "off"}:
++                        return False
++                return bool(val)
++            return default
++
+         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
+         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
+-        self._markdown_support = bool(extra.get("markdown_support", True))
+-        self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
+-        self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom"))
+-        self._group_policy = str(extra.get("group_policy", "pairing")).strip().lower()
+-        self._group_allow_from = _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom"))
++        self._markdown_support = _env_or_extra_bool("QQ_MARKDOWN_SUPPORT", "markdown_support", True)
++        self._dm_policy = _env_or_extra_str("QQ_DM_POLICY", "dm_policy", "pairing")
++        self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom") or _resolve_qq_secret("QQ_ALLOWED_USERS", ""))
++        self._group_policy = _env_or_extra_str("QQ_GROUP_POLICY", "group_policy", "pairing")
++        self._group_allow_from = _coerce_list(
++            extra.get("group_allow_from") or extra.get("groupAllowFrom") or _resolve_qq_secret("QQ_GROUP_ALLOWED_USERS", "")
++        )
++        self._ws_ready = False
++        self._handshake_timeout = CONNECT_TIMEOUT_SECONDS
+ 
+         self._session: Optional[aiohttp.ClientSession] = None
+         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+@@ -250,22 +350,31 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+             self._http_client = platform_http_client()
+ 
+             await self._open_gateway_ws(log_url=True)
++            self._ws_ready = True
++            self._mark_connected()
+             self._listen_task = asyncio.create_task(self._listen_loop())
+             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+-            self._mark_connected()
+             logger.info("[%s] Connected", self._log_tag)
+             self._wire_plugin_handlers(None)
+             return True
+         except Exception as exc:
+-            message = f"QQ startup failed: {(shown := describe_connect_proxy_error(exc, _ws_proxy())) or exc}"  # may echo a proxy secret
+-            self._set_fatal_error("qq_connect_error", message, retryable=True)
+-            logger.error("[%s] %s", self._log_tag, message, exc_info=not shown)
++            self._ws_ready = False
++            fatal = self._classify_fatal_error(exc)
++            if fatal is not None:
++                code, message = fatal
++                self._set_fatal_error(code, message, retryable=False)
++                logger.error("[%s] %s", self._log_tag, message)
++            else:
++                message = f"QQ startup failed: {(shown := describe_connect_proxy_error(exc, _ws_proxy())) or exc}"  # may echo a proxy secret
++                self._set_fatal_error("qq_connect_error", message, retryable=True)
++                logger.error("[%s] %s", self._log_tag, message, exc_info=not shown)
+             await self._cleanup()
+             self._release_platform_lock()
+             return False
+ 
+     async def disconnect(self) -> None:
+         self._running = False
++        self._ws_ready = False
+         self._mark_disconnected()
+         await cancel_task(self._listen_task)
+         await cancel_task(self._heartbeat_task)
+@@ -276,6 +385,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+ 
+     async def _close_ws(self) -> None:
+         """Close the WebSocket + its aiohttp session (keeps _http_client alive)."""
++        self._ws_ready = False
+         if self._ws and not self._ws.closed:
+             await self._ws.close()
+         self._ws = None
+@@ -312,12 +422,36 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+         async with self._token_lock:
+             if self._token_fresh():  # double-check after acquiring lock
+                 return self._access_token
+-            data = await self._fetch_json("access token", lambda: self._http_client.post(
+-                TOKEN_URL, json={"appId": self._app_id, "clientSecret": self._client_secret},
+-                timeout=DEFAULT_API_TIMEOUT))
+-            token = data.get("access_token")
++            client = self._require_http_client()
++            try:
++                resp = await client.post(
++                    TOKEN_URL,
++                    json={"appId": self._app_id, "clientSecret": self._client_secret},
++                    timeout=DEFAULT_API_TIMEOUT,
++                )
++            except Exception as exc:
++                raise RuntimeError(f"Failed to get QQ Bot access token: {type(exc).__name__}: {exc}") from exc
++            try:
++                data = resp.json() if resp.content else {}
++            except Exception:
++                data = {}
++            if resp.status_code in (400, 401, 403):
++                detail = (
++                    (data.get("message") or data.get("msg")) if isinstance(data, dict) else None
++                ) or resp.text[:200] or f"HTTP {resp.status_code}"
++                raise QQAuthError(
++                    f"QQ authentication failed (HTTP {resp.status_code}): {detail}. "
++                    "Check QQ_APP_ID and QQ_CLIENT_SECRET."
++                )
++            if resp.status_code >= 400:
++                raise RuntimeError(f"Failed to get QQ Bot access token: HTTP {resp.status_code}: {data or resp.text[:200]}")
++            token = data.get("access_token") if isinstance(data, dict) else None
+             if not token:
+-                raise RuntimeError(f"QQ Bot token response missing access_token: {data}")
++                detail = (data.get("message") or data.get("msg") or data) if isinstance(data, dict) else data
++                raise QQAuthError(
++                    f"QQ authentication failed: token response missing access_token ({detail}). "
++                    "Check QQ_APP_ID and QQ_CLIENT_SECRET."
++                )
+             expires_in = int(data.get("expires_in", 7200))
+             self._access_token = token
+             self._token_expires_at = time.time() + expires_in
+@@ -326,11 +460,30 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+ 
+     async def _get_gateway_url(self) -> str:
+         token = await self._ensure_token()
+-        data = await self._fetch_json("gateway URL", lambda: self._http_client.get(
+-            f"{API_BASE}{GATEWAY_URL_PATH}",
+-            headers={"Authorization": f"QQBot {token}", "User-Agent": build_user_agent()},
+-            timeout=DEFAULT_API_TIMEOUT))
+-        url = data.get("url")
++        client = self._require_http_client()
++        try:
++            resp = await client.get(
++                f"{API_BASE}{GATEWAY_URL_PATH}",
++                headers={"Authorization": f"QQBot {token}", "User-Agent": build_user_agent()},
++                timeout=DEFAULT_API_TIMEOUT,
++            )
++        except Exception as exc:
++            raise RuntimeError(f"Failed to get QQ Bot gateway URL: {type(exc).__name__}: {exc}") from exc
++        try:
++            data = resp.json() if resp.content else {}
++        except Exception:
++            data = {}
++        if resp.status_code in (401, 403):
++            detail = (
++                (data.get("message") or data.get("msg")) if isinstance(data, dict) else None
++            ) or resp.text[:200] or f"HTTP {resp.status_code}"
++            raise QQAuthError(
++                f"QQ gateway authentication failed (HTTP {resp.status_code}): {detail}. "
++                "Check QQ_APP_ID and QQ_CLIENT_SECRET."
++            )
++        if resp.status_code >= 400:
++            raise RuntimeError(f"Failed to get QQ Bot gateway URL: HTTP {resp.status_code}: {data or resp.text[:200]}")
++        url = data.get("url") if isinstance(data, dict) else None
+         if not url:
+             raise RuntimeError(f"QQ Bot gateway response missing url: {data}")
+         return url
+@@ -338,38 +491,119 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+     # ── WebSocket lifecycle ──
+ 
+     async def _open_gateway_ws(self, *, log_url: bool = False) -> None:
+-        """Token → gateway URL → WebSocket (shared by connect and _reconnect)."""
++        """Token → gateway URL → WebSocket → Hello/Identify/READY handshake (shared by connect and _reconnect)."""
+         await self._ensure_token()
+         gateway_url = await self._get_gateway_url()
+         if log_url:
+             logger.info("[%s] Gateway URL: %s", self._log_tag, gateway_url)
+         await self._open_ws(gateway_url)
++        await self._wait_for_ready()
+ 
+     async def _open_ws(self, gateway_url: str) -> None:
++        if aiohttp is None:
++            raise RuntimeError("aiohttp is not installed")
+         await self._close_ws()
+-        self._session = aiohttp.ClientSession(trust_env=gateway_trust_env())
++        # certifi's CA bundle so aiohttp trusts the same roots as urllib/requests (macOS stale OpenSSL path),
++        # re-derived when an install-environment rotation deleted the imported one (#137255).
++        import ssl as _ssl
++
++        from agent.ssl_verify import certifi_bundle_path
++
++        cafile = certifi_bundle_path()
++        ssl_ctx = _ssl.create_default_context(cafile=cafile)
++        self._session = aiohttp.ClientSession(
++            trust_env=gateway_trust_env(),
++            connector=aiohttp.TCPConnector(ssl=ssl_ctx),
++        )
+         self._ws = await self._session.ws_connect(
+             gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS,
+             proxy=_ws_proxy(), heartbeat=TRANSPORT_HEARTBEAT_SECONDS)
+         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
+ 
++    async def _wait_for_ready(self) -> None:
++        """Wait for Hello (op 10) → Identify (op 2) / Resume (op 6) → READY / RESUMED."""
++        if aiohttp is None:
++            raise RuntimeError("aiohttp is not installed")
++        if not self._ws:
++            raise RuntimeError("WebSocket not initialized")
++        loop = asyncio.get_running_loop()
++        deadline = loop.time() + self._handshake_timeout
++        hello_received = False
++        while (remaining := deadline - loop.time()) > 0:
++            msg = await asyncio.wait_for(self._ws.receive(), timeout=remaining)
++            if msg.type == aiohttp.WSMsgType.TEXT:
++                payload = self._parse_json(msg.data)
++                if not payload:
++                    continue
++                op, t, s, d = payload.get("op"), payload.get("t"), payload.get("s"), payload.get("d")
++                if isinstance(s, int) and (self._last_seq is None or s > self._last_seq):
++                    self._last_seq = s
++                if op == 10:  # Hello
++                    hello_received = True
++                    interval_ms = (d if isinstance(d, dict) else {}).get("heartbeat_interval", 30000)
++                    self._heartbeat_interval = interval_ms / 1000.0 * 0.8
++                    self._last_ack_at = time.monotonic()
++                    logger.debug(
++                        "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
++                        self._log_tag, interval_ms, self._heartbeat_interval,
++                    )
++                    if self._session_id and self._last_seq is not None:
++                        sent = await self._send_resume()
++                    else:
++                        sent = await self._send_identify()
++                    if not sent:
++                        raise RuntimeError("Failed to send QQ gateway handshake auth payload")
++                elif op == 0 and t == "READY":
++                    if isinstance(d, dict):
++                        self._session_id = d.get("session_id")
++                    logger.info("[%s] Ready, session_id=%s", self._log_tag, self._session_id)
++                    return
++                elif op == 0 and t == "RESUMED":
++                    logger.info("[%s] Session resumed", self._log_tag)
++                    return
++                elif op == 9:  # Invalid session during Resume; clear when non-resumable and fail handshake
++                    if not (d is not None and bool(d)):
++                        self._session_id = None
++                        self._last_seq = None
++                    raise RuntimeError("QQ gateway rejected session (op 9) during handshake")
++                elif op == 11:
++                    self._last_ack_at = time.monotonic()
++                else:
++                    logger.debug("[%s] Ignoring pre-READY payload: op=%s t=%s", self._log_tag, op, t)
++            elif msg.type == aiohttp.WSMsgType.CLOSE:
++                raise QQCloseError(msg.data or getattr(self._ws, "close_code", None), msg.extra)
++            elif msg.type in {aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR}:
++                close_code = getattr(self._ws, "close_code", None)
++                if close_code:
++                    raise QQCloseError(close_code, str(msg.extra or ""))
++                raise RuntimeError("QQ WebSocket closed during handshake")
++        stage = "READY" if hello_received else "Hello"
++        raise TimeoutError(f"Timed out waiting for QQ gateway {stage}")
++
+     async def _listen_loop(self) -> None:
+-        """Read WebSocket events and reconnect on errors. Close codes: 4004 → refresh
+-        token; 4006/4007/49xx → clear session and re-identify; 4008 → rate limited,
+-        back off; _FATAL_CLOSE_CODES → stop. A wall-clock jump larger than
+-        SLEEP_RESUME_THRESHOLD_SECONDS resets backoff state so suspend/wake cycles
+-        do not exhaust MAX_RECONNECT_ATTEMPTS."""
++        """Read WebSocket events and reconnect on errors. Close codes: 4004 / _FATAL_CLOSE_CODES →
++        stop and report non-retryable fatal; 4006/4007/49xx → clear session and re-identify;
++        4008 → rate limited, back off. A wall-clock jump larger than SLEEP_RESUME_THRESHOLD_SECONDS
++        resets backoff state so suspend/wake cycles do not exhaust MAX_RECONNECT_ATTEMPTS."""
+         backoff_idx = 0
+         connect_time = 0.0
+         quick_disconnect_count = 0
+         last_loop_wall = time.time()
+ 
+-        async def reconnect() -> None:
++        async def reconnect() -> bool:
+             nonlocal backoff_idx, quick_disconnect_count
+-            if await self._reconnect(backoff_idx):
+-                backoff_idx = quick_disconnect_count = 0
+-            else:
++            while self._running:
++                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
++                    logger.error("[%s] Max reconnect attempts reached", self._log_tag)
++                    self._mark_disconnected()
++                    return False
++                if await self._reconnect(backoff_idx):
++                    backoff_idx = quick_disconnect_count = 0
++                    return True
++                if not self._running or self.has_fatal_error:
++                    return False
+                 backoff_idx += 1
++            return False
+ 
+         while self._running:
+             now_wall = time.time()
+@@ -394,6 +628,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                 code = exc.code
+                 logger.warning("[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
+ 
++                fatal = self._classify_fatal_error(exc)
++                if fatal is not None:
++                    err_code, message = fatal
++                    logger.error("[%s] Fatal WebSocket close (%s): %s", self._log_tag, code, message)
++                    self._ws_ready = False
++                    self._fail_pending(message)
++                    self._set_fatal_error(err_code, message, retryable=False)
++                    await self._close_ws()
++                    await self._notify_fatal_error()
++                    return
++
+                 # Quick disconnect detection (permission issues, misconfiguration)
+                 duration = time.monotonic() - connect_time
+                 if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
+@@ -406,74 +651,77 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                             "[%s] Too many quick disconnects. "
+                             "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
+                             self._log_tag)
++                        self._ws_ready = False
++                        self._fail_pending("Too many quick disconnects")
+                         self._set_fatal_error(
+                             "qq_quick_disconnect", "Too many quick disconnects — check bot permissions", retryable=True
+                         )
++                        await self._close_ws()
++                        await self._notify_fatal_error()
+                         return
+                 else:
+                     quick_disconnect_count = 0
+ 
+-                self._mark_transport_disconnected()
++                self._mark_transport_disconnected(exc)
+                 self._fail_pending("Connection closed")
+ 
+-                desc = self._FATAL_CLOSE_CODES.get(code)
+-                if desc:
+-                    logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
+-                    self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
+-                    return
+-
+                 if code == 4008:
+                     logger.info("[%s] Rate limited (4008), waiting %ds", self._log_tag, RATE_LIMIT_DELAY)
+                     if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+                         self._mark_disconnected()
+                         return
+                     await asyncio.sleep(RATE_LIMIT_DELAY)
+-                    await reconnect()
++                    if not await reconnect():
++                        return
+                     continue
+ 
+-                if code == 4004:
+-                    logger.info("[%s] Invalid token (4004), will refresh and reconnect", self._log_tag)
+-                    self._access_token = None
+-                    self._token_expires_at = 0.0
+-
+                 if code in self._SESSION_INVALID_CLOSE_CODES:
+                     logger.info("[%s] Session error (%d), clearing session for re-identify", self._log_tag, code)
+                     self._session_id = None
+                     self._last_seq = None
+ 
+-                await reconnect()
+-                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+-                    logger.error("[%s] Max reconnect attempts reached (QQCloseError)", self._log_tag)
+-                    self._mark_disconnected()
++                if not await reconnect():
+                     return
+ 
+             except Exception as exc:
+                 if not self._running:
+                     return
+                 logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
+-                self._mark_transport_disconnected()
++                self._mark_transport_disconnected(exc)
+                 self._fail_pending("Connection interrupted")
+ 
+-                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+-                    logger.error("[%s] Max reconnect attempts reached", self._log_tag)
+-                    self._mark_disconnected()
++                if not await reconnect():
+                     return
+-                await reconnect()
+ 
+     async def _reconnect(self, backoff_idx: int) -> bool:
+         delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
+         logger.info("[%s] Reconnecting in %ds (attempt %d)...", self._log_tag, delay, backoff_idx + 1)
+         await asyncio.sleep(delay)
++        if not self._running:
++            return False
+ 
+         self._heartbeat_interval = 30.0  # reset until Hello
+         self._last_ack_at = None
+         try:
+             await self._open_gateway_ws()
++            self._ws_ready = True
+             self._mark_connected()
+             logger.info("[%s] Reconnected", self._log_tag)
+             return True
++        except asyncio.CancelledError:
++            raise
+         except Exception as exc:
++            fatal = self._classify_fatal_error(exc)
++            if fatal is not None:
++                code, message = fatal
++                logger.error("[%s] Reconnect hit fatal error (%s): %s", self._log_tag, code, message)
++                self._ws_ready = False
++                self._set_fatal_error(code, message, retryable=False)
++                await self._close_ws()
++                await self._notify_fatal_error()
++                return False
+             logger.warning("[%s] Reconnect failed: %s", self._log_tag, describe_connect_proxy_error(exc, _ws_proxy()) or exc)
++            self._mark_transport_disconnected(exc)
+             return False
+ 
+     async def _read_events(self) -> None:
+@@ -491,8 +739,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                 if payload:
+                     self._dispatch_payload(payload)
+             elif msg.type == aiohttp.WSMsgType.CLOSE:
+-                raise QQCloseError(msg.data, msg.extra)
++                raise QQCloseError(msg.data or getattr(self._ws, "close_code", None), msg.extra)
+             elif msg.type in {aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR}:
++                close_code = getattr(self._ws, "close_code", None)
++                if close_code:
++                    raise QQCloseError(close_code, str(msg.extra or ""))
+                 raise RuntimeError("WebSocket closed")
+ 
+     def _ack_timeout_seconds(self) -> float:
+@@ -557,7 +808,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+             return False
+         return True
+ 
+-    async def _send_identify(self) -> None:
++    async def _send_identify(self) -> bool:
+         """Send op 2 Identify (reply to Hello); server answers with READY. Intents:
+         C2C_GROUP_AT_MESSAGES | PUBLIC_GUILD_MESSAGES | DIRECT_MESSAGE | INTERACTION."""
+         token = await self._ensure_token()
+@@ -566,9 +817,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+             "intents": (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26),
+             "shard": [0, 1],
+             "properties": {"$os": "macOS", "$browser": "hermes-agent", "$device": "hermes-agent"}}}
+-        await self._send_ws_auth("Identify", payload, "Identify sent")
++        return await self._send_ws_auth("Identify", payload, "Identify sent")
+ 
+-    async def _send_resume(self) -> None:
++    async def _send_resume(self) -> bool:
+         """Send op 6 Resume after a reconnect; on failure clear session → Identify next Hello."""
+         token = await self._ensure_token()
+         payload = {"op": 6, "d": {"token": f"QQBot {token}", "session_id": self._session_id, "seq": self._last_seq}}
+@@ -577,6 +828,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+         ):
+             self._session_id = None
+             self._last_seq = None
++            return False
++        return True
+ 
+     @staticmethod
+     def _create_task(coro):
+@@ -1436,10 +1689,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+             resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
+             data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
+             if resp.status_code >= 400:
+-                qq_code = data.get("code")
+-                code_info = f" (QQ code {qq_code})" if qq_code is not None else ""
+-                raise RuntimeError(
+-                    f"QQ Bot API error [{resp.status_code}] {path}{code_info}: {data.get('message', data)}")
++                qq_code = data.get("code") if isinstance(data, dict) else None
++                api_msg = data.get("message", data) if isinstance(data, dict) else data
++                raise QQAPIError(resp.status_code, path, qq_code=qq_code, api_message=api_msg)
+             return data
+         except httpx.TimeoutException as exc:
+             raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
+@@ -1559,14 +1811,38 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+     async def _send_text_to(
+         self, chat_type: str, target_id: str, content: str, reply_to: Optional[str] = None,
+         keyboard: Optional[InlineKeyboard] = None) -> SendResult:
+-        """Send text (optionally with an inline keyboard) to a c2c user or group."""
++        """Send text (optionally with an inline keyboard) to a c2c user or group.
++
++        When ``msg_type=2`` (Markdown) is rejected with HTTP 400/403 for lacking markdown
++        permission, downgrade this adapter instance to plain text (``msg_type=0``) and retry once.
++        """
+         self._next_msg_seq(reply_to or target_id)
++        was_markdown = self._markdown_support
+         body = self._build_text_body(content, reply_to)
+         if reply_to:
+             body["msg_id"] = reply_to
+         if keyboard is not None:
+             body["keyboard"] = keyboard.to_dict()
+-        return await self._post_message(self._messages_path(chat_type, target_id), body)
++        path = self._messages_path(chat_type, target_id)
++        try:
++            return await self._post_message(path, body)
++        except Exception as exc:
++            if not (was_markdown and self._is_markdown_permission_error(exc)):
++                raise
++            self._markdown_support = False
++            logger.warning(
++                "[%s] Markdown send rejected (%s); falling back to plain text (msg_type=0) for this instance",
++                self._log_tag, exc,
++            )
++            plain_content = strip_markdown(content) or content
++            fallback_body = self._build_text_body(plain_content, reply_to)
++            if fallback_body.get("msg_seq") == body.get("msg_seq"):
++                fallback_body["msg_seq"] = (int(body["msg_seq"]) + 1) % 65536
++            if reply_to:
++                fallback_body["msg_id"] = reply_to
++            if keyboard is not None:
++                fallback_body["keyboard"] = keyboard.to_dict()
++            return await self._post_message(path, fallback_body)
+ 
+     async def _send_c2c_text(self, openid, content, reply_to=None, keyboard=None) -> SendResult:
+         return await self._send_text_to("c2c", openid, content, reply_to, keyboard)
+diff --git a/qqbot/gateway_env.py b/qqbot/gateway_env.py
+index 25d636aee90..4fac55aa4e4 100644
+--- a/qqbot/gateway_env.py
++++ b/qqbot/gateway_env.py
+@@ -40,6 +40,19 @@ def _home_channel() -> dict | None:
+     }
+ 
+ 
++_TRUTHY = frozenset({"true", "1", "yes", "on"})
++_FALSY = frozenset({"false", "0", "no", "off"})
++
++
++def _parse_bool_env(raw: str) -> bool | None:
++    lowered = raw.strip().lower()
++    if lowered in _TRUTHY:
++        return True
++    if lowered in _FALSY:
++        return False
++    return None
++
++
+ def env_enablement() -> dict:
+     """``platforms.qqbot.extra`` seed from env once QQ_APP_ID and QQ_CLIENT_SECRET are set."""
+     app_id = _env("QQ_APP_ID")
+@@ -50,18 +63,23 @@ def env_enablement() -> dict:
+     for key, env in (("allow_from", "QQ_ALLOWED_USERS"), ("group_allow_from", "QQ_GROUP_ALLOWED_USERS")):
+         if value := _env(env).strip():
+             seed[key] = value
++    for key, env in (("dm_policy", "QQ_DM_POLICY"), ("group_policy", "QQ_GROUP_POLICY")):
++        if value := _env(env).strip().lower():
++            seed[key] = value
++    if (md_support := _parse_bool_env(_env("QQ_MARKDOWN_SUPPORT"))) is not None:
++        seed["markdown_support"] = md_support
+     if home := _home_channel():
+         seed["home_channel"] = home
+     return seed
+ 
+ 
+-# Authorization env names (``PlatformEntry`` fields). QQ's dm/group policy is YAML-only (no env var):
+-# ``own_policy_env`` of two blank names still marks QQ as an own-policy platform, so the gateway's
+-# open-policy startup refusal reads ``platforms.qqbot.extra`` and wants QQ_ALLOW_ALL_USERS.
++# Authorization env names (``PlatformEntry`` fields). ``own_policy_env`` marks QQ as an own-policy
++# platform whose DM/group policies can be controlled via QQ_DM_POLICY / QQ_GROUP_POLICY (or YAML),
++# so the gateway's open-policy startup refusal inspects both env and ``platforms.qqbot.extra``.
+ AUTHZ = {
+     "allowed_users_env": "QQ_ALLOWED_USERS",
+     "allow_all_env": "QQ_ALLOW_ALL_USERS",
+-    "own_policy_env": ("", ""),
++    "own_policy_env": ("QQ_DM_POLICY", "QQ_GROUP_POLICY"),
+     "group_allowed_chats_env": "QQ_GROUP_ALLOWED_USERS",
+     "allowlist_suppresses_pairing": True,
+ }
+diff --git a/qqbot/plugin.yaml b/qqbot/plugin.yaml
+index 93e13d97b32..a140e9a848c 100644
+--- a/qqbot/plugin.yaml
++++ b/qqbot/plugin.yaml
+@@ -36,6 +36,14 @@ optional_env:
+     description: "Allow all QQ users without an allowlist (true/false)"
+     prompt: "Allow All QQ Users"
+     password: false
++  - name: QQ_DM_POLICY
++    description: "Direct-message policy: open, allowlist, pairing (default) or disabled"
++    prompt: "QQ DM Policy"
++    password: false
++  - name: QQ_GROUP_POLICY
++    description: "Group-chat policy: open, allowlist, pairing (default) or disabled"
++    prompt: "QQ Group Policy"
++    password: false
+   - name: QQBOT_HOME_CHANNEL
+     description: "Default QQ channel/group for cron delivery and notifications"
+     prompt: "QQ Home Channel"
+diff --git a/qqbot/register.py b/qqbot/register.py
+index 4462f3a56c8..d25df230c94 100644
+--- a/qqbot/register.py
++++ b/qqbot/register.py
+@@ -155,7 +155,10 @@ def _send_target_kwargs(supported: set) -> dict[str, Any]:
+ _OPTIONAL_ENTRY_KWARGS: dict[str, Any] = {
+     "dashboard_description": "Connect Hermes to a QQ Bot from the QQ Open Platform.",
+     "docs_url": "https://q.qq.com",
+-    "dashboard_env_vars": ("QQ_APP_ID", "QQ_CLIENT_SECRET", "QQ_ALLOWED_USERS"),
++    "dashboard_env_vars": (
++        "QQ_APP_ID", "QQ_CLIENT_SECRET",
++        "QQ_DM_POLICY", "QQ_GROUP_POLICY", "QQ_ALLOWED_USERS", "QQ_MARKDOWN_SUPPORT",
++    ),
+     "config_connected_fn": config_connected_extra("app_id", "client_secret"),
+     "env_enable_credentials": gateway_env.ENV_ENABLE_CREDENTIALS,
+     **gateway_env.AUTHZ,
+diff --git a/qqbot/send.py b/qqbot/send.py
+index e511070f405..6d98fef774a 100644
+--- a/qqbot/send.py
++++ b/qqbot/send.py
+@@ -207,7 +207,13 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None,
+     from gateway.platforms._shared import get_scoped_secret
+     from .constants import FILE_UPLOAD_TIMEOUT
+     extra = pconfig.extra or {}
+-    markdown_support = bool(extra.get("markdown_support", True))
++    raw_md = str(get_scoped_secret("QQ_MARKDOWN_SUPPORT", "") or "").strip().lower()
++    if raw_md in {"true", "1", "yes", "on"}:
++        markdown_support = True
++    elif raw_md in {"false", "0", "no", "off"}:
++        markdown_support = False
++    else:
++        markdown_support = bool(extra.get("markdown_support", True))
+     appid = extra.get("app_id") or get_scoped_secret("QQ_APP_ID", "")
+     secret = pconfig.token or extra.get("client_secret") or get_scoped_secret("QQ_CLIENT_SECRET", "")
+     if not appid or not secret:

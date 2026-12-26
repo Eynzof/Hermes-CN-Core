@@ -155,7 +155,10 @@ def _send_target_kwargs(supported: set) -> dict[str, Any]:
 _OPTIONAL_ENTRY_KWARGS: dict[str, Any] = {
     "dashboard_description": "Connect Hermes to a QQ Bot from the QQ Open Platform.",
     "docs_url": "https://q.qq.com",
-    "dashboard_env_vars": ("QQ_APP_ID", "QQ_CLIENT_SECRET", "QQ_ALLOWED_USERS"),
+    "dashboard_env_vars": (
+        "QQ_APP_ID", "QQ_CLIENT_SECRET",
+        "QQ_DM_POLICY", "QQ_GROUP_POLICY", "QQ_ALLOWED_USERS", "QQ_MARKDOWN_SUPPORT",
+    ),
     "config_connected_fn": config_connected_extra("app_id", "client_secret"),
     "env_enable_credentials": gateway_env.ENV_ENABLE_CREDENTIALS,
     **gateway_env.AUTHZ,

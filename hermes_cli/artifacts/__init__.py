@@ -11,6 +11,7 @@ from .index import ArtifactIndex
 from .models import (
     ARTIFACT_KINDS,
     ARTIFACT_SOURCES,
+    AUTO_SUMMARY_KINDS,
     DEFAULT_ENTRY_FILES,
     ArtifactEditConflictError,
     ArtifactError,
@@ -23,6 +24,7 @@ from .models import (
     ArtifactVersionConflictError,
     ArtifactVersionSummary,
     content_type_header,
+    extract_auto_summary,
     extract_html_search_summary,
     guess_mime_type,
     validate_kind,
@@ -36,6 +38,7 @@ from .store import ArtifactStore
 __all__ = [
     "ARTIFACT_KINDS",
     "ARTIFACT_SOURCES",
+    "AUTO_SUMMARY_KINDS",
     "DEFAULT_ENTRY_FILES",
     "ArtifactEditConflictError",
     "ArtifactError",
@@ -50,6 +53,7 @@ __all__ = [
     "ArtifactVersionConflictError",
     "ArtifactVersionSummary",
     "content_type_header",
+    "extract_auto_summary",
     "extract_html_search_summary",
     "guess_mime_type",
     "scan_state_db",

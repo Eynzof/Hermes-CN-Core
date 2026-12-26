@@ -26,6 +26,7 @@ from utils import atomic_write_bytes, atomic_write_text
 
 from .index import ArtifactIndex
 from .models import (
+    AUTO_SUMMARY_KINDS,
     ArtifactEditConflictError,
     ArtifactError,
     ArtifactFileEntry,
@@ -35,7 +36,7 @@ from .models import (
     ArtifactVersionConflictError,
     ArtifactVersionSummary,
     default_entry_file,
-    extract_html_search_summary,
+    extract_auto_summary,
     generate_auto_slug,
     generate_published_slug,
     guess_mime_type,
@@ -57,6 +58,9 @@ _SLUG_LOCKS: dict[tuple[str, str], threading.RLock] = {}
 _MANIFEST_NAME = "manifest.json"
 _AUTO_OVERRIDES_NAME = ".auto_overrides.json"
 _AUTO_TOMBSTONES_NAME = ".auto_tombstones.json"
+_AUTO_SUMMARY_READ_BYTES = 65536
+
+_extract_auto_summary = extract_auto_summary
 
 _SENSITIVE_FILENAMES: frozenset[str] = frozenset(
     {
@@ -237,7 +241,54 @@ class ArtifactStore:
                 loaded[rel] = resolved.read_bytes()
         return loaded
 
-    def _manifest_to_detail(self, manifest: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_published_entry_path(self, slug: str, version: int, entry_file: str) -> str | None:
+        """Resolve a published artifact's current entry file on disk if it is a safe regular file."""
+        try:
+            rel = validate_rel_path(entry_file)
+            vdir = self._version_dir(slug, version)
+            resolved = _ensure_within(vdir, vdir / rel)
+        except (ArtifactPathError, ArtifactValidationError, OSError, RuntimeError):
+            return None
+        try:
+            st = resolved.lstat()
+        except OSError:
+            return None
+        return str(resolved) if stat.S_ISREG(st.st_mode) else None
+
+    def _load_summary_file_bytes(
+        self,
+        slug: str,
+        version: int,
+        entry_file: str,
+        file_entries: list[dict[str, Any]],
+    ) -> dict[str, bytes]:
+        """Load bounded entry-file bytes (plus sibling names) for on-demand auto-summary."""
+        vdir = self._version_dir(slug, version)
+        loaded: dict[str, bytes] = {}
+        for entry in file_entries:
+            raw_path = entry.get("path")
+            if not isinstance(raw_path, str):
+                continue
+            try:
+                loaded[validate_rel_path(raw_path)] = b""
+            except ArtifactPathError:
+                continue
+        try:
+            safe_entry = validate_rel_path(entry_file)
+            resolved = _ensure_within(vdir, vdir / safe_entry)
+            if resolved.is_file():
+                with resolved.open("rb") as fh:
+                    loaded[safe_entry] = fh.read(_AUTO_SUMMARY_READ_BYTES)
+        except (ArtifactPathError, ArtifactValidationError, OSError):
+            _log.debug("Auto-summary read skipped for %s v%s %s", slug, version, entry_file)
+        return loaded
+
+    def _manifest_to_detail(
+        self,
+        manifest: dict[str, Any],
+        *,
+        file_bytes: dict[str, bytes] | None = None,
+    ) -> dict[str, Any]:
         versions_raw = list(manifest.get("versions") or [])
         current_version = int(manifest.get("current_version") or len(versions_raw) or 1)
         versions: list[dict[str, Any]] = []
@@ -256,19 +307,37 @@ class ArtifactStore:
             )
             if int(ver["version"]) == current_version:
                 current_files = list(ver.get("files") or [])
+
+        slug = manifest["slug"]
+        kind = manifest["kind"]
+        source = manifest.get("source", "published")
+        entry_file = manifest["entry_file"]
+
+        file_path = manifest.get("file_path")
+        if not file_path and source == "published":
+            file_path = self._resolve_published_entry_path(slug, current_version, entry_file)
+
+        raw_summary = manifest.get("summary")
+        summary = raw_summary.strip() if isinstance(raw_summary, str) and raw_summary.strip() else None
+        if summary is None and kind in AUTO_SUMMARY_KINDS:
+            summary_bytes = file_bytes
+            if summary_bytes is None:
+                summary_bytes = self._load_summary_file_bytes(slug, current_version, entry_file, current_files)
+            summary = _extract_auto_summary(kind, entry_file, summary_bytes)
+
         return {
-            "slug": manifest["slug"],
+            "slug": slug,
             "title": manifest["title"],
-            "kind": manifest["kind"],
-            "source": manifest.get("source", "published"),
+            "kind": kind,
+            "source": source,
             "icon": manifest.get("icon"),
-            "summary": manifest.get("summary"),
+            "summary": summary,
             "project": manifest.get("project"),
             "session_id": manifest.get("session_id"),
             "session_title": manifest.get("session_title"),
             "profile": manifest.get("profile") or self.profile_name,
-            "entry_file": manifest["entry_file"],
-            "file_path": manifest.get("file_path"),
+            "entry_file": entry_file,
+            "file_path": file_path,
             "url": manifest.get("url"),
             "language": manifest.get("language"),
             "current_version": current_version,
@@ -282,7 +351,7 @@ class ArtifactStore:
         }
 
     def _index_manifest(self, manifest: dict[str, Any], file_bytes: dict[str, bytes] | None = None) -> dict[str, Any]:
-        detail = self._manifest_to_detail(manifest)
+        detail = self._manifest_to_detail(manifest, file_bytes=file_bytes)
         versions_raw = list(manifest.get("versions") or [])
         if file_bytes is None:
             current_files = detail["current_files"]
@@ -476,13 +545,18 @@ class ArtifactStore:
         explicit_summary: str | None,
         fallback_summary: str | None = None,
     ) -> str | None:
-        if explicit_summary is not None:
-            return explicit_summary.strip() or None
-        if kind == "page" and entry_file in file_map:
-            extracted = extract_html_search_summary(file_map[entry_file].decode("utf-8", errors="replace"))
+        cleaned_explicit = explicit_summary.strip() if isinstance(explicit_summary, str) else ""
+        if cleaned_explicit:
+            return cleaned_explicit
+        cleaned_fallback = fallback_summary.strip() if isinstance(fallback_summary, str) else ""
+        if kind == "page":
+            extracted = _extract_auto_summary(kind, entry_file, file_map)
             if extracted:
                 return extracted
-        return fallback_summary
+            return cleaned_fallback or None
+        if cleaned_fallback:
+            return cleaned_fallback
+        return _extract_auto_summary(kind, entry_file, file_map)
 
     def _publish_new_locked(
         self,
@@ -953,7 +1027,7 @@ class ArtifactStore:
         conn.close()
         if recovered:
             self.reindex(full=True)
-        return self.index.list_artifacts(
+        result = self.index.list_artifacts(
             q=q,
             kinds=kinds,
             source=source,
@@ -962,6 +1036,22 @@ class ArtifactStore:
             limit=limit,
             offset=offset,
         )
+        for item in result["items"]:
+            if item.get("source") != "published":
+                continue
+            needs_path = not item.get("file_path")
+            needs_summary = not (item.get("summary") or "").strip() and item.get("kind") in AUTO_SUMMARY_KINDS
+            if not (needs_path or needs_summary):
+                continue
+            manifest = self._read_manifest(item["slug"])
+            if manifest is None:
+                continue
+            hydrated = self._manifest_to_detail(manifest)
+            if needs_path:
+                item["file_path"] = hydrated.get("file_path")
+            if needs_summary:
+                item["summary"] = hydrated.get("summary")
+        return result
 
     def reconcile_disk_manifests(self) -> int:
         """Scan ``<artifacts_root>/*/manifest.json`` and upsert every valid manifest into ``index.db``."""

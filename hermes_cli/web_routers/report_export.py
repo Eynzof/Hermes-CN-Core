@@ -21,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,7 @@ from fastapi import APIRouter, HTTPException
 
 from agent.file_safety import get_write_denied_error, is_write_approval_required
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli.artifacts.models import ArtifactValidationError, validate_slug
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import ReportExportBody
 from hermes_cli.web_routers.files import (
@@ -42,9 +45,12 @@ from hermes_cli.web_routers.files import (
     _fs_regular_file,
     _hosted_fs_read_guard,
     _is_host_file,
+    _is_local_sensitive_path,
+    _is_sensitive_path,
     _refuse_sensitive_write,
     _remote_fs_backend,
 )
+from hermes_cli.web_server_files import _file_url_path
 
 router = APIRouter()
 
@@ -57,6 +63,103 @@ _TIMEOUT_SECONDS = 300
 _DOCUMENTS_MISSING = "documents_env_missing"
 _REMOTE_WORKSPACE = "remote_workspace"
 _HELPER_MISSING = "helper_missing"
+_ARTIFACT_VERSION_DIR_RE = re.compile(r"^v[1-9][0-9]*$")
+
+
+def _profile_artifacts_roots(profile: Optional[str]) -> tuple[Path, Path]:
+    """Return ``(raw_artifacts_root, resolved_artifacts_root)`` for *profile*."""
+    from hermes_constants import get_hermes_home
+
+    with _config_profile_scope(profile):
+        raw_root = Path(get_hermes_home()) / "artifacts"
+    return raw_root, raw_root.resolve(strict=False)
+
+
+def _artifact_rel_parts_without_symlinks(
+    path: Path, raw_root: Path, resolved_root: Path
+) -> tuple[str, ...] | None:
+    """Return parts below ``artifacts/`` only when no ``..`` or symlink escapes *resolved_root*."""
+    anchor: Path | None = None
+    rel: Path | None = None
+    for candidate_root in (resolved_root, raw_root):
+        try:
+            rel = path.relative_to(candidate_root)
+            anchor = candidate_root
+            break
+        except ValueError:
+            continue
+    if anchor is None or rel is None or ".." in rel.parts:
+        return None
+    current = anchor
+    for part in rel.parts:
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            break
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+    try:
+        resolved_rel = path.resolve(strict=False).relative_to(resolved_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved_rel.parts
+
+
+def _valid_artifact_slug(segment: str) -> bool:
+    try:
+        return validate_slug(segment) == segment
+    except ArtifactValidationError:
+        return False
+
+
+def _artifact_version_location(source: Path, profile: Optional[str]) -> tuple[Path, str] | None:
+    """Return ``(slug_dir, version_dir)`` if *source* lives under ``<HERMES_HOME>/artifacts/<slug>/versions/v<N>/``."""
+    raw_root, resolved_root = _profile_artifacts_roots(profile)
+    parts = _artifact_rel_parts_without_symlinks(source, raw_root, resolved_root)
+    if parts is None or len(parts) < 4:
+        return None
+    slug, section, ver_dir = parts[0], parts[1], parts[2]
+    if section != "versions" or not _valid_artifact_slug(slug) or not _ARTIFACT_VERSION_DIR_RE.fullmatch(ver_dir):
+        return None
+    if _is_sensitive_path(source) or _is_local_sensitive_path(source):
+        return None
+    return resolved_root / slug, ver_dir
+
+
+def _is_artifact_version_path(raw_path: str | Path, profile: Optional[str]) -> bool:
+    """True for a non-sensitive file under the profile's ``artifacts/<slug>/versions/v<N>/``."""
+    if isinstance(raw_path, str):
+        text = raw_path.strip()
+        if not text or "\x00" in text:
+            return False
+        if text.lower().startswith("file:"):
+            try:
+                text = _file_url_path(text)
+            except ValueError:
+                return False
+        candidate = Path(text)
+    else:
+        candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return False
+    return _artifact_version_location(candidate, profile) is not None
+
+
+def _is_artifact_export_target(target: Path, profile: Optional[str]) -> bool:
+    """True for a non-sensitive export file under ``<HERMES_HOME>/artifacts/<slug>/exports/<folder>/...``."""
+    raw_root, resolved_root = _profile_artifacts_roots(profile)
+    parts = _artifact_rel_parts_without_symlinks(target, raw_root, resolved_root)
+    if parts is None or len(parts) < 4:
+        return False
+    slug, section, export_dir = parts[0], parts[1], parts[2]
+    if section != "exports" or not _valid_artifact_slug(slug) or not export_dir or export_dir in (".", ".."):
+        return False
+    if _is_sensitive_path(target) or _is_local_sensitive_path(target):
+        return False
+    return True
 
 
 def _helper_script() -> Path:
@@ -145,7 +248,10 @@ def _write_snapshot_file(path: Path, text: str) -> None:
 async def export_report_preflight(path: str, profile: Optional[str] = None, session_id: Optional[str] = None):
     formats = list(FORMATS)
     await _fs_owned_session(session_id, profile)
-    if await asyncio.to_thread(_remote_fs_backend, path, profile) is not None:
+    if (
+        not await asyncio.to_thread(_is_artifact_version_path, path, profile)
+        and await asyncio.to_thread(_remote_fs_backend, path, profile) is not None
+    ):
         return {"formats": {f: {"available": False, "reason": _REMOTE_WORKSPACE} for f in formats}}
     with _config_profile_scope(profile):
         preflight = await asyncio.to_thread(_preflight, formats)
@@ -166,13 +272,34 @@ async def _guard_host_write(
         denied = get_write_denied_error(str(target)) or is_write_approval_required(str(target))
     if denied:
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
+    if not (
+        await asyncio.to_thread(_is_host_file, str(target), profile)
+        or await asyncio.to_thread(_is_artifact_export_target, target, profile)
+    ):
         await asyncio.to_thread(_hosted_fs_read_guard, target)
 
 
-async def _delivery_folder(source: Path, names: list[str], session: Optional[dict], session_id: Optional[str], profile: Optional[str]) -> Path:
+async def _delivery_folder(
+    source: Path,
+    names: list[str],
+    session: Optional[dict],
+    session_id: Optional[str],
+    profile: Optional[str],
+) -> Path:
     """Check each final path. A retry never reuses a previous export's files."""
-    folder = source.parent / f"{source.stem}-export"
+    artifact_loc = await asyncio.to_thread(_artifact_version_location, source, profile)
+    if artifact_loc is not None:
+        slug_dir, ver_dir = artifact_loc
+        base_dir = slug_dir / "exports"
+        exp_link, exp_exists, exp_is_dir = await asyncio.to_thread(_folder_status, base_dir)
+        if exp_link or (exp_exists and not exp_is_dir):
+            raise HTTPException(status_code=403, detail="Export destination is not a plain folder")
+        folder_prefix = f"{source.stem}-{ver_dir}-export"
+    else:
+        base_dir = source.parent
+        folder_prefix = f"{source.stem}-export"
+
+    folder = base_dir / folder_prefix
     for name in names:
         target = folder / name
         await _guard_host_write(target, str(target), session, session_id, profile)
@@ -180,7 +307,7 @@ async def _delivery_folder(source: Path, names: list[str], session: Optional[dic
     if is_link or (exists and not is_dir):
         raise HTTPException(status_code=403, detail="Export destination is not a plain folder")
     if exists:
-        folder = source.parent / f"{source.stem}-export-{uuid4().hex[:10]}"
+        folder = base_dir / f"{folder_prefix}-{uuid4().hex[:10]}"
         for name in names:
             target = folder / name
             await _guard_host_write(target, str(target), session, session_id, profile)
@@ -193,11 +320,20 @@ async def export_report(payload: ReportExportBody, profile: Optional[str] = None
     if len(payload.content.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Content too large")
     session = await _fs_owned_session(payload.session_id, profile)
-    if await asyncio.to_thread(_remote_fs_backend, payload.path, profile) is not None:
+    if (
+        not await asyncio.to_thread(_is_artifact_version_path, payload.path, profile)
+        and await asyncio.to_thread(_remote_fs_backend, payload.path, profile) is not None
+    ):
         raise HTTPException(status_code=409, detail=_REMOTE_WORKSPACE)
     source = await _fs_download_path(
         payload.path, profile, payload.session_id, session=session, decode_fallback=False, own_sandbox_only=True,
     )
+    cwd = (session or {}).get("cwd") or "" if payload.session_id is not None else os.getcwd()
+    await asyncio.to_thread(_refuse_sensitive_write, source, payload.path, Path(cwd))
+    with _config_profile_scope(profile):
+        source_denied = get_write_denied_error(str(source)) or is_write_approval_required(str(source))
+    if source_denied:
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     if not await asyncio.to_thread(source.parent.is_dir):
         raise HTTPException(status_code=400, detail="Parent directory does not exist")
     with _config_profile_scope(profile):
@@ -219,7 +355,10 @@ async def export_report(payload: ReportExportBody, profile: Optional[str] = None
             profile_home = _fs_profile_home(profile)
             for name in plan.get("reads") or []:
                 image = source.parent / name
-                if not await asyncio.to_thread(_is_host_file, str(image), profile):
+                if not (
+                    await asyncio.to_thread(_is_host_file, str(image), profile)
+                    or await asyncio.to_thread(_is_artifact_version_path, image, profile)
+                ):
                     await asyncio.to_thread(_hosted_fs_read_guard, image)
                 await asyncio.to_thread(_fs_regular_file, image, profile_home)
             out_dir = await _delivery_folder(source, plan["writes"], session, payload.session_id, profile)

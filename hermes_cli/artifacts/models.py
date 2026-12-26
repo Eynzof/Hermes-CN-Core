@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 import re
 import secrets
@@ -317,6 +318,265 @@ def extract_html_search_summary(html_text: str) -> str | None:
     parser.feed(html_text)
     parser.close()
     return parser.hermes_search or parser.claude_search
+
+
+AUTO_SUMMARY_KINDS: frozenset[str] = frozenset({"page", "markdown", "slides", "files", "svg"})
+_AUTO_SUMMARY_MAX_CHARS = 140
+_JSON_SUMMARY_KEYS: tuple[str, ...] = ("note", "description", "summary")
+
+_MD_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_MD_REF_LINK_RE = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+_MD_DIVIDER_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_MD_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_MD_NOTE_RE = re.compile(r"^\s*notes?\s*:", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*)$")
+_MD_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+|>\s*)+")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_MD_INLINE_SYMBOL_RE = re.compile(r"[`*~#]+|(?<!\w)_+|_+(?!\w)")
+_MD_STANDALONE_DASH_RE = re.compile(r"(?:^|\s)-(?=\s|$)")
+_YAML_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*:")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？])|(?<=[.!?])(?=\s|$)")
+
+
+def _clip_summary(text: str, max_chars: int = _AUTO_SUMMARY_MAX_CHARS) -> str | None:
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    budget = max_chars - 1
+    chunk = cleaned[:budget].rstrip()
+    if (
+        chunk
+        and chunk[-1].isascii()
+        and chunk[-1].isalnum()
+        and cleaned[budget : budget + 1].isascii()
+        and cleaned[budget : budget + 1].isalnum()
+    ):
+        last_space = chunk.rfind(" ")
+        if last_space >= budget // 2:
+            chunk = chunk[:last_space].rstrip()
+    chunk = chunk.rstrip(" ,;:-—–，、；：")
+    return f"{chunk}…" if chunk else cleaned[:budget] + "…"
+
+
+def _strip_yaml_frontmatter(lines: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx >= len(lines) or lines[idx].strip() != "---":
+        return lines
+    for end in range(idx + 1, len(lines)):
+        if lines[end].strip() in ("---", "..."):
+            block = lines[idx + 1 : end]
+            if any(_YAML_KEY_RE.match(item.strip()) for item in block):
+                return lines[end + 1 :]
+            return lines
+    return lines
+
+
+def _clean_markdown_inline(line: str) -> str:
+    cleaned = _MD_IMAGE_RE.sub("", line)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _MD_REF_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _MD_LIST_PREFIX_RE.sub("", cleaned)
+    cleaned = _MD_INLINE_SYMBOL_RE.sub("", cleaned)
+    cleaned = _MD_STANDALONE_DASH_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _join_sentences(first: str, second: str) -> str:
+    if first.endswith(("。", "！", "？")):
+        return f"{first}{second}"
+    return f"{first} {second}"
+
+
+def _pick_sentences(segments: list[str], max_chars: int) -> str | None:
+    joined = " ".join(segments).strip()
+    if not joined:
+        return None
+    parts = [part.strip() for part in _SENTENCE_SPLIT_RE.split(joined) if part.strip()]
+    if not parts:
+        return _clip_summary(joined, max_chars)
+    selected = parts[0]
+    if len(parts) > 1 and len(selected) < int(max_chars * 0.85):
+        selected = _join_sentences(selected, parts[1])
+    return _clip_summary(selected, max_chars)
+
+
+def _extract_markdown_summary(
+    text: str,
+    *,
+    is_slides: bool,
+    max_chars: int = _AUTO_SUMMARY_MAX_CHARS,
+) -> str | None:
+    if not text:
+        return None
+    stripped_text = _MD_HTML_COMMENT_RE.sub("", text.lstrip("\ufeff"))
+    lines = _strip_yaml_frontmatter(stripped_text.splitlines())
+    body_segments: list[str] = []
+    heading_segments: list[str] = []
+    in_fence = False
+    in_note = False
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if _MD_FENCE_RE.match(stripped):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if _MD_DIVIDER_RE.match(stripped) or (is_slides and stripped == "--"):
+            in_note = False
+            continue
+        if not stripped:
+            continue
+        if _MD_NOTE_RE.match(stripped):
+            if is_slides:
+                in_note = True
+            continue
+        if in_note:
+            continue
+        if _MD_TABLE_SEP_RE.match(stripped):
+            continue
+        heading_match = _MD_HEADING_RE.match(stripped)
+        if heading_match:
+            cleaned_heading = _clean_markdown_inline(heading_match.group(1))
+            if cleaned_heading:
+                heading_segments.append(cleaned_heading)
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue
+        cleaned_line = _clean_markdown_inline(stripped)
+        if cleaned_line:
+            body_segments.append(cleaned_line)
+            if sum(len(seg) for seg in body_segments) >= max_chars * 2:
+                break
+
+    if body_segments:
+        return _pick_sentences(body_segments, max_chars)
+    if heading_segments:
+        return _clip_summary(" · ".join(heading_segments[:4]), max_chars)
+    return None
+
+
+def _extract_files_summary(
+    entry_file: str,
+    file_bytes: dict[str, bytes],
+    *,
+    max_chars: int = _AUTO_SUMMARY_MAX_CHARS,
+) -> str | None:
+    raw = file_bytes.get(entry_file)
+    if entry_file.lower().endswith(".json") and raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8-sig", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in _JSON_SUMMARY_KEYS:
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _clip_summary(val, max_chars)
+    names = sorted(file_bytes.keys())
+    if not names:
+        return None
+    preview = ", ".join(names[:4])
+    suffix = " 等" if len(names) > 4 else ""
+    return _clip_summary(f"包含 {len(names)} 个文件：{preview}{suffix}", max_chars)
+
+
+class _SvgSummaryParser(HTMLParser):
+    """Extract ``<title>``, ``<desc>``, and fallback ``<text>`` snippets from SVG markup."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[str] = []
+        self._buf: list[str] = []
+        self._capture: str | None = None
+        self.titles: list[str] = []
+        self.descs: list[str] = []
+        self.texts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        name = tag.lower().rsplit(":", 1)[-1]
+        self._stack.append(name)
+        if self._capture == "text" and name == "tspan" and self._buf:
+            self._buf.append(" ")
+            return
+        if self._capture is None and name in ("title", "desc", "text"):
+            if not any(anc in ("style", "script") for anc in self._stack[:-1]):
+                self._capture = name
+                self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        name = tag.lower().rsplit(":", 1)[-1]
+        if self._capture == name:
+            text = " ".join("".join(self._buf).split()).strip()
+            if text:
+                if name == "title":
+                    self.titles.append(text)
+                elif name == "desc":
+                    self.descs.append(text)
+                elif name == "text":
+                    self.texts.append(text)
+            self._capture = None
+            self._buf = []
+        while self._stack:
+            popped = self._stack.pop()
+            if popped == name:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._capture is not None:
+            self._buf.append(data)
+
+
+def _extract_svg_summary(svg_text: str, *, max_chars: int = _AUTO_SUMMARY_MAX_CHARS) -> str | None:
+    if not svg_text:
+        return None
+    parser = _SvgSummaryParser()
+    parser.feed(svg_text)
+    parser.close()
+    meta_parts: list[str] = []
+    if parser.titles:
+        meta_parts.append(parser.titles[0])
+    if parser.descs and (not meta_parts or parser.descs[0].lower() != meta_parts[0].lower()):
+        meta_parts.append(parser.descs[0])
+    if meta_parts:
+        return _clip_summary(" — ".join(meta_parts), max_chars)
+    deduped: list[str] = []
+    for item in parser.texts:
+        if item not in deduped:
+            deduped.append(item)
+        if len(deduped) >= 6:
+            break
+    if deduped:
+        return _clip_summary(" · ".join(deduped), max_chars)
+    return None
+
+
+def extract_auto_summary(kind: str, entry_file: str, file_bytes: dict[str, bytes]) -> str | None:
+    """Extract a concise single-paragraph plain-text summary when none was supplied."""
+    if kind == "page":
+        raw = file_bytes.get(entry_file)
+        if not raw:
+            return None
+        return extract_html_search_summary(raw.decode("utf-8", errors="replace"))
+    if kind in ("markdown", "slides"):
+        raw = file_bytes.get(entry_file)
+        if not raw:
+            return None
+        return _extract_markdown_summary(raw.decode("utf-8", errors="replace"), is_slides=(kind == "slides"))
+    if kind == "files":
+        return _extract_files_summary(entry_file, file_bytes)
+    if kind == "svg":
+        raw = file_bytes.get(entry_file)
+        if not raw:
+            return None
+        return _extract_svg_summary(raw.decode("utf-8", errors="replace"))
+    return None
 
 
 @dataclass(frozen=True)

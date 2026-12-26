@@ -21,7 +21,7 @@ from urllib.parse import quote, urlsplit
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 from .models import (
-    extract_html_search_summary,
+    extract_auto_summary,
     generate_auto_slug,
     guess_mime_type,
     is_text_mime,
@@ -352,13 +352,11 @@ def _build_file_artifact_payload(
     raw = resolved.read_bytes() if size_bytes <= _MAX_SCAN_TEXT_BYTES else b""
     digest = sha256_bytes(raw) if raw else sha256_bytes(f"{resolved}:{size_bytes}:{st.st_mtime_ns}".encode())
 
-    summary_text: str | None = None
     search_body = ""
     if raw and (is_text_mime(mime) or kind in ("page", "markdown", "slides", "svg", "code")):
         decoded = raw.decode("utf-8", errors="replace")
         search_body = decoded[:65536]
-        if kind == "page":
-            summary_text = extract_html_search_summary(decoded)
+    summary_text = extract_auto_summary(kind, resolved.name, {resolved.name: raw})
 
     override = overrides.get(slug) or {}
     summary = {

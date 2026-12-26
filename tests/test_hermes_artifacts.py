@@ -540,3 +540,178 @@ def test_track1_scanner_tool_variants_and_zh_verbs(tmp_path):
     assert by_path[str(tts_mp3.resolve())]["kind"] == "files"
     assert by_path[str(exported_pdf.resolve())]["kind"] == "pdf"
     assert by_path[str(rendered_md.resolve())]["kind"] == "slides"
+
+
+def test_published_artifact_detail_resolves_file_path_without_mutating_manifest(tmp_path):
+    store = ArtifactStore(hermes_home=tmp_path)
+    detail_v1, _ = store.publish(
+        title="Release Report",
+        kind="markdown",
+        content="# Release Report\n\nSummary body sentence.\n",
+    )
+    slug = detail_v1["slug"]
+    expected_v1 = (tmp_path / "artifacts" / slug / "versions" / "v1" / "doc.md").resolve()
+    assert detail_v1["file_path"] == str(expected_v1)
+
+    # manifest.json stays portable (no host-specific absolute file_path persisted).
+    manifest_path = tmp_path / "artifacts" / slug / "manifest.json"
+    raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert raw_manifest["file_path"] is None
+
+    # Publishing v2 advances resolved file_path to versions/v2 without polluting manifest.json.
+    detail_v2, _ = store.publish(
+        slug=slug,
+        base_version=1,
+        title="Release Report",
+        kind="markdown",
+        content="# Release Report v2\n\nUpdated body sentence.\n",
+    )
+    expected_v2 = (tmp_path / "artifacts" / slug / "versions" / "v2" / "doc.md").resolve()
+    assert detail_v2["file_path"] == str(expected_v2)
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["file_path"] is None
+
+    # A symlink planted at the version entry file must fail closed (file_path -> None).
+    secret = tmp_path / ".env"
+    secret.write_text("API_KEY=secret\n", encoding="utf-8")
+    expected_v2.unlink()
+    expected_v2.symlink_to(secret)
+    assert store.get_detail(slug)["file_path"] is None
+
+
+def test_auto_summary_extraction_across_kinds_and_legacy_reindex(tmp_path):
+    store = ArtifactStore(hermes_home=tmp_path)
+
+    # 1. Markdown: skips YAML frontmatter, dividers, Note: lines, code fences, and strips markdown symbols.
+    md_content = (
+        "---\n"
+        "title: Architecture Review\n"
+        "owner: core-team\n"
+        "---\n\n"
+        "# Architecture Review\n\n"
+        "---\n\n"
+        "Note: internal speaker reminder that must not leak\n\n"
+        "```python\nprint('ignore code fence')\n```\n\n"
+        "- **Latency** dropped `32%` after enabling the [cache](https://example.org/cache).\n"
+        "- Throughput doubled on *multi-profile* workloads. Third sentence stays out of summary.\n"
+    )
+    md_art, _ = store.publish(title="Arch Review", kind="markdown", summary="   ", content=md_content)
+    assert md_art["summary"] == (
+        "Latency dropped 32% after enabling the cache. "
+        "Throughput doubled on multi-profile workloads."
+    )
+    assert len(md_art["summary"]) <= 140
+    assert "owner:" not in md_art["summary"]
+    assert "speaker reminder" not in md_art["summary"]
+    assert "ignore code fence" not in md_art["summary"]
+
+    # Explicit summary always overrides auto-extraction.
+    explicit_md, _ = store.publish(
+        title="Explicit MD",
+        kind="markdown",
+        summary="Curated executive overview.",
+        content="# Title\n\nBody text that should not replace explicit summary.\n",
+    )
+    assert explicit_md["summary"] == "Curated executive overview."
+
+    # 2. Slides: skips frontmatter, --- dividers, and multi-line Note: speaker blocks.
+    slides_content = (
+        "---\n"
+        "theme: night\n"
+        "paginate: true\n"
+        "---\n\n"
+        "# Q4 业绩复盘\n\n"
+        "Note: 开场先致谢测试团队\n"
+        "补充说明不要出现在卡片摘要里\n\n"
+        "---\n\n"
+        "## 核心指标\n\n"
+        "本季度营收同比增长 32%。毛利率提升至 68%。第三句无需展示。\n\n"
+        "Note: 展示右下角趋势图\n"
+    )
+    slides_art, _ = store.publish(title="Q4 复盘", kind="slides", content=slides_content)
+    assert slides_art["summary"] == "本季度营收同比增长 32%。毛利率提升至 68%。"
+    assert "开场先致谢" not in slides_art["summary"]
+    assert "补充说明" not in slides_art["summary"]
+
+    # 3. Files: JSON entry prioritizes note / description / summary; otherwise concise file overview.
+    files_note, _ = store.publish(
+        title="Data Pack",
+        kind="files",
+        files=[
+            {"as": "asset.json", "content": json.dumps({"note": "包含 Q4 财务原始数据与图表", "description": "fallback"})},
+            {"as": "q4.csv", "content": "a,b\n1,2\n"},
+        ],
+    )
+    assert files_note["summary"] == "包含 Q4 财务原始数据与图表"
+
+    files_desc, _ = store.publish(
+        title="Desc Pack",
+        kind="files",
+        files=[{"as": "asset.json", "content": json.dumps({"description": "Release bundle metadata"})}],
+    )
+    assert files_desc["summary"] == "Release bundle metadata"
+
+    files_overview, _ = store.publish(
+        title="Raw Bundle",
+        kind="files",
+        files=[
+            {"as": "a.csv", "content": "1"},
+            {"as": "b.txt", "content": "2"},
+            {"as": "c.json", "content": "{}"},
+        ],
+    )
+    assert files_overview["summary"] == "包含 3 个文件：a.csv, b.txt, c.json"
+
+    # 4. SVG: prefers <title>/<desc>, falls back to <text> snippets.
+    svg_meta, _ = store.publish(
+        title="Arch Diagram",
+        kind="svg",
+        content=(
+            "<svg xmlns='http://www.w3.org/2000/svg'>"
+            "<title>请求链路图</title>"
+            "<desc>客户端到核心存储的调用关系</desc>"
+            "<text>Ignored Fallback</text>"
+            "</svg>"
+        ),
+    )
+    assert svg_meta["summary"] == "请求链路图 — 客户端到核心存储的调用关系"
+
+    svg_text, _ = store.publish(
+        title="Flow Chart",
+        kind="svg",
+        content=(
+            "<svg xmlns='http://www.w3.org/2000/svg'>"
+            "<text>Gateway</text><text>ArtifactStore</text><text><tspan>SQLite</tspan><tspan>FTS5</tspan></text>"
+            "</svg>"
+        ),
+    )
+    assert svg_text["summary"] == "Gateway · ArtifactStore · SQLite FTS5"
+
+    # 5. Legacy manifest with null summary & file_path: immediately hydrated on get_detail/list and searchable after reindex.
+    legacy_slug = md_art["slug"]
+    manifest_path = tmp_path / "artifacts" / legacy_slug / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["summary"] = None
+    manifest["file_path"] = None
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Simulate pre-upgrade stale index.db row with NULL summary and file_path.
+    conn = sqlite3.connect(str(tmp_path / "artifacts" / "index.db"))
+    try:
+        conn.execute("UPDATE artifacts SET summary = NULL, file_path = NULL WHERE slug = ?", (legacy_slug,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Immediate detail & list hydration before reindex
+    hydrated_detail = store.get_detail(legacy_slug)
+    assert hydrated_detail["summary"] == md_art["summary"]
+    assert hydrated_detail["file_path"] is not None
+    listed_before = store.list_artifacts(kinds=["markdown"])
+    legacy_row = next(item for item in listed_before["items"] if item["slug"] == legacy_slug)
+    assert legacy_row["summary"] == md_art["summary"]
+    assert legacy_row["file_path"] == hydrated_detail["file_path"]
+
+    # Full reindex persists auto-extracted summary into index.db + FTS5
+    store.reindex(full=True)
+    fts_hits = store.list_artifacts(q="multi-profile workloads")
+    assert any(item["slug"] == legacy_slug and item["summary"] == md_art["summary"] for item in fts_hits["items"])

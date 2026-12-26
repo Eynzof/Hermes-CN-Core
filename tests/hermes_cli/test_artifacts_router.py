@@ -336,3 +336,29 @@ def test_post_existing_slug_without_base_version_conflicts_and_edit_clears_proje
     assert edited.json()["current_version"] == 2
     txt = test_client.get("/api/artifacts/custom-slug/versions/2/content", params={"path": "notes.txt"}).json()
     assert txt["content"] == "LINE ONE\nLINE TWO\n"
+
+
+def test_published_markdown_api_exposes_file_path_and_auto_summary(client):
+    test_client, home = client
+    resp = test_client.post(
+        "/api/artifacts",
+        json={
+            "title": "Weekly Digest",
+            "kind": "markdown",
+            "content": "---\ntopic: weekly\n---\n\n# Weekly Digest\n\nDelivery velocity rose 24%. Export pipeline is now ready.\n",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    created = resp.json()
+    slug = created["slug"]
+    expected_path = str((home / "artifacts" / slug / "versions" / "v1" / "doc.md").resolve())
+    assert created["file_path"] == expected_path
+    assert created["summary"] == "Delivery velocity rose 24%. Export pipeline is now ready."
+
+    detail = test_client.get(f"/api/artifacts/{slug}").json()
+    assert detail["file_path"] == expected_path
+    assert detail["summary"] == created["summary"]
+
+    listed = test_client.get("/api/artifacts", params={"kind": "markdown"}).json()
+    assert listed["items"][0]["file_path"] == expected_path
+    assert listed["items"][0]["summary"] == created["summary"]

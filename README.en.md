@@ -17,7 +17,7 @@ This repository is not a clean-room reimplementation of Hermes Agent. It is a lo
 <table>
 <tr><td><b>Hermes Agent Chinese community</b></td><td><a href="https://hermesagent.org.cn">hermesagent.org.cn</a> provides the Chinese community site, community entry points, desktop downloads, and localized guides.</td></tr>
 <tr><td><b>Chinese-first core runtime</b></td><td>Main repository documentation is now Chinese-first, with an English README available through the language switch.</td></tr>
-<tr><td><b>Desktop-ready Dashboard backend</b></td><td>Maintains the attachment, workspace, MCP summary, profile, and SSE/POST transport APIs used by the CN desktop app.</td></tr>
+<tr><td><b>Desktop-ready Dashboard backend</b></td><td>Maintains attachment, workspace, MCP summary, profile, context inventory, built-in skill toggle, usage analytics contract, and <code>/api/ws</code> gateway APIs used by the CN desktop app.</td></tr>
 <tr><td><b>Local and native Windows support</b></td><td>Includes the PowerShell installer and runtime packaging needed by native Windows and the desktop distribution flow.</td></tr>
 <tr><td><b>A real terminal interface</b></td><td>Full TUI with multiline editing, slash-command autocomplete, conversation history, interrupt-and-redirect, and streaming tool output.</td></tr>
 <tr><td><b>Lives where you do</b></td><td>Telegram, Discord, Slack, WhatsApp, Signal, Email, and CLI are all available through one gateway process.</td></tr>
@@ -40,11 +40,11 @@ To discuss installation, Chinese model providers, desktop usage, plugin developm
 
 Fork-specific changes are documented in [FORK_NOTES.md](./FORK_NOTES.md). In short, this fork adds or maintains:
 
-- **Chinese provider metadata** for Dashboard environment configuration, including ARK, Qianfan, Hunyuan, SiliconFlow, ModelScope, AI302, CompShare, and LongCat.
-- **Dashboard endpoints used by the desktop client**, such as attachment uploads, workspace directory listing, MCP server summaries, and active profile read/write APIs.
-- **SSE + POST gateway transport** for browser and desktop shells that prefer EventSource plus HTTP JSON-RPC over WebSocket-only transport.
-- **Runtime release packaging** that builds signed PyInstaller artifacts consumed by `hermes-agent-cn-desktop`.
-- **Fork maintenance automation** for upstream tracking, runtime release signing, lockfile checks, and supply-chain scanning.
+- **Chinese model & platform ecosystem**: Volcengine Ark provider plugin and Dashboard metadata for ARK, Qianfan, Hunyuan, SiliconFlow, ModelScope, AI302, CompShare, and LongCat, plus hardened DingTalk/Feishu/WeChat channel integrations.
+- **Token-speed & reasoning efficiency (1.0.3-cn)**: compaction-window tool-surface freezing to protect prompt caching, convergence gates, exploration and delegation budgets, unified token-budgeted tool output envelopes, compact file I/O, external constraint ledger, per-call smart shell detection, compact `browser_exec` locators, and `computer_use` batching.
+- **Dashboard endpoints used by the desktop client**: attachment uploads, workspace directory listing, MCP server summaries, active profile APIs, context usage inventory (`session.context_inventory`), built-in skill toggles, turn identity, and `/api/analytics/usage` contract alignment.
+- **Runtime release packaging**: builds signed PyInstaller artifacts consumed by `Hermes-CN-Desktop` over `/api/ws` (deprecated P-009 SSE+POST transport removed).
+- **Fork maintenance automation**: upstream tracking, runtime release signing, lockfile checks, and supply-chain scanning.
 
 If you want the official upstream project, use [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). If you want the Chinese community core runtime or the desktop runtime consumed by the CN desktop app, use this repository.
 
@@ -54,7 +54,7 @@ If you want the official upstream project, use [NousResearch/hermes-agent](https
 
 Current runtime release:
 
-- [`runtime-v0.16.0-cn.5`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v0.16.0-cn.5)
+- [`runtime-v1.0.3-cn.13`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.13)
 
 Runtime tags follow this pattern:
 
@@ -62,7 +62,7 @@ Runtime tags follow this pattern:
 runtime-v<upstream-version>-cn.<revision>
 ```
 
-For example, `runtime-v0.16.0-cn.5` means the fifth CN runtime revision based on the Hermes Agent `0.16.0` line.
+For example, `runtime-v1.0.3-cn.13` means the 13th CN runtime revision based on the Hermes Agent `1.0.3` line.
 
 ## Installation
 
@@ -184,7 +184,7 @@ Then verify the fork-only Dashboard APIs listed in [MAINTAINING.md](./MAINTAININ
 ```text
 hermes_cli/          CLI, Dashboard server, setup, profile, update, and gateway commands
 agent/               Agent loop, message handling, memory, prompts, and session logic
-tui_gateway/         Gateway server and transports, including the CN SSE transport
+tui_gateway/         Gateway server and /api/ws JSON-RPC transport (incl. group rooms & handoff)
 providers/           Model provider integrations and provider metadata
 tools/               Tool implementations and execution backends
 skills/              Bundled skills

@@ -16,7 +16,7 @@
 <table>
 <tr><td><b>Hermes Agent 中文社区</b></td><td>通过 <a href="https://hermesagent.org.cn">hermesagent.org.cn</a> 提供中文官网、社区入口、桌面端下载与本地化说明。</td></tr>
 <tr><td><b>中文优先的核心 runtime</b></td><td>仓库首页文档现在以中文为主，英文版通过顶部语言切换访问。</td></tr>
-<tr><td><b>面向桌面端的 Dashboard 后端</b></td><td>维护 CN 桌面端需要的附件、workspace、MCP 摘要、profile 以及 SSE/POST transport API。</td></tr>
+<tr><td><b>面向桌面端的 Dashboard 后端</b></td><td>维护 CN 桌面端需要的附件、workspace、MCP 摘要、profile、上下文占用分析、内置技能开关、数据分析契约以及 <code>/api/ws</code> 网关传输支持。</td></tr>
 <tr><td><b>本地与原生 Windows 友好</b></td><td>包含 PowerShell 安装器和桌面分发链路需要的 runtime 打包逻辑。</td></tr>
 <tr><td><b>真正可用的终端界面</b></td><td>完整 TUI，支持多行编辑、斜杠命令补全、会话历史、中断重定向和流式工具输出。</td></tr>
 <tr><td><b>能出现在你常用的平台里</b></td><td>Telegram、Discord、Slack、WhatsApp、Signal、Email 和 CLI 都可以通过同一个 gateway process 接入。</td></tr>
@@ -43,10 +43,10 @@ Hermes Agent 中文社区官网是 [hermesagent.org.cn](https://hermesagent.org.
 
 所有 fork 专属改动都记录在 [FORK_NOTES.zh-CN.md](./FORK_NOTES.zh-CN.md)；英文版记录见 [FORK_NOTES.md](./FORK_NOTES.md)。简单说，这个 fork 主要维护：
 
-- **中文模型服务商元数据**：让 Dashboard 环境变量面板识别 ARK、千帆、混元、SiliconFlow、ModelScope、AI302、CompShare、LongCat 等配置项。
-- **桌面端依赖的 Dashboard API**：包括附件上传、workspace 目录浏览、MCP server 摘要、active profile 读写等接口。
-- **SSE + POST gateway transport**：为浏览器和桌面壳提供 EventSource + HTTP JSON-RPC 传输，减少对 WebSocket-only 模式的依赖。
-- **桌面 runtime 发布链路**：构建签名后的 PyInstaller runtime artifact，供 `hermes-agent-cn-desktop` 下载和验证。
+- **中文模型与平台生态**：内置火山方舟（Volcengine Ark）等模型提供方插件与环境变量元数据（ARK、千帆、混元、SiliconFlow、ModelScope、AI302、CompShare、LongCat 等），并增强钉钉、飞书、微信等国内消息渠道接入。
+- **推理效率与 Token 治理（1.0.3-cn 重点增强）**：压缩窗口内冻结工具面稳住前缀缓存命中率；引入智能收敛门、会话探索预算、子代理委派预算、统一按 Token 计量的产出预算与头尾预览信封、紧凑文件读写、外部约束账本、每调用智能选 Shell，以及 `browser_exec` 精简定位与 `computer_use` 批处理。
+- **桌面端依赖的 Dashboard API**：包括附件上传、workspace 目录浏览、MCP server 摘要、active profile 读写、上下文占用分析（`session.context_inventory`）、内置技能一键开关、回合编号识别与 `/api/analytics/usage` 数据分析契约对齐。
+- **桌面 runtime 发布链路**：构建签名后的 PyInstaller runtime artifact，供 `Hermes-CN-Desktop` 预置、下载和校验（已移除废弃的 P-009 SSE+POST 传输，统一使用 `/api/ws`）。
 - **fork 维护自动化**：包括 upstream watch、runtime release、lockfile 检查和供应链扫描。
 
 如果你需要官方上游项目，请使用 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)。如果你需要中文社区核心 runtime，或需要 Hermes Agent CN Desktop 使用的 runtime，请使用本仓库。
@@ -57,7 +57,7 @@ Hermes Agent 中文社区官网是 [hermesagent.org.cn](https://hermesagent.org.
 
 当前 runtime release：
 
-- [`runtime-v0.16.0-cn.5`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v0.16.0-cn.5)
+- [`runtime-v1.0.3-cn.13`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.13)
 
 runtime tag 使用下面的格式：
 
@@ -65,7 +65,7 @@ runtime tag 使用下面的格式：
 runtime-v<上游版本>-cn.<修订号>
 ```
 
-例如 `runtime-v0.16.0-cn.5` 表示基于 Hermes Agent `0.16.0` 版本线的第五个中文社区 runtime 修订版。
+例如 `runtime-v1.0.3-cn.13` 表示基于 Hermes Agent `1.0.3` 版本线的第 13 个中文社区 runtime 修订版。
 
 ## 安装
 
@@ -185,7 +185,7 @@ hermes dashboard --no-open
 ```text
 hermes_cli/          CLI、Dashboard server、setup、profile、update 和 gateway 命令
 agent/               Agent loop、消息处理、memory、prompt 和 session 逻辑
-tui_gateway/         Gateway server 和 transports，包括 CN SSE transport
+tui_gateway/         Gateway server 和 /api/ws JSON-RPC 传输（含群聊与会话接管）
 providers/           模型服务商集成和服务商元数据
 tools/               工具实现和执行后端
 skills/              内置 skills

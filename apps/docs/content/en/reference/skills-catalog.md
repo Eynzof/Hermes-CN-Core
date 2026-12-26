@@ -21,6 +21,12 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 | [`findmy`](../user-guide/skills/bundled/apple/apple-findmy.md) | Track Apple devices/AirTags via FindMy.app on macOS. | `apple/findmy` |
 | [`imessage`](../user-guide/skills/bundled/apple/apple-imessage.md) | Send and receive iMessages/SMS via the imsg CLI on macOS. | `apple/imessage` |
 
+## artifacts
+
+| Skill | Description | Path |
+|-------|-------------|------|
+| [`artifacts`](../user-guide/skills/bundled/artifacts/artifacts-artifacts.md) | Publish and version HTML pages, docs, slides, and assets. | `artifacts` |
+
 ## autonomous-ai-agents
 
 | Skill | Description | Path |

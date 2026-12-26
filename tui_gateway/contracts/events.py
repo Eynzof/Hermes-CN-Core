@@ -993,8 +993,31 @@ event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
 
 
+# ── artifacts (P-186) ────────────────────────────────────────────────────────────────────────
+
+
+class ArtifactEventPayload(Payload):
+    """``hermes_cli/web_routers/artifacts.py``: artifact lifecycle event (created/updated/deleted)."""
+
+    slug: str
+    title: str
+    kind: Literal["page", "markdown", "slides", "files", "svg", "code", "image", "pdf", "link"]
+    source: Literal["published", "auto"]
+    current_version: int
+    session_id: str | None = None
+    updated_at: str
+
+
+event("artifact.created", ArtifactEventPayload,
+      doc="A new artifact was published to the artifact library.")
+event("artifact.updated", ArtifactEventPayload,
+      doc="An artifact received a new version or metadata update.")
+event("artifact.deleted", ArtifactEventPayload,
+      doc="An artifact was deleted from the artifact library.")
+
+
 __all__ = [
-    "BillingBlock", "BillingStepUpVerificationPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
+    "ArtifactEventPayload", "BillingBlock", "BillingStepUpVerificationPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
     "ErrorSurface", "FreeTierChallengePayload", "GatewayReadyPayload", "GroupsChangedPayload",
     "MessageCompletePayload", "MessageInterimPayload", "MessageReaction", "MessageReactionPayload", "MoaAggregatingPayload",
     "MoaPhasePayload", "MoaProgressPayload", "MoaReferencePayload", "NoticePayload",

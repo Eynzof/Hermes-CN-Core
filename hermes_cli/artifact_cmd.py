@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hermes_artifacts import (
+from hermes_cli.artifacts import (
     ARTIFACT_KINDS,
     ArtifactEditConflictError,
     ArtifactError,

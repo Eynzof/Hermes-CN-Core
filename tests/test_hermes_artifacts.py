@@ -1,4 +1,4 @@
-"""Behavior contracts for hermes_artifacts (storage, versions, FTS5, Track 1 scanner, CLI)."""
+"""Behavior contracts for hermes_cli.artifacts (storage, versions, FTS5, Track 1 scanner, CLI)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_artifacts import (
+from hermes_cli.artifacts import (
     ArtifactEditConflictError,
     ArtifactNotFoundError,
     ArtifactPathError,

@@ -689,7 +689,7 @@ update-startup-files = [
 # [CN-fork] P-045: scripts/precompile.py byte-compiles these for the frozen runtime and source installs.
 [tool.hermes.precompile]
 targets = [
-  "agent", "tools", "hermes_cli", "hermes_artifacts", "gateway", "cron", "plugins", "providers", "acp_adapter", "tui_gateway",
+  "agent", "tools", "hermes_cli", "gateway", "cron", "plugins", "providers", "acp_adapter", "tui_gateway",
   "hermes_agent", "hermes_platform", "utils", "pm",
   "run_agent.py", "model_tools.py", "toolsets.py", "toolset_distributions.py", "batch_runner.py",
   "trajectory_compressor.py", "cli.py", "hermes_bootstrap.py", "hermes_constants.py", "hermes_state.py",
@@ -792,8 +792,6 @@ include = [
   "tools.*",
   "hermes_cli",
   "hermes_cli.*",
-  "hermes_artifacts",
-  "hermes_artifacts.*",
   "gateway",
   "gateway.*",
   "tui_gateway",

@@ -24,7 +24,7 @@ from typing import Any, BinaryIO, Iterator, Optional
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from hermes_artifacts import (
+from hermes_cli.artifacts import (
     ArtifactEditConflictError,
     ArtifactNotFoundError,
     ArtifactPathError,

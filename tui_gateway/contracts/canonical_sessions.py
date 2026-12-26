@@ -7,7 +7,10 @@ from typing import Literal
 from pydantic import Field, RootModel
 
 from .base import JsonValue, Params, Result
-from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage, VoiceAside
+from .common import (
+    ApprovalBoundary, ApprovalFileDiff, CanonicalClientIdentity, ProfileParams, RuleProposal, TranscriptMessage,
+    VoiceAside,
+)
 from .connectors_operation import ConnectionRequestPayload
 from .sessions import OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
@@ -119,6 +122,16 @@ class CanonicalPendingPrompt(Result):
     multi_select: bool | None = None
     # Local viewer turns: the seconds the gateway waits before it gives up on this prompt.
     timeout_s: int | None = None
+    # The terminal backend a command or script runs under (``device`` = the user's own computer).
+    runs_on: str | None = None
+    # What Hermes knows about that boundary (approval/boundary.py).
+    boundary: ApprovalBoundary | None = None
+    # Approvals: which policy asked and what the chat's and profile's saved choices already cover.
+    why: str | None = None
+    # A file write's change. Absent for every other prompt and from an owner that predates it.
+    file_diff: ApprovalFileDiff | None = None
+    # Command approvals: the rule an expired card may still save for next time (approval.save_rule).
+    rule_proposal: RuleProposal | None = None
 
 
 class CanonicalSnapshotInfo(SessionInventoryFields):

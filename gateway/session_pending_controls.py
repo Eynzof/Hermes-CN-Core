@@ -30,6 +30,16 @@ class PendingControls:
                       'command': _redact_approval_command(data.get('command', '')),
                       'description': _redact_approval_command(data.get('description', '')),
                       'choices': choices}
+            if isinstance(data.get('runs_on'), str):  # the machine the command runs on (approval/gate.py)
+                prompt['runs_on'] = data['runs_on']
+                if isinstance(data.get('boundary'), dict):  # approval/boundary.py facts for that machine
+                    prompt['boundary'] = deepcopy(data['boundary'])
+            if data.get('why'):
+                prompt['why'] = _redact_approval_command(data['why'])
+            if data.get('file_diff'):  # a file write's change, redacted where it was built (files/guards.py)
+                prompt['file_diff'] = deepcopy(data['file_diff'])
+            if isinstance(data.get('rule_proposal'), dict):
+                prompt['rule_proposal'] = deepcopy(data['rule_proposal'])
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
                 prompt['choices'] = ['once', 'deny']

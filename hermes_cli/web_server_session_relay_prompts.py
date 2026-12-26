@@ -31,7 +31,10 @@ _REQUEST_ID = "relay-prompt-"  # server requests minted here: relay-prompt-<prom
 _ANSWER_ID = "relay-answer-"  # the gateway respond calls sent for them
 _OPEN = {"approval.request": "approval", "clarify.request": "clarify"}
 _SETTLED = {"approval.settled", "clarify.settled"}
-_APPROVAL_FIELDS = ("command", "description", "choices", "timeout_s", "edit")
+_APPROVAL_FIELDS = (
+    "command", "description", "choices", "timeout_s", "edit",
+    "runs_on", "boundary", "why", "file_diff", "rule_proposal",
+)
 # [CN-fork] P-159: control verbs whose canonical contract requires ``execution_generation``;
 # older/CN clients omit it, so the relay fills in the latest generation observed on this socket.
 _GEN_METHODS = frozenset({"session.interrupt", "session.redirect", "session.steer"})

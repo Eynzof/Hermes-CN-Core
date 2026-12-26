@@ -8,7 +8,10 @@
 - ``gateway_wait``: the blocking gateway approval wait.
 - ``human_wait``: per-session accounting of time spent waiting on a person.
 - ``notify_lease``: the dispatch-owned approval transport for background children.
-- ``provenance``: why a flagged command ran without a prompt.
+- ``provenance``: why a flagged command ran without a prompt, and why one that prompts was not covered.
+- ``boundary``: what an approval card says about the boundary a command runs inside.
+- ``allowlist_file``: the ``command_allowlist`` config value: parse it, roll back an unverified write.
+- ``expired_rules``: save an expired prompt's proposal as a rule for next time.
 - ``yolo``: the session ``/yolo`` toggle, restore and carry contract.
 - ``clarify_gateway``: the gateway-side clarify queue; ``clarify_batch`` is a batch clarify's terminal result.
 - ``slash_confirm``: the gateway-side slash-command confirmation prompt.

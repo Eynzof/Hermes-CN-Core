@@ -26,7 +26,9 @@ from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
-from gateway.platforms.base_exec_approval import ea_default_reason_text
+from gateway.platforms.base_exec_approval import (
+    approval_kind_of, approval_kind_scope, card_reason_with_why, ea_default_reason_text,
+)
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -887,6 +889,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Redact credentials before display: the raw command string can carry secrets. Both the button and plain-text paths use this value.
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
+        # Which policy asked rides as the reason's tail, budgeted last on both renders: it is left out
+        # before the command preview is cut, so it can never make a prompt Deny-only.
+        why = _redact_approval_command(approval_data.get("why") or "")
         # The user may be away from the screen while a realtime supervisor consult runs.
         if getattr(getattr(self, "_runner", None), "_voice_realtime_controllers", None):
             self._runner._notify_voice_realtime_blocked(ctx, "Hermes needs your approval in Discord.")
@@ -894,14 +899,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
-                fut = self._schedule(
-                    adapter.send_exec_approval(
-                        chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
-                        description=desc, metadata=ctx._status_thread_metadata,
-                        request_id=approval_data.get("request_id"), **flags,
-                    ),
-                    "send_exec_approval scheduling error",
-                )
+                async def _send_card():
+                    with approval_kind_scope(approval_kind_of(approval_data)):
+                        return await adapter.send_exec_approval(
+                            chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
+                            description=card_reason_with_why(adapter, cmd, desc, why, flags["smart_denied"]),
+                            metadata=ctx._status_thread_metadata,
+                            request_id=approval_data.get("request_id"), **flags,
+                        )
+                fut = self._schedule(_send_card(), "send_exec_approval scheduling error")
                 if fut is None:
                     raise RuntimeError("send_exec_approval: loop unavailable")
                 outcome = _approval_send_outcome(fut, timeout=15)
@@ -963,7 +969,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Plain-text prompt with the adapter's typed prefix (e.g. `!approve`): typed "/" is blocked
         # in Slack threads and reserved by Matrix clients.
         msg = approval_text_prompt(adapter, ctx._status_chat_id, ctx.session_key or "", approval_data.get("request_id"),
-                                   cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **flags)
+                                   cmd, desc, getattr(adapter, "typed_command_prefix", "/"), why, **flags)
         try:
             # Mark as approval prompt: WeCom routes it through the control lane and Telegram pushes it
             # in "important" mode (#132516). Never ``notify`` — A2A reads that as the turn-final reply.

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 
+from agent.file_safety import get_write_denied_error, is_write_approval_required
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import ReportExportBody
@@ -38,9 +40,9 @@ from hermes_cli.web_routers.files import (
     _fs_owned_session,
     _fs_profile_home,
     _fs_regular_file,
-    _guard_host_write,
     _hosted_fs_read_guard,
     _is_host_file,
+    _refuse_sensitive_write,
     _remote_fs_backend,
 )
 
@@ -148,6 +150,24 @@ async def export_report_preflight(path: str, profile: Optional[str] = None, sess
     with _config_profile_scope(profile):
         preflight = await asyncio.to_thread(_preflight, formats)
     return {"formats": _availability(formats, preflight)}
+
+
+async def _guard_host_write(
+    target: Path,
+    requested: str,
+    session: Optional[dict],
+    session_id: Optional[str],
+    profile: Optional[str],
+) -> None:
+    """Enforce the spot editor's host write guards on *target* without altering ``fs_write_text``."""
+    cwd = (session or {}).get("cwd") or "" if session_id is not None else os.getcwd()
+    await asyncio.to_thread(_refuse_sensitive_write, target, requested, Path(cwd))
+    with _config_profile_scope(profile):
+        denied = get_write_denied_error(str(target)) or is_write_approval_required(str(target))
+    if denied:
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    if not await asyncio.to_thread(_is_host_file, str(target), profile):
+        await asyncio.to_thread(_hosted_fs_read_guard, target)
 
 
 async def _delivery_folder(source: Path, names: list[str], session: Optional[dict], session_id: Optional[str], profile: Optional[str]) -> Path:

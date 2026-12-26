@@ -132,3 +132,40 @@ def test_release_workflow_bundles_before_freezing_and_smokes_the_result():
         "python scripts/cn_stage_ripgrep.py", "- name: Sign macOS runtime payload",
         "scripts/smoke_runtime_bundled_plugins.py")]
     assert order == sorted(order)
+
+
+def test_wecom_and_qqbot_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
+    """[CN-fork] P-184 / P-185: mirror patches stay in sync with the tree and bundled env schemas carry probe keys."""
+    import shutil
+    import subprocess
+
+    from gateway.platform_registry import PlatformEntry
+    from hermes_cli.config import _manifest_env_info
+    from hermes_cli.web_routers.messaging import _messaging_platform_payload
+    from hermes_cli.web_server_messaging import _build_catalog_entry
+    from tests.cn_plugin_mirror.conftest import load_mirror_plugin
+
+    vendor = _script("cn_vendor_plugins")
+    entries = {e["name"]: e for e in vendor._entries()}
+    for name in ("wecom", "qqbot"):
+        patches = sorted((ROOT / "cn_plugin_mirror" / "patches" / name).glob("*.patch"))
+        assert patches, f"missing patches for {name}"
+        scratch = tmp_path / f"patch-check-{name}"
+        shutil.copytree(vendor._tree(entries[name]), scratch, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for patch in reversed(patches):
+            subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=scratch, check=True)
+        for patch in patches:
+            subprocess.run(["git", "apply", str(patch)], cwd=scratch, check=True)
+
+    for name in ("wecom", "qqbot"):
+        manifest = yaml.safe_load((bundled / "platforms" / name / "plugin.yaml").read_text(encoding="utf-8"))
+        env_table = _manifest_env_info([(name, manifest)])
+        entry = PlatformEntry(source="plugin", **load_mirror_plugin(name, "register").platform_kwargs())
+        card = _build_catalog_entry(name, entry, env_table)
+        by_key = {item["key"]: item for item in _messaging_platform_payload(card, {}, None)["env_vars"]}
+        if name == "wecom":
+            assert by_key["WECOM_BOT_ID"]["required"] is True
+            assert by_key["WECOM_SECRET"]["required"] is True
+            assert {"WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOWED_USERS"} <= set(by_key)
+        else:
+            assert {"QQ_DM_POLICY", "QQ_GROUP_POLICY", "QQ_MARKDOWN_SUPPORT"} <= set(by_key)

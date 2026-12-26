@@ -113,9 +113,14 @@ def platform_kwargs() -> dict[str, Any]:
         # Non-editable, but its native "stream" msgtype gives a typing animation + cumulative updates.
         display_overrides={"streaming": True},
         target_ref_syntax_fn=parse_nonempty, standalone_send=_standalone_send_policy(),
-        dashboard_label="WeCom (group bot)", dashboard_description="Send-only WeCom group bot via webhook.",
-        docs_url="https://developer.work.weixin.qq.com/document/path/91770",
-        dashboard_env_vars=("WECOM_BOT_ID", "WECOM_SECRET"), dashboard_required_env=("WECOM_BOT_ID",),
+        dashboard_label="WeCom (AI Bot)",
+        dashboard_description="Two-way WeCom AI Bot over WebSocket long connection (no public endpoint needed).",
+        docs_url="https://developer.work.weixin.qq.com/document/path/101463",
+        dashboard_env_vars=(
+            "WECOM_BOT_ID", "WECOM_SECRET",
+            "WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOWED_USERS",
+        ),
+        dashboard_required_env=("WECOM_BOT_ID", "WECOM_SECRET"),
         env_enablement_fn=gateway_env.env_enablement,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )

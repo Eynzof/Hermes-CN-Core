@@ -64,6 +64,19 @@ for name in (*PLATFORMS, "wecom_callback"):
     assert entry.check_fn(), f"platform {name}: requirements are not met"
     print(f"platform {name}: OK")
 
+# [CN-fork] P-184 / P-185: desktop capability probe keys must appear in the exported messaging env schema.
+from hermes_cli.web_routers.messaging import _messaging_platform_payload
+from hermes_cli.web_server_messaging import _messaging_platform_catalog
+
+catalog_by_id = {row["id"]: row for row in _messaging_platform_catalog()}
+wecom_env = {item["key"]: item for item in _messaging_platform_payload(catalog_by_id["wecom"], {}, None)["env_vars"]}
+assert wecom_env["WECOM_BOT_ID"]["required"] is True, wecom_env["WECOM_BOT_ID"]
+assert wecom_env["WECOM_SECRET"]["required"] is True, wecom_env["WECOM_SECRET"]
+assert {"WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOWED_USERS"} <= set(wecom_env), sorted(wecom_env)
+qqbot_env = {item["key"]: item for item in _messaging_platform_payload(catalog_by_id["qqbot"], {}, None)["env_vars"]}
+assert {"QQ_DM_POLICY", "QQ_GROUP_POLICY", "QQ_MARKDOWN_SUPPORT"} <= set(qqbot_env), sorted(qqbot_env)
+print("Platform env schema probes (wecom/qqbot): OK")
+
 qr_library_loaded = "PIL" in sys.modules
 
 from tools.registry import registry
@@ -152,6 +165,11 @@ if getattr(sys, "frozen", False):
     assert set(PLATFORMS) <= {row["id"] for row in listing["platforms"]}, [row["id"] for row in listing["platforms"]]
     assert listing["available"] == [] and downloads == [], downloads
     assert not (home / "cache" / "plugin-catalog.json").exists()
+    listed_by_id = {row["id"]: row for row in listing["platforms"]}
+    listed_wecom = {item["key"]: item for item in listed_by_id["wecom"]["env_vars"]}
+    assert listed_wecom["WECOM_SECRET"]["required"] is True, listed_wecom["WECOM_SECRET"]
+    listed_qqbot = {item["key"]: item for item in listed_by_id["qqbot"]["env_vars"]}
+    assert "QQ_DM_POLICY" in listed_qqbot, sorted(listed_qqbot)
     print("Platform list without the plugin catalog: OK")
 
 # v1.0: the native Gemini provider left core; the CN runtime bundles the Google plugin (plugins/model-providers/google).

@@ -109,6 +109,14 @@ def _content_of(container: dict[str, Any], key: str) -> str:
     return str(_dict_or_empty(container, key).get("content") or "").strip()
 
 
+class WeComAuthError(RuntimeError):
+    """Raised when ``aibot_subscribe`` rejects credentials with a non-zero errcode."""
+
+    def __init__(self, message: str, *, errcode: Any = None):
+        super().__init__(message)
+        self.errcode = errcode
+
+
 class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAccessPolicyMixin, BasePlatformAdapter):
     """WeCom AI Bot adapter backed by a persistent WebSocket connection."""
 
@@ -120,6 +128,9 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     _SPLIT_THRESHOLD = 3900  # chunks near the 4000-char client split are almost certainly continued
     serial_receive_loop = True  # _read_events awaits each frame before reading the next
+    DEGRADED_STATUS_CODE = "wecom_ws_disconnected"
+    DEGRADED_STATUS_MESSAGE = "WeCom WebSocket disconnected; reconnecting in the background"
+    _ws_connected: bool = False
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
@@ -144,6 +155,7 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         self._group_allow_from = _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom"))
         self._groups = extra.get("groups") if isinstance(extra.get("groups"), dict) else {}
         self._session = self._ws = self._http_client = self._listen_task = self._heartbeat_task = None
+        self._ws_connected = False
         self._pending_responses: dict[str, asyncio.Future] = {}
         self._reply_queues: dict[str, ReplyQueue] = {}
         self._dedup, self._reply_req_ids = MessageDeduplicator(max_size=DEDUP_MAX_SIZE), {}
@@ -164,6 +176,23 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         # Per-chat FIFO send queues (normal + control lanes) + token buckets — see send_queue.py.
         self._chat_queues, self._chat_workers, self._control_queues, self._control_workers, self._chat_token_usage = {}, {}, {}, {}, {}
 
+    @property
+    def send_path_degraded(self) -> bool:
+        return not getattr(self, "_ws_connected", False)
+
+    def _mark_retrying(self, exc: Optional[BaseException] = None) -> None:
+        self._ws_connected = False
+        if self.has_fatal_error or not self._running:
+            return
+        shown = (
+            describe_proxy_error(exc, env_proxy_for_redaction(self._ws_url, trust_env=gateway_trust_env()))
+            if exc else None
+        )
+        detail = shown or (str(exc) if exc else "") or "connection lost"
+        self.DEGRADED_STATUS_CODE = "wecom_ws_disconnected"
+        self.DEGRADED_STATUS_MESSAGE = f"WeCom WebSocket disconnected, retrying: {detail}"
+        self._mark_degraded()
+
     def _startup_failure(self, code: str, message: str, log_msg: str, *args: Any) -> bool:
         self._set_fatal_error(code, message, retryable=True)
         logger.warning(log_msg, self.name, message, *args)
@@ -181,12 +210,20 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
             from gateway.platforms.helpers import platform_http_client
             self._http_client = platform_http_client(trust_env=gateway_trust_env())  # must match the redaction below
             await self._open_connection()
+            self._ws_connected = True
             self._mark_connected()
             self._listen_task, self._heartbeat_task = asyncio.create_task(self._listen_loop()), asyncio.create_task(self._heartbeat_loop())
             logger.info("[%s] Connected to %s", self.name, self._ws_url)
             self._wire_plugin_handlers(None)  # ctx.register_platform_handler hooks
             return True
+        except WeComAuthError as exc:
+            self._ws_connected = False
+            self._set_fatal_error("wecom_auth_failed", f"WeCom authentication failed: {exc}", retryable=False)
+            logger.error("[%s] Authentication failed: %s", self.name, exc)
+            await self._teardown()
+            return False
         except Exception as exc:  # the raw text may echo an env proxy's secret
+            self._ws_connected = False
             self._set_fatal_error("wecom_connect_error", f"WeCom startup failed: {(shown := describe_proxy_error(exc, env_proxy_for_redaction(self._ws_url, trust_env=gateway_trust_env()))) or exc}", retryable=True)
             logger.error("[%s] Failed to connect: %s", self.name, shown or exc, exc_info=not shown)
             await self._teardown()
@@ -194,6 +231,7 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
 
     async def disconnect(self) -> None:
         self._running = False
+        self._ws_connected = False
         self._mark_disconnected()
         for task in list(self._chat_workers.values()) + list(self._control_workers.values()):
             task.cancel()
@@ -246,9 +284,13 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         req_id = self._new_req_id("subscribe")
         await self._send_json({"cmd": APP_CMD_SUBSCRIBE, "headers": {"req_id": req_id}, "body": {"bot_id": self._bot_id, "secret": self._secret, "device_id": self._device_id}})
         auth_payload = await self._wait_for_handshake(req_id)
-        errcode = auth_payload.get("errcode", 0)
+        errcode = auth_payload.get("errcode")
+        errmsg = auth_payload.get("errmsg")
+        if errcode is None and isinstance(auth_payload.get("body"), dict):
+            errcode = auth_payload["body"].get("errcode")
+            errmsg = errmsg or auth_payload["body"].get("errmsg")
         if errcode not in {0, None}:
-            raise RuntimeError(f"{auth_payload.get('errmsg', 'authentication failed')} (errcode={errcode})")
+            raise WeComAuthError(f"{errmsg or 'authentication failed'} (errcode={errcode})", errcode=errcode)
 
     async def _wait_for_handshake(self, req_id: str) -> dict[str, Any]:
         if not self._ws:
@@ -272,8 +314,12 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         backoff_idx = 0
         while self._running:
             try:
-                await self._read_events()
-                backoff_idx = 0
+                if self._ws and not self._ws.closed:
+                    await self._read_events()
+                    if not self._running:
+                        return
+                    raise RuntimeError("WeCom websocket closed")
+                raise RuntimeError("WeCom websocket not connected")
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -281,15 +327,36 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
                     return
                 logger.warning("[%s] WebSocket error: %s", self.name, exc)
                 self._fail_all(RuntimeError("WeCom connection interrupted"))
-                await asyncio.sleep(RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)])
-                backoff_idx += 1
-                try:
-                    await self._open_connection()
-                    backoff_idx = 0
-                    self._mark_connected()
-                    logger.info("[%s] Reconnected", self.name)
-                except Exception as reconnect_exc:
-                    logger.warning("[%s] Reconnect failed: %s", self.name, reconnect_exc)
+                self._mark_retrying(exc)
+                while self._running:
+                    delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
+                    await asyncio.sleep(delay)
+                    backoff_idx += 1
+                    if not self._running:
+                        return
+                    try:
+                        await self._open_connection()
+                        backoff_idx = 0
+                        self._ws_connected = True
+                        self._mark_connected()
+                        logger.info("[%s] Reconnected", self.name)
+                        break
+                    except WeComAuthError as reconnect_exc:
+                        logger.error("[%s] Reconnect authentication failed: %s", self.name, reconnect_exc)
+                        self._ws_connected = False
+                        self._set_fatal_error(
+                            "wecom_auth_failed",
+                            f"WeCom authentication failed: {reconnect_exc}",
+                            retryable=False,
+                        )
+                        await self._cleanup_ws()
+                        await self._notify_fatal_error()
+                        return
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as reconnect_exc:
+                        logger.warning("[%s] Reconnect failed: %s", self.name, reconnect_exc)
+                        self._mark_retrying(reconnect_exc)
 
     async def _read_events(self) -> None:
         if not self._ws:
@@ -358,9 +425,27 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
             await self._on_message(payload)
         elif cmd == APP_CMD_EVENT_CALLBACK:
             # Kicked by server (another connection exists): suppress reconnect like the official SDK.
-            if str((payload.get("body") or {}).get("event_type") or "") == "disconnected_event":
-                logger.warning("[%s] Kicked by server (another WS connection established). Suppressing reconnect to avoid mutual kicking. Check for duplicate gateway instances.", self.name)
-                self._running = False
+            raw_body = payload.get("body")
+            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+            raw_event = body.get("event")
+            event_obj: dict[str, Any] = raw_event if isinstance(raw_event, dict) else {}
+            event_type = str(body.get("event_type") or event_obj.get("eventtype") or "").strip()
+            if event_type == "disconnected_event":
+                logger.warning(
+                    "[%s] Kicked by server (another WS connection established). "
+                    "Suppressing reconnect to avoid mutual kicking. Check for duplicate gateway instances.",
+                    self.name,
+                )
+                self._ws_connected = False
+                self._set_fatal_error(
+                    "wecom_kicked",
+                    "WeCom disconnected this bot because another instance connected with the same credentials. "
+                    "Stop duplicate instances and restart the gateway.",
+                    retryable=False,
+                )
+                self._fail_all(RuntimeError("WeCom connection kicked by another instance"))
+                await self._cleanup_ws()
+                await self._notify_fatal_error()
         elif cmd != APP_CMD_PING:
             logger.info("[%s] Unrouted websocket payload dropped: cmd=%r req_id=%s body_keys=%s", self.name, cmd or "(empty)", req_id or "(none)", list(body_dict.keys()) if body_dict is not None else None)
 

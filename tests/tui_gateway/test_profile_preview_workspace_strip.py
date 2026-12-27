@@ -1,0 +1,239 @@
+"""Regression tests for P-195: strip [Hermes UI Workspace] blocks from session previews.
+
+Covers:
+- tui_gateway/methods_profiles.py:_latest_message_preview (canonical_session and last_session)
+- tui_gateway/session_registry.py:_session_live_item (live history, queued, and inflight previews)
+- persistence/sqlite/conversation/sessions.py:roster_sessions (canonical gateway Bot roster)
+- persistence/sqlite/conversation/sessions.py:list_sessions (_sql_preview_raw + _shape_preview)
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import tui_gateway.server as srv
+from gateway.session_group_controls import _read_bot_sessions
+from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
+
+WORKSPACE_HEADER = (
+    "[Hermes UI Workspace]\n"
+    "workspace=/workspace/projects/demo-workspace-with-a-very-long-directory-name\n"
+    "instruction=Use this workspace as the working directory for file operations.\n"
+    "Keep relative paths rooted here.\n"
+    "[/Hermes UI Workspace]"
+)
+
+
+@pytest.fixture
+def profile_home(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    (home / "profiles" / "archivist").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home
+
+
+def _add_session(db, sid, *, source="gui", title="", ts=1000, messages, hidden=False):
+    seed_session(db, sid, source)
+    seed_messages(db, sid, *messages)
+
+    def stamp(conn):
+        conn.execute(
+            "UPDATE sessions SET title = ?, started_at = ?, last_activity_at = ? WHERE id = ?",
+            (title, ts, ts, sid),
+        )
+
+    raw_holder(db)._execute_write(stamp)
+    if hidden:
+        db.sessions.set_hidden(sid, True)
+
+
+def _profiles_list():
+    envelope = srv._methods["profiles.list"](1, {})
+    assert "result" in envelope, envelope
+    return envelope["result"]["profiles"]
+
+
+def _profile_row(profiles, name):
+    return next(p for p in profiles if p["name"] == name)
+
+
+def test_profiles_list_strips_multiline_ui_workspace_block_before_truncation(profile_home):
+    db = open_persistence(profile_scope(home=profile_home / "profiles" / "archivist"))
+    long_reply = "A" * 95
+    try:
+        _add_session(
+            db,
+            "bot-forever",
+            title="Bot Chat",
+            ts=1000,
+            hidden=True,
+            messages=[
+                {"role": "user", "content": f"  \r\n{WORKSPACE_HEADER.replace(chr(10), chr(13) + chr(10))}\r\n\r\nZaima  ", "timestamp": 1000},
+            ],
+        )
+        _add_session(
+            db,
+            "regular-chat",
+            title="Regular",
+            ts=2000,
+            messages=[
+                {"role": "user", "content": f"{WORKSPACE_HEADER}\n\n{long_reply}", "timestamp": 2000},
+            ],
+        )
+    finally:
+        db.close()
+
+    row = _profile_row(_profiles_list(), "archivist")
+    assert row["canonical_session"]["preview"] == "Zaima"
+    assert row["last_session"]["preview"] == ("A" * 80) + "..."
+
+
+def test_profiles_list_strips_multiple_workspace_blocks_and_handles_workspace_only_fallback(profile_home):
+    db = open_persistence(profile_scope(home=profile_home / "profiles" / "archivist"))
+    try:
+        _add_session(
+            db,
+            "bot-only-ws",
+            title="Bot Chat",
+            ts=1000,
+            hidden=True,
+            messages=[
+                {"role": "user", "content": f"{WORKSPACE_HEADER}\n   \n", "timestamp": 1000},
+            ],
+        )
+        _add_session(
+            db,
+            "multi-ws-chat",
+            title="Multi",
+            ts=2000,
+            messages=[
+                {"role": "user", "content": f"{WORKSPACE_HEADER}\n\nFirst real ask", "timestamp": 2000},
+                {"role": "user", "content": f"{WORKSPACE_HEADER}\n\n   ", "timestamp": 2001},
+            ],
+        )
+    finally:
+        db.close()
+
+    row = _profile_row(_profiles_list(), "archivist")
+    # Latest message in canonical session is workspace-only -> clean empty string (never leaks header).
+    assert row["canonical_session"]["preview"] == ""
+    # Latest message in regular chat is workspace-only -> falls back to entry.preview (stripped first ask).
+    assert row["last_session"]["preview"] == "First real ask"
+
+
+def test_canonical_gateway_roster_and_session_list_strip_ui_workspace_blocks(tmp_path):
+    store = open_persistence(profile_scope(home=tmp_path))
+    try:
+        _add_session(
+            store,
+            "canonical-1",
+            source="gui",
+            title="Bot Chat",
+            ts=1000,
+            hidden=True,
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        f"{WORKSPACE_HEADER}\n\n"
+                        "第一段内容\n\n"
+                        "[Hermes UI Workspace]\nworkspace=/other\n[/Hermes UI Workspace]\n\n"
+                        "第二段内容"
+                    ),
+                    "timestamp": 1000,
+                },
+            ],
+        )
+        _add_session(
+            store,
+            "listed-1",
+            source="gui",
+            title="",
+            ts=2000,
+            messages=[
+                {"role": "user", "content": f"{WORKSPACE_HEADER}\n\n在吗在吗", "timestamp": 2000},
+            ],
+        )
+
+        # Canonical gateway roster reader (_read_bot_sessions)
+        raw_holder(store)._execute_write(
+            lambda conn: conn.execute(
+                "UPDATE sessions SET chat_id = 'local-test', user_id = 'uid:owner' WHERE id IN ('canonical-1', 'listed-1')"
+            )
+        )
+        roster = _read_bot_sessions(store, "uid:owner", False)
+        assert roster["canonical_session"]["preview"] == "第一段内容 第二段内容"
+        assert roster["last_session"]["preview"] == "在吗在吗"
+
+        # Session list preview (_sql_preview_raw + _shape_preview)
+        entries = store.sessions.list_sessions(
+            SessionQuery(order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=10),
+            compact_rows=True,
+        )
+        by_id = {str(e.session.session_id): e.preview for e in entries}
+        assert by_id["listed-1"] == "在吗在吗"
+    finally:
+        store.close()
+
+
+def test_live_session_item_strips_workspace_blocks_across_history_queued_and_inflight():
+    base_session = {
+        "session_key": "live-1",
+        "created_at": 1000.0,
+        "last_active": 1010.0,
+        "running": False,
+        "history": [
+            {"role": "user", "content": f"{WORKSPACE_HEADER}\n\nEarlier real ask"},
+            {"role": "user", "content": f"{WORKSPACE_HEADER}\n   "},
+        ],
+    }
+    # History skips workspace-only newest message and surfaces earlier real ask.
+    item = srv._session_live_item("live-1", base_session)
+    assert item["preview"] == "Earlier real ask"
+
+    # Queued user prompt strips workspace block.
+    queued_session = {
+        **base_session,
+        "queued_prompt": {"text": f"{WORKSPACE_HEADER}\n\nQueued follow-up"},
+    }
+    assert srv._session_live_item("live-1", queued_session)["preview"] == "Queued follow-up"
+
+    # Workspace-only queued prompt keeps prior real preview instead of blanking or leaking header.
+    queued_ws_only = {
+        **base_session,
+        "queued_prompt": {"text": f"{WORKSPACE_HEADER}\n"},
+    }
+    assert srv._session_live_item("live-1", queued_ws_only)["preview"] == "Earlier real ask"
+
+    # Inflight user prompt strips workspace block.
+    inflight_session = {
+        **base_session,
+        "running": True,
+        "inflight_turn": {"user": f"{WORKSPACE_HEADER}\n\nInflight ask", "assistant": ""},
+    }
+    assert srv._session_live_item("live-1", inflight_session)["preview"] == "Inflight ask"
+
+
+def test_unclosed_workspace_tag_prose_is_preserved(profile_home):
+    db = open_persistence(profile_scope(home=profile_home / "profiles" / "archivist"))
+    try:
+        _add_session(
+            db,
+            "prose-1",
+            title="Bot Chat",
+            ts=1000,
+            hidden=True,
+            messages=[
+                {"role": "user", "content": "Mentioning [Hermes UI Workspace] without closing tag", "timestamp": 1000},
+            ],
+        )
+    finally:
+        db.close()
+
+    row = _profile_row(_profiles_list(), "archivist")
+    assert row["canonical_session"]["preview"] == "Mentioning [Hermes UI Workspace] without closing tag"

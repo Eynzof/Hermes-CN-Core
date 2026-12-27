@@ -719,7 +719,7 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         return None
     if _gateway_surface_passes_raw_text(platform):
         return text
-    if hidden_outside_dm(chat_type, str(message or "")) or is_terminal_failure_status(message):
+    if event_type == "provider_wait" or hidden_outside_dm(chat_type, str(message or "")) or is_terminal_failure_status(message):
         return None
 
     text = _redact_gateway_user_facing_secrets(text)

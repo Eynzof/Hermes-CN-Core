@@ -623,9 +623,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
+        from agent.status_output import ProviderStatusCallback
         from gateway.run_turn_progress import local_viewer_turn
-        agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
-            self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
+        is_local_viewer = local_viewer_turn(self)
+        status_cb = ctx._status_callback_sync
+        if is_local_viewer and callable(status_cb):
+            # [CN-fork] P-195: local-viewer turns (including detached routes) publish status.update.
+            status_cb = ProviderStatusCallback(status_cb)
+        agent.status_callback, agent.notice_callback = status_cb, (
+            self._local_notice_callback_sync if is_local_viewer else self._notice_callback_sync)
         agent.reasoning_callback = None  # per turn: a reused agent never keeps an earlier API turn's sink
         if self._approval_owner is not None:
             from gateway.session_api_turn import api_execution, wire_api_observers

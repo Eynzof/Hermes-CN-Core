@@ -10,14 +10,21 @@ import logging
 import os
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from agent import chat_completion_wait_notice as wn
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
+from agent.status_output import emit_provider_status, uses_provider_status_channel
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
+from utils import env_float
 logger = logging.getLogger(__name__)
+
+# [CN-fork] P-195: default pre-first-chunk provider_wait heartbeat interval (seconds).
+# Reuses HERMES_PROVIDER_WAIT_STATUS_INTERVAL_SECONDS (<=0 disables) to match non-streaming waits.
+_DEFAULT_STREAM_WAIT_STATUS_INTERVAL_S = 20.0
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
 # [CN-fork] P-022: keep the fork's ``HERMES_STREAM_STALE_MAX_KILLS`` knob (default 3) for this budget.
@@ -28,6 +35,11 @@ except (TypeError, ValueError):
 
 
 class StreamingWaitMonitor:
+    if TYPE_CHECKING:
+        agent: Any
+        api_kwargs: dict[str, Any]
+        last_chunk_time: dict[str, float]
+
     # Stale-kill bookkeeping: consecutive kills of the SAME dispatched attempt, and the error
     # that ends a call whose worker those kills could not unwind.
     _last_killed_attempt = 0
@@ -136,6 +148,7 @@ class StreamingWaitMonitor:
         if _load_notice is not None:
             m.wait_notice_started_ts = None  # The local loader now owns the display.
             m.wait_notice.reset()
+            self._reset_wait_status_schedule()
             self.agent._emit_wait_notice(_load_notice)
             self.agent._touch_activity("local model loading")
             m.load_notice_shown, m.load_notice_misses, m.last_heartbeat = True, 0, now  # loading IS liveness
@@ -171,6 +184,7 @@ class StreamingWaitMonitor:
         percent = prompt_progress_percent(state["progress"])
         m.wait_notice_started_ts = None  # The prompt-progress line owns the display.
         m.wait_notice.reset()
+        self._reset_wait_status_schedule()
         self.agent._emit_wait_notice(
             f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt")
         m.load_notice_shown, m.load_notice_misses, m.last_heartbeat = True, 0, now
@@ -188,6 +202,36 @@ class StreamingWaitMonitor:
         logger.info("Computer slept for %.0fs during a model request; the stall timer skips that time.", slept)
         self.agent._touch_activity(f"resumed after the computer slept for {int(slept)}s")
 
+    def _first_chunk_received(self) -> bool:
+        diag = getattr(getattr(self, "clients", None), "diag", None)
+        return isinstance(diag, dict) and bool(diag.get("first_chunk_at"))
+
+    def _reset_wait_status_schedule(self) -> None:
+        mon = getattr(self, "_mon", None)
+        if mon is None or not hasattr(mon, "next_wait_status_at"):
+            return
+        interval = getattr(mon, "wait_status_interval", 0.0)
+        mon.next_wait_status_at = interval if interval > 0 else float("inf")
+
+    def _maybe_emit_provider_wait_status(self, silence: float) -> None:
+        """[CN-fork] P-195: emit throttled ``provider_wait`` updates before the first chunk."""
+        if not self._claims_liveness() or self._first_chunk_received():
+            return
+        mon = getattr(self, "_mon", None)
+        if mon is None:
+            return
+        interval = getattr(mon, "wait_status_interval", 0.0)
+        next_at = getattr(mon, "next_wait_status_at", float("inf"))
+        if interval <= 0 or silence < next_at:
+            return
+        emit_provider_status(
+            self.agent,
+            "provider_wait",
+            wn.provider_wait_message(silence, self.api_kwargs.get("model")),
+        )
+        # Advance by one interval from current silence (no catch-up burst on late wake).
+        mon.next_wait_status_at = silence + interval
+
     def _heartbeat(self, waiting_secs: int) -> None:
         """Gateway inactivity heartbeat: the start-to-first-chunk gap (thinking,
         local prefill) can exceed the gateway timeout. Withheld for a wedged inline call."""
@@ -198,14 +242,16 @@ class StreamingWaitMonitor:
             # once per silence, not every heartbeat (#92550).
             stale = self._stream_stale_timeout
             watchdog = ("stream stale", stale - waiting_secs) if stale is not None and stale != float("inf") else None
-            diag = getattr(getattr(self, "clients", None), "diag", None)
-            phase = "post_chunk" if isinstance(diag, dict) and diag.get("first_chunk_at") else "first_chunk"
+            phase = "post_chunk" if self._first_chunk_received() else "first_chunk"
             if not self._mon.wait_notice.should_emit(phase, watchdog):
                 self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, {phase})")
                 return
             self._mon.wait_notice_started_ts = self._mon.last_heartbeat
             self.agent._emit_wait_notice(wn.wait_notice_text(
                 self.api_kwargs.get('model', 'the provider'), waiting_secs, phase, watchdog))
+            interval = getattr(self._mon, "wait_status_interval", 0.0)
+            if interval > 0 and hasattr(self._mon, "next_wait_status_at") and uses_provider_status_channel(self.agent):
+                self._mon.next_wait_status_at = max(self._mon.next_wait_status_at, waiting_secs + interval)
         else:
             # Chunks are flowing — keep the tracker fresh, leave the display alone.
             self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, no chunks yet)")
@@ -266,10 +312,16 @@ class StreamingWaitMonitor:
 
     def _poll_until_done(self) -> None:
         _HEARTBEAT_INTERVAL = 30.0  # seconds between gateway activity touches
+        wait_status_interval = env_float(
+            "HERMES_PROVIDER_WAIT_STATUS_INTERVAL_SECONDS",
+            _DEFAULT_STREAM_WAIT_STATUS_INTERVAL_S,
+        )
         self._mon = SimpleNamespace(
             last_heartbeat=time.time(), last_load_poll=0.0,
             load_notice_shown=False, load_notice_misses=0, wait_notice_started_ts=None,
             wait_notice=wn.WaitNoticeState(),
+            wait_status_interval=wait_status_interval,
+            next_wait_status_at=wait_status_interval if wait_status_interval > 0 else float("inf"),
         )
         _is_local_base = is_local_server(self.agent.base_url, self.agent.provider)
         # Only a server on this machine sleeps with it; a remote one kept working (or died).
@@ -295,10 +347,12 @@ class StreamingWaitMonitor:
             if _hb_now - self._mon.last_heartbeat >= _HEARTBEAT_INTERVAL:
                 self._mon.last_heartbeat = _hb_now
                 self._heartbeat(int(_hb_now - self.last_chunk_time["t"]))
+            self._maybe_emit_provider_wait_status(max(0.0, _hb_now - self.last_chunk_time["t"]))
             _stale_elapsed = time.time() - self.last_chunk_time["t"]
             if _stale_elapsed > self._stream_stale_timeout:
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
+                self._reset_wait_status_schedule()
                 self._kill_stale_stream(_stale_elapsed)
             self._check_stream_lifetime()
             if self.agent._interrupt_requested:

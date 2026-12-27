@@ -183,6 +183,12 @@ def _agent_cbs(sid: str) -> dict:
             "tool_call_ids": [tc.get("id") for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)],
             "has_content": bool(msg.get("content"))})
 
+    from agent.status_output import ProviderStatusCallback
+
+    # [CN-fork] P-195: mark tui_gateway's status rail so wait notices always route to
+    # status.update (never thinking.delta), even when resuming a stored "cli" session.
+    _status_callback = ProviderStatusCallback(lambda kind, text=None: _agent_status_update(sid, kind, text))
+
     callbacks = {
         "tool_calls_committed_callback": _tool_calls_committed,
         "tool_start_callback": lambda tc_id, name, args: _on_tool_start(sid, tc_id, name, args),
@@ -196,7 +202,7 @@ def _agent_cbs(sid: str) -> dict:
         # Affection reaction (ily / <3 / good bot) → hearts; core-detected so TUI/desktop share it.
         "reaction_callback": lambda kind: _emit("reaction", sid, {"kind": kind}),
         "reasoning_callback": lambda text: _emit_reasoning_delta(sid, text),
-        "status_callback": lambda kind, text=None: _agent_status_update(sid, kind, text),
+        "status_callback": _status_callback,
         # Credits/notice spine: AgentNotice → notification.show; recovery → notification.clear.
         "notice_callback": lambda n: _agent_notice_update(sid, n),
         "notice_clear_callback": lambda key, scope=None: _emit(

@@ -47,6 +47,7 @@ from persistence.conversation.messages import TranscriptCursor, TranscriptRead, 
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
+from persistence.core.identity import MessageId, SessionId
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
 from storage_errors import is_malformed_db_error
@@ -65,6 +66,11 @@ _NOT_FOUND = "Session not found"
 # Annotated keeps the Python default a real None, so an in-process call that omits
 # it reads full rows instead of handing a Query object to TranscriptRead.
 _ToolPreviewChars = Annotated[Optional[int], Query(ge=1, le=65536)]
+_BeforeId = Annotated[Optional[int], Query(ge=1)]
+_TailFlag = Annotated[bool, Query()]
+_MinTurns = Annotated[Optional[int], Query(ge=1, le=100)]
+_MaxBytes = Annotated[Optional[int], Query(ge=1024, le=10 * 1024 * 1024)]
+_NOT_MODIFIED = object()
 
 # CRITICAL — every literal-path route on ``manage_router`` MUST be declared
 # BEFORE the templated ``/api/sessions/{session_id}`` family. Starlette matches
@@ -1031,30 +1037,183 @@ def _label_open_turn(store, rows: list[dict], session_ids: tuple[str, ...], open
         row.update(identities.get(row.get("id")) or {})
 
 
-@manage_router.get("/api/sessions/{session_id}/messages")
-async def get_session_messages(
-    session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
-    offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True),
-    tool_preview_chars: _ToolPreviewChars = None,
-    before_cursor: Optional[str] = None,
-    include_failed_turns: bool = Query(False)):
+def _validate_tail_query(
+    *,
+    order: Optional[str],
+    offset: int,
+    tail: bool,
+    before_cursor: Optional[str],
+    before_id: Optional[int],
+    min_turns: Optional[int],
+) -> None:
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+    if tail and order == "oldest":
+        raise HTTPException(status_code=400, detail="tail is incompatible with order=oldest")
+    if before_id is not None:
+        if before_cursor is not None:
+            raise HTTPException(status_code=400, detail="before_id is incompatible with before_cursor")
+        if order == "oldest":
+            raise HTTPException(status_code=400, detail="before_id is incompatible with order=oldest")
+        if offset > 0:
+            raise HTTPException(status_code=400, detail="before_id is incompatible with offset")
+    if min_turns is not None:
+        if order == "oldest":
+            raise HTTPException(status_code=400, detail="min_turns is incompatible with order=oldest")
+        if offset > 0:
+            raise HTTPException(status_code=400, detail="min_turns is incompatible with offset")
+
+
+def _approx_row_bytes(row: dict) -> int:
+    content = row.get("content")
+    size = len(content) if isinstance(content, str) else len(str(content)) if content is not None else 0
+    tool_calls = row.get("tool_calls")
+    if tool_calls:
+        size += len(tool_calls) if isinstance(tool_calls, str) else len(str(tool_calls))
+    return size
+
+
+def _slice_turn_aligned_tail(
+    rows: list[dict],
+    *,
+    min_turns: int,
+    max_bytes: Optional[int],
+    upstream_has_more: bool,
+) -> tuple[list[dict], bool]:
+    """Slice a chronological tail page to a clean user-turn boundary.
+
+    Walks backwards from the newest row until ``min_turns`` user prompts are
+    included (or ``max_bytes`` is reached after at least one complete turn),
+    avoiding leading orphan ``role="tool"`` rows when earlier rows exist.
+    """
+    if not rows:
+        return rows, upstream_has_more
+    turns = 0
+    total_bytes = 0
+    cut_idx = 0
+    last_turn_boundary: Optional[int] = None
+    for idx in range(len(rows) - 1, -1, -1):
+        row = rows[idx]
+        row_bytes = _approx_row_bytes(row)
+        is_user_turn = row.get("role") == "user" and row.get("display_kind") != "hidden"
+        if (
+            max_bytes is not None
+            and turns >= 1
+            and last_turn_boundary is not None
+            and (total_bytes + row_bytes) > max_bytes
+        ):
+            cut_idx = last_turn_boundary
+            break
+        total_bytes += row_bytes
+        if is_user_turn:
+            turns += 1
+            last_turn_boundary = idx
+            if turns >= min_turns:
+                cut_idx = idx
+                break
+    if cut_idx == 0 and upstream_has_more:
+        first_non_tool = next((i for i, r in enumerate(rows) if r.get("role") != "tool"), 0)
+        if first_non_tool > 0:
+            cut_idx = first_non_tool
+    if cut_idx > 0:
+        return rows[cut_idx:], True
+    return rows, upstream_has_more
+
+
+def _messages_revision_token(
+    sid: str,
+    read_sid: str,
+    rev,
+    total_count: int,
+    failure_sig: Optional[tuple[int, object]],
+    query_sig: tuple,
+) -> tuple[str, str]:
+    """Deterministic opaque revision token and quoted ETag derived before row reads."""
+    raw = json.dumps(
+        [
+            sid,
+            read_sid,
+            list(rev.lineage_ids),
+            rev.active_count,
+            rev.max_active_id,
+            rev.transcript_revision,
+            total_count,
+            list(failure_sig) if failure_sig is not None else None,
+            list(query_sig),
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    token = hashlib.sha256(raw).hexdigest()[:24]
+    return token, f'"{token}"'
+
+
+def _messages_total_count(store, read_sid: str, rev, view: TranscriptView) -> Optional[int]:
+    if rev is None:
+        return None
+    if view is TranscriptView.DISPLAY:
+        display_count_fn = getattr(store.messages, "display_count", None)
+        if not callable(display_count_fn):
+            return int(rev.active_count)
+        if len(rev.lineage_ids) <= 1:
+            return int(display_count_fn(read_sid))
+        return sum(int(display_count_fn(seg)) for seg in rev.lineage_ids)
+    return int(rev.active_count)
+
+
+def _lineage_root_id(rev, read_sid: str) -> SessionId:
+    if rev is not None and rev.lineage_ids:
+        return rev.lineage_ids[0]
+    return SessionId(read_sid)
+
+
+@manage_router.get("/api/sessions/{session_id}/messages")
+async def get_session_messages(
+    session_id: str, profile: Optional[str] = None,
+    limit: Annotated[Optional[int], Query(ge=0)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    order: Annotated[Optional[str], Query()] = None,
+    include_compacted: Annotated[bool, Query()] = False,
+    inline_images: Annotated[bool, Query()] = True,
+    tool_preview_chars: _ToolPreviewChars = None,
+    before_cursor: Optional[str] = None,
+    include_failed_turns: Annotated[bool, Query()] = False,
+    tail: _TailFlag = False,
+    before_id: _BeforeId = None,
+    min_turns: _MinTurns = None,
+    max_bytes: _MaxBytes = None,
+    request: Request = None,
+    response: Response = None,
+):
+    _validate_tail_query(
+        order=order, offset=offset, tail=tail,
+        before_cursor=before_cursor, before_id=before_id, min_turns=min_turns,
+    )
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
+    serving_profile = _serving_profile(profile)
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
         # Keep the logical owner in responses while reading its current transcript.
-        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        sid, read_sid = _history_session_id(store, sid, serving_profile)
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
-        default_page = limit is None and parsed_cursor is None
-        latest_page = order == "latest" or parsed_cursor is not None or (order is None and default_page)
-        _limit = 500 if limit is None else min(limit, 500)
+        default_page = (
+            limit is None and parsed_cursor is None and before_id is None
+            and not tail and min_turns is None
+        )
+        latest_page = (
+            order == "latest"
+            or tail
+            or before_id is not None
+            or parsed_cursor is not None
+            or min_turns is not None
+            or (order is None and default_page)
+        )
+        default_limit = 120 if min_turns is not None else 500
+        _limit = default_limit if limit is None else min(limit, 500)
         # Include compression-ancestor messages so the REST transcript
         # matches the gateway's session.resume (which uses
         # include_ancestors=True). Without this, the desktop's REST
@@ -1064,28 +1223,72 @@ async def get_session_messages(
         # CN fork (P-153): asked before the read too, so a turn that ends in between still names the
         # unlabelled rows this read saw; asked again after it for a turn that started in between.
         open_turn = _open_turn(sid, read_sid)
+        rev_fn = getattr(store.messages, "conversation_revision", None)
+        rev = rev_fn(read_sid, include_lineage=True) if callable(rev_fn) else None
+        total_count = _messages_total_count(store, read_sid, rev, view)
+        failed_rows = None
+        failure_sig = None
+        if include_failed_turns:
+            import hermes_state_turns
+
+            failed_rows = hermes_state_turns.get_turn_failures(store, [sid])
+            failure_sig = (len(failed_rows), failed_rows[-1].get("id") if failed_rows else None)
+        rev_token = None
+        etag = None
+        if rev is not None and total_count is not None:
+            query_sig = (
+                serving_profile, view.value, _limit, offset, latest_page,
+                before_cursor, before_id, min_turns, max_bytes,
+                inline_images, tool_preview_chars, include_failed_turns,
+            )
+            rev_token, etag = _messages_revision_token(sid, read_sid, rev, total_count, failure_sig, query_sig)
+            if open_turn is None and _if_none_match_hits(request, etag):
+                return (_NOT_MODIFIED, etag)
+
+        effective_cursor = parsed_cursor
+        if effective_cursor is None and before_id is not None:
+            effective_cursor = TranscriptCursor.for_lineage(
+                position=before_id,
+                durable_id=MessageId(before_id),
+                view=view,
+                lineage_root=_lineage_root_id(rev, read_sid),
+            )
+
         page = store.messages.read_transcript_page(read_sid, TranscriptRead(
             view=view, limit=_limit, offset=offset, latest=latest_page,
-            before_cursor=parsed_cursor, include_lineage=True,
+            before_cursor=effective_cursor, include_lineage=True,
             tool_preview_chars=tool_preview_chars))
         rows = [row.as_wire_row() for row in page.rows]
+        has_more = page.has_more
+        next_cursor = page.next_cursor
+        if latest_page and min_turns is not None and rows:
+            original_first_id = rows[0].get("id")
+            rows, has_more = _slice_turn_aligned_tail(
+                rows, min_turns=min_turns, max_bytes=max_bytes, upstream_has_more=has_more,
+            )
+            if rows and rows[0].get("id") != original_first_id and isinstance(rows[0].get("id"), int):
+                kept_first = int(rows[0]["id"])
+                next_cursor = TranscriptCursor.for_lineage(
+                    position=kept_first,
+                    durable_id=MessageId(kept_first),
+                    view=view,
+                    lineage_root=_lineage_root_id(rev, read_sid),
+                )
         _label_open_turn(store, rows, (sid, read_sid), open_turn or _open_turn(sid, read_sid))
         failures = None
-        if include_failed_turns:
+        if include_failed_turns and failed_rows is not None:
             # CN fork (P-100): failed turns of this session, merged below
             # as status="error" messages. Page edges: a failure anchored
             # before the first row belongs to the oldest page, one after
             # the last row to the newest page.
-            import hermes_state_turns
-
-            reached_end = (not page.has_more) if latest_page else len(page.rows) < _limit
-            first_page = offset == 0 and parsed_cursor is None
+            reached_end = (not has_more) if latest_page else len(page.rows) < _limit
+            first_page = offset == 0 and effective_cursor is None
             failures = (
-                hermes_state_turns.get_turn_failures(store, [sid]),
+                failed_rows,
                 reached_end if latest_page else first_page,
                 first_page if latest_page else reached_end,
             )
-        return (sid, _limit, latest_page, rows, page.has_more, page.next_cursor, failures)
+        return (sid, _limit, latest_page, rows, has_more, next_cursor, failures, total_count, rev_token, etag)
 
     try:
         result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
@@ -1093,7 +1296,9 @@ async def get_session_messages(
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, latest_page, messages, has_more, next_cursor, turn_failures = result
+    if result[0] is _NOT_MODIFIED:
+        return Response(status_code=304, headers={"ETag": result[1], "Cache-Control": "no-cache"})
+    sid, _limit, latest_page, messages, has_more, next_cursor, turn_failures, total_count, rev_token, etag = result
     # CN fork: strip internal metadata prefixes (model-switch notices,
     # image pre-analysis stubs) from persisted user content (P-102 lives in
     # web_server._normalize_message_content: multimodal list content).
@@ -1131,20 +1336,34 @@ async def get_session_messages(
             include_before_first=is_oldest_page,
             include_after_last=is_newest_page,
         )
+    oldest_id = next(
+        (msg["id"] for msg in projected_messages if isinstance(msg.get("id"), int) and not isinstance(msg.get("id"), bool)),
+        None,
+    )
     pagination = {
         "limit": _limit,
         "offset": offset,
         "order": order or ("latest" if latest_page else "oldest"),
         "returned": len(projected_messages),
+        "oldest_id": oldest_id,
     }
+    if total_count is not None:
+        pagination["total_count"] = total_count
+    if rev_token is not None:
+        pagination["revision"] = rev_token
     if latest_page:
         pagination["has_more"] = has_more
         pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
+        if min_turns is not None:
+            pagination["turn_aligned"] = True
+    if response is not None and etag is not None:
+        response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "no-cache"
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
         # owner it already routes the session by.
-        "profile": _serving_profile(profile),
+        "profile": serving_profile,
         "messages": projected_messages,
         "pagination": pagination,
     }

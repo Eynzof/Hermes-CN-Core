@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,10 @@ from hermes_cli.artifacts import (
     ARTIFACT_KINDS,
     ArtifactEditConflictError,
     ArtifactError,
+    ArtifactNotFoundError,
     ArtifactStore,
     ArtifactVersionConflictError,
+    infer_artifact_kind,
 )
 
 
@@ -50,6 +53,21 @@ def _print_output(data: Any, as_json: bool, plain_text: str) -> None:
         print(plain_text)
 
 
+def _entry_bytes_from_files(files: list[dict[str, Any]] | None, entry_file: str | None) -> bytes | None:
+    if not files:
+        return None
+    target = None
+    if entry_file:
+        target = next((item for item in files if item.get("as") == entry_file), None)
+    if target is None:
+        target = files[0]
+    if target.get("content") is not None:
+        return str(target["content"]).encode("utf-8")
+    if target.get("content_base64") is not None:
+        return base64.b64decode(str(target["content_base64"]))
+    return None
+
+
 def _cmd_publish(args: argparse.Namespace) -> None:
     store = ArtifactStore()
     files = [_parse_file_spec(spec) for spec in (args.file or [])] if args.file else None
@@ -57,23 +75,55 @@ def _cmd_publish(args: argparse.Namespace) -> None:
     if args.stdin and content is None:
         content = sys.stdin.read()
 
+    existing: dict[str, Any] | None = None
+    if args.slug:
+        try:
+            existing = store.get_detail(args.slug)
+        except ArtifactNotFoundError:
+            existing = None
+
     title = args.title
-    if not title and args.slug:
-        existing = store.get_detail(args.slug)
+    if not title and existing is not None:
         title = existing["title"]
+    elif not title and args.slug:
+        raise ArtifactNotFoundError(f"artifact not found: {args.slug}")
     if not title:
         raise ArtifactError("--title is required when publishing a new artifact")
 
+    if args.kind is not None:
+        resolved_kind, resolved_lang = infer_artifact_kind(
+            kind=args.kind,
+            entry_file=args.entry_file,
+            file_names=[item["as"] for item in files] if files else None,
+            content=content,
+            language=args.language,
+            url=args.url,
+        )
+    elif existing is not None:
+        resolved_kind = existing["kind"]
+        resolved_lang = args.language if args.language is not None else existing.get("language")
+    else:
+        resolved_kind, resolved_lang = infer_artifact_kind(
+            entry_file=args.entry_file,
+            file_names=[item["as"] for item in files] if files else None,
+            content=content,
+            language=args.language,
+            url=args.url,
+            entry_bytes=_entry_bytes_from_files(files, args.entry_file),
+        )
+
+    session_id = args.session_id or (os.environ.get("HERMES_SESSION_ID") or "").strip() or None
+
     detail, created = store.publish(
         title=title,
-        kind=args.kind,
+        kind=resolved_kind,
         source=args.source,
         slug=args.slug,
         base_version=args.base_version,
         icon=args.icon,
         summary=args.summary,
         project=args.project,
-        session_id=args.session_id,
+        session_id=session_id,
         session_title=args.session_title,
         label=args.label,
         entry_file=args.entry_file,
@@ -81,7 +131,7 @@ def _cmd_publish(args: argparse.Namespace) -> None:
         files=files,
         mode=args.mode,
         remove=args.remove or [],
-        language=args.language,
+        language=resolved_lang,
         url=args.url,
     )
     verb = "Created" if created else "Updated"
@@ -181,7 +231,12 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
 
     pub = sub.add_parser("publish", help="Publish a new artifact or an immutable next version")
     pub.add_argument("--title", help="Artifact display title")
-    pub.add_argument("--kind", choices=list(ARTIFACT_KINDS), default="page", help="Artifact kind")
+    pub.add_argument(
+        "--kind",
+        choices=list(ARTIFACT_KINDS),
+        default=None,
+        help="Artifact kind (auto-inferred from files/content when omitted)",
+    )
     pub.add_argument("--source", choices=["published", "auto"], default="published")
     pub.add_argument("--slug", help="Existing or custom slug")
     pub.add_argument("--base-version", type=int, dest="base_version", help="Expected current version (optimistic lock)")

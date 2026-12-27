@@ -2599,10 +2599,10 @@ def test_with_session_toolsets_keeps_desktop_ui_when_project_disabled(monkeypatc
     monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: ["project"])
 
     monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")  # [CN-fork] P-079: desktop_ui is opt-in
-    assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "catalog", "desktop_ui"]
+    assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "artifacts", "catalog", "desktop_ui"]
     # Nothing disabled: the fold-in keeps every client-surface toolset.
     monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: None)
-    assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "catalog", "desktop_ui", "project"]
+    assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "artifacts", "catalog", "desktop_ui", "project"]
 
 
 def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):

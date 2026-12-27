@@ -524,6 +524,7 @@ def _tool_progress_enabled(sid: str) -> bool:
 _TOOL_LIFECYCLE_UI_TOOLS = frozenset({
     "clarify", "manage_connections", "setup_mcp",
     "image_generate", "manage_catalog", "delegate_task", "setup_beat", "set_theme",
+    "publish_artifact",  # [CN-fork] P-197: compact Artifact Library card in chat stream
     # File edits are the turn's deliverable — the diff card the user reviews.
     "edit_file", "patch", "write_file",
 })

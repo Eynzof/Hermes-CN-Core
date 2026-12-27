@@ -23,7 +23,7 @@ from tests.gateway.test_session_follow_profile_config import _owner
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
 
-DESKTOP_TOOLSETS = {'project', 'desktop_ui', 'catalog'}
+DESKTOP_TOOLSETS = {'artifacts', 'project', 'desktop_ui', 'catalog'}
 
 
 @pytest.fixture
@@ -423,4 +423,4 @@ def test_a_move_changes_only_the_surface_and_the_unpicked_toolsets(monkeypatch):
     assert (moved.request_json, moved.config_json, moved.terminal_json) == (
         policy.request_json, policy.config_json, policy.terminal_json)
     # ``agent.disabled_toolsets`` still applies; desktop_ui is the client's own control surface.
-    assert set(moved.toolsets) == {'web', 'project', 'desktop_ui'}
+    assert set(moved.toolsets) == {'web', 'artifacts', 'project', 'desktop_ui'}

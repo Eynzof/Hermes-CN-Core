@@ -30,6 +30,8 @@ After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
     - claude-code: Delegate coding to Claude Code CLI (features, PRs).
     - codex: Delegate coding to OpenAI Codex CLI (features, PRs).
     - computer-use: Drive the desktop background-first; escalate on signal.
+    - dsh: Delegate coding to DeepSeek Harness CLI (features, PRs).
+    - gemini-cli: Delegate coding to Google Gemini CLI (features, PRs).
     - hermes-agent: Use, configure, theme, extend, and orchestrate Hermes Agent.
   creative:
     - architecture-diagram: Dark-themed SVG architecture/cloud/infra diagrams as HTML.

@@ -39,13 +39,26 @@ class DashboardPasswordError(Exception):
     """The credential could not be stored; ``str()`` says why (never the password)."""
 
 
+def _load_basic_auth_provider():
+    import plugins.dashboard_auth.basic as basic_provider
+    return basic_provider
+
+
+def validate_basic_auth_hash(encoded: str) -> bool:
+    """Validate an scrypt password hash using the bundled ``basic`` provider."""
+    try:
+        return bool(_load_basic_auth_provider().validate_password_hash(encoded))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+
+
 def store_basic_auth(username: str, password: str, *, on_reenabled: Optional[Callable[[], None]] = None) -> bool:
     """Write *username* and the scrypt hash of *password* under ``dashboard.basic_auth`` in this home's
     ``config.yaml``, clear any plaintext ``password`` there and add a signing secret when the section has
     none (returns whether it did). Re-enable the bundled ``basic`` plugin when ``plugins.disabled`` parks
     it; *on_reenabled* runs then, before the file is written. Raises :class:`DashboardPasswordError`."""
     try:
-        from plugins.dashboard_auth.basic import hash_password
+        hash_password = _load_basic_auth_provider().hash_password
     except Exception as exc:
         raise DashboardPasswordError(f"Could not load the password provider: {exc}") from exc
 
@@ -146,7 +159,12 @@ def _shadow_refusal() -> Optional[str]:
     return None
 
 
-def _checkout_refusal(project_env: Path, home: Optional[Path] = None) -> Optional[str]:
+def _checkout_refusal(
+    project_env: Path,
+    home: Optional[Path] = None,
+    *,
+    names: tuple[str, ...] = SHADOWING_ENV,
+) -> Optional[str]:
     """Why *project_env* (the checkout's ``.env``, which the CLI and the gateway load after the home's
     own on every start) would bring an override back, or None: evaluated like the loader does it
     (``${VAR}`` expansion, fill-gaps-only when the home has a ``.env``) against the environment as it
@@ -155,8 +173,8 @@ def _checkout_refusal(project_env: Path, home: Optional[Path] = None) -> Optiona
     from hermes_cli.env_loader import resolve_project_dotenv
     from hermes_constants import get_hermes_home
     supplied = resolve_project_dotenv(project_env, Path(home) if home is not None else get_hermes_home(),
-                                      removed=frozenset(SHADOWING_ENV))
-    found = [name for name in SHADOWING_ENV if supplied.get(name, "").strip()]
+                                      removed=frozenset(names))
+    found = [name for name in names if supplied.get(name, "").strip()]
     if not found:
         return None
     return (f"{', '.join(found)} is set in {project_env} (this checkout's .env, loaded on every start "
@@ -175,9 +193,14 @@ def _assigned_name(line: str) -> str:
     return name.strip() if sep else ""
 
 
-def _case_variant_refusal(env_files, *, is_windows: Optional[bool] = None) -> Optional[str]:
+def _case_variant_refusal(
+    env_files,
+    *,
+    is_windows: Optional[bool] = None,
+    names: tuple[str, ...] = SHADOWING_ENV,
+) -> Optional[str]:
     """On Windows, why a line in one of *env_files* or in the administrator-managed ``.env`` (loaded last,
-    with override) would still override the new sign-in, or None: its key is a :data:`SHADOWING_ENV` name in
+    with override) would still override the new sign-in, or None: its key is a *names* entry in
     another case (``hermes_dashboard_basic_auth_password``), which Windows reads as that name, and which the
     rest of this command (exact names) neither removes nor judges. Names the file, line and key as spelled,
     never the value. Each line is read on its own for the name it assigns, so a look-alike line inside a
@@ -198,7 +221,7 @@ def _case_variant_refusal(env_files, *, is_windows: Optional[bool] = None) -> Op
             except OSError:
                 continue
             hits = [(number, key) for number, key in enumerate(map(_assigned_name, lines), 1)
-                    if key.upper() in SHADOWING_ENV and key not in SHADOWING_ENV]
+                    if key.upper() in names and key not in names]
             if hits:
                 found.append(f"{path} " + ", ".join(f"line {number} ({key})" for number, key in hits))
                 read_as += [key.upper() for _, key in hits]
@@ -206,7 +229,7 @@ def _case_variant_refusal(env_files, *, is_windows: Optional[bool] = None) -> Op
 
     def overrides(read_as) -> str:
         return (f"Windows reads environment names in any case, so this overrides config.yaml as "
-                f"{', '.join(name for name in SHADOWING_ENV if name in read_as)}")
+                f"{', '.join(name for name in names if name in read_as)}")
 
     managed_dir = managed_scope.get_managed_dir()
     reasons = []
@@ -257,7 +280,7 @@ def _inherited_shadows() -> list[str]:
     return [name for name in SHADOWING_ENV if (environ_before_dotenv(name) or "").strip()]
 
 
-def _multiline_refusal() -> Optional[str]:
+def _multiline_refusal(*, names: tuple[str, ...] = SHADOWING_ENV) -> Optional[str]:
     """Why the overrides cannot be removed from this home's ``.env`` without changing other bytes, or None:
     it needs whole-assignment removal, is not UTF-8 text (which the rewrite would re-encode) and has an
     override assignment to remove. With none to remove, the file is left alone, as on main."""
@@ -270,15 +293,15 @@ def _multiline_refusal() -> Optional[str]:
     except OSError:
         return None
     except UnicodeDecodeError:
-        assigned = set(SHADOWING_ENV) & set(dotenv_assigned(raw))
+        assigned = set(names) & set(dotenv_assigned(raw))
         if not assigned or not (dotenv_multiline(raw) or any(dotenv_has_quoted_name(raw, key) for key in assigned)):
             return None
     return (f"{get_env_path()} is not UTF-8 text, so "
-            f"{', '.join(SHADOWING_ENV)} cannot be removed from it safely: remove them there by hand")
+            f"{', '.join(names)} cannot be removed from it safely: remove them there by hand")
 
 
-def _dotenv_shadows() -> list[str]:
-    """The names in :data:`SHADOWING_ENV` this home's ``.env`` sets: the line reader's, plus the ones python-dotenv
+def _dotenv_shadows(*, names: tuple[str, ...] = SHADOWING_ENV) -> list[str]:
+    """The names in *names* this home's ``.env`` sets: the line reader's, plus the ones python-dotenv
     (the loader) assigns under a quoted name (``'KEY'=value``), which the line reader keeps quoted. The refusal
     before the write and the cleanup after it both use this list."""
     from hermes_cli.config import get_env_path, load_env
@@ -287,16 +310,16 @@ def _dotenv_shadows() -> list[str]:
         assigned = set(dotenv_assigned(get_env_path().read_bytes()))
     except OSError:
         assigned = set()
-    return [name for name in SHADOWING_ENV if name in load_env() or name in assigned]
+    return [name for name in names if name in load_env() or name in assigned]
 
 
-def _clear_dotenv_shadows() -> tuple[list[str], list[str]]:
-    """Remove the names in :data:`SHADOWING_ENV` from this home's ``.env``; return (removed, still there).
+def _clear_dotenv_shadows(*, names: tuple[str, ...] = SHADOWING_ENV) -> tuple[list[str], list[str]]:
+    """Remove the names in *names* from this home's ``.env``; return (removed, still there).
     ``remove_env_value`` removes whole assignments from a ``.env`` with a quoted value over several lines, so a
     name the line reader saw only inside another value there is not one to remove."""
     from hermes_cli.config import get_env_path, remove_env_value
     from hermes_cli.dotenv_parser import dotenv_assigned, dotenv_multiline
-    in_dotenv = _dotenv_shadows()
+    in_dotenv = _dotenv_shadows(names=names)
     removed, left = [], []
     for name in in_dotenv:
         try:

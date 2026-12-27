@@ -498,6 +498,24 @@ def register_control_verbs(runner, home, server=None, *, links_checked: bool | N
             status["bind_host"] = bound
         return status
 
+    def webapp_auth_status(_params, _peer):
+        # Dedicated auth-provider introspection verb so ``webapp-status`` retains its exact
+        # upstream wire keys while Web Access can verify that Basic/Nous auth actually loaded.
+        status = dict(runner.webapp_status)
+        web = getattr(getattr(getattr(runner, "session_api", None), "app", None), "web", None)
+        if status["state"] != "serving" or web is None or _bundle_missing(web):
+            return {"auth_required": False, "auth_providers": []}
+        auth_required = bool(getattr(web.app.state, "auth_required", False))
+        if not auth_required:
+            return {"auth_required": False, "auth_providers": []}
+        from hermes_cli.dashboard_auth import list_interactive_providers
+        from hermes_cli.dashboard_auth.prefix import resolve_public_url
+        return {
+            "auth_required": True,
+            "auth_providers": [provider.name for provider in list_interactive_providers()],
+            "public_url": resolve_public_url(web.app.state) or "",
+        }
+
     def webapp_launch(params, _peer):
         from hermes_cli.web_routers.webapp import LAUNCH_TICKET_TTL_SECONDS, launch_url
         from hermes_constants import PROFILE_ID_RE
@@ -555,4 +573,8 @@ def register_control_verbs(runner, home, server=None, *, links_checked: bool | N
                 "connections_closed": ended.get("sockets", 0)}
 
     server.private_handlers.update({
-        "webapp-status": webapp_status, "webapp-launch": webapp_launch, "webapp-sign-out": webapp_sign_out})
+        "webapp-status": webapp_status,
+        "webapp-auth-status": webapp_auth_status,
+        "webapp-launch": webapp_launch,
+        "webapp-sign-out": webapp_sign_out,
+    })

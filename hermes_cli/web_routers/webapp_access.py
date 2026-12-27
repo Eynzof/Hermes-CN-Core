@@ -10,12 +10,13 @@ the gateway's own listener, where its pane calls them (``SurfacePolicy.web_acces
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from hermes_cli import webapp_access
@@ -110,6 +111,32 @@ router = APIRouter(dependencies=[Depends(owner_on_this_machine)])
 class StartBody(BaseModel):
     mode: str
     public_url: Optional[str] = None
+    auth_mode: str = "nous"
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    skip_restart: bool = False
+
+
+class StopBody(BaseModel):
+    skip_restart: bool = False
+    revoke_sessions: bool = True
+
+
+class SetPasswordBody(BaseModel):
+    username: str
+    password: str
+    rotate_sessions: bool = True
+
+
+class ResetBody(BaseModel):
+    skip_restart: bool = False
+
+
+def _should_skip_internal_restart(skip_restart: bool) -> bool:
+    """Desktop-managed gateways are supervised child processes; Desktop performs the single-process
+    Kanban-freeze + planned-stop restart itself rather than letting Python spawn a detached restart."""
+    return bool(skip_restart) or os.environ.get("HERMES_DESKTOP_MANAGED") == "1"
 
 
 @contextmanager
@@ -199,25 +226,71 @@ async def webapp_access_status(profile: Optional[str] = None):
 async def start_webapp_access(body: StartBody, profile: Optional[str] = None):
     profile = destructive_profile(profile, "POST /api/webapp-access/start")
     gateway = await _scoped(profile, lambda gateway: gateway)
+    auth_mode = (body.auth_mode or "nous").strip().lower()
+    has_inline_password = body.password is not None and body.password != ""
     # Reported from its arrival: a Start waiting for another change shows as one being prepared, and
     # its clock counts from when it was asked for.
     record = {"step": "preparing", "started_at": time.time()}
     _STARTS.setdefault(gateway, []).append(record)
     try:
         async with _one_change_at_a_time():
-            # Writes a standalone profile's first port claim, so it takes the config lock.
+            if has_inline_password:
+                if auth_mode != "basic":
+                    raise HTTPException(status_code=400, detail="Inline password is only valid when auth_mode is 'basic'.")
+                await _scoped(
+                    profile,
+                    lambda _gateway: webapp_access.validate_basic_auth_input(
+                        body.username or "admin", body.password or ""
+                    ),
+                    config_write=False,
+                )
+            # Writes a standalone/managed profile's first port claim, so it takes the config lock.
             host, port, public_url, callback = await _scoped(
-                profile, lambda _gateway: webapp_access.plan(body.mode, body.public_url), config_write=True)
+                profile,
+                lambda _gateway: webapp_access.plan(
+                    body.mode,
+                    body.public_url,
+                    auth_mode=auth_mode,
+                    preferred_port=body.port,
+                    pending_basic_auth=has_inline_password,
+                ),
+                config_write=True,
+            )
             # The bundle before anything else lasting: a failed build registers, restarts and writes
             # nothing but that port claim.
             record["step"] = "building"
             await _in_gateway_home(gateway, webapp_access.build_bundle)
             record["step"] = "registering"
-            await _in_gateway_home(gateway, lambda: webapp_access.register(callback))
+            await _in_gateway_home(
+                gateway, lambda: webapp_access.register(callback, auth_mode=auth_mode)
+            )
             record["step"] = "restarting"
-            await _scoped(profile, lambda _gateway: webapp_access.serve(host, public_url, port), config_write=True)
+
+            def _commit(_gateway):
+                if has_inline_password:
+                    webapp_access.set_basic_auth_password(body.username or "admin", body.password or "")
+                webapp_access.serve(host, public_url, port)
+
+            await _scoped(profile, _commit, config_write=True)
+            if _should_skip_internal_restart(body.skip_restart):
+                revoked = (
+                    await _in_gateway_home(gateway, webapp_access.sign_out_all)
+                    if has_inline_password
+                    else None
+                )
+                _drop(gateway, record)
+                status = await _in_gateway_home(gateway, webapp_access.access_status)
+                return {
+                    **status,
+                    "restart_started": False,
+                    "restart_required": True,
+                    "managed_by_desktop": True,
+                    "start_progress": None,
+                    **({"revoked": revoked} if revoked is not None else {}),
+                }
             replaces = await _in_gateway_home(gateway, webapp_access.gateway_instance)
             result = await _restart(gateway, "turning on Web Access")
+            revoked = None
             if result.get("restart_started") and result.get("restart_pid") is not None:
                 # Followed past the request: until the restarted gateway serves this config, a pane
                 # opened now shows the Start restarting, not the saved change waiting for a restart.
@@ -225,19 +298,30 @@ async def start_webapp_access(body: StartBody, profile: Optional[str] = None):
                 record.update(restart_pid=result["restart_pid"], replaces=replaces,
                               follow_until=time.monotonic() + _RESTART_FOLLOW_SECONDS)
             else:
+                if has_inline_password:
+                    revoked = await _in_gateway_home(gateway, webapp_access.sign_out_all)
                 _drop(gateway, record)
             # The pane keeps this answer as the status it shows. Where the backend answering is the
             # gateway being restarted, no status read succeeds until its replacement is up, so the
             # answer itself must say the Start is still under way.
-            return {**result, "start_progress": _reported(_start_in_flight(gateway))}
+            return {
+                **result,
+                "start_progress": _reported(_start_in_flight(gateway)),
+                **({"revoked": revoked} if revoked is not None else {}),
+            }
     finally:
         if "restart_pid" not in record:
             _drop(gateway, record)
 
 
 @router.post("/api/webapp-access/stop")
-async def stop_webapp_access(profile: Optional[str] = None):
+async def stop_webapp_access(
+    profile: Optional[str] = None,
+    body: Optional[StopBody] = Body(default=None),
+):
     profile = destructive_profile(profile, "POST /api/webapp-access/stop")
+    skip_restart = body.skip_restart if body is not None else False
+    revoke_sessions = body.revoke_sessions if body is not None else True
 
     def _stop(gateway):
         webapp_access.turn_off()
@@ -246,7 +330,94 @@ async def stop_webapp_access(profile: Optional[str] = None):
     async with _one_change_at_a_time():
         gateway = await _scoped(profile, _stop, config_write=True)
         _drop_followed(gateway)
-        return await _restart(gateway, "turning off Web Access")
+        revoked = (
+            await _in_gateway_home(gateway, webapp_access.sign_out_all)
+            if revoke_sessions
+            else None
+        )
+        if _should_skip_internal_restart(skip_restart):
+            status = await _in_gateway_home(gateway, webapp_access.access_status)
+            return {
+                **status,
+                "restart_started": False,
+                "restart_required": True,
+                "managed_by_desktop": True,
+                **({"revoked": revoked} if revoked is not None else {}),
+            }
+        result = await _restart(gateway, "turning off Web Access")
+        return {**result, **({"revoked": revoked} if revoked is not None else {})}
+
+
+@router.post("/api/webapp-access/password")
+async def set_webapp_access_password(body: SetPasswordBody, profile: Optional[str] = None):
+    """Set or rotate Basic Auth username and scrypt password hash for remote Web Access.
+    Owner-only on this machine; never returns or logs the password."""
+    profile = destructive_profile(profile, "POST /api/webapp-access/password")
+
+    def _save(gateway):
+        webapp_access.set_basic_auth_password(body.username, body.password)
+        return gateway
+
+    async with _one_change_at_a_time():
+        gateway = await _scoped(profile, _save, config_write=True)
+        revoked = (
+            await _in_gateway_home(gateway, webapp_access.sign_out_all)
+            if body.rotate_sessions
+            else None
+        )
+        status = await _in_gateway_home(gateway, webapp_access.access_status)
+        return {
+            **status,
+            "ok": True,
+            "restart_required": bool(status.get("enabled")),
+            **({"revoked": revoked} if revoked is not None else {}),
+        }
+
+
+@router.post("/api/webapp-access/sign-out")
+async def sign_out_webapp_access(profile: Optional[str] = None):
+    """Immediately revoke every browser session and close open browser WebSockets."""
+    profile = destructive_profile(profile, "POST /api/webapp-access/sign-out")
+    async with _one_change_at_a_time():
+        gateway = await _scoped(profile, lambda gateway: gateway)
+        revoked = await _in_gateway_home(gateway, webapp_access.sign_out_all)
+        status = await _in_gateway_home(gateway, webapp_access.access_status)
+        return {**status, "ok": True, "revoked": revoked}
+
+
+@router.post("/api/webapp-access/reset")
+async def reset_webapp_access(
+    profile: Optional[str] = None,
+    body: Optional[ResetBody] = Body(default=None),
+):
+    """Disable Web Access, wipe stored Basic Auth credentials, rotate the HMAC signing secret, and
+    immediately revoke all open browser sessions/WebSockets."""
+    profile = destructive_profile(profile, "POST /api/webapp-access/reset")
+    skip_restart = body.skip_restart if body is not None else False
+
+    def _reset(gateway):
+        # Preflight & clear Basic Auth credentials BEFORE disabling webapp.enabled so an
+        # env/checkout override refusal (HTTP 400) never leaves webapp.enabled mutated (#14).
+        webapp_access.clear_basic_auth_password()
+        webapp_access.turn_off()
+        return gateway
+
+    async with _one_change_at_a_time():
+        gateway = await _scoped(profile, _reset, config_write=True)
+        _drop_followed(gateway)
+        revoked = await _in_gateway_home(gateway, webapp_access.sign_out_all)
+        if _should_skip_internal_restart(skip_restart):
+            status = await _in_gateway_home(gateway, webapp_access.access_status)
+            return {
+                **status,
+                "ok": True,
+                "restart_started": False,
+                "restart_required": True,
+                "managed_by_desktop": True,
+                "revoked": revoked,
+            }
+        result = await _restart(gateway, "resetting Web Access")
+        return {**result, "ok": True, "revoked": revoked}
 
 
 @router.post("/api/webapp-access/restart")
@@ -257,4 +428,12 @@ async def restart_webapp_access(profile: Optional[str] = None):
     async with _one_change_at_a_time():
         gateway = await _scoped(profile, lambda gateway: gateway)
         _drop_followed(gateway)
+        if _should_skip_internal_restart(False):
+            status = await _in_gateway_home(gateway, webapp_access.access_status)
+            return {
+                **status,
+                "restart_started": False,
+                "restart_required": True,
+                "managed_by_desktop": True,
+            }
         return await _restart(gateway, "applying Web Access")

@@ -41,6 +41,8 @@ MAX_POINTER_PATHS = 3
 
 
 def _int_at_least(value: Any, default: int, minimum: int) -> int:
+    if isinstance(value, bool):
+        return default
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -141,33 +143,33 @@ class ExplorationObservation:
         }, ensure_ascii=False)
 
 
+_NEUTRAL_GUIDANCE = (
+    "Check which evidence is still missing. Continue targeted reads if needed. "
+    "For read-only work, answer when the evidence is sufficient."
+)
 _SOFT_NOTICE = (
-    "[exploration budget] {calls} read/search calls since the last edit. Focus on the core files "
-    "you already found: if this task needs a code change, edit (patch/write_file) and run the "
-    "narrowest test; if this is a read-only question or investigation, summarize and answer "
-    "directly from what is already in context"
+    "[exploration budget] {calls} read/search calls in the current exploration streak. "
+    "Check which evidence is still missing. Continue targeted reads if needed. "
+    "For read-only work, answer when the evidence is sufficient"
 )
 _SOFT_NOTICE_TAIL_ON = " — search_files pauses at {hard} calls."
 _SOFT_NOTICE_TAIL_OFF = "."
 _SEARCH_REPEAT_NOTICE = (
-    "[exploration budget] This is search #{count} over the same target ({target}). The matches are "
-    "already in context: read the specific hit you need, edit it, or answer from what you have "
-    "instead of widening the search."
+    "[exploration budget] Repeated search #{count} with the same query under {target}. "
+    + _NEUTRAL_GUIDANCE
 )
 _FILE_REPEAT_NOTICE = (
-    "[exploration budget] {path} has been read {count} times with no edit in between. Its content is "
-    "already in context — reuse it to edit or answer, or read a different file."
+    "[exploration budget] {path} has been read {count} times with overlapping or unbounded "
+    "ranges in the current streak. " + _NEUTRAL_GUIDANCE
 )
 _READ_REPEAT_NOTICE = (
-    "[exploration budget] {count} read_file calls in {directory} without an edit. The files you "
-    "already read are in context — focus on the core file to patch or summarize your findings."
+    "[exploration budget] {count} read_file calls in {directory} in the current streak. "
+    + _NEUTRAL_GUIDANCE
 )
 _FIRST_EDIT_NOTICE = (
-    "[exploration budget] {calls} read/search calls and no edit yet. Stop broad reading: if you "
-    "are making a change, patch the core file you already found and run the narrowest test; if "
-    "this is a read-only investigation or Q&A, summarize and answer directly from the evidence "
-    "already in context. Terminal probes (python -c, node -e, cat, grep) are not a way around "
-    "this budget.{tail}"
+    "[exploration budget] {calls} read/search calls without an edit in this session. "
+    + _NEUTRAL_GUIDANCE
+    + "{tail}"
 )
 _FIRST_EDIT_TAIL_ON = " search_files pauses at {hard} calls."
 _FIRST_EDIT_TAIL_OFF = ""
@@ -201,6 +203,54 @@ def _target_key(path: Any) -> str:
     return text or "."
 
 
+def _positive_int(raw: Any) -> Optional[int]:
+    """Parse a positive integer without accepting booleans or truncating floats."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            value = int(stripped)
+        except ValueError:
+            return None
+        return value if value >= 1 else None
+    return None
+
+
+def _read_bounded_interval(args: Mapping[str, Any]) -> Optional[tuple[int, int]]:
+    """Return half-open ``[offset, offset + limit)`` when both bounds are positive integers."""
+    offset = _positive_int(args.get("offset"))
+    limit = _positive_int(args.get("limit"))
+    if offset is None or limit is None:
+        return None
+    return (offset, offset + limit)
+
+
+def _intervals_disjoint(interval: tuple[int, int], prior: list[tuple[int, int]]) -> bool:
+    start, end = interval
+    return all(end <= prev_start or prev_end <= start for prev_start, prev_end in prior)
+
+
+def _search_query_key(args: Mapping[str, Any], path_key: str) -> str:
+    """Canonical key distinguishing search queries by target, pattern/query, glob, mode, pagination, and order."""
+    raw_target = str(args.get("target") or "content").strip().lower()
+    target = {"grep": "content", "find": "files"}.get(raw_target, raw_target)
+    raw_pattern = args.get("pattern")
+    if raw_pattern is None:
+        raw_pattern = args.get("query")
+    pattern = "" if raw_pattern is None else str(raw_pattern)
+    raw_glob = args.get("file_glob")
+    file_glob = "" if raw_glob is None else str(raw_glob).strip()
+    output_mode = str(args.get("output_mode") or "content").strip().lower()
+    offset = _int_at_least(args.get("offset"), 0, 0)
+    order = str(args.get("order") or "discovery").strip().lower()
+    return json.dumps([path_key, target, pattern, file_glob, output_mode, offset, order], ensure_ascii=False)
+
+
 def _read_offset_line(args: Mapping[str, Any]) -> Optional[int]:
     raw = args.get("offset")
     if isinstance(raw, bool) or raw is None:
@@ -221,8 +271,12 @@ class ExplorationTracker:
         self.calls_since_edit = 0
         self.edits = 0
         self._searches_by_target: dict[str, int] = {}
+        self._searches_by_query: dict[str, int] = {}
         self._reads_by_dir: dict[str, int] = {}
         self._reads_by_file: dict[str, int] = {}
+        self._read_intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+        self._unbounded_read_files: set[str] = set()
+        self._overlapping_reads_by_file: dict[str, int] = {}
         self._last_line_by_file: dict[str, Optional[int]] = {}
         self._soft_notified = False
         self._first_edit_notified = False
@@ -238,8 +292,12 @@ class ExplorationTracker:
     def _reset_locked(self) -> None:
         self.calls_since_edit = 0
         self._searches_by_target.clear()
+        self._searches_by_query.clear()
         self._reads_by_dir.clear()
         self._reads_by_file.clear()
+        self._read_intervals_by_file.clear()
+        self._unbounded_read_files.clear()
+        self._overlapping_reads_by_file.clear()
         self._last_line_by_file.clear()
         self._soft_notified = False
         self._first_edit_notified = False
@@ -287,9 +345,11 @@ class ExplorationTracker:
     ) -> list[str]:
         notices: list[str] = []
         if tool_name == "search_files":
-            repeat = self._bump(self._searches_by_target, path_key)
-            if repeat == budget.search_repeat_limit and path_key not in self._repeat_notified:
-                self._repeat_notified.add(path_key)
+            self._bump(self._searches_by_target, path_key)
+            query_key = _search_query_key(args, path_key)
+            repeat = self._bump(self._searches_by_query, query_key)
+            if repeat == budget.search_repeat_limit and query_key not in self._repeat_notified:
+                self._repeat_notified.add(query_key)
                 notices.append(_SEARCH_REPEAT_NOTICE.format(count=repeat, target=path_key))
             return notices
 
@@ -298,9 +358,36 @@ class ExplorationTracker:
         self._reads_by_file.pop(path_key, None)
         self._reads_by_file[path_key] = reads
         self._last_line_by_file[path_key] = _read_offset_line(args)
-        if reads == budget.file_read_repeat_limit and path_key not in self._file_notified:
+
+        interval = _read_bounded_interval(args)
+        prior_intervals = self._read_intervals_by_file.get(path_key)
+        is_first_read = reads == 1
+        provably_disjoint = (
+            not is_first_read
+            and interval is not None
+            and path_key not in self._unbounded_read_files
+            and _intervals_disjoint(interval, prior_intervals or [])
+        )
+        if interval is not None:
+            self._read_intervals_by_file.setdefault(path_key, []).append(interval)
+        else:
+            self._unbounded_read_files.add(path_key)
+
+        if is_first_read:
+            overlap_reads = self._bump(self._overlapping_reads_by_file, path_key)
+        elif provably_disjoint:
+            overlap_reads = self._overlapping_reads_by_file.get(path_key, 1)
+        else:
+            overlap_reads = self._bump(self._overlapping_reads_by_file, path_key)
+
+        if (
+            not provably_disjoint
+            and overlap_reads >= budget.file_read_repeat_limit
+            and path_key not in self._file_notified
+        ):
             self._file_notified.add(path_key)
             notices.append(_FILE_REPEAT_NOTICE.format(path=path_key, count=reads))
+
         directory = _target_dir(args.get("path"))
         dir_reads = self._bump(self._reads_by_dir, directory)
         if dir_reads == budget.reads_per_dir_limit and directory not in self._dir_notified:

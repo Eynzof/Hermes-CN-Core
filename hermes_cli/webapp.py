@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 # Serialize renderer publication with Dashboard builds in this checkout.
 _LOCK_NAME = ".web_ui_build.lock"
@@ -121,6 +122,21 @@ def prepare_webapp_renderer(
         if force:
             raise WebappBuildError(f"The Webapp renderer at {dist} ships with the desktop app and cannot be rebuilt")
         print(f"→ Using the desktop app's Webapp renderer: {dist}")
+        return dist
+    if getattr(sys, "frozen", False):
+        # [CN-fork] P-201: PyInstaller frozen runtimes carry no Node/pnpm source build toolchain.
+        # Fail with actionable Chinese guidance instead of falling through to source_build -> pm (P-122).
+        if not (dist / "index.html").is_file():
+            raise WebappBuildError(
+                "当前内置运行时不包含可现场编译的 Webapp 源码与构建工具链。"
+                "请在桌面端「设置 → 远程网页访问」启用内置网页版，"
+                f"或通过环境变量 {DIST_ENV} 指定预编译前端目录。"
+            )
+        if force:
+            raise WebappBuildError(
+                f"当前内置运行时不支持重新编译 {dist}；请使用随版本提供的预编译前端。"
+            )
+        print(f"→ Using bundled Hermes Webapp renderer: {dist}")
         return dist
     if skip_build:
         # Reuse takes no build lock, like `hermes dashboard --skip-build`: the

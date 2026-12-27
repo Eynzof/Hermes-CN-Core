@@ -949,6 +949,10 @@ def load_hermes_dotenv(
     # Every entry point loads its env here first: the pane's OSC 7577 token leaves os.environ before a
     # secret source (or anything after it) can start a child that inherits it.
     claim_osc7577_token()
+    # [CN-fork] P-201: Unified Desktop managed Gateway never runs process-wide YOLO;
+    # strip any stray value before approval.gate imports and snapshots _YOLO_MODE.
+    if os.environ.get("HERMES_DESKTOP_MANAGED") == "1":
+        os.environ.pop("HERMES_YOLO_MODE", None)
     # The private bootstrap supplies credentials explicitly; do not rehydrate
     # profile behavior, external secret plugins, or managed env in this worker.
     if worker_config_snapshot() is not None:

@@ -162,7 +162,16 @@ class HostRecord:
 
 
 def host_state_dir() -> Path:
-    """Per-OS-USER rendezvous dir (shared by every profile of this user)."""
+    """Per-OS-USER rendezvous dir (shared by every profile of this user).
+
+    [CN-fork] P-201: When ``HERMES_GATEWAY_RUNTIME_DIR`` is set (Desktop managed runtime
+    and Portable Mode), isolate host ownership records/locks under
+    ``<HERMES_GATEWAY_RUNTIME_DIR>/host-state`` while keeping cross-install IM credential
+    token locks in :func:`gateway.status._get_lock_dir`.
+    """
+    runtime_dir = os.getenv("HERMES_GATEWAY_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "host-state"
     from gateway.status import _get_lock_dir
 
     return _get_lock_dir()

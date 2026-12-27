@@ -11,12 +11,18 @@ connection does for a ``?profile=`` route (apps/desktop/electron/local-gateway.t
 and the gateway refuses a home it does not serve.
 """
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 
 TICKETS_PROTOCOL = 1
+# [CN-fork] P-201: Advertised only when probed under HERMES_DESKTOP_MANAGED=1 so
+# Desktop never launches unified Managed Gateway against an older Core that lacks
+# host-state isolation / Kanban freeze / Basic Auth Web Access.
+MANAGED_LIFECYCLE_REVISION = 0
+MANAGED_CAPABILITIES: tuple[str, ...] = ("host_state_isolation_v1",)
 # What ``--serve`` mints. The two profile purposes are the grants Desktop's Profiles screen uses: ``native-profile-create``
 # for ``POST /api/profiles``, ``native-profile-registry`` for ``PATCH``/``DELETE /api/profiles/<name>``
 # (hermes_cli/dashboard_auth/native_http.py decides what each one may do).
@@ -129,8 +135,12 @@ def cmd_gateway_tickets(args) -> None:
     out = sys.stdout
     if args.probe:
         from hermes_cli.gateway_runtime_attach import windows_service_session
-        _write(out, {"protocol": TICKETS_PROTOCOL, "purposes": list(TICKET_PURPOSES),
-                     "windows_service_session": windows_service_session()})
+        payload = {"protocol": TICKETS_PROTOCOL, "purposes": list(TICKET_PURPOSES),
+                   "windows_service_session": windows_service_session()}
+        if os.environ.get("HERMES_DESKTOP_MANAGED") == "1":
+            payload["managed_lifecycle_revision"] = MANAGED_LIFECYCLE_REVISION
+            payload["managed_capabilities"] = list(MANAGED_CAPABILITIES)
+        _write(out, payload)
         return
     # Legacy imported utilities can print; protocol stdout belongs only to us.
     with redirect_stdout(sys.stderr), lock_decision(get_hermes_home()):  # one decision: resolve, then discover

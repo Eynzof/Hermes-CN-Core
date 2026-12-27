@@ -267,19 +267,16 @@ jobs:
   os-tests-macos:
     # [CN-fork] Separated from os-tests so OS-independent PRs skip hosted macos-latest
     # queues while macOS/platform/packaging PRs, pushes to main, dispatches, and releases
-    # still run both slices.
-    name: ${{ matrix.name }}
+    # still run both slices. Keep the literal prefix so scripts/releases/workflow_jobs.py
+    # and ci_budgets.json distinguish this job unambiguously from os-tests.
+    name: macOS-only tests (${{ matrix.slice }})
     if: inputs.macos_os
     runs-on: macos-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS-only tests (1/2)
-            slice: 1/2
-          - name: macOS-only tests (2/2)
-            slice: 2/2
+        slice: ["1/2", "2/2"]
     steps:
       - name: Restore the git seed
         id: git-seed

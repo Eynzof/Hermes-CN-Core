@@ -413,12 +413,73 @@ def _pool_entry_expired(entry: Any) -> bool:
     return False
 
 
-def get_plugin_oauth_auth_status(provider_id: str) -> dict[str, Any]:
-    """Status for an OAuth-shaped PLUGIN provider, read from the credential pool its ``auth_handler`` fills.
+_PLUGIN_OAUTH_AUTH_TYPES = frozenset({"oauth_external", "oauth_device_code"})
 
-    ``configured`` = the profile is registered; ``logged_in`` = a pool row carries a live token;
-    ``needs_refresh`` = every token is expired but a non-DEAD row still carries refresh material (and
-    a ``refresh_credential`` hook exists); a DEAD (revoked / relogin-required) row never counts. Bundled OAuth providers keep their bespoke builders (``_BESPOKE_STATUS_FUNCTIONS``) — this
+
+def _profile_has_hermes_oauth_flow(profile: Any) -> bool:
+    """True when *profile* declares an in-app OAuth sign-in flow initiated by Hermes."""
+    if callable(getattr(profile, "start_pkce_login", None)):
+        return True
+    return (
+        callable(getattr(profile, "start_device_login", None))
+        and callable(getattr(profile, "poll_device_login", None))
+        and callable(getattr(profile, "save_device_login", None))
+    )
+
+
+def plugin_oauth_account_signed_in(provider_id: str) -> Optional[bool]:
+    """Tri-state sign-in verdict for a Hermes-managed plugin OAuth provider declaring ``account_status()``.
+
+    Returns:
+        ``True``  — non-built-in, non-ambient plugin with ``auth_type`` in
+                    ``("oauth_external", "oauth_device_code")`` and a Hermes-initiated in-app login
+                    flow (``start_pkce_login`` or the ``start_device_login`` triad) whose
+                    ``account_status()`` reports ``logged_in == True`` and ``expired != True``.
+        ``False`` — such a provider whose ``account_status()`` reports signed-out/expired (or raises).
+        ``None``  — every other provider (built-ins like ``qwen-oauth``/``openai-codex``, ambient
+                    external-CLI plugins, pool-only plugins without ``account_status()``, API-key or
+                    external-process providers); callers fall through to their standard checks.
+    """
+    from collections.abc import Mapping
+
+    normalized = str(provider_id or "").strip().lower()
+    if not normalized or normalized in _builtin_ids():
+        return None
+    profile = plugin_profile(normalized)
+    if profile is None:
+        return None
+    canonical = str(getattr(profile, "name", "") or "").strip().lower()
+    if not canonical or canonical in _builtin_ids() or getattr(profile, "ambient_credentials", False):
+        return None
+    auth_type = str(getattr(profile, "auth_type", "") or "").strip().lower()
+    if auth_type not in _PLUGIN_OAUTH_AUTH_TYPES or not _profile_has_hermes_oauth_flow(profile):
+        return None
+    status_hook = getattr(profile, "account_status", None)
+    if not callable(status_hook):
+        return None
+    try:
+        status = status_hook()
+    except Exception:  # health: allow BLE001 -- a plugin status hook must fail closed, never break pickers or auth gates
+        logger.debug("Plugin OAuth account_status failed for %r", canonical, exc_info=True)
+        return False
+    if not isinstance(status, Mapping):
+        return False
+    return bool(status.get("logged_in")) and not bool(status.get("expired"))
+
+
+def is_plugin_oauth_explicitly_signed_in(provider_id: str) -> bool:
+    """Boolean form of :func:`plugin_oauth_account_signed_in` for explicit-config check tables."""
+    return plugin_oauth_account_signed_in(provider_id) is True
+
+
+def get_plugin_oauth_auth_status(provider_id: str) -> dict[str, Any]:
+    """Status for an OAuth-shaped PLUGIN provider, read from its authoritative ``account_status()``
+    (when it owns a Hermes-initiated in-app flow) or the credential pool its ``auth_handler`` fills.
+
+    ``configured`` = the profile is registered; ``logged_in`` = live sign-in; ``needs_refresh`` =
+    every pooled token is expired but a non-DEAD row still carries refresh material (and a
+    ``refresh_credential`` hook exists); a DEAD (revoked / relogin-required) row never counts.
+    Bundled OAuth providers keep their bespoke builders (``_BESPOKE_STATUS_FUNCTIONS``) — this
     one is gated on the plugin-mirrored set so their status bytes never change.
     """
     if provider_id not in PLUGIN_MIRRORED_PROVIDERS:
@@ -429,6 +490,18 @@ def get_plugin_oauth_auth_status(provider_id: str) -> dict[str, Any]:
     live = [e for e in entries if not _pool_entry_expired(e)]
     refreshable = ([e for e in entries if e.refresh_token and e.last_status != STATUS_DEAD]
                    if not live and plugin_refresh_hook(provider_id) else [])
+    oauth_signed_in = plugin_oauth_account_signed_in(provider_id)
+    if oauth_signed_in is not None:
+        profile = plugin_profile(provider_id)
+        base_url = (
+            next((e.base_url for e in live + refreshable if e.base_url), "")
+            or str(getattr(profile, "base_url", "") or "")
+        )
+        return {
+            "configured": True, "provider": provider_id, "logged_in": oauth_signed_in,
+            "needs_refresh": False, "accounts": max(len(entries), 1) if oauth_signed_in else 0,
+            "base_url": base_url,
+            "hint": "" if oauth_signed_in else f"Run `hermes auth add {provider_id}` to sign in."}
     return {
         "configured": True, "provider": provider_id, "logged_in": bool(live),
         "needs_refresh": bool(refreshable), "accounts": len(entries),

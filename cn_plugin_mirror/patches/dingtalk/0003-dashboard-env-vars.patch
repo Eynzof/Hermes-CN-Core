@@ -1,0 +1,17 @@
+diff --git a/dingtalk/register.py b/dingtalk/register.py
+index dcc33da93d0..5ddb5314f8e 100644
+--- a/dingtalk/register.py
++++ b/dingtalk/register.py
+@@ -23,7 +23,11 @@ _INSTALL_HINT = "DingTalk SDK missing: reinstall the plugin (hermes plugins upda
+ _OPTIONAL_ENTRY_KWARGS: dict[str, Any] = {
+     "dashboard_description": "Connect Hermes to DingTalk groups (钉钉).",
+     "docs_url": "https://open.dingtalk.com/document/orgapp/the-robot-development-process",
+-    "dashboard_env_vars": ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"),
++    "dashboard_env_vars": (
++        "DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET",
++        "DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS",
++    ),
++    "dashboard_required_env": ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"),
+     "ensure_deps_fn": ensure_dingtalk_deps,
+     "display_tier": "low",
+     "env_enable_credentials": gateway_env.ENV_ENABLE_CREDENTIALS,

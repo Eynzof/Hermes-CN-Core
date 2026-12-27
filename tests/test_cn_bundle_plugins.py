@@ -134,8 +134,8 @@ def test_release_workflow_bundles_before_freezing_and_smokes_the_result():
     assert order == sorted(order)
 
 
-def test_wecom_and_qqbot_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
-    """[CN-fork] P-184 / P-185: mirror patches stay in sync with the tree and bundled env schemas carry probe keys."""
+def test_cn_im_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
+    """[CN-fork] P-184 / P-185 / P-189: mirror patches stay in sync and bundled env schemas carry probe keys."""
     import shutil
     import subprocess
 
@@ -147,7 +147,7 @@ def test_wecom_and_qqbot_patches_apply_cleanly_and_export_probe_keys(bundled, tm
 
     vendor = _script("cn_vendor_plugins")
     entries = {e["name"]: e for e in vendor._entries()}
-    for name in ("wecom", "qqbot"):
+    for name in ("dingtalk", "wecom", "qqbot"):
         patches = sorted((ROOT / "cn_plugin_mirror" / "patches" / name).glob("*.patch"))
         assert patches, f"missing patches for {name}"
         scratch = tmp_path / f"patch-check-{name}"
@@ -157,15 +157,62 @@ def test_wecom_and_qqbot_patches_apply_cleanly_and_export_probe_keys(bundled, tm
         for patch in patches:
             subprocess.run(["git", "apply", str(patch)], cwd=scratch, check=True)
 
-    for name in ("wecom", "qqbot"):
+    for name in ("dingtalk", "wecom", "qqbot"):
         manifest = yaml.safe_load((bundled / "platforms" / name / "plugin.yaml").read_text(encoding="utf-8"))
         env_table = _manifest_env_info([(name, manifest)])
         entry = PlatformEntry(source="plugin", **load_mirror_plugin(name, "register").platform_kwargs())
         card = _build_catalog_entry(name, entry, env_table)
         by_key = {item["key"]: item for item in _messaging_platform_payload(card, {}, None)["env_vars"]}
-        if name == "wecom":
+        if name == "dingtalk":
+            assert by_key["DINGTALK_CLIENT_ID"]["required"] is True
+            assert by_key["DINGTALK_CLIENT_SECRET"]["required"] is True
+            assert {"DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS"} <= set(by_key)
+        elif name == "wecom":
             assert by_key["WECOM_BOT_ID"]["required"] is True
             assert by_key["WECOM_SECRET"]["required"] is True
             assert {"WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOWED_USERS"} <= set(by_key)
         else:
             assert {"QQ_DM_POLICY", "QQ_GROUP_POLICY", "QQ_MARKDOWN_SUPPORT"} <= set(by_key)
+
+
+def test_bundled_plugins_messaging_catalog_and_api_expose_dingtalk_probe_keys(bundled, tmp_path):
+    """[CN-fork] P-189: end-to-end bundled plugin catalog + GET /api/messaging/platforms under HERMES_BUNDLED_PLUGINS."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text("_config_version: 1\n", encoding="utf-8")
+    probe = (
+        "import asyncio, json\n"
+        "from hermes_cli.web_routers.messaging import _catalog_lookup, get_messaging_platforms\n"
+        "from hermes_cli.web_server_messaging import _card_env_table\n"
+        "catalog = {pid: list((_catalog_lookup(pid) or {}).get('env_vars', ())) "
+        "for pid in ('dingtalk', 'wecom', 'qqbot', 'feishu', 'weixin')}\n"
+        "listing = asyncio.run(get_messaging_platforms())\n"
+        "api = {p['id']: {f['key']: {'required': f['required'], 'is_password': f['is_password']} "
+        "for f in p['env_vars']} for p in listing['platforms'] "
+        "if p['id'] in ('dingtalk', 'wecom', 'qqbot', 'feishu', 'weixin')}\n"
+        "env_table = _card_env_table()\n"
+        "print(json.dumps({'catalog': catalog, 'api': api, "
+        "'has_allow_all_in_table': 'DINGTALK_ALLOW_ALL_USERS' in env_table}))\n"
+    )
+    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled),
+           "HERMES_DISABLE_LAZY_INSTALLS": "1"}
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, cwd=ROOT, check=True, capture_output=True, text=True)
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert {"DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET", "DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS"} <= set(
+        data["catalog"]["dingtalk"])
+    assert data["has_allow_all_in_table"] is True
+    dt_api = data["api"]["dingtalk"]
+    assert dt_api["DINGTALK_CLIENT_ID"] == {"required": True, "is_password": False}
+    assert dt_api["DINGTALK_CLIENT_SECRET"] == {"required": True, "is_password": True}
+    assert {"DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS"} <= set(dt_api)
+    assert data["api"]["wecom"]["WECOM_SECRET"] == {"required": True, "is_password": True}
+    assert "WECOM_DM_POLICY" in data["api"]["wecom"]
+    assert "QQ_DM_POLICY" in data["api"]["qqbot"]
+    assert {"FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_ALLOWED_USERS"} <= set(data["api"]["feishu"])
+    assert {"WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN", "WEIXIN_DM_POLICY"} <= set(data["api"]["weixin"])

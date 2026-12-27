@@ -2,7 +2,6 @@
 and Telegram onboarding state.
 """
 
-import functools
 import logging
 import os
 import subprocess
@@ -64,19 +63,16 @@ _PLATFORM_ORDER: tuple[str, ...] = (
 )
 
 
-@functools.cache
-def _core_env_keys() -> frozenset[str]:
-    """Env vars core or a bundled platform plugin declares: fixed for the life of the process."""
-    return core_declared_env_names() | _manifest_env_info(_platform_plugin_manifests(source="bundled")).keys()
-
-
 def _card_env_table() -> dict[str, dict[str, Any]]:
     """Env-var metadata for the bound home's cards: its own user platform plugin manifests read now,
-    under the core and bundled declarations (a user manifest cannot unmask a core secret).
-    ``OPTIONAL_ENV_VARS``'s other entries came from the LAUNCH home's user plugins at import, so they
-    are left out: another profile may carry a different version of that plugin."""
-    core = {k: v for k, v in OPTIONAL_ENV_VARS.items() if k in _core_env_keys()}
-    return {**_manifest_env_info(_platform_plugin_manifests(source="user")), **core}
+    under the bundled platform plugin manifests and core declarations (a user manifest cannot unmask
+    a bundled or core secret). ``OPTIONAL_ENV_VARS``'s other entries came from the LAUNCH home's
+    user plugins at import, so they are left out: another profile may carry a different version of
+    that plugin."""
+    core_names = core_declared_env_names()
+    core = {k: v for k, v in OPTIONAL_ENV_VARS.items() if k in core_names}
+    bundled = _manifest_env_info(_platform_plugin_manifests(source="bundled"))
+    return {**_manifest_env_info(_platform_plugin_manifests(source="user")), **bundled, **core}
 
 
 def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:

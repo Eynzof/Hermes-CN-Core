@@ -474,3 +474,29 @@ def test_a_failed_download_never_logs_the_signed_url(dt, monkeypatch, caplog):
     assert "HTTP 403 from files.dingtalk.example" in refused and "TOPSECRET" not in refused
     offline = run(broken)
     assert "ConnectError from files.dingtalk.example" in offline and "TOPSECRET" not in offline
+
+
+def test_dashboard_metadata_and_exported_env_schema(dt):
+    import hermes_yaml as yaml
+    from gateway.platform_registry import PlatformEntry
+    from hermes_cli.config import _manifest_env_info
+    from hermes_cli.web_routers.messaging import _messaging_platform_payload
+    from hermes_cli.web_server_messaging import _build_catalog_entry
+    from tests.cn_plugin_mirror.conftest import mirror_plugin_dir
+
+    kwargs = load_mirror_plugin("dingtalk", "register").platform_kwargs()
+    assert kwargs["dashboard_required_env"] == ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET")
+    for key in ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET", "DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS"):
+        assert key in kwargs["dashboard_env_vars"]
+
+    manifest = yaml.safe_load((mirror_plugin_dir("dingtalk") / "plugin.yaml").read_text(encoding="utf-8"))
+    env_table = _manifest_env_info([("dingtalk", manifest)])
+    assert "DINGTALK_ALLOW_ALL_USERS" in env_table
+    entry = PlatformEntry(source="plugin", **kwargs)
+    card = _build_catalog_entry("dingtalk", entry, env_table)
+    by_key = {item["key"]: item for item in _messaging_platform_payload(card, {}, None)["env_vars"]}
+
+    assert by_key["DINGTALK_CLIENT_ID"]["required"] is True
+    assert by_key["DINGTALK_CLIENT_SECRET"]["required"] is True
+    assert by_key["DINGTALK_CLIENT_SECRET"]["is_password"] is True
+    assert {"DINGTALK_DM_POLICY", "DINGTALK_ALLOWED_USERS"} <= set(by_key)

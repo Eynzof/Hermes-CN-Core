@@ -830,6 +830,14 @@ def _anthropic_oauth_credentials_present() -> bool:
     return False
 
 
+def _plugin_oauth_explicitly_signed_in(slug: str) -> Optional[bool]:
+    """Tri-state sign-in check for Hermes-managed plugin OAuth providers (e.g. PKCE+DPoP logins
+    stored in the plugin's own credential store / OS keychain rather than ``auth.json`` or ``.env``)."""
+    from hermes_cli.auth_plugin_providers import plugin_oauth_account_signed_in
+
+    return plugin_oauth_account_signed_in(slug)
+
+
 def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list[dict]:
     """Keep only rows backed by explicit user configuration — ``list_authenticated_providers`` also
     discovers ambient credentials (e.g. another CLI's login token) Desktop chat pickers must not show."""
@@ -848,6 +856,12 @@ def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list
             # Virtual routing mode, not a configured provider: hide unless current (above) or the user
             # wrote an enabled preset into RAW config (the DEFAULT_CONFIG preset must not show MoA).
             return _raw_config_has_enabled_moa_preset()
+        # Hermes-managed plugin OAuth providers (start_pkce_login / start_device_login + account_status)
+        # own their sign-in state outside auth.json/.env; honor their live verdict directly so active
+        # grants survive explicit filtering and expired/signed-out grants stay hidden.
+        plugin_oauth = _plugin_oauth_explicitly_signed_in(slug)
+        if plugin_oauth is not None:
+            return plugin_oauth
         return (
             # Anthropic OAuth (device flow / Claude Code) and external-process CLIs (ACP agents) are
             # deliberate sign-ins that leave no trace in config/env; keep the rows discovery accepted.

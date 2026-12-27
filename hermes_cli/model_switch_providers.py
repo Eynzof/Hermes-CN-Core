@@ -681,6 +681,7 @@ def _collect_authed_provider_slugs(
     from hermes_cli.model_switch import _scoped_key_env
     from agent.models_dev import models_dev_provider_map
     from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.auth_plugin_providers import plugin_oauth_account_signed_in
     from hermes_cli.providers import hermes_overlays
     from hermes_cli.models import CANONICAL_PROVIDERS
     excluded_set = {str(p).strip().lower() for p in excluded if p}
@@ -700,6 +701,11 @@ def _collect_authed_provider_slugs(
         hermes_slug = mdev_to_hermes.get(pid, pid)
         if _skip(seen, excluded_set, pid, hermes_slug) or overlay.auth_type == "aws_sdk":
             continue
+        oauth_signed_in = plugin_oauth_account_signed_in(hermes_slug)
+        if oauth_signed_in is not None:
+            if oauth_signed_in:
+                _emit(hermes_slug, pid, hermes_slug)
+            continue
         if (
             _overlay_has_env_creds(pid, hermes_slug, overlay, _scoped_key_env)
             or _auth_store_has_provider(pid, hermes_slug) or _pool_usable(hermes_slug)):
@@ -707,6 +713,11 @@ def _collect_authed_provider_slugs(
 
     for cp in CANONICAL_PROVIDERS:
         if _skip(seen, excluded_set, cp.slug):
+            continue
+        oauth_signed_in = plugin_oauth_account_signed_in(cp.slug)
+        if oauth_signed_in is not None:
+            if oauth_signed_in:
+                _emit(cp.slug, cp.slug)
             continue
         cp_config = PROVIDER_REGISTRY.get(cp.slug)
         has_creds = bool(
@@ -889,8 +900,13 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
 
 
 def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> bool:
-    """Section-2 credential ladder: env/SDK, external-process executable, auth store, pool,
-    anthropic's external credential files."""
+    """Section-2 credential ladder: plugin OAuth account_status, env/SDK, external-process
+    executable, auth store, pool, anthropic's external credential files."""
+    from hermes_cli.auth_plugin_providers import plugin_oauth_account_signed_in
+
+    oauth_signed_in = plugin_oauth_account_signed_in(hermes_slug)
+    if oauth_signed_in is not None:
+        return oauth_signed_in
     if overlay.auth_type == "aws_sdk":
         has_creds = _has_aws_sdk_creds_for_listing(hermes_slug, b.current_provider)
     else:
@@ -978,13 +994,17 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
 def _lap_canonical_rows(b: _PickerBuild) -> None:
     """Section 2b: CANONICAL_PROVIDERS missed by sections 1/2."""
     from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.auth_plugin_providers import plugin_oauth_account_signed_in
     from hermes_cli.models import CANONICAL_PROVIDERS
     for cp in CANONICAL_PROVIDERS:
         if _skip(b.seen_slugs, b.excluded, cp.slug):
             continue
+        oauth_signed_in = plugin_oauth_account_signed_in(cp.slug)
+        if oauth_signed_in is False:
+            continue
         cp_config = PROVIDER_REGISTRY.get(cp.slug)
-        has_creds = False
-        if cp_config and cp_config.api_key_env_vars:
+        has_creds = bool(oauth_signed_in)
+        if not has_creds and cp_config and cp_config.api_key_env_vars:
             from hermes_cli.model_switch import _scoped_key_env
             lit = {ev for ev in cp_config.api_key_env_vars if _scoped_key_env(ev)}
             has_creds = bool(lit)
@@ -995,8 +1015,9 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
             sib_vars = set(sib.api_key_env_vars) if sib else set()
             if lit and lit <= sib_vars < set(cp_config.api_key_env_vars) and cp.slug != b.current_provider:
                 continue
-        has_creds = has_creds or _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
-            _is_aws_sdk(cp_config) and _has_aws_sdk_creds_for_listing(cp.slug, b.current_provider))
+        if not has_creds:
+            has_creds = _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
+                _is_aws_sdk(cp_config) and _has_aws_sdk_creds_for_listing(cp.slug, b.current_provider))
         if not has_creds:
             # [CN-fork] plugin-only provider profiles (no PROVIDER_REGISTRY entry) declare their
             # key vars on the profile; a set var lists the row.

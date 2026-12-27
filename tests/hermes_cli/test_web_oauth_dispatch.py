@@ -826,17 +826,32 @@ def test_dashboard_poller_saves_only_into_the_profile_the_login_started_in(tmp_p
     assert saved_into == ([] if event == "cancel" else [str(coder_home)])
 
 
-# --- P-025: OAuth provider-status cache helpers -----------------------------
+# --- P-025 / P-198: OAuth provider-status cache helpers ---------------------
 
-def test_oauth_status_cache_key_normalizes_profile():
-    """None / "" / whitespace / "current" all collapse to the launch profile key."""
-    import hermes_cli.web_routers.oauth as ws  # v0.23.6: P-025 cache lives with the OAuth routes
+def test_oauth_status_cache_key_normalizes_profile(tmp_path, monkeypatch):
+    """None / "" / whitespace / "current" all resolve to the active home's (hermes_home_key, stamp)
+    and stay distinct from another named profile."""
+    from pathlib import Path
+    import hermes_cli.web_routers.oauth as ws
+    from hermes_constants import hermes_home_key
 
-    assert ws._oauth_cache_key(None) == "current"
-    assert ws._oauth_cache_key("") == "current"
-    assert ws._oauth_cache_key("   ") == "current"
-    assert ws._oauth_cache_key("current") == "current"
-    assert ws._oauth_cache_key("Coder") == "coder"
+    default_home = tmp_path / ".hermes"
+    coder_home = default_home / "profiles" / "coder"
+    default_home.mkdir(parents=True, exist_ok=True)
+    coder_home.mkdir(parents=True, exist_ok=True)
+    (coder_home / "config.yaml").write_text("model:\n  default: test\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+
+    k_none = ws._oauth_cache_key(None)
+    assert k_none == ws._oauth_cache_key("")
+    assert k_none == ws._oauth_cache_key("   ")
+    assert k_none == ws._oauth_cache_key("current")
+    assert k_none[0] == hermes_home_key(default_home)
+
+    k_coder = ws._oauth_cache_key("coder")
+    assert k_coder[0] == hermes_home_key(coder_home)
+    assert k_coder != k_none
 
 
 def test_oauth_status_cache_get_put_ttl_and_invalidate(monkeypatch):
@@ -844,18 +859,19 @@ def test_oauth_status_cache_get_put_ttl_and_invalidate(monkeypatch):
     import hermes_cli.web_routers.oauth as ws  # v0.23.6: P-025 cache lives with the OAuth routes
 
     ws._invalidate_oauth_status_cache()
+    key = ("/tmp/profile-a", (None, None))
     payload = [{"id": "fake", "status": {"logged_in": True}}]
-    ws._oauth_status_cache_put("current", payload)
-    assert ws._oauth_status_cache_get("current") == payload
+    ws._oauth_status_cache_put(key, payload)
+    assert ws._oauth_status_cache_get(key) == payload
 
     # Past the TTL the entry is treated as a miss (not returned).
     monkeypatch.setattr(ws, "_OAUTH_STATUS_TTL_SECONDS", 0.0)
-    assert ws._oauth_status_cache_get("current") is None
+    assert ws._oauth_status_cache_get(key) is None
 
     # A healthy TTL serves the entry again; explicit invalidation then drops it
     # (this is what the connect/disconnect endpoints call).
     monkeypatch.setattr(ws, "_OAUTH_STATUS_TTL_SECONDS", 20.0)
-    ws._oauth_status_cache_put("current", payload)
-    assert ws._oauth_status_cache_get("current") == payload
+    ws._oauth_status_cache_put(key, payload)
+    assert ws._oauth_status_cache_get(key) == payload
     ws._invalidate_oauth_status_cache()
-    assert ws._oauth_status_cache_get("current") is None
+    assert ws._oauth_status_cache_get(key) is None

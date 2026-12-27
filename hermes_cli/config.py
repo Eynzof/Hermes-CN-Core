@@ -2198,27 +2198,21 @@ def save_config(
 
 
 def ensure_starter_config_file() -> Optional[Path]:
-    """[CN-fork] Create a minimal first-run config.yaml if the user has none.
-
-    load_config() returns in-memory defaults when config.yaml is absent; the Desktop/dashboard
-    entrypoints still need a real file on first launch so new desktop users have an obvious
-    configuration surface. Keep it small; do not materialize DEFAULT_CONFIG here."""
+    """[CN-fork] Create a minimal first-run config.yaml if absent; fast-path lock-free once present."""
     if is_managed():
         return None
     config_path = get_config_path()
     if config_path.exists() or os.path.lexists(config_path):  # config-reader: ok — [CN-fork] existence probe before seeding the desktop starter file
         return None
-    ensure_hermes_home()
-    if config_path.exists() or os.path.lexists(config_path):  # config-reader: ok — [CN-fork] re-probe after creating HERMES_HOME
-        return None
-    starter = {
-        "_config_version": DEFAULT_CONFIG.get("_config_version", 1),
-        "model": {"provider": "", "default": ""},
-        "providers": {},
-    }
-    atomic_config_write(config_path, starter, extra_content_on_create=_SECURITY_COMMENT + _FALLBACK_COMMENT)
-    _secure_file(config_path)
-    return config_path if config_path.exists() else None  # config-reader: ok — [CN-fork] confirm the starter file landed
+    from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
+    with CONFIG_MUTATION_LOCK:
+        ensure_hermes_home()
+        if config_path.exists() or os.path.lexists(config_path):  # config-reader: ok — [CN-fork] re-probe inside lock after creating HERMES_HOME
+            return None
+        starter = {"_config_version": DEFAULT_CONFIG.get("_config_version", 1), "model": {"provider": "", "default": ""}, "providers": {}}
+        atomic_config_write(config_path, starter, extra_content_on_create=_SECURITY_COMMENT + _FALLBACK_COMMENT)
+        _secure_file(config_path)
+        return config_path if config_path.exists() else None  # config-reader: ok — [CN-fork] confirm the starter file landed
 
 
 def load_env() -> dict[str, str]:

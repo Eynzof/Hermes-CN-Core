@@ -140,21 +140,18 @@ def test_get_qwen_auth_status_logged_in(qwen_env):
     assert status["api_key"] == "status-at"
 
 
-def test_get_qwen_auth_status_refreshes_expired_token(qwen_env):
+def test_get_qwen_auth_status_expired_token_does_not_refresh(qwen_env):
     expired_ms = int((time.time() - 3600) * 1000)
     tokens = _make_qwen_tokens(access_token="old-at", expiry_date=expired_ms)
     _write_qwen_creds(qwen_env, tokens)
 
-    refreshed = _make_qwen_tokens(access_token="refreshed-at")
-
-    with patch(
-        "hermes_cli.auth._refresh_qwen_cli_tokens", return_value=refreshed
-    ) as mock_refresh:
+    with patch("hermes_cli.auth._refresh_qwen_cli_tokens") as mock_refresh:
         status = get_qwen_auth_status()
 
-    mock_refresh.assert_called_once()
-    assert status["logged_in"] is True
-    assert status["api_key"] == "refreshed-at"
+    mock_refresh.assert_not_called()
+    assert status["logged_in"] is False
+    assert status["expired"] is True
+    assert "Alibaba Cloud (Token Plan)" in status["error"]
 
 
 def test_model_flow_qwen_oauth_stale_token_shows_reauth_guidance(qwen_env, monkeypatch, capsys):
@@ -167,11 +164,7 @@ def test_model_flow_qwen_oauth_stale_token_shows_reauth_guidance(qwen_env, monke
     monkeypatch.setattr(
         "hermes_cli.auth._refresh_qwen_cli_tokens",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            AuthError(
-                "Qwen refresh rejected.",
-                provider="qwen-oauth",
-                code="qwen_refresh_failed",
-            )
+            AssertionError("passive Qwen status must not attempt network refresh")
         ),
     )
 
@@ -190,7 +183,7 @@ def test_model_flow_qwen_oauth_stale_token_shows_reauth_guidance(qwen_env, monke
     _model_flow_qwen_oauth({}, current_model="qwen3-coder-plus")
 
     out = capsys.readouterr().out
-    assert "Qwen refresh rejected" in out
+    assert "expired" in out.lower()
     assert "Alibaba Cloud (Token Plan)" in out
     assert prompt_called["value"] is False
     assert update_called["value"] is False

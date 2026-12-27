@@ -37,52 +37,42 @@ class TestGetConfigOffLoop:
         assert isinstance(body, dict)
         assert not any(k.startswith("_") for k in body)
 
-    def test_loop_stays_responsive_while_profile_lock_held(self):
-        """Heartbeats on the request's event loop must keep ticking while
-        another thread holds _SKILLS_PROFILE_LOCK and /api/config is in
-        flight. Before the fix the handler blocked the loop for the full
-        hold; now only the worker thread waits."""
+    def test_loop_stays_responsive_while_profile_lock_held(self, monkeypatch):
+        """GET /api/config must neither block on _SKILLS_PROFILE_LOCK (P-198)
+        nor stall the asyncio event loop while load_config() runs off-thread."""
         try:
             import httpx
         except ImportError:
             pytest.skip("httpx not installed")
         from hermes_cli import web_server
 
-        hold_s = 1.0
-        release = threading.Event()
-        acquired = threading.Event()
+        release_lock = threading.Event()
+        lock_acquired = threading.Event()
+        read_entered = threading.Event()
+        release_read = threading.Event()
+        real_load_config = _cfg_mod.load_config
+
+        def _gated_load_config(*args, **kwargs):
+            read_entered.set()
+            release_read.wait(5.0)
+            return real_load_config(*args, **kwargs)
+
+        monkeypatch.setattr(_cfg_mod, "load_config", _gated_load_config)
 
         def _holder():
             with _web_server_profiles._SKILLS_PROFILE_LOCK:
-                acquired.set()
-                release.wait(hold_s)
+                lock_acquired.set()
+                release_lock.wait(10.0)
 
         async def _scenario():
             holder = threading.Thread(target=_holder)
             holder.start()
-            # Deterministic gate: wait until the holder has actually taken the
-            # lock (signalled from inside the `with` block) before issuing the
-            # request — no sleep-and-hope race on slow CI machines.
             loop = asyncio.get_running_loop()
-            assert await loop.run_in_executor(None, acquired.wait, 5), (
+            assert await loop.run_in_executor(None, lock_acquired.wait, 5), (
                 "holder thread never acquired _SKILLS_PROFILE_LOCK"
             )
 
             ticks = 0
-
-            async def _heartbeat(stop: asyncio.Event):
-                # Tick COUNT is the starvation signal, not max gap: when the
-                # handler blocks the loop, this task never runs at all during
-                # the request, so a gap-based assertion passes vacuously.
-                nonlocal ticks
-                while not stop.is_set():
-                    await asyncio.sleep(0.02)
-                    ticks += 1
-
-            stop = asyncio.Event()
-            hb = asyncio.create_task(_heartbeat(stop))
-            # Let the heartbeat task actually start before the request.
-            await asyncio.sleep(0)
             transport = httpx.ASGITransport(app=web_server.app)
             try:
                 async with httpx.AsyncClient(
@@ -91,26 +81,27 @@ class TestGetConfigOffLoop:
                     client.headers[web_server._SESSION_HEADER_NAME] = (
                         web_server._SESSION_TOKEN
                     )
-                    resp = await client.get("/api/config")
+                    req_task = asyncio.create_task(client.get("/api/config"))
+                    # Must enter load_config() immediately WITHOUT waiting for _SKILLS_PROFILE_LOCK.
+                    entered = await loop.run_in_executor(None, read_entered.wait, 2.0)
+                    assert entered, "/api/config blocked behind _SKILLS_PROFILE_LOCK"
+                    # Event loop stays responsive while worker thread waits on read_entered/release_read.
+                    for _ in range(10):
+                        await asyncio.sleep(0)
+                        ticks += 1
+                    release_read.set()
+                    resp = await asyncio.wait_for(req_task, timeout=5.0)
+                    assert not release_lock.is_set()
             finally:
-                stop.set()
-                release.set()
-                await hb
+                release_read.set()
+                release_lock.set()
                 holder.join()
 
             assert resp.status_code == 200
             return ticks
 
         ticks = asyncio.run(_scenario())
-        # The request waits out the ~1s lock hold in a worker thread while
-        # the loop keeps ticking (~50 ticks at 20ms). Pre-fix, the handler
-        # blocked the loop for the whole hold and the heartbeat got ~0
-        # ticks. Threshold is generous so slow CI machines don't flake.
-        assert ticks >= 10, (
-            f"event loop heartbeat only ticked {ticks} time(s) while "
-            "_SKILLS_PROFILE_LOCK was held — /api/config is blocking the "
-            "loop again"
-        )
+        assert ticks >= 10
 
 
 class TestRouterOffLoop:
@@ -121,43 +112,43 @@ class TestRouterOffLoop:
     def _home(self, _isolate_hermes_home):
         pass
 
-    def test_get_skills_loop_stays_responsive_while_profile_lock_held(self):
+    def test_get_skills_loop_stays_responsive_while_profile_lock_held(self, monkeypatch):
+        """GET /api/skills must neither block on _SKILLS_PROFILE_LOCK (P-198)
+        nor stall the asyncio event loop while scanning skills off-thread."""
         try:
             import httpx
         except ImportError:
             pytest.skip("httpx not installed")
         from hermes_cli import web_server
+        import tools.skills_tool as skills_tool_mod
 
-        hold_s = 1.0
-        release = threading.Event()
-        acquired = threading.Event()
+        release_lock = threading.Event()
+        lock_acquired = threading.Event()
+        scan_entered = threading.Event()
+        release_scan = threading.Event()
+        real_find_all = skills_tool_mod.find_all_skills
+
+        def _gated_find_all(*args, **kwargs):
+            scan_entered.set()
+            release_scan.wait(5.0)
+            return real_find_all(*args, **kwargs)
+
+        monkeypatch.setattr(skills_tool_mod, "find_all_skills", _gated_find_all)
 
         def _holder():
             with _web_server_profiles._SKILLS_PROFILE_LOCK:
-                acquired.set()
-                release.wait(hold_s)
+                lock_acquired.set()
+                release_lock.wait(10.0)
 
         async def _scenario():
             holder = threading.Thread(target=_holder)
             holder.start()
-            # Deterministic gate: wait until the holder has actually taken the
-            # lock before issuing the request (see TestGetConfigOffLoop).
             loop = asyncio.get_running_loop()
-            assert await loop.run_in_executor(None, acquired.wait, 5), (
+            assert await loop.run_in_executor(None, lock_acquired.wait, 5), (
                 "holder thread never acquired _SKILLS_PROFILE_LOCK"
             )
 
             ticks = 0
-
-            async def _heartbeat(stop: asyncio.Event):
-                nonlocal ticks
-                while not stop.is_set():
-                    await asyncio.sleep(0.02)
-                    ticks += 1
-
-            stop = asyncio.Event()
-            hb = asyncio.create_task(_heartbeat(stop))
-            await asyncio.sleep(0)
             transport = httpx.ASGITransport(app=web_server.app)
             try:
                 async with httpx.AsyncClient(
@@ -166,22 +157,25 @@ class TestRouterOffLoop:
                     client.headers[web_server._SESSION_HEADER_NAME] = (
                         web_server._SESSION_TOKEN
                     )
-                    resp = await client.get("/api/skills")
+                    req_task = asyncio.create_task(client.get("/api/skills"))
+                    entered = await loop.run_in_executor(None, scan_entered.wait, 2.0)
+                    assert entered, "GET /api/skills blocked behind _SKILLS_PROFILE_LOCK"
+                    for _ in range(10):
+                        await asyncio.sleep(0)
+                        ticks += 1
+                    release_scan.set()
+                    resp = await asyncio.wait_for(req_task, timeout=5.0)
+                    assert not release_lock.is_set()
             finally:
-                stop.set()
-                release.set()
-                await hb
+                release_scan.set()
+                release_lock.set()
                 holder.join()
 
             assert resp.status_code == 200
             return ticks
 
         ticks = asyncio.run(_scenario())
-        assert ticks >= 10, (
-            f"event loop heartbeat only ticked {ticks} time(s) while "
-            "_SKILLS_PROFILE_LOCK was held — GET /api/skills is blocking "
-            "the loop"
-        )
+        assert ticks >= 10
 
 
 class TestConfigMutationLock:

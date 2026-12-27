@@ -147,14 +147,27 @@ def resolve_qwen_runtime_credentials(
 
 
 def get_qwen_auth_status() -> dict[str, Any]:
+    """Passive local-only Qwen CLI credential inspection (zero network calls).
+
+    Qwen OAuth was discontinued on 2026-04-15; attempting a synchronous token
+    refresh during passive status polling (e.g. ``GET /api/providers/oauth``)
+    burned 1.2-20s on every cache miss. Inspect the local file and its expiry
+    timestamp strictly offline, matching ``get_nous_auth_status_local()`` and
+    ``get_codex_auth_status()``."""
     from hermes_cli.auth import _qwen_cli_auth_path, resolve_qwen_runtime_credentials
     auth_path = _qwen_cli_auth_path()
     try:
-        # Refresh-validate: otherwise stale CLI tokens read as "logged in" and break `hermes model`.
-        creds = resolve_qwen_runtime_credentials(refresh_if_expiring=True)
+        creds = resolve_qwen_runtime_credentials(refresh_if_expiring=False)
+        expires_at_ms = creds.get("expires_at_ms")
+        if _qwen_access_token_is_expiring(expires_at_ms, skew_seconds=0):
+            return {
+                "logged_in": False, "expired": True, "auth_file": str(auth_path),
+                "source": creds.get("source"), "expires_at_ms": expires_at_ms,
+                "error": f"Qwen OAuth token expired. {QWEN_OAUTH_DISCONTINUED}",
+            }
         return {
             "logged_in": True, "auth_file": str(auth_path), "source": creds.get("source"),
-            "api_key": creds.get("api_key"), "expires_at_ms": creds.get("expires_at_ms"),
+            "api_key": creds.get("api_key"), "expires_at_ms": expires_at_ms,
         }
     except AuthError as exc:
         return {"logged_in": False, "auth_file": str(auth_path), "error": str(exc)}

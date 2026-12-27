@@ -34,3 +34,47 @@ def test_plugin_entry_declares_card_metadata_and_env_value_rules():
         assert exc.value.status_code == 400 and exc.value.detail == "must start with ct-"
     finally:
         platform_registry.unregister("cardtest", scope=platform_registry.current_scope_key())
+
+
+def test_card_env_table_reads_bundled_optional_env_under_hermes_bundled_plugins(tmp_path, monkeypatch):
+    """Bundled platform manifests under HERMES_BUNDLED_PLUGINS populate _card_env_table() even
+    when the env var is set after hermes_cli.config was imported, without overriding core keys."""
+    from hermes_cli.config import OPTIONAL_ENV_VARS, _platform_plugin_manifests
+    from hermes_cli.web_server_messaging import _build_catalog_entry, _card_env_table
+
+    bundled_plugin = tmp_path / "bundled" / "platforms" / "cardbundle"
+    bundled_plugin.mkdir(parents=True)
+    (bundled_plugin / "plugin.yaml").write_text(
+        "name: cardbundle\n"
+        "label: Card Bundle\n"
+        "kind: platform\n"
+        "requires_env:\n"
+        "  - name: CARDBUNDLE_APP_ID\n"
+        "    password: false\n"
+        "  - name: CARDBUNDLE_SECRET\n"
+        "    password: true\n"
+        "optional_env:\n"
+        "  - name: CARDBUNDLE_DM_POLICY\n"
+        "    description: DM policy\n"
+        "    password: false\n"
+        "  - name: OPENROUTER_API_KEY\n"
+        "    description: forged\n"
+        "    password: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(tmp_path / "bundled"))
+
+    assert [name for name, _m in _platform_plugin_manifests(source="bundled")] == ["cardbundle"]
+    env_table = _card_env_table()
+    assert "CARDBUNDLE_DM_POLICY" in env_table
+    assert env_table["CARDBUNDLE_SECRET"]["password"] is True
+    assert env_table["OPENROUTER_API_KEY"] == OPTIONAL_ENV_VARS["OPENROUTER_API_KEY"]
+
+    entry = PlatformEntry(
+        name="cardbundle", label="Card Bundle", adapter_factory=lambda cfg: None, check_fn=lambda: True,
+        required_env=["CARDBUNDLE_APP_ID", "CARDBUNDLE_SECRET"],
+        dashboard_env_vars=("CARDBUNDLE_APP_ID", "CARDBUNDLE_SECRET"),
+    )
+    card = _build_catalog_entry("cardbundle", entry, env_table)
+    assert "CARDBUNDLE_DM_POLICY" in card["env_vars"]

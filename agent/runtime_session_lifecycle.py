@@ -80,6 +80,11 @@ class RuntimeSessionLifecycleMixin:
             payload['display_metadata'] = display_metadata
         return self._apply('session.user_content', payload)['value']
 
+    def merge_message_display_metadata(self, session_id, row_id, display_metadata):
+        self._session(session_id)  # ty: ignore[missing-attribute]
+        payload = {'row_id': row_id, 'display_metadata': dict(display_metadata)}
+        return self._apply('session.message_display_metadata', payload)['value']  # ty: ignore[missing-attribute]
+
     def end_session(self, session_id, end_reason):
         self._session(session_id)
         self._apply('session.end', {'end_reason': end_reason})

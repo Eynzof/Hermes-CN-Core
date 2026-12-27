@@ -19,7 +19,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Annotated, Callable, Optional
+from typing import Annotated, Callable, Mapping, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -1151,12 +1151,19 @@ async def get_session_timeline(
     """
     owner = _serving_profile(profile)
 
+    def _entry_wire(entry) -> dict:
+        row = {"row_id": entry.row_id, "preview": entry.preview, "timestamp": entry.timestamp}
+        if isinstance(entry.checkpoint, Mapping):
+            checkpoint = dict(entry.checkpoint)
+            row["checkpoint"] = checkpoint
+            row["display_metadata"] = {"checkpoint": checkpoint}
+        return row
+
     def _read(store):
         sid, read_sid = _timeline_session_id(store, session_id, owner)
         timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
         return {"session_id": sid, "profile": owner,
-                "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
-                            for e in timeline.entries],
+                "entries": [_entry_wire(e) for e in timeline.entries],
                 "pagination": {"limit": timeline.limit, "after_row_id": timeline.after_row_id,
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}

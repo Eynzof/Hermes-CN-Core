@@ -140,6 +140,7 @@ OPERATION_HANDLERS: dict[str, receipt.Handler] = {
     "session.api_content": sessions._api_content,
     "session.message_api_content": sessions._message_api_content,
     "session.user_content": sessions._user_content,
+    "session.message_display_metadata": sessions._message_display_metadata,
     "session.create": sessions._create,
     "session.end": sessions._end,
     "session.lifecycle": sessions._lifecycle,

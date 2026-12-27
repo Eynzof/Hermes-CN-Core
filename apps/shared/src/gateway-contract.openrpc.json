@@ -38863,6 +38863,9 @@
                 "type": "number"
               },
               {
+                "type": "string"
+              },
+              {
                 "type": "null"
               }
             ],
@@ -38966,6 +38969,18 @@
             ],
             "default": null,
             "title": "All"
+          },
+          "skip_history_rewind": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Skip History Rewind"
           }
         },
         "required": [

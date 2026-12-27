@@ -203,12 +203,52 @@ async def pause_delegation(connection, ref, params):
 
 
 _ROLLBACK_FIELDS = {'list': {'session_id', 'profile', 'undo_since', 'undo_message_id'}, 'diff': {'session_id', 'profile', 'hash'},
-                    'restore': {'session_id', 'profile', 'hash', 'file_path', 'all'},
+                    'restore': {'session_id', 'profile', 'hash', 'file_path', 'all', 'skip_history_rewind'},
                     'session_diff': {'session_id', 'profile'}}
 # ``rollback.session_diff`` stat + body bound, in bytes on the wire: half the 8 MiB frame every client
 # accepts (``hermes_cli/gateway_client.py``). Counted JSON-escaped, since a control character is one
 # character but six bytes (``\u0001``); the classic CLI shows 400 lines either way.
 _SESSION_DIFF_BYTES = 4 * 1024 * 1024
+
+
+def _validate_rollback_params(params: dict, kind: str) -> None:
+    from agent.checkpoints.undo_hint import parse_undo_since_param
+
+    if any(key in params and (not isinstance(params[key], str) or (key == 'hash' and not params[key]))
+           for key in ('hash', 'file_path')):
+        raise AuthorityRefusal('invalid_params')
+    if kind in ('diff', 'restore') and 'hash' not in params:
+        raise AuthorityRefusal('invalid_params')
+    for bool_key in ('all', 'skip_history_rewind'):
+        if params.get(bool_key) is not None and not isinstance(params[bool_key], bool):  # nullable: null is omitted
+            raise AuthorityRefusal('invalid_params')
+    if params.get('undo_since') is not None:
+        valid_since, _ = parse_undo_since_param(params['undo_since'])
+        if not valid_since:
+            raise AuthorityRefusal('invalid_params')
+    if params.get('undo_message_id') is not None and type(params['undo_message_id']) is not int:
+        raise AuthorityRefusal('invalid_params')
+
+
+def _canonical_undo_hint(authority, ref, mgr, cwd, params):
+    """An /undo's /rollback line: ``undo_message_id`` fixes the kept prefix (and supplies the span start
+    when ``undo_since`` is omitted); without it ``undo_since`` is already bounded by the client."""
+    from agent.checkpoints.undo_hint import resolve_undo_list_span, undo_hint_payload
+    from gateway.session_local_recovery import transcript_target
+    from gateway.session_persistence import authority_persistence
+    from persistence.conversation.messages import ConversationRequest
+
+    rows = []
+    if (cut := params.get('undo_message_id')) is not None:
+        transcript = transcript_target(authority, ref)
+        store = authority_persistence(authority)
+        rows = [row.as_openai_message() for row in store.messages.read_conversation(
+            transcript, ConversationRequest(include_lineage=True, include_row_ids=True))]
+        if params.get('undo_since') is None and not any(m.get('_row_id') == cut for m in rows):
+            if (found := store.messages.read_display_message(transcript, cut, include_lineage=True)) is not None:
+                rows.append({'_row_id': int(found.id), 'timestamp': found.timestamp, 'role': found.role})
+    since = resolve_undo_list_span(params.get('undo_since'), params.get('undo_message_id'), rows)
+    return undo_hint_payload(mgr, cwd, since, task_id=None) if since is not None else None
 
 
 async def rollback(connection, ref, params, *, kind):
@@ -219,15 +259,10 @@ async def rollback(connection, ref, params, *, kind):
     resident agent (main's ``agent._checkpoint_mgr``, built from the same config): it carries no
     per-session state these reads need, and a restarted owner or a just-rewound session has no
     resident agent. A whole-tree restore also rewinds the transcript to before the newest user turn
-    (main's ``_rewind_active_session_history``) through the owner's fenced ``rewind`` mutation."""
+    (main's ``_rewind_active_session_history``) through the owner's fenced ``rewind`` mutation, unless
+    ``skip_history_rewind`` is ``True``."""
     fields = _ROLLBACK_FIELDS[kind]
-    if any(key in params and (not isinstance(params[key], str) or (key == 'hash' and not params[key]))
-           for key in ('hash', 'file_path')) or (kind in ('diff', 'restore') and 'hash' not in params) or (
-               params.get('all') is not None and not isinstance(params['all'], bool)) or (  # nullable: null is omitted
-               params.get('undo_since') is not None and (isinstance(params['undo_since'], bool)
-                                                         or not isinstance(params['undo_since'], (int, float)))) or (
-               params.get('undo_message_id') is not None and type(params['undo_message_id']) is not int):
-        raise AuthorityRefusal('invalid_params')
+    _validate_rollback_params(params, kind)
     live = _live_ref(connection, ref, params, fields, 'session:read' if kind != 'restore' else 'session:control')
     authority = connection.authority
     from gateway.session_policy import policy_for_source
@@ -235,6 +270,7 @@ async def rollback(connection, ref, params, *, kind):
     if policy is None:
         raise AuthorityRefusal('permission_denied')
     file_path = params.get('file_path') or ''
+    skip_history_rewind = params.get('skip_history_rewind') is True
     if kind == 'restore' and not file_path and authority._handle(ref).execution_state != 'idle':
         # Main refuses a full-history rollback mid-turn; a file-scoped restore only touches disk.
         raise AuthorityRefusal('session_busy')
@@ -266,20 +302,8 @@ async def rollback(connection, ref, params, *, kind):
             listed = {'enabled': True, 'checkpoints': [
                 {'hash': c.get('hash', ''), 'timestamp': c.get('timestamp', ''), 'message': c.get('reason', '')}
                 for c in mgr.list_checkpoints(cwd)]}
-            if params.get('undo_since') is not None and not refusal:
-                # An /undo's /rollback line. ``undo_message_id`` (the rewound user row) fixes the kept prefix
-                # whose newest row bounds the span from below, so a turn started since cannot move it;
-                # without it ``undo_since`` is already bounded by the client (the rewired classic CLI).
-                from gateway.session_local_recovery import transcript_target
-                from gateway.session_persistence import authority_persistence
-                from persistence.conversation.messages import ConversationRequest
-                from agent.checkpoints.undo_hint import undo_hint_payload, undo_span_start
-                kept, transcript = [], transcript_target(authority, ref)
-                if (cut := params.get('undo_message_id')) is not None:
-                    kept = [m for m in (row.as_openai_message() for row in authority_persistence(
-                        authority).messages.read_conversation(transcript, ConversationRequest(include_row_ids=True)))
-                            if m.get('_row_id', cut) < cut]
-                if hint := undo_hint_payload(mgr, cwd, undo_span_start(params['undo_since'], kept), task_id=None):
+            if (params.get('undo_since') is not None or params.get('undo_message_id') is not None) and not refusal:
+                if hint := _canonical_undo_hint(authority, ref, mgr, cwd, params):
                     listed['undo_hint'] = hint
             return listed
         if kind == 'session_diff':
@@ -303,14 +327,17 @@ async def rollback(connection, ref, params, *, kind):
         if refusal:
             return {'success': False, 'error': refusal}
         # Main's whole-tree /rollback keeps the user's hand-edits unless ``--all`` (``all``) says otherwise.
-        from agent.checkpoints.undo_hint import checkpoint_taken_at
-        taken.append(checkpoint_taken_at(cwd, target))
+        if not file_path and not skip_history_rewind:
+            from agent.checkpoints.undo_hint import checkpoint_taken_at
+            taken.append(checkpoint_taken_at(cwd, target))
         return mgr.restore(cwd, target, file_path=file_path or None,
                            safe=not file_path and not params.get('all'))
     taken = []
     result = await asyncio.to_thread(run)
     if kind == 'restore' and result.get('success') and not file_path:
-        result['history_removed'] = await _rewind_last_turn(connection, ref, taken[0] if taken else None)
+        result['history_removed'] = (
+            0 if skip_history_rewind else await _rewind_last_turn(connection, ref, taken[0] if taken else None)
+        )
     return result
 
 

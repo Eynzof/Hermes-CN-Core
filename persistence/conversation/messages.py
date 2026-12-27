@@ -1105,11 +1105,13 @@ class TranscriptPage:
 
 @dataclass(frozen=True, slots=True)
 class TimelineEntry:
-    """One human prompt of the session timeline: its first row id, its preview and its stored timestamp."""
+    """One human prompt of the session timeline: its first row id, its preview, its stored timestamp,
+    and optional checkpoint metadata bound in ``display_metadata['checkpoint']``."""
 
     row_id: MessageId
     preview: str
     timestamp: float
+    checkpoint: Optional[Mapping[str, JsonValue]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1225,6 +1227,10 @@ class MessageRepository(Protocol):
 
     def set_user_message_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         """Rewrite the content of one active ``user`` row of the session; False when no such row. With ``display_metadata`` the same write also merge-patches it into the row's display metadata (its keys win, a ``None`` value removes the key, keys another writer added such as reactions stay) and clears its ``api_content`` sidecar, so the replay sends the new content."""
+        ...
+
+    def merge_message_display_metadata(self, session_id: SessionId, message_id: MessageId, display_metadata: Mapping[str, JsonValue]) -> bool:
+        """Merge-patch ``display_metadata`` onto one active ``user`` row of the session without touching ``content`` or ``api_content``; False when no such row or ``display_metadata`` is empty."""
         ...
 
     def deactivate_message(self, session_id: SessionId, message_id: MessageId) -> bool:

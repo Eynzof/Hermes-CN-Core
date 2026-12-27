@@ -242,6 +242,16 @@ def _user_content(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     return _changed(step, step.store.messages.set_user_message_content(SessionId(step.session_id), _row_id(payload), payload["content"], **extra))
 
 
+def _message_display_metadata(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
+    if set(payload) != {"row_id", "display_metadata"} or not isinstance(payload["display_metadata"], dict):
+        refuse("invalid_params")
+    row_id = _row_id(payload)
+    if not payload["display_metadata"]:
+        return {"value": 0}
+    return _changed(step, step.store.messages.merge_message_display_metadata(
+        SessionId(step.session_id), row_id, payload["display_metadata"]))
+
+
 def _create(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     """Create the worker's session: the source and every sent identity field must match the stored row, then the session is created with the sent fields and model config."""
     if set(payload) - _CREATE_FIELDS or "source" not in payload:
@@ -384,6 +394,10 @@ class InMemoryWorkerSessionVerbs:
         if display_metadata is not None:
             payload["display_metadata"] = dict(display_metadata)
         return int(self._session_op("session.user_content", payload, _user_content, epoch, execution_id, session_id, generation, sequence))
+
+    def merge_message_display_metadata(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, display_metadata: Mapping[str, JsonValue]) -> int:
+        payload: dict[str, Any] = {"row_id": row_id, "display_metadata": dict(display_metadata)}
+        return int(self._session_op("session.message_display_metadata", payload, _message_display_metadata, epoch, execution_id, session_id, generation, sequence))
 
     def create_session(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, **fields: Unpack[WorkerSessionCreate]) -> SessionId:
         return SessionId(self._session_op("session.create", dict(fields), _create, epoch, execution_id, session_id, generation, sequence))

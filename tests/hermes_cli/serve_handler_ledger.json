@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 402
+   "undecided": 403
   },
   "rpc": {
    "authority": 123,
@@ -367,6 +367,7 @@
   {"current_path": "hermes_cli.web_routers.config_env:validate_provider_credential", "decision": "undecided", "handler": "POST /api/providers/validate", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:bulk_delete_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/bulk-delete", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:import_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/import", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.sessions:organize_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/organize", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:backfill_session_owner_profiles", "decision": "undecided", "handler": "POST /api/sessions/owner-backfill", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:prune_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/prune", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:shutdown_dashboard", "decision": "undecided", "handler": "POST /api/shutdown", "kind": "http", "ref": ""},

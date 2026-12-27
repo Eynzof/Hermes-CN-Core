@@ -33,9 +33,15 @@ from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant, _session_rows
 from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
+from hermes_cli.session_organize import (
+    OrganizeModelUnavailableError,
+    OrganizePlanInvalidError,
+    SessionOrganizeRequest,
+    plan_session_organize,
+)
 from hermes_cli.web_routers._common import (
-    CORRUPT_STORE_DETAIL, corrupt_store_as_status, corrupt_store_status, log as _log, destructive_profile, http_failure,
-    is_transient_store_error,
+    CORRUPT_STORE_DETAIL, client_error, config_scoped_to_thread, corrupt_store_as_status, corrupt_store_status,
+    log as _log, destructive_profile, http_failure, is_transient_store_error,
 )
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
@@ -699,6 +705,32 @@ async def get_session_stats(profile: Optional[str] = None):
         return out
 
     return await asyncio.to_thread(_with_db, profile, _stats, read_only=True)
+
+
+@manage_router.post("/api/sessions/organize")
+async def organize_sessions_endpoint(body: SessionOrganizeRequest):
+    """[CN-fork] P-199: Fast read-only AI session-folder organizer (Monoid-aligned).
+
+    Runs on the lock-free profile scope (config + secrets only) with bounded
+    title-only input and a 20s timeout; never touches SQLite or prompt caches.
+    """
+    try:
+        return await config_scoped_to_thread(body.profile, lambda: plan_session_organize(body))
+    except OrganizeModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=client_error(f"No model is configured to organize sessions: {exc}"),
+        ) from exc
+    except OrganizePlanInvalidError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log.exception("POST /api/sessions/organize failed")
+        raise HTTPException(
+            status_code=502,
+            detail=client_error(f"Session organize request failed: {exc}"),
+        ) from exc
 
 
 @manage_router.get("/api/sessions/{session_id}")

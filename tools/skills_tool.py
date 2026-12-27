@@ -265,6 +265,7 @@ skill_matches_environment = _skill_utils_delegate("skill_matches_environment")
 skill_matches_apps = _skill_utils_delegate("skill_matches_apps")
 _parse_frontmatter = _skill_utils_delegate("parse_frontmatter")
 _get_disabled_skill_names = _skill_utils_delegate("get_disabled_skill_names")
+_is_required_skill = _skill_utils_delegate("is_required_skill")
 
 
 def check_skills_requirements() -> bool:
@@ -300,8 +301,11 @@ def _parse_tags(tags_value) -> list[str]:
 def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
     """Any of *names* disabled in config (one config load)? Platform precedence: explicit arg,
     ``HERMES_PLATFORM``, session ``HERMES_SESSION_PLATFORM``. A globally-disabled skill stays disabled on every platform
-    (keep in sync with agent.skill_utils.get_disabled_skill_names)."""
+    (keep in sync with agent.skill_utils.get_disabled_skill_names). Required core skills are never disabled."""
     try:
+        check_names = [n for n in names if not _is_required_skill(n)]
+        if not check_names:
+            return False
         from hermes_cli.config import load_config
         skills_cfg = load_config().get("skills", {})
         resolved_platform = platform or os.getenv("HERMES_PLATFORM")
@@ -313,7 +317,7 @@ def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
         if resolved_platform:
             platform_disabled = cfg_get(skills_cfg, "platform_disabled", resolved_platform)
         disabled = skills_cfg.get("disabled", [])
-        return any((platform_disabled is not None and n in platform_disabled) or n in disabled for n in names)
+        return any((platform_disabled is not None and n in platform_disabled) or n in disabled for n in check_names)
     except Exception:
         return False
 

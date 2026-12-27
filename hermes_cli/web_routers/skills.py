@@ -365,6 +365,7 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 
 @router.get("/api/skills")
 async def get_skills(profile: Optional[str] = None):
+    from agent.skill_utils import is_required_skill
     from tools.skills_tool import find_all_skills
     from hermes_cli.skills_config import get_disabled_skills
     from tools.skill_usage import (
@@ -388,8 +389,10 @@ async def get_skills(profile: Optional[str] = None):
             external_names = _external_skill_names() - bundled_names - hub_names
             locked_dirs, dir_by_name = _locked_index()
         for s in skills:
+            required = is_required_skill(s["name"])
             s["locked"] = dir_by_name.get(s["name"], s["name"]) in locked_dirs
-            s["enabled"] = s["name"] not in disabled
+            s["required"] = required
+            s["enabled"] = True if required else (s["name"] not in disabled)
             s["usage"] = activity_count(usage.get(s["name"], {}))
             s["provenance"] = (
                 "hub" if s["name"] in hub_names
@@ -440,9 +443,19 @@ async def lock_skill(body: SkillLock, profile: Optional[str] = None):
 
 @router.put("/api/skills/toggle")
 async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
+    from agent.skill_utils import is_required_skill
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
 
     def _run():
+        if not body.enabled and is_required_skill(body.name):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "required_skill_locked",
+                    "skill": body.name,
+                    "message": f"技能「{body.name}」为系统必选技能，无法停用。",
+                },
+            )
         with config_write_scope(body.profile or profile):
             config = load_config()
             disabled = get_disabled_skills(config)

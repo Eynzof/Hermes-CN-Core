@@ -18,6 +18,7 @@ import threading
 from collections.abc import Collection
 from pathlib import Path
 
+from agent.skill_utils import is_required_skill, parse_config_string_list
 from hermes_constants import profile_layout_name, profile_layout_root
 
 _PROTOCOL_HEADING = "## Messaging other agents"
@@ -402,7 +403,6 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
     try:
         # Canonical loader (managed overlay + env expansion + normalization),
         # scoped to the bot's home via the override the loaders already honor.
-        from agent.skill_utils import parse_config_string_list
         from hermes_cli.config import load_config_readonly
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -414,7 +414,11 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
         skills_cfg = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
         model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
         surface["model_capabilities"] = _model_prompt_capability_surface(model_cfg)
-        surface["disabled_skills"] = sorted(str(s).lower() for s in (skills_cfg.get("disabled") or []))
+        surface["disabled_skills"] = sorted(
+            str(s).lower()
+            for s in parse_config_string_list(skills_cfg.get("disabled"))
+            if s and not is_required_skill(str(s))
+        )
         # The live selection is platform_toolsets.<platform> minus agent.disabled_toolsets;
         # tools.enabled_toolsets is written by no surface, so watching it left Bot Chats
         # blind to `hermes tools enable/disable` (#124211). Raw slices: an edit that leaves

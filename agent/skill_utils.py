@@ -235,9 +235,27 @@ def _home_relative(p: Path) -> Path:
     return p if p.is_absolute() else get_hermes_home() / p
 
 
-# Never disableable: `hermes-agent` is the agent's own operating manual and the
-# system prompt points at it unconditionally.
-ESSENTIAL_SKILLS: frozenset = frozenset({"hermes-agent"})
+# Never disableable system core skills ([CN-fork] P-200):
+# - `artifacts`: Artifact Library publishing & versioning spec
+# - `hermes-agent`: the agent's own operating manual (system prompt points at it unconditionally)
+# - `hermes-agent-skill-authoring`: authoring new skills safely
+REQUIRED_BUNDLED_SKILLS: frozenset[str] = frozenset({
+    "artifacts",
+    "hermes-agent",
+    "hermes-agent-skill-authoring",
+})
+# Alias kept for upstream / old-updater compatibility (`tests/compat/old_updater_surface.json`).
+ESSENTIAL_SKILLS: frozenset[str] = REQUIRED_BUNDLED_SKILLS
+
+
+def is_required_skill(name: str | None) -> bool:
+    """True when *name* (bare name or ``category/name`` load path) refers to a required core skill."""
+    if not name or not isinstance(name, str):
+        return False
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    return cleaned in REQUIRED_BUNDLED_SKILLS or cleaned.rsplit("/", 1)[-1] in REQUIRED_BUNDLED_SKILLS
 
 
 def get_disabled_skill_names(platform: str | None = None) -> set[str]:
@@ -252,7 +270,7 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     platform_disabled = (skills_cfg.get("platform_disabled") or {}).get(resolved_platform) if resolved_platform else None
     if platform_disabled is not None:
         disabled |= _normalize_string_set(platform_disabled)
-    return disabled - ESSENTIAL_SKILLS
+    return {name for name in disabled if not is_required_skill(name)}
 
 
 def parse_config_string_list(value) -> list[str]:
@@ -428,6 +446,8 @@ def is_disabled_entry(entry: dict[str, Any], disabled: set[str]) -> bool:
     """``skills.disabled`` matches a resolved catalog entry by its declared name OR its ``load_name`` —
     the exact path a same-tier duplicate's list/config/web row shows (``a/one``) and saves. A unique
     copy elsewhere that merely sits at the same relative path is not matched."""
+    if is_required_skill(str(entry["name"])) or is_required_skill(entry.get("load_name")):
+        return False
     return not disabled.isdisjoint({str(entry["name"]), entry.get("load_name")} - {None})
 
 

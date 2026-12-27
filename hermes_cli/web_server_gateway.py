@@ -474,6 +474,13 @@ def _profile_action_environment(
     # inheriting it trips the child's in-process restart-loop guard (exit 1). Drop it, like
     # the gateway's own restart watcher does (gateway/run.py, #52470).
     action_env.pop("_HERMES_GATEWAY", None)
+    if _is_gateway_action(subcommand):
+        # [CN-fork] P-192: a dashboard running with --yolo / HERMES_YOLO_MODE=1 for one profile
+        # must not donate process-global YOLO approval bypass to a gateway subprocess serving all
+        # profiles (matches gateway_runtime_start.DAEMON_STRIPPED_ENV).
+        for key in tuple(action_env):
+            if key.upper() == "HERMES_YOLO_MODE":
+                action_env.pop(key, None)
     if env_overrides:
         action_env.update(env_overrides)
     return action_env

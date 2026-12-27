@@ -468,11 +468,10 @@ _CONTROL_STATE: dict[str, Any] = {
     "_trim_after_tool_batch": False,  # a >=1 MB tool result was committed; trim once the batch unwinds
     "_tool_guardrails": ToolCallGuardrailController,
     "_tool_guardrail_halt_decision": None,
-    # Interrupts. Hard cancellation is separate from redirect/message state; the Event makes
-    # the cause atomic for auxiliary stream pollers.
-    "_interrupt_requested": False,
-    "_interrupt_message": None,  # optional message that triggered the interrupt
+    # Interrupts (hard cancellation + P-208 retry-now wake events).
+    "_interrupt_requested": False, "_interrupt_message": None,
     "_hard_interrupt_requested": threading.Event,
+    "_retry_now_event": threading.Event, "_retry_waiting": threading.Event, "_retry_now_lock": threading.Lock,
     "_execution_thread_id": None,  # set at run_conversation() start
     "_interrupt_thread_signal_pending": False,
     "_client_lock": threading.RLock,

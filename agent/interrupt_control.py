@@ -220,6 +220,55 @@ def _reset_interrupt_flags(agent, *, preserve_redirect: bool) -> None:
         agent._pending_redirect = None
 
 
+def _retry_lock_ctx(agent):
+    """Return ``agent._retry_now_lock`` if it is a real context manager, else a no-op context."""
+    lock = vars(agent).get("_retry_now_lock") if hasattr(agent, "__dict__") else getattr(agent, "_retry_now_lock", None)
+    if callable(getattr(lock, "__enter__", None)) and callable(getattr(lock, "__exit__", None)):
+        return lock
+    return contextlib.nullcontext()
+
+
+def get_retry_now_event(agent) -> threading.Event:
+    """Return the agent's thread-safe retry-now wake Event, creating one lazily for bare stubs."""
+    existing = vars(agent).get("_retry_now_event") if hasattr(agent, "__dict__") else getattr(agent, "_retry_now_event", None)
+    if isinstance(existing, threading.Event):
+        return existing
+    event = threading.Event()
+    with contextlib.suppress(AttributeError, TypeError):
+        agent._retry_now_event = event
+    return event
+
+
+def get_retry_waiting_event(agent) -> threading.Event:
+    """Return the Event indicating whether *agent* is currently parked in a retry backoff wait."""
+    existing = vars(agent).get("_retry_waiting") if hasattr(agent, "__dict__") else getattr(agent, "_retry_waiting", None)
+    if isinstance(existing, threading.Event):
+        return existing
+    event = threading.Event()
+    with contextlib.suppress(AttributeError, TypeError):
+        agent._retry_waiting = event
+    return event
+
+
+def trigger_agent_retry_now(agent) -> bool:
+    """Wake *agent* from an active API retry backoff sleep without interrupting the turn.
+
+    Returns ``True`` only when *agent* is currently parked in a retry wait; otherwise idempotently
+    returns ``False`` without latching a stale wakeup for a future wait.
+    """
+    if agent is None:
+        return False
+    method = getattr(agent, "trigger_retry_now", None)
+    if callable(method) and not isinstance(agent, InterruptControlMixin):
+        return bool(method())
+    with _retry_lock_ctx(agent):
+        waiting = vars(agent).get("_retry_waiting") if hasattr(agent, "__dict__") else getattr(agent, "_retry_waiting", None)
+        if not isinstance(waiting, threading.Event) or not waiting.is_set():
+            return False
+        get_retry_now_event(agent).set()
+        return True
+
+
 def _clear_interrupt_signals(agent) -> None:
     agent._interrupt_thread_signal_pending = False
     if agent._execution_thread_id is not None:
@@ -355,6 +404,15 @@ class InterruptControlMixin:
         legacy ``interrupt()`` for third-party agents). Bypasses dynamic dispatch: legacy subclasses may
         override interrupt(message=None) without hard_cancel."""
         InterruptControlMixin.interrupt(self, message, hard_cancel=True, tool_reason=tool_reason)
+
+    def trigger_retry_now(self) -> bool:
+        """[CN-fork] P-208: wake an active retry backoff wait immediately without interrupting the turn."""
+        with _retry_lock_ctx(self):
+            waiting = vars(self).get("_retry_waiting") if hasattr(self, "__dict__") else getattr(self, "_retry_waiting", None)
+            if not isinstance(waiting, threading.Event) or not waiting.is_set():
+                return False
+            get_retry_now_event(self).set()
+            return True
 
     def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False) -> bool:
         """Clear the interrupt request and per-thread tool signal. ``preserve_redirect`` is only for the

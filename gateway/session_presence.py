@@ -48,8 +48,8 @@ MAX_SESSION_ID_CHARS = 256
 # ``session.resume`` / attach is not: opening a window is not being at it. ``clarify.lock`` would
 # be, but it names a request id, not a session, so ``touch`` cannot place it.
 INPUT_METHODS = frozenset({'prompt.submit', 'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
-                           'approval.respond', 'clarify.respond', 'session.interrupt', 'session.steer',
-                           'session.redirect'})
+                           'approval.respond', 'clarify.respond', 'session.interrupt', 'session.retry_now',
+                           'session.steer', 'session.redirect'})
 _BASES = ('system', 'page')
 
 

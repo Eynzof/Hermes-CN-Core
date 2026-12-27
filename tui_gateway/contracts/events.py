@@ -358,6 +358,12 @@ class StatusUpdatePayload(Payload):
 
     kind: str
     text: str
+    # [CN-fork] P-208: structured retry countdown metadata emitted during API retry backoff waits.
+    attempt: int | None = None
+    max_attempts: int | None = None
+    retry_in_s: float | None = None
+    retry_at_ms: int | None = None
+    can_retry_now: bool | None = None
 
 
 event("status.update", StatusUpdatePayload, doc="Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …).")

@@ -973,6 +973,14 @@ export interface SessionEditOriginal {
   title?: string | null
   message_count?: number | null
 }
+export interface SessionRetryNowParams {
+  session_id: string
+  profile?: string | null
+}
+export interface SessionRetryNowResult {
+  ok: boolean
+  woke: boolean
+}
 /** ``key`` selects one getter from ``_CONFIG_GETTERS``; ``cwd`` feeds the ``project`` getter, ``session_id`` lets ``reasoning`` / ``fast`` answer with the session's live pin. */
 export interface ConfigGetParams {
   profile?: string | null
@@ -5892,6 +5900,10 @@ export interface CanonicalSessionHandle {
   execution_generation: number
   execution_state: 'idle' | 'running' | 'waiting' | 'unknown' | 'terminal'
 }
+export interface CanonicalSessionParams {
+  profile?: string | null
+  session_id: string
+}
 export interface CanonicalCorrectionParams {
   profile?: string | null
   session_id: string
@@ -5992,10 +6004,6 @@ export interface CanonicalSteerQueuedParams {
   profile?: string | null
   session_id: string
   admission_id: string
-}
-export interface CanonicalSessionParams {
-  profile?: string | null
-  session_id: string
 }
 /** The edited prompt: admitted as a NEW admission (``submission_id``) at the FIFO tail. */
 export interface CanonicalReplaceQueuedParams {
@@ -6489,11 +6497,17 @@ export interface DisplayInstallSudoParams {
   session_id: string
   profile_key: string
 }
-/** ``server._emit_turn_phase`` (P-096): the agent's ``phase_callback`` info plus a display text. */
+/** ``server._emit_turn_phase`` (P-096 / P-208): the agent's ``phase_callback`` info plus a display text. */
 export interface TurnPhasePayload {
   phase: string
   text?: string | null
   at?: number | null
+  attempt?: number | null
+  max_attempts?: number | null
+  retry_in_s?: number | null
+  retry_at_ms?: number | null
+  can_retry_now?: boolean | null
+  reason?: string | null
   [key: string]: unknown
 }
 /** ``agent_callbacks._tool_calls_committed`` (P-041): an assistant tool-call message was committed. */
@@ -6729,6 +6743,11 @@ export interface TurnUsage {
 export interface StatusUpdatePayload {
   kind: string
   text: string
+  attempt?: number | null
+  max_attempts?: number | null
+  retry_in_s?: number | null
+  retry_at_ms?: number | null
+  can_retry_now?: boolean | null
 }
 /** ``usage``: the status-bar view (``server._get_usage``), sent by the embedded backend's ticker (``server._start_usage_ticker``) and by a canonical local viewer's gateway after every API call and at turn end (``gateway/session_usage.py::usage_frame``). Read this. Deprecated: the top-level session-cumulative counters (``usage_stats``, the ``session.stats`` dict) that the gateway frame also carries. They are kept for existing readers; new readers use ``usage``, or ``session.stats`` for the raw counters. The embedded ticker never sends them. */
 export interface SessionUsagePayload {
@@ -7502,6 +7521,8 @@ export interface RpcMethods {
   'session.regenerate': { params: SessionRegenerateParams; result: SessionRegenerateResult }
   /** Attach to a stored session: reuse it if live here, else lazy / deferred / cold / eager rebuild. */
   'session.resume': { params: SessionResumeParams; result: SessionResumeResult }
+  /** CN: immediately wake a session parked in API retry backoff without interrupting the turn. */
+  'session.retry_now': { params: SessionRetryNowParams; result: SessionRetryNowResult }
   /** Export the transcript to ~/.hermes/sessions/saved (classic /save). */
   'session.save': { params: SessionSaveParams; result: SessionSaveResult }
   /** Set/clear hidden (out of the default list, still resumable by its owner) on a session + lineage. */
@@ -7844,6 +7865,7 @@ export const RPC_METHODS = [
   'session.redirect',
   'session.regenerate',
   'session.resume',
+  'session.retry_now',
   'session.save',
   'session.set_hidden',
   'session.status',
@@ -7997,6 +8019,7 @@ export interface CanonicalRpcMethods {
   'session.prune': { params: SessionPruneParams; result: SessionPruneResult }
   'session.redirect': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
   'session.resume': { params: CanonicalResumeParams; result: CanonicalSnapshot }
+  'session.retry_now': { params: CanonicalSessionParams; result: SessionRetryNowResult }
   /** The session.usage dict on demand: what main's classic CLI read off its agent. */
   'session.stats': { params: SessionStatsParams; result: SessionStats }
   'session.steer': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
@@ -8066,6 +8089,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.prune',
   'session.redirect',
   'session.resume',
+  'session.retry_now',
   'session.stats',
   'session.steer',
   'session.transcript',

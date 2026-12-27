@@ -1245,8 +1245,13 @@ class GatewayTurnProgressMixin:
         def present():
             if local_viewer_turn(self):
                 from agent.conversation_compression import compaction_status_kind
-                self._publish_execution("status.update", {"kind": compaction_status_kind(event_type, message),
-                                                          "text": prepared})
+                from gateway.warning_notifications import retry_wait_metadata
+                payload = {"kind": compaction_status_kind(event_type, message), "text": prepared}
+                for key in ("attempt", "max_attempts", "retry_in_s", "retry_at_ms", "can_retry_now"):
+                    value = retry_wait_metadata(message).get(key)
+                    if value is not None:
+                        payload[key] = value
+                self._publish_execution("status.update", payload)
                 return
             fut = self._schedule(
                 _send_or_update_status_coro(ctx._status_adapter, ctx._status_chat_id, status_key, prepared, ctx._status_thread_metadata),

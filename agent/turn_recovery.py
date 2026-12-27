@@ -1442,29 +1442,17 @@ def interruptible_backoff_sleep(
     messages: list[dict[str, Any]], conversation_history: Any, api_call_count: int,
     abort_message: str, interrupt_text: str, activity_label: str,
 ) -> Optional[dict[str, Any]]:
-    """Sleep ``wait_time`` in 200 ms slices so interrupts are honoured promptly, touching
-    activity every ~30 s so the gateway's inactivity monitor knows we are alive.
-
-    On interrupt with ``_retry`` given and a redirect pending: preserve the redirect, arm
-    ``_retry.restart_with_redirected_messages`` and return ``None`` (caller rebuilds the
-    turn). Otherwise return the ``interrupted`` result dict. ``None`` when the wait completed."""
-    sleep_end = time.time() + wait_time
-    _touch_counter = 0
-    while time.time() < sleep_end:
-        if agent._interrupt_requested:
-            if _retry is not None and agent.clear_interrupt(preserve_redirect=True):
-                _retry.restart_with_redirected_messages = True
-                return None
-            return abort_turn_on_interrupt(
-                agent, messages, conversation_history, api_call_count,
-                abort_message=abort_message, interrupt_text=interrupt_text,
-            )
-        time.sleep(0.2)
-        _touch_counter += 1
-        if _touch_counter % 150 == 0:  # 150 × 0.2s = 30s
-            agent._touch_activity(f"{activity_label}, {int(sleep_end - time.time())}s remaining")
-    # A long wait can outlive a short-lived credential (the free tier's JWT lives 15 minutes), and
-    # the per-iteration pre-expiry adoption does not run between retries.
+    """Sleep ``wait_time`` in <=50 ms wakeable slices (interrupt / ``session.retry_now``)."""
+    from agent.retry_wait import emit_retry_starting_phase, wait_retry_backoff
+    if wait_retry_backoff(agent, wait_time, activity_label=activity_label) == "interrupted":
+        if _retry is not None and agent.clear_interrupt(preserve_redirect=True):
+            _retry.restart_with_redirected_messages = True
+            return None
+        return abort_turn_on_interrupt(
+            agent, messages, conversation_history, api_call_count,
+            abort_message=abort_message, interrupt_text=interrupt_text,
+        )
+    emit_retry_starting_phase(agent)
     agent._adopt_nous_key_before_expiry()
     return None
 
@@ -1550,15 +1538,13 @@ def compute_error_backoff(
         _live_reason = f"{_wait_reason.lower()} — resets in {_reset},"
     else:
         _live_reason = "the free model is busy —" if _free_busy else "waiting on provider —"
-    agent._emit_diagnostic_wait(
-        f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})"
-    )
-    # [fork P-096] structured phase: rate_limited for 429 / Z.AI overload, retrying otherwise.
+    from agent.retry_wait import emit_retry_wait_events
     _status_code = getattr(api_error, "status_code", None)
-    _emit_phase = getattr(agent, "_emit_phase", None) or (lambda *_a, **_k: None)
-    _emit_phase(
-        "rate_limited" if _adaptive else "retrying",
-        attempt=retry_count, max_attempts=max_retries, retry_in_s=round(float(wait_time), 1),
+    emit_retry_wait_events(
+        agent,
+        f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})",
+        phase="rate_limited" if _adaptive else "retrying",
+        wait_time=wait_time, attempt=retry_count, max_attempts=max_retries,
         reason=(_wait_reason if _adaptive
                 else type(api_error).__name__ + (f" {_status_code}" if _status_code else "")),
     )

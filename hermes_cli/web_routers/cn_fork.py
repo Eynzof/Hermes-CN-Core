@@ -163,18 +163,20 @@ def _unique_upload_path(directory: Path, filename: str) -> Path:
 
 
 @router.post("/api/upload")
-async def upload_attachment(request: Request):
+async def upload_attachment(request: Request, profile: str | None = None):
     """Store a browser-selected attachment for the local dashboard UI.
 
-    Files are written under ``~/.hermes/uploads/<session_id>/`` and the absolute
+    Files are written under ``<profile_home>/uploads/<session_id>/`` and the absolute
     path is returned so the TUI gateway can attach images or reference files in a
     follow-up prompt.
 
-    [CN-fork] P-002 — downstream-only (upstream added it once, ``e7c3cd772``, then
-    reverted). The Desktop composer's paste/drop flow POSTs multipart here
-    (``web/src/lib/transport.ts``; ``src/commands/api_proxy.rs`` ``upload_file``).
+    [CN-fork] P-002 / P-202 — honors explicit ``profile`` query/form selector as well
+    as ``native_profile_scope`` (via ``resolve_upload_home``) so multi-profile uploads
+    land inside the owning profile's home without recreating deleted profiles. Enforces
+    ``native_http._own_profile`` on multipart ``profile`` fields under native-HTTP
+    grants and rejects conflicting query vs form ``profile`` selectors.
     """
-    from hermes_constants import get_hermes_home
+    from hermes_cli.staged_uploads import ensure_profile_subdir, resolve_upload_home
 
     length_raw = request.headers.get("content-length")
     try:
@@ -204,7 +206,43 @@ async def upload_attachment(request: Request):
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
 
-    upload_dir = get_hermes_home() / "uploads" / session_id
+    form_profile = fields.get("profile")
+    principal = getattr(request.state, "native_http_principal", None)
+    if principal is not None and form_profile is not None:
+        from hermes_cli.dashboard_auth.native_http import _own_profile
+
+        principal_profile_id = (
+            principal.get("profile_id")
+            if isinstance(principal, dict)
+            else getattr(principal, "profile_id", None)
+        )
+        try:
+            _own_profile(form_profile, principal_profile_id, current=True)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+
+    query_profile_clean = profile.strip() if isinstance(profile, str) and profile.strip() else None
+    form_profile_clean = (
+        form_profile.strip() if isinstance(form_profile, str) and form_profile.strip() else None
+    )
+    if (
+        query_profile_clean is not None
+        and form_profile_clean is not None
+        and query_profile_clean != form_profile_clean
+    ):
+        raise HTTPException(status_code=400, detail="Conflicting profile selectors")
+
+    effective_profile = (
+        query_profile_clean if query_profile_clean is not None else form_profile_clean
+    )
+    profile_home = resolve_upload_home(effective_profile)
+    uploads_root = ensure_profile_subdir(
+        profile_home,
+        "uploads",
+        denied="Upload directory permission denied",
+        failed="Could not create upload directory",
+    )
+    upload_dir = uploads_root / session_id
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     filename = _safe_upload_filename(str(upload.get("filename") or "attachment"))

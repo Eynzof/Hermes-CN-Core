@@ -197,6 +197,8 @@ const navigation: NavigationConfig = {
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-claude-code',
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-codex',
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use',
+                    'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-dsh',
+                    'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-gemini-cli',
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent',
                   ],
                 },

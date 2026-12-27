@@ -4467,7 +4467,7 @@ export interface ConfigSection {
 export interface RollbackListParams {
   session_id: string
   profile?: string | null
-  undo_since?: number | null
+  undo_since?: number | string | null
   undo_message_id?: number | null
 }
 export interface RollbackListResult {
@@ -4486,6 +4486,7 @@ export interface RollbackRestoreParams {
   file_path?: string | null
   profile?: string | null
   all?: boolean | null
+  skip_history_rewind?: boolean | null
 }
 /** ``agent/checkpoints/manager.py::restore`` outcome; ``history_removed`` is added for a full (non-file) restore that also rewound the live transcript. */
 export interface RollbackRestoreResult {

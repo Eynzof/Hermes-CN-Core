@@ -62,7 +62,8 @@ from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
-from typing import Optional
+from agent.checkpoints.undo_hint import checkpoint_taken_at
+from typing import Any, Optional
 
 from utils import env_int
 
@@ -915,6 +916,7 @@ class CheckpointManager:
         self.max_total_size_mb = max(0, int(max_total_size_mb))
         self.max_file_size_mb = max(0, int(max_file_size_mb))
         self._checkpointed_dirs: set[str] = set()
+        self._dir_checkpoints: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
     # Turn lifecycle
@@ -923,6 +925,14 @@ class CheckpointManager:
     def new_turn(self) -> None:
         """Reset per-turn dedup.  Call at the start of each agent iteration."""
         self._checkpointed_dirs.clear()
+        self._dir_checkpoints.clear()
+
+    def last_checkpoint_for(self, working_dir: str) -> Optional[dict[str, Any]]:
+        """Return ``{"hash", "cwd", "taken_at"}`` for the checkpoint taken or reused
+        for ``working_dir`` during this turn, or ``None`` if none succeeded."""
+        abs_dir = str(_normalize_path(working_dir))
+        info = self._dir_checkpoints.get(abs_dir)
+        return dict(info) if info is not None else None
 
     def unsupported_backend_reason(self, task_id: str = "default") -> Optional[str]:
         """Explain why host checkpoints are off limits for a container-backed session.
@@ -1629,6 +1639,13 @@ class CheckpointManager:
                 index_file=index_file,
             )
             if ok_diff:
+                taken = checkpoint_taken_at(working_dir, ref_commit)
+                taken_at = round(float(taken[0]), 6) if taken is not None else round(time.time(), 6)
+                self._dir_checkpoints[working_dir] = {
+                    "hash": ref_commit,
+                    "cwd": working_dir,
+                    "taken_at": taken_at,
+                }
                 logger.debug("Checkpoint skipped: no changes in %s", working_dir)
                 return False
         else:
@@ -1667,7 +1684,8 @@ class CheckpointManager:
 
         # Build commit (parent = current ref tip, if any). The body's exact take time lets a whole-tree
         # /rollback tell a turn after the snapshot from one before it in the same git second.
-        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}"
+        taken_at = round(time.time(), 6)
+        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {taken_at:.6f}"
         commit_args = ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
         if has_ref:
             commit_args = ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
@@ -1690,6 +1708,11 @@ class CheckpointManager:
             logger.debug("Checkpoint update-ref failed: %s", err)
             return False
 
+        self._dir_checkpoints[working_dir] = {
+            "hash": new_sha,
+            "cwd": working_dir,
+            "taken_at": taken_at,
+        }
         logger.debug("Checkpoint taken in %s: %s (%s)", working_dir, reason, new_sha[:8])
 
         # Count and size budgets share one failure boundary.

@@ -258,11 +258,18 @@ def _segment_prompt_page(db, session_id, row_id, limit, tool_preview_chars, extr
     return rows, counts["offset"], counts["total"]
 
 
+def _entry_checkpoint(raw_display_metadata):
+    meta = _decode_display_metadata(raw_display_metadata)
+    cp = meta.get("checkpoint") if isinstance(meta, dict) else None
+    return cp if isinstance(cp, dict) else None
+
+
 def get_session_timeline(db, session_id, *, limit=500, after_row_id=0):
     """Chronological prompts across the compression lineage /messages shows. Cursor is the first physical
     row id of a logical turn."""
     found = _lineage_read(db, session_id, lambda lineage: [
-        {"row_id": row["id"], "sort_id": first_id, "timestamp": row["timestamp"], "preview": preview}
+        {"row_id": row["id"], "sort_id": first_id, "timestamp": row["timestamp"], "preview": preview,
+         "checkpoint": _entry_checkpoint(row["display_metadata"])}
         for row, first_id in _lineage_display_rows(db, lineage, users_only=True) if (preview := _row_preview(db, row))])
     if found is not None:
         (prompts,) = found  # one display-set read: a whole list
@@ -272,9 +279,15 @@ def get_session_timeline(db, session_id, *, limit=500, after_row_id=0):
         rows, total = _segment_timeline(db, session_id, limit=limit, after_row_id=after_row_id)
     has_more = len(rows) > limit
     page = rows[:limit]
+    entries = []
+    for row in page:
+        entry = {"row_id": row["row_id"], "preview": row["preview"], "timestamp": row["timestamp"]}
+        cp = row["checkpoint"] if isinstance(row, dict) else _entry_checkpoint(row["display_metadata"])
+        if cp:
+            entry["checkpoint"] = cp
+        entries.append(entry)
     return {
-        "entries": [{"row_id": row["row_id"], "preview": row["preview"], "timestamp": row["timestamp"]}
-                    for row in page],
+        "entries": entries,
         "pagination": {"limit": limit, "after_row_id": after_row_id, "returned": len(page),
                        "total": total, "has_more": has_more,
                        "next_cursor": page[-1]["sort_id"] if has_more else None},
@@ -296,14 +309,14 @@ def _segment_timeline(db, session_id, *, limit, after_row_id):
         _register_functions(db, conn)
         sql = _display_rows_sql(conn, session_id, users_only=True) + """,
             prompts AS MATERIALIZED (
-                SELECT row_id, sort_id, m.timestamp,
+                SELECT row_id, sort_id, m.timestamp, m.display_metadata,
                        timeline_preview(m.content, m.display_kind, m._compressed_summary, m.display_metadata) AS preview
                 FROM display_rows JOIN messages m ON m.id = row_id
             ), eligible AS MATERIALIZED (SELECT * FROM prompts WHERE preview <> '')
         """
         params = {"sid": session_id, "after": after_row_id, "limit": limit + 1}
         rows = conn.execute(sql + """
-            SELECT row_id, sort_id, timestamp, preview, (SELECT COUNT(*) FROM eligible) AS total
+            SELECT row_id, sort_id, timestamp, display_metadata, preview, (SELECT COUNT(*) FROM eligible) AS total
             FROM eligible WHERE sort_id > :after ORDER BY sort_id LIMIT :limit
         """, params).fetchall()
         total = rows[0]["total"] if rows else conn.execute(

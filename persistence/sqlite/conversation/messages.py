@@ -26,7 +26,9 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
-from ._store.api_content import set_latest_user_api_content, set_message_api_content
+from ._store.api_content import (
+    merge_message_display_metadata, set_latest_user_api_content, set_message_api_content,
+)
 from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
     restore_compression_failure_cooldown_row,
@@ -451,6 +453,12 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return bool(set_user_message_content(holder, session_id, message_id, content, metadata))
 
+    def merge_message_display_metadata(self, session_id: SessionId, message_id: MessageId,
+                                       display_metadata: Mapping[str, JsonValue]) -> bool:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return bool(merge_message_display_metadata(holder, session_id, message_id, display_metadata))
+
     def deactivate_message(self, session_id: SessionId, message_id: MessageId) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -631,7 +639,8 @@ class SQLiteMessageRepository:
             result = timeline.get_session_timeline(holder, session_id, limit=limit, after_row_id=after_row_id)
         page = result["pagination"]
         return SessionTimeline(
-            entries=tuple(TimelineEntry(row_id=MessageId(e["row_id"]), preview=e["preview"], timestamp=e["timestamp"])
+            entries=tuple(TimelineEntry(row_id=MessageId(e["row_id"]), preview=e["preview"], timestamp=e["timestamp"],
+                                        checkpoint=e.get("checkpoint"))
                           for e in result["entries"]),
             limit=page["limit"], after_row_id=page["after_row_id"], returned=page["returned"], total=page["total"],
             has_more=page["has_more"], next_cursor=page["next_cursor"])

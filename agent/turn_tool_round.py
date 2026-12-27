@@ -241,6 +241,8 @@ def run_tool_round(
         with suppress(Exception):
             agent.tool_calls_committed_callback(assistant_msg)
 
+    # Keep the live message list visible to tool preflight hooks (e.g. turn checkpoint binding).
+    agent._session_messages = messages
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 

@@ -1139,13 +1139,19 @@ def _(rid, params: dict) -> dict:
 
 @_rpc("rollback.list", live_session=True, fail_code=5020)
 def _(rid, params: dict, session) -> dict:
+    if invalid := _tools_mod("tui_gateway.checkpoints").validate_rollback_list_params(params):
+        return _err(rid, 4001, "invalid_params", data=invalid)  # ty: ignore[unresolved-reference]
+
     def go(mgr, cwd):
         if not mgr.enabled:
             return _ok(rid, {"enabled": False, "checkpoints": []})
         # The TUI renders ``message``; the manager calls it ``reason``.
         rows = [{"hash": c.get("hash", ""), "timestamp": c.get("timestamp", ""), "message": c.get("reason", "")}
                 for c in mgr.list_checkpoints(cwd)]
-        return _ok(rid, {"enabled": True, "checkpoints": rows})
+        payload = {"enabled": True, "checkpoints": rows}
+        if hint := _tools_mod("tui_gateway.checkpoints").undo_hint_for_rollback_list(session, mgr, cwd, params):
+            payload["undo_hint"] = hint
+        return _ok(rid, payload)
     return _with_checkpoints(session, go)
 
 
@@ -1154,9 +1160,11 @@ def _(rid, params: dict, session) -> dict:
     target, file_path = params.get("hash", ""), params.get("file_path", "")
     if not target:
         return _err(rid, 4014, "hash required")
-    if params.get("all") is not None and not isinstance(params["all"], bool):  # the owner's rule: null is omitted
-        return _err(rid, 4001, "invalid_params",
-                    data={"reason": "invalid_params", "field": "all", "detail": "must be a boolean"})
+    for bool_field in ("all", "skip_history_rewind"):
+        if params.get(bool_field) is not None and not isinstance(params[bool_field], bool):  # the owner's rule: null is omitted
+            return _err(rid, 4001, "invalid_params",
+                        data={"reason": "invalid_params", "field": bool_field, "detail": "must be a boolean"})
+    skip_history_rewind = params.get("skip_history_rewind") is True
     # Full-history rollback mutates session history → rejected mid-turn (prompt.submit
     # would drop the agent's output or clobber it). File-scoped only touches disk.
     if not file_path and session.get("running"):
@@ -1167,10 +1175,14 @@ def _(rid, params: dict, session) -> dict:
             return {"success": False, "error": reason}
         # A whole-tree restore keeps the user's hand-edits unless ``all`` (main's --all), as on the owner.
         commit = _resolve_checkpoint_hash(mgr, cwd, target)
-        taken = _tools_mod("agent.checkpoints.undo_hint").checkpoint_taken_at(cwd, commit)
+        taken = (None if (file_path or skip_history_rewind)
+                 else _tools_mod("agent.checkpoints.undo_hint").checkpoint_taken_at(cwd, commit))
         result = mgr.restore(cwd, commit, file_path=file_path or None,
                              safe=not file_path and params.get("all") is not True)
         if result.get("success") and not file_path:
+            if skip_history_rewind:
+                result["history_removed"] = 0
+                return result
             removed = 0
             with session["history_lock"]:
                 history, user_indices = _user_turn_indices(session)

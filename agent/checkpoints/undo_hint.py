@@ -42,6 +42,53 @@ def _epoch(value) -> Optional[float]:
     return None
 
 
+def parse_undo_since_param(value) -> tuple[bool, Optional[float]]:
+    """Validate an RPC ``undo_since`` argument (Unix seconds or ISO-8601 string).
+
+    Returns ``(is_valid, epoch_seconds_or_none)``. Booleans, non-finite numbers,
+    and malformed timestamp strings are rejected (``(False, None)``).
+    """
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return False, None
+        return True, (float(value) if value > 0 else None)
+    if isinstance(value, str):
+        parsed = _epoch(value)
+        return (True, parsed) if parsed is not None else (False, None)
+    return False, None
+
+
+def resolve_undo_list_span(undo_since, undo_message_id: Optional[int], history_rows=()) -> Optional[float]:
+    """Compute the ``rollback.list`` undo span start from ``undo_since`` and/or ``undo_message_id``.
+
+    When ``undo_message_id`` is provided, rows with ``_row_id < undo_message_id`` form the kept prefix
+    that bounds the span from below; when ``undo_since`` is omitted, the timestamp of the row with
+    ``_row_id == undo_message_id`` supplies the span start.
+    """
+    if undo_since is None and undo_message_id is None:
+        return None
+    kept: list[dict] = []
+    target_ts = undo_since
+    if undo_message_id is not None:
+        for msg in history_rows or ():
+            if not isinstance(msg, dict):
+                continue
+            rid = msg.get("_row_id") if "_row_id" in msg else msg.get("row_id")
+            if isinstance(rid, bool) or not isinstance(rid, int):
+                continue
+            if rid < undo_message_id:
+                kept.append(msg)
+            elif target_ts is None and rid == undo_message_id:
+                target_ts = msg.get("timestamp")
+    if target_ts is None:
+        return None
+    return undo_span_start(target_ts, kept)
+
+
 def undo_span_start(target_timestamp, kept_history=()) -> Optional[float]:
     """When the undone span began: the undone user message's stamp, or the newest kept message's when that is
     later. A gateway stamps a message with its platform send time, so a prompt queued while the previous turn

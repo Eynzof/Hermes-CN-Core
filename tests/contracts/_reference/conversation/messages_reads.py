@@ -321,8 +321,13 @@ class MessageReadsMixin(MessageBase):
         following = [entry for entry in prompts if entry[0] > after_row_id][:limit + 1]
         has_more = len(following) > limit
         page = following[:limit]
+        def _cp(meta):
+            cp = meta.get("checkpoint") if isinstance(meta, dict) else None
+            return dict(cp) if isinstance(cp, dict) else None
+
         return SessionTimeline(
-            entries=tuple(TimelineEntry(row_id=MessageId(row.id), preview=preview, timestamp=row.epoch) for _slot, row, preview in page),
+            entries=tuple(TimelineEntry(row_id=MessageId(row.id), preview=preview, timestamp=row.epoch,
+                                        checkpoint=_cp(row.message.display_metadata)) for _slot, row, preview in page),
             limit=limit, after_row_id=after_row_id, returned=len(page), total=len(prompts), has_more=has_more,
             next_cursor=page[-1][0] if has_more else None)
 

@@ -2,9 +2,10 @@
 
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, Mapping
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import _encode_content
+from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META
+from persistence.sqlite.conversation._store.messages import _encode_content, _encode_display_metadata
 
 
 def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: Any, api_content: str) -> int:
@@ -59,3 +60,21 @@ def set_message_api_content(
         "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "
         "AND role = 'user' AND active = 1 AND content IS ?",
         (_scrub_surrogates(api_content), row_id, session_id, _encode_content(content)))
+
+
+def merge_message_display_metadata(
+    holder: StoreHolder, session_id: str, row_id: int, display_metadata: Mapping[str, Any]
+) -> int:
+    """Merge-patch ``display_metadata`` onto one active ``user`` row without altering ``content``
+    or ``api_content`` (prompt-cache safe; existing keys such as reactions survive)."""
+    if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
+        return 0
+    if not isinstance(display_metadata, Mapping) or not display_metadata:
+        return 0
+    encoded = _encode_display_metadata(dict(display_metadata))
+    if encoded is None:
+        return 0
+    return holder._write_rowcount(
+        f"UPDATE messages SET display_metadata = {_MERGE_DISPLAY_META} "
+        "WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
+        (encoded, row_id, session_id))

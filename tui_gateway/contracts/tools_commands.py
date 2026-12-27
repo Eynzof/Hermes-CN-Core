@@ -377,11 +377,12 @@ method("config.show", params=ConfigShowParams, result=ConfigShowResult,
 class RollbackListParams(Params):
     session_id: str
     profile: str | None = None
-    # Epoch seconds an /undo's span began (``agent/checkpoints/undo_hint.py::undo_span_start``): the result
-    # then carries ``undo_hint`` naming the files that span changed.
-    undo_since: float | None = None
+    # Epoch seconds or ISO-8601 timestamp an /undo's span began (``agent/checkpoints/undo_hint.py::undo_span_start``):
+    # the result then carries ``undo_hint`` naming the files that span changed.
+    undo_since: float | str | None = None
     # The rewound user row's id (``session.mutate`` rewind's ``target_message.id``): the kept rows before it
-    # bound the span, so a turn another viewer starts after the rewind cannot move it.
+    # bound the span, so a turn another viewer starts after the rewind cannot move it (and resolves the
+    # row's timestamp when ``undo_since`` is omitted).
     undo_message_id: int | None = None
 
 
@@ -409,6 +410,10 @@ class RollbackRestoreParams(Params):
     # A whole-tree restore keeps the user's hand-edits (``CheckpointManager.restore(safe=True)``, as the
     # gateway text command and the in-process CLI do); ``all`` reverts them too (main's ``--all``).
     all: bool | None = None
+    # CN fork (P-190): restore disk files only and return ``history_removed: 0`` without rewinding
+    # the newest turn, so callers orchestrating multi-turn rewind (``session.undo`` / ``session.edit``)
+    # avoid double-rewinding the latest turn.
+    skip_history_rewind: bool | None = None
 
 
 class RollbackRestoreResult(_Open):

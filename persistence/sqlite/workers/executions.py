@@ -242,6 +242,11 @@ class SQLiteWorkerExecutionRepository:
             payload['display_metadata'] = dict(display_metadata)
         return int(self._value('session.user_content', payload, epoch, execution_id, session_id, generation, sequence))
 
+    def merge_message_display_metadata(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, display_metadata: Mapping[str, JsonValue]) -> int:
+        payload: dict[str, Any] = {'row_id': row_id, 'display_metadata': dict(display_metadata)}
+        return int(self._value('session.message_display_metadata', payload, epoch, execution_id, session_id,
+                               generation, sequence))
+
     def create_session(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, **fields: Unpack[WorkerSessionCreate]) -> SessionId:
         _key_set(fields, _CREATE_KEYS, frozenset({'source'}))
         return SessionId(self._value('session.create', dict(fields), epoch, execution_id, session_id, generation,

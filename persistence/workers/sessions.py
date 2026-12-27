@@ -169,6 +169,10 @@ class WorkerSessionVerbs(Protocol):
         """``session.user_content``: rewrite the content of the active user row ``row_id`` of this session; the rows changed, 0 or 1. With ``display_metadata`` (sent as the payload key ``display_metadata``) it is merge-patched into the row's display metadata (its keys win, a ``None`` value removes the key, other keys stay) and its ``api_content`` cleared; a payload key other than ``row_id``, ``content`` and ``display_metadata`` is ``invalid_params``."""
         ...
 
+    def merge_message_display_metadata(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, display_metadata: Mapping[str, JsonValue]) -> int:
+        """``session.message_display_metadata``: merge-patch ``display_metadata`` onto the active user row ``row_id`` of this session without altering ``content`` or ``api_content``; the rows changed, 0 or 1."""
+        ...
+
     def create_session(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, **fields: Unpack[WorkerSessionCreate]) -> SessionId:
         """``session.create``: the row must exist with the same ``source`` and every non-None identity facet equal to the stored one (``permission_denied``); text keys must be strings and ``model_config`` keys within the constructor set (``invalid_params``). The keep-existing upsert fills unset facets (a retired id is ``not_found``); on an owner-reserved child row (``_delegate_from``) the constructor keys merge beside the marker. Returns ``session_id``."""
         ...

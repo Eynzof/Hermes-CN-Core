@@ -120,9 +120,10 @@ def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effe
     if is_nt_namespace_path(file_path):
         return
     resolved_path = _resolve_path_for_task(file_path, effective_task_id or "default")
-    agent._checkpoint_mgr.ensure_checkpoint(
-        agent._checkpoint_mgr.get_working_dir_for_path(str(resolved_path)), f"before {function_name}",
-    )
+    working_dir = agent._checkpoint_mgr.get_working_dir_for_path(str(resolved_path))
+    agent._checkpoint_mgr.ensure_checkpoint(working_dir, f"before {function_name}")
+    from agent.checkpoints.turn_binding import bind_turn_checkpoint
+    bind_turn_checkpoint(agent, working_dir)
 
 
 _MAX_TOOL_WORKERS = 8  # concurrent worker threads per batch
@@ -1054,14 +1055,9 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
     with contextlib.suppress(Exception):
         if function_name in {"write_file", "patch"}:
             _ensure_file_checkpoint(agent, function_name, function_args, effective_task_id)
-        elif function_name == "terminal":
-            command = function_args.get("command", "")
-            if _is_destructive_command(command):
-                from terminal_backends.workspace_paths import container_backend_for_task
-                if container_backend_for_task(effective_task_id or "default") is None:
-                    from agent.runtime_cwd import scope_terminal_cwd
-                    cwd = function_args.get("workdir") or scope_terminal_cwd() or os.getcwd()
-                    agent._checkpoint_mgr.ensure_checkpoint(cwd, f"before terminal: {command[:60]}")
+        elif function_name == "terminal" and _is_destructive_command(function_args.get("command", "")):
+            from agent.checkpoints.turn_binding import ensure_terminal_checkpoint
+            ensure_terminal_checkpoint(agent, function_args, effective_task_id)
 
 
 def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata, blocked: bool) -> None:

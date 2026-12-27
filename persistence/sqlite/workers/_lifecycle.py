@@ -202,6 +202,23 @@ def worker_user_content(holder, conn, session_id, payload):
          _row_id(payload), session_id)).rowcount}
 
 
+def worker_message_display_metadata(holder, conn, session_id, payload):
+    """Merge-patch ``display_metadata`` onto ONE active user row without touching ``content`` or ``api_content``."""
+    if set(payload) != {'row_id', 'display_metadata'} or not isinstance(payload['display_metadata'], dict):
+        raise AuthorityRefusal('invalid_params')
+    row_id = _row_id(payload)
+    if not payload['display_metadata']:
+        return {'value': 0}
+    from ..conversation._store.messages import _encode_display_metadata
+    encoded = _encode_display_metadata(payload['display_metadata'])
+    if encoded is None:
+        return {'value': 0}
+    return {'value': conn.execute(
+        f"UPDATE messages SET display_metadata={_MERGE_DISPLAY_META} "
+        "WHERE id=? AND session_id=? AND role='user' AND active=1",
+        (encoded, row_id, session_id)).rowcount}
+
+
 WORKER_LIFECYCLE_HANDLERS = {
     'session.title': worker_title,
     'session.title_source': worker_title_source,
@@ -212,6 +229,7 @@ WORKER_LIFECYCLE_HANDLERS = {
     'session.api_content': worker_api_content,
     'session.message_api_content': worker_message_api_content,
     'session.user_content': worker_user_content,
+    'session.message_display_metadata': worker_message_display_metadata,
     'session.create': worker_create,
     'session.end': worker_end,
     'session.lifecycle': worker_lifecycle,

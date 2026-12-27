@@ -360,6 +360,63 @@ def _keychain_mirror_command(account: str, payload: dict[str, Any]) -> tuple[lis
     return ["security", "-i"], line
 
 
+def _claude_code_keychain_item_exists() -> bool:
+    """Existence-only macOS Keychain check for Claude Code credentials (never passes ``-w`` or ``-g``).
+
+    Used by passive UI/picker status probes so opening onboarding or ``/model`` never exports
+    secret payloads or triggers macOS Keychain ACL authorization prompts.
+    """
+    if platform.system() != "Darwin":
+        return False
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        logger.debug("Keychain: existence probe unavailable or timed out")
+        return False
+    return result.returncode == 0
+
+
+def probe_claude_code_credentials_status() -> Optional[dict[str, Any]]:
+    """Zero-secret existence/validity probe for passive Claude Code status surfaces.
+
+    Honours ``auth.adopt_external_logins: false``. Checks the credentials file's non-secret
+    metadata first (never returning token strings), then falls back to an existence-only
+    macOS Keychain lookup without ``-w``.
+    """
+    from agent.credential_sources import adopt_external_logins_enabled
+
+    if not adopt_external_logins_enabled():
+        return None
+    data = _load_json_if_exists(claude_code_credentials_path(), "~/.claude/.credentials.json")
+    if isinstance(data, dict):
+        oauth = data.get("claudeAiOauth") or data.get("claude.ai_oauth")
+        if isinstance(oauth, dict) and bool(oauth.get("accessToken")):
+            expires_at = _stored_expires_at_ms(oauth.get("expiresAt"))
+            valid = int(time.time() * 1000) < (expires_at - 60_000) if expires_at else True
+            if valid:
+                return {
+                    "source": "claude_code_credentials_file",
+                    "source_label": "~/.claude/.credentials.json",
+                    "expires_at": expires_at,
+                    "has_refresh_token": bool(oauth.get("refreshToken")),
+                }
+    if _claude_code_keychain_item_exists():
+        return {
+            "source": "macos_keychain",
+            "source_label": f"macOS Keychain ({_CLAUDE_CODE_KEYCHAIN_SERVICE})",
+            "expires_at": None,
+            "has_refresh_token": True,
+        }
+    return None
+
+
 def _read_claude_code_credentials_from_keychain() -> Optional[dict[str, Any]]:
     """Read the "Claude Code-credentials" macOS Keychain entry (Claude Code >=2.1.114)."""
     payload = _read_claude_code_keychain_payload()

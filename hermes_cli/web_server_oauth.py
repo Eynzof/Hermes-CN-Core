@@ -166,17 +166,21 @@ def _anthropic_oauth_status() -> dict[str, Any]:
 def _claude_code_only_status() -> dict[str, Any]:
     """Claude Code CLI credentials as their own entry, independent of the Anthropic card.
 
-    Connected follows the same local validity gate as Anthropic resolution. A
-    persisted access token that has already expired is not a usable login.
+    Uses the existence/metadata-only probe so passive dashboard status polling never
+    invokes ``security ... -w`` or exposes secret token previews.
     """
     try:
-        from agent.anthropic_credentials import (
-            is_claude_code_token_valid,
-            read_claude_code_credentials,
-        )
-        creds = read_claude_code_credentials()
-        if creds and is_claude_code_token_valid(creds):
-            return _token_status("claude_code_cli", "~/.claude/.credentials.json", creds)
+        from agent.anthropic_credentials import probe_claude_code_credentials_status
+        status = probe_claude_code_credentials_status()
+        if status:
+            return {
+                "logged_in": True,
+                "source": "claude_code_cli",
+                "source_label": status["source_label"],
+                "token_preview": "",
+                "expires_at": status["expires_at"],
+                "has_refresh_token": status["has_refresh_token"],
+            }
     except Exception:
         pass
     return dict(_LOGGED_OUT)

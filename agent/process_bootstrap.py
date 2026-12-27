@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from hermes_bootstrap import _happy_eyeballs_create_connection
 from utils import base_url_hostname, normalize_proxy_url
-from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy
+from agent.proxy_bypass import first_proxy_env_value, is_loopback_host, should_bypass_proxy, split_host_port
 from agent.thread_scoped_output import _ThreadRoutingStream
 
 
@@ -175,13 +175,17 @@ def _get_proxy_from_env() -> Optional[str]:
 
 
 def _get_proxy_for_base_url(base_url: Optional[str]) -> Optional[str]:
-    """Env-configured proxy unless NO_PROXY excludes this base URL (same matcher as the
-    gateway adapters: CIDR, ``*.`` wildcards and host:port entries all count)."""
+    """Env-configured proxy unless the target is loopback or NO_PROXY excludes this base URL
+    (same matcher as the gateway adapters: CIDR, ``*.`` wildcards and host:port entries all count)."""
     proxy = _get_proxy_from_env()
     if not (proxy and base_url):
         return proxy
     raw = base_url.strip()
-    return None if should_bypass_proxy(raw if "://" in raw else f"//{raw}") else proxy
+    target = raw if "://" in raw else f"//{raw}"
+    host, _ = split_host_port(target)
+    if is_loopback_host(host):
+        return None
+    return None if should_bypass_proxy(target) else proxy
 
 
 def _shared_transport_cls():

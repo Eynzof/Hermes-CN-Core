@@ -826,3 +826,43 @@ def test_smoke_runtime_no_respawn_verifies_dashboard_rendezvous(tmp_path):
     # Valid non-empty token + matching record succeeds.
     (lock_dir / "host-serve.json").write_text(json.dumps(record), encoding="utf-8")
     verify_dashboard_rendezvous(lock_dir, port=9119, pid=4242)
+
+
+def test_runtime_workflow_p0_caching_scoping_and_platform_plan():
+    """Verify P0 release-runtime optimizations preserve signing and release invariants."""
+    workflow = yaml.safe_load(_workflow_text())
+    build = workflow["jobs"]["build"]
+    # Signing key must not sit in job-level env (least-privilege scoping).
+    assert "RUNTIME_SIGN_PRIVATE_KEY_PEM" not in (build.get("env") or {})
+    scoped_steps = [
+        step["name"]
+        for step in build["steps"]
+        if "RUNTIME_SIGN_PRIVATE_KEY_PEM" in (step.get("env") or {})
+    ]
+    assert scoped_steps == ["Resolve runtime version + channel", "Sign manifest"]
+
+    # Explicit uv, Intel OpenSSL, and Intel cryptography wheel caches exist.
+    step_names = [step.get("name") for step in build["steps"]]
+    assert "Cache release uv downloads and wheels" in step_names
+    assert "Cache Intel macOS static OpenSSL" in step_names
+    assert "Cache Intel macOS cryptography wheel" in step_names
+    assert "Verify Intel crypto linkage and compatibility" in step_names
+
+    # macOS signing skips inline Node smoke; Node V8/WASM smoke runs outside Apple signing env.
+    sign_script = _workflow_step_script("build", "Sign macOS runtime payload")
+    assert "--skip-node-smoke" in sign_script
+    node_smoke = _workflow_step_script("build", "Verify bundled Node runtime + TUI")
+    assert "WebAssembly.Module" in node_smoke
+
+    # Windows uses fast multithreaded 7z with Compress-Archive fallback, and artifact upload skips double-deflate.
+    zip_script = _workflow_step_script("build", "Zip artifact")
+    assert "7z a -tzip -mx=1 -mmt=on" in zip_script
+    assert "Compress-Archive" in zip_script
+    upload_step = next(s for s in build["steps"] if s.get("name") == "Upload artifacts")
+    assert upload_step["with"]["compression-level"] == 0
+
+    # Platform dispatch planner keeps tag pushes and recovery dispatches locked to all 4 platforms.
+    assert "plan" in workflow["jobs"]
+    plan_script = _workflow_step_script("plan", "Plan runtime build matrix")
+    assert 'if event != "workflow_dispatch" or recovery:' in plan_script
+    assert workflow["jobs"]["release"]["if"] == "needs.plan.outputs.run_release_join == 'true'"

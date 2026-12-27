@@ -1,7 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-runtime_dir="${1:?usage: scripts/sign_macos_runtime_payload.sh <runtime-dir>}"
+skip_node_smoke=0
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-node-smoke)
+      skip_node_smoke=1
+      shift
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+runtime_dir="${positional[0]:?usage: scripts/sign_macos_runtime_payload.sh [--skip-node-smoke] <runtime-dir>}"
 runtime_dir="${runtime_dir%/}"
 identity="${APPLE_SIGNING_IDENTITY:-}"
 
@@ -74,6 +94,19 @@ if [[ ! -f "$node_binary" || ! -x "$node_binary" || -L "$node_binary" ]] || ! is
   exit 1
 fi
 
+detect_verify_jobs() {
+  local ncpu=4
+  if command -v sysctl >/dev/null 2>&1; then
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  fi
+  if [[ "$ncpu" -gt 8 ]]; then
+    ncpu=8
+  elif [[ "$ncpu" -lt 1 ]]; then
+    ncpu=1
+  fi
+  printf '%s\n' "$ncpu"
+}
+
 sign_path() {
   local path="$1"
   local path_sign_args=("${sign_args[@]}")
@@ -93,47 +126,104 @@ sign_path() {
   codesign "${path_sign_args[@]}" "$path"
 }
 
-verify_path() {
-  local path="$1"
-  codesign --verify --strict --verbose=2 "$path"
-  local actual expected
-  actual="$(codesign -d --entitlements - --xml "$path" 2>/dev/null)"
-  if [[ "$path" == "$node_binary" ]]; then
-    expected="$node_entitlements"
-  elif [[ "$path" == "$main_binary" ]]; then
-    expected="$entitlements_file"
-  elif [[ -z "$actual" ]]; then
-    return
-  else
-    echo "Unexpected entitlements on $path" >&2
-    return 1
-  fi
-  python3 -c '
-import plistlib, sys
-from pathlib import Path
-actual = sys.stdin.buffer.read().strip()
-if not actual or plistlib.loads(actual) != plistlib.loads(Path(sys.argv[1]).read_bytes()):
-    sys.exit(f"Incorrect entitlements on {sys.argv[2]}")
-' "$expected" "$path" <<< "$actual"
-}
-
 echo "Signing macOS runtime payload with identity: $identity"
 echo "Runtime payload: $runtime_dir"
 echo "Runtime main executable: $main_binary"
 echo "Entitlements: $entitlements_file"
 
-macho_count=0
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+all_machos="$tmp_dir/all_machos.nul"
+leaf_machos="$tmp_dir/leaf_machos.nul"
+
+# Single-pass Mach-O inventory: when using system /usr/bin/file, filter by
+# 4-byte Mach-O magic in Python (avoiding thousands of `file` forks on .py/.js
+# files) and confirm ambiguous 0xCAFEBABE hits via a single batch `file` call.
+# When a mock `file` is earlier on PATH (unit tests), defer to `is_macho`.
+file_bin="$(command -v file || true)"
+if [[ "$file_bin" == "/usr/bin/file" ]]; then
+  python3 - "$runtime_dir" "$all_machos" <<'PY'
+import os
+import struct
+import subprocess
+import sys
+
+root, out_path = sys.argv[1], sys.argv[2]
+MACHO_THIN = {
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+}
+MACHO_FAT = {
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+}
+
+confirmed = []
+ambiguous = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        if os.path.islink(full):
+            continue
+        try:
+            with open(full, "rb") as fh:
+                head = fh.read(8)
+        except OSError:
+            continue
+        if len(head) < 4:
+            continue
+        magic = head[:4]
+        if magic in MACHO_THIN:
+            confirmed.append(full)
+        elif magic in MACHO_FAT and len(head) >= 8:
+            nfat = struct.unpack(">I", head[4:8])[0]
+            if 1 <= nfat <= 32:
+                ambiguous.append(full)
+
+if ambiguous:
+    proc = subprocess.run(["file", "-b", "--", *ambiguous], capture_output=True, text=True, check=True)
+    for item, desc in zip(ambiguous, proc.stdout.splitlines()):
+        if "Mach-O" in desc:
+            confirmed.append(item)
+
+confirmed.sort()
+with open(out_path, "wb") as out:
+    for item in confirmed:
+        out.write(item.encode("utf-8") + b"\0")
+PY
+else
+  : > "$all_machos"
+  while IFS= read -r -d '' path; do
+    if is_macho "$path"; then
+      printf '%s\0' "$path" >> "$all_machos"
+    fi
+  done < <(find "$runtime_dir" -type f -print0)
+fi
+
+# Separate independent leaf non-framework Mach-O files (signed with bounded
+# concurrency) from entitled executables (signed explicitly after frameworks).
+: > "$leaf_machos"
+leaf_count=0
 while IFS= read -r -d '' path; do
   if inside_framework "$path"; then
     continue
   fi
-  if is_macho "$path"; then
-    sign_path "$path"
-    macho_count=$((macho_count + 1))
+  if [[ "$path" == "$main_binary" || "$path" == "$node_binary" ]]; then
+    continue
   fi
-done < <(find "$runtime_dir" -type f -print0)
+  printf '%s\0' "$path" >> "$leaf_machos"
+  leaf_count=$((leaf_count + 1))
+done < "$all_machos"
 
-echo "Signed $macho_count non-framework Mach-O files."
+sign_jobs="${HERMES_CODESIGN_JOBS:-4}"
+if [[ "$leaf_count" -gt 0 ]]; then
+  xargs -0 -P "$sign_jobs" -n 1 codesign "${sign_args[@]}" < "$leaf_machos"
+fi
 
 framework_count=0
 while IFS= read -r -d '' framework; do
@@ -141,20 +231,86 @@ while IFS= read -r -d '' framework; do
   framework_count=$((framework_count + 1))
 done < <(find "$runtime_dir" -type d -name '*.framework' -print0 | sort -z -r)
 
+# Sign entitled executables last (inside-out order).
+sign_path "$node_binary"
+sign_path "$main_binary"
+macho_count=$((leaf_count + 2))
+
+echo "Signed $macho_count non-framework Mach-O files (leaf_jobs=$sign_jobs)."
 echo "Signed $framework_count framework bundles."
 
-while IFS= read -r -d '' framework; do
-  verify_path "$framework"
-done < <(find "$runtime_dir" -type d -name '*.framework' -print0 | sort -z)
+# Verify every framework and every Mach-O file (signature + exact entitlements)
+# in bounded parallel threads inside a single Python process.
+verify_jobs="$(detect_verify_jobs)"
+frameworks_list="$tmp_dir/frameworks.nul"
+find "$runtime_dir" -type d -name '*.framework' -print0 | sort -z > "$frameworks_list"
 
-while IFS= read -r -d '' path; do
-  if is_macho "$path"; then
-    verify_path "$path"
-  fi
-done < <(find "$runtime_dir" -type f -print0)
+python3 - "$frameworks_list" "$all_machos" "$main_binary" "$node_binary" "$entitlements_file" "$node_entitlements" "$verify_jobs" <<'PY'
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
 
-# --version does not start V8. Exercise the signed executable and its launchers.
-"$node_binary" <<'JS'
+frameworks_file, machos_file, main_bin, node_bin, main_ent_path, node_ent_path, jobs_raw = sys.argv[1:8]
+max_workers = max(1, int(jobs_raw))
+
+main_expected = plistlib.loads(Path(main_ent_path).read_bytes())
+node_expected = plistlib.loads(Path(node_ent_path).read_bytes())
+
+
+def read_nul(path: str) -> list[str]:
+    raw = Path(path).read_bytes()
+    return [entry.decode("utf-8") for entry in raw.split(b"\0") if entry]
+
+
+def verify_one(target: str) -> None:
+    verify_proc = subprocess.run(
+        ["codesign", "--verify", "--strict", "--verbose=2", target],
+        capture_output=True,
+        text=True,
+    )
+    if verify_proc.returncode != 0:
+        raise RuntimeError(
+            f"codesign verify failed on {target}: {verify_proc.stderr.strip() or verify_proc.stdout.strip()}"
+        )
+    ent_proc = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", target],
+        capture_output=True,
+    )
+    actual = ent_proc.stdout.strip()
+    if target == node_bin:
+        expected = node_expected
+    elif target == main_bin:
+        expected = main_expected
+    else:
+        if actual:
+            raise RuntimeError(f"Unexpected entitlements on {target}")
+        return
+
+    if not actual or plistlib.loads(actual) != expected:
+        raise RuntimeError(f"Incorrect entitlements on {target}")
+
+
+targets = read_nul(frameworks_file) + read_nul(machos_file)
+errors = []
+with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    futures = {pool.submit(verify_one, item): item for item in targets}
+    for future in as_completed(futures):
+        try:
+            future.result()
+        except Exception as exc:
+            errors.append(str(exc))
+
+if errors:
+    for err in sorted(errors):
+        print(err, file=sys.stderr)
+    sys.exit(1)
+PY
+
+if [[ "$skip_node_smoke" -eq 0 ]]; then
+  # --version does not start V8. Exercise the signed executable and its launchers.
+  "$node_binary" <<'JS'
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 let count = 0
@@ -168,8 +324,9 @@ assert.equal(crypto.createHash('sha256').update('abc').digest('hex'),
 const wasm = Buffer.from('0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b', 'hex')
 assert.equal(new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports.run(), 42)
 JS
-node_bin_dir="$(cd "$runtime_dir/node/bin" && pwd)"
-PATH="$node_bin_dir" "$node_bin_dir/npm" --version
-PATH="$node_bin_dir" "$node_bin_dir/npx" --version
+  node_bin_dir="$(cd "$runtime_dir/node/bin" && pwd)"
+  PATH="$node_bin_dir" "$node_bin_dir/npm" --version
+  PATH="$node_bin_dir" "$node_bin_dir/npx" --version
+fi
 
 echo "macOS runtime payload signing verification passed."

@@ -57,19 +57,73 @@ on:
         default: macos-15
         type: choice
         options: [macos-15, hermes-release-arm64]
+      platforms:
+        description: "Platforms to build on manual dispatch (all = 4 platforms; daily = win32-x64 + darwin-arm64; tag pushes always build all 4)"
+        required: false
+        default: all
+        type: choice
+        options: [all, daily, darwin-arm64, win32-x64, linux-x64, darwin-x64]
 
 permissions:
-  contents: write  # needed to create the Release + upload assets
-  actions: read    # download the pinned Intel dependency on a cache miss
+  contents: read
 
 concurrency:
   group: runtime-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      run_release_join: ${{ steps.plan.outputs.run_release_join }}
+    steps:
+      - name: Plan runtime build matrix
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          DARWIN_ARM64_RUNNER: ${{ inputs.darwin_arm64_runner || 'macos-15' }}
+          RECOVERY_SHA: ${{ inputs.recovery_source_sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          event = os.environ["EVENT_NAME"]
+          mode = os.environ.get("PLATFORMS") or "all"
+          arm_runner = os.environ.get("DARWIN_ARM64_RUNNER") or "macos-15"
+          recovery = bool(os.environ.get("RECOVERY_SHA"))
+          # Tag pushes and recovery dispatches always build all 4 platforms.
+          if event != "workflow_dispatch" or recovery:
+              mode = "all"
+
+          all_targets = {
+              "win32-x64": {"runner": "windows-latest", "platform": "win32", "arch": "x64", "ext": ".exe"},
+              "darwin-arm64": {"runner": arm_runner, "platform": "darwin", "arch": "arm64", "ext": ""},
+              "darwin-x64": {"runner": "macos-15-intel", "platform": "darwin", "arch": "x64", "ext": ""},
+              "linux-x64": {"runner": "ubuntu-22.04", "platform": "linux", "arch": "x64", "ext": ""},
+          }
+          if mode == "all":
+              keys = ["win32-x64", "darwin-arm64", "darwin-x64", "linux-x64"]
+          elif mode == "daily":
+              keys = ["win32-x64", "darwin-arm64"]
+          else:
+              keys = [mode]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("matrix=" + json.dumps({"include": [all_targets[k] for k in keys]}) + "\n")
+              out.write(f"run_release_join={'true' if mode == 'all' else 'false'}\n")
+          PY
+
   build:
+    needs: plan
+    permissions:
+      contents: read
+      actions: read
     env:
-      RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
       RUNTIME_ARTIFACT_BASE_URL: ${{ vars.RUNTIME_ARTIFACT_BASE_URL || 'https://hot-update-download.hermesagent.org.cn' }}
       # Node.js LTS bundled into the frozen runtime so the desktop /chat Ink
       # TUI, embedded/external terminal, and node-based MCP/playwright/npx tools
@@ -78,27 +132,7 @@ jobs:
       NODE_RUNTIME_VERSION: "22.22.0"
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            platform: win32
-            arch: x64
-            ext: .exe
-          # Target macOS 14 when selecting wheels on the supported hosted runner.
-          - runner: ${{ inputs.darwin_arm64_runner || 'macos-15' }}
-            platform: darwin
-            arch: arm64
-            ext: ""
-          - runner: macos-15-intel
-            platform: darwin
-            arch: x64
-            ext: ""
-          # Build and smoke-test on the oldest supported glibc baseline.
-          # ubuntu-latest can silently raise the runtime's GLIBC requirement.
-          - runner: ubuntu-22.04
-            platform: linux
-            arch: x64
-            ext: ""
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     runs-on: ${{ matrix.runner }}
 
@@ -111,6 +145,7 @@ jobs:
         id: meta
         shell: bash
         env:
+          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_ARTIFACT_TAG: ${{ inputs.artifact_tag }}
@@ -188,18 +223,54 @@ jobs:
           # Node and pnpm from pm/lock.json for the build. The Node bundled INTO the runtime stays NODE_RUNTIME_VERSION.
           toolchain: all
 
+      - name: Resolve uv cache directory
+        id: uv-cache-dir
+        shell: bash
+        run: echo "path=$(uv cache dir)" >> "$GITHUB_OUTPUT"
+
+      # setup-pm skips its uv cache unless extras or test-environment is set;
+      # cache the release uv downloads/wheels explicitly per platform and lockfile.
+      - name: Cache release uv downloads and wheels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.uv-cache-dir.outputs.path }}
+          key: release-runtime-uv-v1-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('uv.lock', 'pm/lock.json') }}
+          restore-keys: |
+            release-runtime-uv-v1-${{ matrix.platform }}-${{ matrix.arch }}-
+
       - name: Set macOS 14 deployment target
         if: matrix.platform == 'darwin'
         shell: bash
         run: echo 'MACOSX_DEPLOYMENT_TARGET=14.0' >> "$GITHUB_ENV"
 
+      - name: Cache Intel macOS static OpenSSL
+        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        id: intel-openssl-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hermes-openssl14
+          key: intel-openssl14-v1-${{ hashFiles('scripts/build_macos_intel_openssl.sh') }}
+
       - name: Build Intel macOS static OpenSSL
         if: matrix.platform == 'darwin' && matrix.arch == 'x64'
         shell: bash
         run: |
-          bash scripts/build_macos_intel_openssl.sh "$RUNNER_TEMP/hermes-openssl14"
+          if [[ ! -f "$RUNNER_TEMP/hermes-openssl14/lib/libcrypto.a" || ! -f "$RUNNER_TEMP/hermes-openssl14/lib/libssl.a" || ! -f "$RUNNER_TEMP/hermes-openssl14/build-record.json" ]]; then
+            bash scripts/build_macos_intel_openssl.sh "$RUNNER_TEMP/hermes-openssl14"
+          else
+            echo "Reusing cached Intel macOS static OpenSSL at $RUNNER_TEMP/hermes-openssl14"
+            "$RUNNER_TEMP/hermes-openssl14/bin/openssl" version
+          fi
           echo "OPENSSL_DIR=$RUNNER_TEMP/hermes-openssl14" >> "$GITHUB_ENV"
           echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
+
+      - name: Cache Intel macOS cryptography wheel
+        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        id: intel-crypto-wheel-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/intel-crypto-wheel
+          key: intel-crypto-wheel-v1-${{ hashFiles('scripts/build_macos_intel_openssl.sh', 'uv.lock', 'pm/lock.json') }}
 
       - name: Build pinned SQLite for Linux
         if: matrix.platform == 'linux'
@@ -246,12 +317,30 @@ jobs:
             # setup-python's macOS CPython links SQLite 3.50.4 statically, which
             # has the WAL-reset corruption bug (Core #181). The standalone
             # interpreter used for arm64 bundles a fixed SQLite.
-            # A cached cryptography source wheel may have linked the runner's
-            # newer Homebrew OpenSSL. Rebuild it against our static prefix.
-            uv cache clean cryptography
-            sync_args+=(--no-binary-package cryptography)
+            # When the prebuilt static-OpenSSL cryptography wheel cache missed,
+            # rebuild cryptography from source against our static prefix and
+            # retain the verified wheel for subsequent runs.
+            if [[ ! -d "$RUNNER_TEMP/intel-crypto-wheel" ]] || ! ls "$RUNNER_TEMP/intel-crypto-wheel"/cryptography-*.whl >/dev/null 2>&1; then
+              uv cache clean cryptography
+              sync_args+=(--no-binary-package cryptography)
+            fi
           fi
           uv sync --locked --python "$build_python" --extra cn-desktop "${sync_args[@]}"
+
+          if [[ "${{ matrix.platform }}-${{ matrix.arch }}" == "darwin-x64" ]]; then
+            cached_wheel="$(ls "$RUNNER_TEMP/intel-crypto-wheel"/cryptography-*.whl 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$cached_wheel" ]]; then
+              echo "Installing cached static-OpenSSL cryptography wheel: $cached_wheel"
+              uv pip install --python .venv --no-deps --force-reinstall "$cached_wheel"
+            else
+              mkdir -p "$RUNNER_TEMP/intel-crypto-wheel"
+              crypto_ver="$(.venv/bin/python -c 'import importlib.metadata as m; print(m.version("cryptography"))')"
+              built_whl="$(find "$(uv cache dir)" -type f -name "cryptography-${crypto_ver}-*.whl" 2>/dev/null | head -n 1 || true)"
+              if [[ -n "$built_whl" ]]; then
+                cp "$built_whl" "$RUNNER_TEMP/intel-crypto-wheel/"
+              fi
+            fi
+          fi
 
           # Install packaging-only tooling into that same locked environment.
           uv pip install --python .venv "pyinstaller==6.*"
@@ -799,7 +888,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
-          scripts/sign_macos_runtime_payload.sh "dist/$NAME"
+          scripts/sign_macos_runtime_payload.sh --skip-node-smoke "dist/$NAME"
 
       - name: Record macOS binary deployment requirements
         if: matrix.platform == 'darwin'
@@ -995,6 +1084,23 @@ jobs:
           "$node_bin" --version
           "$npm_bin" --version
           "$npx_bin" --version
+          if [[ "${{ matrix.platform }}" == "darwin" ]]; then
+            # Run V8 JIT + WebAssembly smoke on the signed Node binary outside
+            # the Apple signing credential step.
+            "$node_bin" <<'JS'
+          const assert = require('node:assert/strict')
+          const crypto = require('node:crypto')
+          let count = 0
+          for (let i = 0; i < 1_000_000; i++) count += 1
+          assert.equal(count, 1_000_000)
+          assert.match('Hermes-42', /^Hermes-\d+$/)
+          assert.equal(Buffer.from('48', 'hex').toString(), 'H')
+          assert.equal(crypto.createHash('sha256').update('abc').digest('hex'),
+            'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+          const wasm = Buffer.from('0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b', 'hex')
+          assert.equal(new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports.run(), 42)
+          JS
+          fi
           if [[ "${{ matrix.platform }}" == "win32" ]]; then
             HERMES_HOME="$RUNNER_TEMP/hermes-pty-smoke" "$root/$NAME.exe" __run-script scripts/smoke_runtime_windows_pty.py
           fi
@@ -1019,8 +1125,13 @@ jobs:
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir -p out
           if [[ "${{ matrix.platform }}" == "win32" ]]; then
-            # PowerShell Compress-Archive on Windows runner
-            powershell -Command "Compress-Archive -Path dist/$NAME/* -DestinationPath out/$NAME.zip -Force"
+            # Multithreaded Deflate via 7z is ~5-10x faster than PowerShell
+            # Compress-Archive while preserving the exact flat zip root layout.
+            if command -v 7z >/dev/null 2>&1; then
+              (cd "dist/$NAME" && 7z a -tzip -mx=1 -mmt=on "../../out/$NAME.zip" .)
+            else
+              powershell -Command "Compress-Archive -Path dist/$NAME/* -DestinationPath out/$NAME.zip -Force"
+            fi
           elif [[ "${{ matrix.platform }}" == "darwin" ]]; then
             # Preserve framework symlinks. Without -y, Info-ZIP stores the
             # symlink targets as duplicate files and breaks codesign/notary.
@@ -1035,6 +1146,7 @@ jobs:
       - name: Sign manifest
         shell: bash
         env:
+          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
           RUNTIME_ARTIFACT_TAG: ${{ steps.meta.outputs.artifact_tag }}
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
@@ -1061,6 +1173,7 @@ jobs:
         with:
           name: runtime-${{ matrix.platform }}-${{ matrix.arch }}
           path: out/
+          compression-level: 0
           if-no-files-found: error
 
       - name: Upload macOS deployment report
@@ -1100,8 +1213,11 @@ jobs:
           fi
 
   release:
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.run_release_join == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

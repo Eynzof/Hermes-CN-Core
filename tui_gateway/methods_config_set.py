@@ -171,6 +171,42 @@ def _cfgset_guarded(fn):
     return setter
 
 
+def _settle_started_build(session) -> bool:
+    """Wait for an agent build that has started; False when it outlasts the wait."""
+    ready = session.get("agent_ready")
+    return not session.get("agent_build_started") or ready is None or ready.wait(timeout=30.0)
+
+
+def _start_stored_route_build(sid, session) -> None:
+    """CN fork (P-196): a reopened chat builds its agent from the stored route, so a pick applied before that
+    build starts is acknowledged and then ignored. Start it now; ``_set_model`` settles it, then switches."""
+    if session.get("resume_runtime_overrides") and session.get("agent") is None and session.get("agent_error") is None:
+        _start_agent_build(sid, session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+
+
+def _apply_pick(sid, session, value, confirmed, parsed_flags) -> dict:
+    """CN fork (P-196): ``_apply_model_switch``, repeated on the agent of a build that started meanwhile. The
+    pre-warm timer can start the build while the pick resolves; it has then read the session without the pick,
+    which would be acknowledged while the build publishes the old model. A later build reads the pinned pick."""
+    built = session.get("agent") is not None or session.get("agent_error") is not None
+    with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        result = _apply_model_switch(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            sid, session, value, confirm_expensive_model=confirmed, parsed_flags=parsed_flags)
+    if built or not session.get("agent_build_started") or result.get("confirm_required"):
+        return result
+    if not _settle_started_build(session):
+        # Slower than the wait: the turn start switches whatever agent the build publishes.
+        session["pending_model_switch"] = {
+            "raw": value, "confirm_expensive_model": True, "display_model": result["value"],
+            "display_provider": parsed_flags.explicit_provider}
+        return {**result, "deferred": True}
+    if session.get("agent") is None:
+        return result  # the build failed: prompt.submit rebuilds it with the pinned pick
+    with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        return _apply_model_switch(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            sid, session, value, confirm_expensive_model=True, parsed_flags=parsed_flags, count_switch=False)
+
+
 # ── per-key handlers
 
 @_cfgset_guarded
@@ -192,6 +228,7 @@ def _set_model(rid, params, key, value, session):
         if session.get("running") or session.get("_compute_host_active"):
             return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
         explicit_provider = parsed_flags.explicit_provider
+        _start_stored_route_build(sid, session)
         # CN fork (P-095): a pick of exactly the model an in-flight build is making need not wait.
         if (queued := _queue_pick_matching_inflight_build(rid, session, value, parsed_flags,
                                                           confirmed=confirmed)) is not None:
@@ -199,10 +236,8 @@ def _set_model(rid, params, key, value, session):
         # CN fork: a prewarmed desktop draft may already be constructing its agent from the previous
         # model. Merely pinning an override now would acknowledge the pick, then let that build
         # publish the old agent. Settle the in-flight build before switching its live model.
-        build_ready = session.get("agent_ready")
-        if session.get("agent_build_started") and build_ready is not None and not build_ready.is_set():
-            if not build_ready.wait(timeout=30.0):
-                return _err(rid, 5032, AGENT_STILL_STARTING)
+        if not _settle_started_build(session):
+            return _err(rid, 5032, AGENT_STILL_STARTING)
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
         if failed_agent_init:
@@ -217,9 +252,7 @@ def _set_model(rid, params, key, value, session):
             _start_agent_build(sid, session)
             if init_err := _cfgset_await_agent(session, rid):
                 return init_err
-        with _session_profile_runtime_scope(session):
-            result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
-                                         parsed_flags=parsed_flags)
+        result = _apply_pick(sid, session, value, confirmed, parsed_flags)
         if failed_agent_init and not result.get("confirm_required"):
             _restart_completed_failed_agent_build(sid, session, failed_ready)
             if init_err := _cfgset_await_agent(session, rid):
@@ -241,7 +274,8 @@ def _set_model(rid, params, key, value, session):
                         "Settings -> Models (Desktop)")
     return _kv(rid, key, result["value"], warning=result["warning"],
                confirm_required=result.get("confirm_required", False),
-               confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"))
+               confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"),
+               **({"deferred": True} if result.get("deferred") else {}))
 
 
 _FAST_WORDS = {"fast": "fast", "on": "fast", "normal": "normal", "off": "normal",

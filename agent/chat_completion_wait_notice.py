@@ -9,9 +9,26 @@ retry policy live with the watchdogs; this is presentation only.
 """
 
 import math
-from typing import Optional
+from typing import Any, Optional
 
 NEAR_DEADLINE_SECS = 15.0
+
+
+def format_elapsed_seconds(seconds: float) -> str:
+    """Human-readable Chinese elapsed duration for UI ``provider_wait`` status lines."""
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole} 秒"
+    minutes, sec = divmod(whole, 60)
+    if sec == 0:
+        return f"{minutes} 分钟"
+    return f"{minutes} 分 {sec} 秒"
+
+
+def provider_wait_message(elapsed_s: float, model: Any) -> str:
+    """[CN-fork] P-195: live UI ``provider_wait`` status message shared by stream/non-stream waits."""
+    model_text = str(model or "当前模型")
+    return f"仍在等待 {model_text} 响应（已 {format_elapsed_seconds(elapsed_s)}）…"
 
 
 def _near_deadline(watchdog: Optional[tuple[str, float]]) -> bool:

@@ -76,9 +76,10 @@ def activity_or_start(row: Mapping[str, Any]) -> float:
 
 def _shape_preview(raw: Any) -> str:
     """The short first-turn preview a listing shows."""
+    from session_rules.previews import strip_ui_workspace_blocks
     from ._turn_policy import skill_preview_text
 
-    text = str(raw or "").strip()
+    text = strip_ui_workspace_blocks(raw).strip()
     if not text:
         return ""
     text = skill_preview_text(text.replace("\n", " ").replace("\r", " "))
@@ -815,13 +816,14 @@ class SessionListingMixin:
             for stored in (transcript.active() if transcript is not None else ())
             if stored.message.role in ("user", "assistant") and str(stored.message.content or "").strip()
         ]
-        text = " ".join(str(lines[-1]).split()) if lines else ""
+        from session_rules.previews import format_message_preview
+
         return RosterSession(
             id=SessionId(root["session_id"]),
             resolved_id=SessionId(tip),
             title=target["title"] or "",
             root_title=root["title"] or "",
-            preview=text[:80] + "..." if len(text) > 80 else text,
+            preview=format_message_preview(lines[-1] if lines else "", max_chars=80),
             started_at=target["started_at"].timestamp(),
             last_active=activity_or_start(target),
             message_count=self._counter(scope, tip),

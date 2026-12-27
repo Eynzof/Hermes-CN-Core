@@ -693,12 +693,17 @@ def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
     status = _session_live_status(sid, session)
     inflight = _inflight_snapshot(session)
     queued = _queued_prompt_snapshot(session)
-    preview = next((" ".join(text.split())[:160] for msg in reversed(history)
-                    if (text := _content_display_text(msg.get("content", msg.get("text", ""))).strip())), "")
+    from session_rules.previews import strip_ui_workspace_blocks
+
+    def _live_preview(raw) -> str:
+        return " ".join(strip_ui_workspace_blocks(raw).split())[:160]
+
+    preview = next((excerpt for msg in reversed(history)
+                    if (excerpt := _live_preview(_content_display_text(msg.get("content", msg.get("text", "")))))), "")
     if queued:
-        preview = " ".join(str(queued.get("user") or preview).split())[:160]
+        preview = _live_preview(queued.get("user")) or preview
     elif inflight:
-        preview = " ".join(str(inflight.get("assistant") or inflight.get("user") or preview).split())[:160]
+        preview = _live_preview(inflight.get("assistant")) or _live_preview(inflight.get("user")) or preview
     now = time.time()
     return {
         "current": sid == current_sid, "id": sid,

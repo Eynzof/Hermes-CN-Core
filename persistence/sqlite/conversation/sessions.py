@@ -25,6 +25,7 @@ from persistence.conversation.sessions import (
 )
 from session_rules import onboarding_flow
 from session_rules.legacy_local import same_owner
+from session_rules.previews import format_message_preview
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
@@ -300,10 +301,9 @@ def _read_bot_sessions(holder, subject, operator, rule):
                 "SELECT content FROM messages WHERE session_id=? AND active=1 "
                 "AND role IN ('user','assistant') AND TRIM(COALESCE(content,''))!='' "
                 "ORDER BY id DESC LIMIT 1", (tip,)).fetchone()
-            text = ' '.join(str(message[0] or '').split()) if message else ''
             return {'id': root['id'], 'resolved_id': tip, 'title': target['title'] or '',
                     'root_title': root['title'] or '',
-                    'preview': text[:80] + '...' if len(text) > 80 else text,
+                    'preview': format_message_preview(message[0] if message else '', max_chars=80),
                     'started_at': target['started_at'] or 0,
                     'last_active': target['last_activity_at'] or target['started_at'] or 0,
                     'message_count': target['message_count'] or 0}

@@ -100,8 +100,8 @@ def _latest_message_preview(persistence, session_id):
         content = persistence.messages.latest_dialogue_message(session_id)
     except Exception:
         return ""
-    text = " ".join(str(content or "").split()).strip()
-    return text[:80] + "..." if len(text) > 80 else text
+    from session_rules.previews import format_message_preview
+    return format_message_preview(content, max_chars=80)
 
 
 def _resurrect_recoverable_canonical(persistence, profile_path, session_id):

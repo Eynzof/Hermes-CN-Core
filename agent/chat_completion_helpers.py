@@ -34,6 +34,8 @@ from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
+from agent.chat_completion_wait_notice import format_elapsed_seconds as _format_elapsed_seconds, provider_wait_message as _provider_wait_message
+from agent.status_output import emit_provider_status as _emit_provider_status, uses_provider_status_channel as _should_emit_provider_status
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.reasoning_effort import clamp_config_to_levels
@@ -67,9 +69,6 @@ _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 # outer retry loop (up to ~3 attempts x backoff, well under 60s) so an outage doesn't
 # double traffic every attempt, while later turns re-arm automatically.
 _STREAM_5XX_PROBE_WINDOW_S = 60.0
-
-
-_PROVIDER_STATUS_PLATFORMS = {"desktop", "tui"}
 
 
 def _context_thread_target(callback):
@@ -537,44 +536,10 @@ def _estimate_chunk_bytes(chunk: Any) -> int:
     return size
 
 
-# [CN-fork] desktop/TUI provider wait/retry heartbeat (8ff0080ab2 修复桌面端模型等待误报).
-def _should_emit_provider_status(agent) -> bool:
-    """Return True when provider wait/retry status should reach a live UI.
-
-    Desktop/TUI have a persistent status rail and a stall watchdog driven by
-    gateway events, so they need periodic model-wait activity while the agent is
-    blocked inside a provider HTTP request. Messaging gateways route
-    ``status_callback`` to chat messages, so suppress these high-frequency
-    heartbeats there to avoid spamming users.
-    """
-    if not callable(getattr(agent, "status_callback", None)):
-        return False
-    platform = str(getattr(agent, "platform", "") or "").lower()
-    return platform in _PROVIDER_STATUS_PLATFORMS
-
-
-def _emit_provider_status(agent, kind: str, message: str) -> None:
-    if not _should_emit_provider_status(agent):
-        return
-    try:
-        agent.status_callback(kind, message)
-    except Exception:
-        logger.debug("provider status callback failed", exc_info=True)
-
-
-def _format_elapsed_seconds(seconds: float) -> str:
-    whole = max(0, int(seconds))
-    if whole < 60:
-        return f"{whole} 秒"
-    minutes, sec = divmod(whole, 60)
-    if sec == 0:
-        return f"{minutes} 分钟"
-    return f"{minutes} 分 {sec} 秒"
-
-
-def _provider_wait_message(elapsed_s: float, model: Any) -> str:
-    model_text = str(model or "当前模型")
-    return f"仍在等待 {model_text} 响应（已 {_format_elapsed_seconds(elapsed_s)}）…"
+# [CN-fork] desktop/TUI provider wait/retry heartbeat helpers live in
+# ``agent.status_output`` and ``agent.chat_completion_wait_notice`` and are
+# imported at module top as ``_should_emit_provider_status``,
+# ``_emit_provider_status``, ``_format_elapsed_seconds``, and ``_provider_wait_message``.
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
 # A session wedged against an unresponsive provider would otherwise hit the

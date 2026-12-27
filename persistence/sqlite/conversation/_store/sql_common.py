@@ -107,6 +107,21 @@ _PREVIEW_ELIGIBLE_SQL = (f"(COALESCE(m.display_kind, '') <> 'hidden'"
     f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL)}) > 0)))")
 
 
+_UI_WORKSPACE_START = "[Hermes UI Workspace]"
+_UI_WORKSPACE_END = "[/Hermes UI Workspace]"
+
+
+_PREVIEW_UI_WORKSPACE_SQL = (
+    f"({_sql_starts_with('m.content', (_UI_WORKSPACE_START,))}"
+    f" AND INSTR(m.content, {_sql_literal(_UI_WORKSPACE_END)}) > 0)"
+)
+
+
+_PREVIEW_UI_WORKSPACE_REMAINDER_SQL = (
+    f"REPLACE(REPLACE({_sql_after_marker(_UI_WORKSPACE_END)}, X'0A', ' '), X'0D', ' ')"
+)
+
+
 # ``_preview_raw`` SELECT for every listing query (scaffolded rows: head + tail around SKILL_EXCERPT_JOINT).
 _PREVIEW_RAW_SELECT = (
     f"CASE WHEN {_PREVIEW_STANDALONE_SUMMARY_SQL} THEN {_PREVIEW_FORCE_USER_REMAINDER_SQL}"
@@ -115,6 +130,8 @@ _PREVIEW_RAW_SELECT = (
     f" THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW}) || '{SKILL_EXCERPT_JOINT}'"
     f" || SUBSTR({_PREVIEW_CONTENT_SQL}, -{_PREVIEW_SCAFFOLD_WINDOW})"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
+    f" WHEN {_PREVIEW_UI_WORKSPACE_SQL}"
+    f" THEN SUBSTR({_sql_ltrim_whitespace(_PREVIEW_UI_WORKSPACE_REMAINDER_SQL)}, 1, {_PREVIEW_SCAFFOLD_WINDOW})"
     f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")
 
 

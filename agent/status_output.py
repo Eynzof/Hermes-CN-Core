@@ -16,6 +16,55 @@ from agent.session_activity import ActivityProvenance
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
+# [CN-fork] P-195: live UI surfaces that render ``status_callback("provider_wait", ...)`` on a
+# dedicated status rail (never chat bubbles) and treat ``thinking_callback`` as reasoning / TTFT.
+_PROVIDER_STATUS_PLATFORMS = frozenset({"desktop", "tui", "gui", "web", "local"})
+
+
+class ProviderStatusCallback:
+    """Callable wrapper marking a live UI ``status_callback`` rail for provider wait notices."""
+
+    _provider_status_channel = True
+
+    def __init__(self, fn) -> None:
+        self._fn = fn
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+
+def uses_provider_status_channel(agent) -> bool:
+    """Return True when wait/retry notices should travel on ``status_callback("provider_wait", ...)``.
+
+    Desktop, TUI, and canonical local-viewer sessions expose a live status rail via
+    ``status_callback``; routing wait notices there keeps ``thinking_callback`` clean for real
+    reasoning tokens and accurate TTFT. Messaging platforms send ``status_callback`` to chat
+    messages and return False; classic in-process CLI has no ``status_callback`` and keeps the
+    ``thinking_callback`` spinner fallback.
+    """
+    cb = getattr(agent, "status_callback", None)
+    if not callable(cb):
+        return False
+    if getattr(cb, "_provider_status_channel", False):
+        return True
+    platform = str(getattr(agent, "platform", "") or "").strip().lower()
+    if platform in _PROVIDER_STATUS_PLATFORMS:
+        return True
+    notif_platform = getattr(agent, "_notification_platform", None)
+    notif_val = str(getattr(notif_platform, "value", notif_platform) or "").strip().lower()
+    return notif_val in _PROVIDER_STATUS_PLATFORMS
+
+
+def emit_provider_status(agent, kind: str, message: str) -> bool:
+    """Emit a live UI provider wait/retry status when ``agent`` uses the provider-status channel."""
+    if not uses_provider_status_channel(agent):
+        return False
+    try:
+        agent.status_callback(kind, message)
+    except Exception:
+        logger.debug("provider status callback failed", exc_info=True)
+    return True
+
 
 def deliver_kept_startup_notices(agent) -> None:
     """Hand *agent*'s turn the notices a migration kept for the home (a gateway start, a CLI resolution, an
@@ -238,9 +287,21 @@ class StatusOutputMixin:
             logger.debug("notice_clear_callback error in _emit_notice_clear", exc_info=True)
 
     def _emit_wait_notice(self, text: str) -> None:
-        """Rewrite the live status line (CLI spinner, TUI ``thinking.delta``, gateway activity)
-        so long provider waits are not an anonymous spinner."""
+        """Rewrite the live status line (CLI spinner, TUI/Desktop ``status.update``,
+        gateway activity) so long provider waits are not an anonymous spinner.
+
+        [CN-fork] P-195: when wired to a live UI ``status_callback`` channel, route wait
+        notices through ``status_callback("provider_wait", text)`` and never borrow
+        ``thinking_callback`` (which UI clients treat as reasoning / TTFT). Empty clear
+        strings are skipped on the status channel because the first streamed delta clears
+        provider status directly; classic CLI without ``status_callback`` keeps the
+        ``thinking_callback`` spinner path.
+        """
         self._touch_activity(text)
+        if uses_provider_status_channel(self):
+            if str(text or "").strip():
+                self._call_callback("status_callback", "provider_wait", text, origin="_emit_wait_notice")
+            return
         self._call_callback("thinking_callback", text, origin="_emit_wait_notice")
 
     def _emit_diagnostic_wait(self, text: str) -> None:

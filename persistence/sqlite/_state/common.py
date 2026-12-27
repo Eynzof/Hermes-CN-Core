@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from process_identity import persistent_record_pidns_checkable, pid_namespace_id
+from session_rules.previews import strip_ui_workspace_blocks
 from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
 
 
@@ -32,7 +33,7 @@ def escape_like(text: str) -> str:
 
 def _shape_preview(raw: Any) -> str:
     """Turn a ``_preview_raw`` column into the short preview callers show."""
-    text = str(raw or "").strip()
+    text = strip_ui_workspace_blocks(raw).strip()
     if not text:
         return ""
     text = text.replace("\n", " ").replace("\r", " ")

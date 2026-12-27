@@ -9,8 +9,10 @@ import contextlib
 import logging
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone, UTC
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -682,24 +684,57 @@ def _profile_account_row(d) -> Optional[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# OAuth status cache (CN fork P-025) — keep the Desktop Models page responsive.
+# OAuth status cache (CN fork P-025 / P-198) — keep the Desktop Models page responsive.
 # Assembling the Accounts-tab list calls each provider's auth-status helper, and a
-# few touch the network/subprocess; the Desktop fetched it on every open AND every
-# window refocus. Cache the assembled payload briefly per profile, run the
-# per-provider checks concurrently, and bust the cache on any connect/disconnect.
-# ``refresh=true`` bypasses the cache.
+# few touch subprocesses/files; the Desktop fetches it on open and refocus.
+# Cache the assembled payload briefly per (hermes_home_key(), auth_files_mtime_stamp)
+# so profiles never collide AND external CLI logins/logouts immediately invalidate
+# the cache. ``refresh=true`` bypasses the cache.
 # ---------------------------------------------------------------------------
 _OAUTH_STATUS_TTL_SECONDS = 20.0
-_OAUTH_STATUS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-_OAUTH_STATUS_CACHE_LOCK = __import__("threading").Lock()
+_OAUTH_STATUS_CACHE: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
+_OAUTH_STATUS_CACHE_LOCK = threading.Lock()
+_OAUTH_CACHE_GENERATION = 0
+_AUTH_STAMP_FILES = ("auth.json", ".anthropic_oauth.json")
 
 
-def _oauth_cache_key(profile: Optional[str]) -> str:
-    requested = (profile or "").strip().lower()
-    return requested or "current"
+def _file_mtime_sig(path: Path) -> Optional[tuple[int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
 
 
-def _oauth_status_cache_get(key: str) -> Optional[list[dict[str, Any]]]:
+def _auth_files_mtime_stamp(home: Path) -> tuple[Optional[tuple[int, int, int]], ...]:
+    """Stat signatures of ``auth.json`` and ``.anthropic_oauth.json`` for *home* (plus the
+    default home when *home* is a named profile that may inherit logins from root)."""
+    sigs = [_file_mtime_sig(home / fname) for fname in _AUTH_STAMP_FILES]
+    try:
+        from hermes_cli.profiles import _get_default_hermes_home
+        default_home = _get_default_hermes_home()
+        if default_home.resolve() != home.resolve():
+            sigs.extend(_file_mtime_sig(default_home / fname) for fname in _AUTH_STAMP_FILES)
+    except OSError:
+        _log.debug("default home resolution failed while building OAuth cache stamp", exc_info=True)
+    return tuple(sigs)
+
+
+def _oauth_cache_key(profile: Optional[str] = None) -> tuple[str, tuple[Optional[tuple[int, int, int]], ...]]:
+    """Resolved ``(hermes_home_key, auth_files_mtime_stamp)`` for *profile*.
+
+    Uses the bound profile home (via ContextVar) for None/""/"current" and resolves
+    explicit profile names to their canonical directory so distinct profiles never
+    collide on ``"current"`` and external auth-file writes immediately bust the cache."""
+    from hermes_cli.web_server_profiles import _is_current_profile
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    requested = (profile or "").strip()
+    home = get_hermes_home() if _is_current_profile(profile) else _resolve_profile_dir(requested)
+    return (hermes_home_key(home), _auth_files_mtime_stamp(home))
+
+
+def _oauth_status_cache_get(key: Any) -> Optional[list[dict[str, Any]]]:
     with _OAUTH_STATUS_CACHE_LOCK:
         hit = _OAUTH_STATUS_CACHE.get(key)
         if hit is not None and (time.monotonic() - hit[0]) < _OAUTH_STATUS_TTL_SECONDS:
@@ -707,14 +742,23 @@ def _oauth_status_cache_get(key: str) -> Optional[list[dict[str, Any]]]:
     return None
 
 
-def _oauth_status_cache_put(key: str, providers: list[dict[str, Any]]) -> None:
+def _oauth_status_cache_put(key: Any, providers: list[dict[str, Any]], *, expected_generation: Optional[int] = None) -> None:
+    home_key = key[0] if isinstance(key, tuple) and key else None
     with _OAUTH_STATUS_CACHE_LOCK:
+        if expected_generation is not None and expected_generation != _OAUTH_CACHE_GENERATION:
+            return
+        if home_key is not None:
+            stale = [k for k in _OAUTH_STATUS_CACHE if isinstance(k, tuple) and k and k[0] == home_key and k != key]
+            for k in stale:
+                _OAUTH_STATUS_CACHE.pop(k, None)
         _OAUTH_STATUS_CACHE[key] = (time.monotonic(), providers)
 
 
 def _invalidate_oauth_status_cache() -> None:
     """Drop cached OAuth status so the next GET reflects a connect/disconnect."""
+    global _OAUTH_CACHE_GENERATION
     with _OAUTH_STATUS_CACHE_LOCK:
+        _OAUTH_CACHE_GENERATION += 1
         _OAUTH_STATUS_CACHE.clear()
 
 
@@ -749,16 +793,19 @@ def _resolve_provider_statuses(catalog: list[dict[str, Any]]) -> list[Any]:
 async def list_oauth_providers(profile: Optional[str] = None, refresh: bool = False):
     """Every OAuth-capable provider with current status (token_preview is the last
     N chars, never the full token; disconnect_command only for external providers)."""
-    # The module-level TestClient app is shared across tests; each test gets its own
-    # HERMES_HOME under the same "current" key, so skip the cache under pytest.
+    # Unrelated tests monkeypatch status helpers across requests in the same tmp_path
+    # without modifying auth.json; keep cache disabled under PYTEST_CURRENT_TEST unless
+    # the test explicitly clears it.
     cache_enabled = not os.environ.get("PYTEST_CURRENT_TEST")
-    cache_key = _oauth_cache_key(profile)
-    if cache_enabled and not refresh:
-        cached = _oauth_status_cache_get(cache_key)
-        if cached is not None:
-            return {"providers": cached}
 
     def _run():
+        cache_key = _oauth_cache_key(None) if cache_enabled else None
+        if cache_key is not None and not refresh:
+            cached = _oauth_status_cache_get(cache_key)
+            if cached is not None:
+                return {"providers": cached}
+        with _OAUTH_STATUS_CACHE_LOCK:
+            gen = _OAUTH_CACHE_GENERATION
         providers = []
         catalog = _build_oauth_catalog()
         for p, status in zip(catalog, _resolve_provider_statuses(catalog)):
@@ -772,12 +819,13 @@ async def list_oauth_providers(profile: Optional[str] = None, refresh: bool = Fa
                 # Only a card that declares it carries `completion`; absent means `provider` (Desktop default).
                 **({"completion": p["completion"]} if p.get("completion") else {}),
             })
+        if cache_key is not None:
+            _oauth_status_cache_put(cache_key, providers, expected_generation=gen)
         return {"providers": providers}
 
-    result = await scoped_to_thread(profile, _run)
-    if cache_enabled:
-        _oauth_status_cache_put(cache_key, result["providers"])
-    return result
+    # Pure read-only GET: run under _config_profile_scope (ContextVar only, zero
+    # _SKILLS_PROFILE_LOCK) so OAuth/Keychain probes never stall /api/config or /api/env.
+    return await config_scoped_to_thread(profile, _run)
 
 
 def _reject_if_not_disconnectable(provider: dict[str, Any], status: dict[str, Any]) -> None:

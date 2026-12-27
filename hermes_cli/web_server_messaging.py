@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Optional
 from hermes_cli.config_provider_env import core_declared_env_names
 from hermes_cli.config import (
-    OPTIONAL_ENV_VARS, _manifest_env_info, _platform_plugin_manifests, write_platform_config_field)
+    OPTIONAL_ENV_VARS, _STATIC_CORE_ENV_NAMES, _manifest_env_info,
+    _platform_manifest_env_entries, _platform_plugin_manifests, get_project_root,
+    platform_manifest_stamp, write_platform_config_field,
+)
 from hermes_cli.setup_hidden_env import is_setup_hidden_env as _is_setup_hidden_env
 from hermes_cli.version_info import hermes_user_agent
 
@@ -118,11 +121,85 @@ def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:
     return tuple(entries)
 
 
+# Core-managed WhatsApp bridge knobs rendered on the WhatsApp onboarding card
+# (web_routers/messaging.py) even though whatsapp/plugin.yaml does not list them.
+_EXTRA_CHANNEL_MANAGED_ENV_KEYS = frozenset({"WHATSAPP_MODE", "WHATSAPP_DM_POLICY"})
+_CHANNEL_ENV_KEYS_CACHE: dict[str, tuple[tuple[Any, ...], frozenset[str]]] = {}
+_BUNDLED_MANIFESTS_CACHE: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {}
+_CHANNEL_ENV_KEYS_LOCK = threading.Lock()
+
+
+def _bundled_platform_plugins_root() -> str:
+    return str(Path(os.getenv("HERMES_BUNDLED_PLUGINS") or get_project_root() / "plugins") / "platforms")
+
+
+def _bundled_platform_manifests_cached(root_key: str) -> tuple[tuple[str, dict[str, Any]], ...]:
+    with _CHANNEL_ENV_KEYS_LOCK:
+        cached = _BUNDLED_MANIFESTS_CACHE.get(root_key)
+    if cached is not None:
+        return cached
+    loaded = tuple(_platform_plugin_manifests(source="bundled"))
+    with _CHANNEL_ENV_KEYS_LOCK:
+        _BUNDLED_MANIFESTS_CACHE[root_key] = loaded
+    return loaded
+
+
+def _manifest_platform_ids(dir_name: str, manifest: dict[str, Any]) -> tuple[str, ...]:
+    """Candidate platform ids derived purely from a plugin manifest (no adapter import)."""
+    ids: list[str] = []
+    for raw in (dir_name, manifest.get("platform"), manifest.get("name")):
+        slug = str(raw or "").strip().lower()
+        if not slug:
+            continue
+        ids.append(slug)
+        if slug.endswith("-platform"):
+            ids.append(slug[: -len("-platform")])
+    return tuple(dict.fromkeys(ids))
+
+
+def _compute_channel_managed_env_keys(bundled_root: str) -> frozenset[str]:
+    """Build the channel-managed env key set strictly from static declarations + platform plugin
+    manifests, without running plugin discovery or importing Python adapter modules."""
+    from gateway.config import Platform
+
+    core = {k: v for k, v in OPTIONAL_ENV_VARS.items() if k in _STATIC_CORE_ENV_NAMES}
+    bundled_manifests = _bundled_platform_manifests_cached(bundled_root)
+    user_manifests = tuple(_platform_plugin_manifests(source="user"))
+    env_table = {**_manifest_env_info(user_manifests), **_manifest_env_info(bundled_manifests), **core}
+
+    pids: set[str] = {m.value for m in Platform.__members__.values() if m.value != "local"} | set(_PLATFORM_OVERRIDES)
+    keys: set[str] = set(_EXTRA_CHANNEL_MANAGED_ENV_KEYS)
+    for dir_name, manifest in (*bundled_manifests, *user_manifests):
+        pids.update(_manifest_platform_ids(dir_name, manifest))
+        for env_name, _is_sec, _meta in _platform_manifest_env_entries(manifest, optional=False):
+            keys.add(env_name)
+    for pid in pids:
+        override = _PLATFORM_OVERRIDES.get(pid) or {}
+        if "env_vars" in override:
+            keys.update(k for k in override["env_vars"] if not _is_setup_hidden_env(k))
+        keys.update(_discover_platform_env_vars(pid, env_table))
+    return frozenset(keys)
+
+
 def _channel_managed_env_keys() -> frozenset[str]:
     """Env-var keys owned by a Channels page platform card; the Keys/Env page hides them so the
-    same fields aren't duplicated. Best-effort: if the catalog can't be built, nothing is hidden."""
+    same fields aren't duplicated. Manifest-only and memoized per ``(hermes_home_key(),
+    manifest_stamp)`` so cold ``GET /api/env`` runs in milliseconds without importing heavy
+    adapter modules (discord.py, etc.). Best-effort: returns empty frozenset on failure."""
     try:
-        return frozenset(k for entry in _messaging_platform_catalog() for k in entry.get("env_vars", ()))
+        from hermes_constants import hermes_home_key
+
+        home_key = hermes_home_key()
+        bundled_root = _bundled_platform_plugins_root()
+        stamp = (platform_manifest_stamp(), bundled_root)
+        with _CHANNEL_ENV_KEYS_LOCK:
+            cached = _CHANNEL_ENV_KEYS_CACHE.get(home_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+        keys = _compute_channel_managed_env_keys(bundled_root)
+        with _CHANNEL_ENV_KEYS_LOCK:
+            _CHANNEL_ENV_KEYS_CACHE[home_key] = (stamp, keys)
+        return keys
     except Exception:
         _log.debug("could not build channel-managed env key set", exc_info=True)
         return frozenset()

@@ -341,9 +341,13 @@ def _in_process_catalog() -> dict[str, Any] | None:
     return None
 
 
-def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
+def get_catalog(*, force_refresh: bool = False, cache_only: bool = False) -> dict[str, Any]:
     """Parsed model catalog manifest, or ``{}`` on failure — never raises, so the CLI works offline
-    (callers treat a missing provider/model as "use the in-repo fallback")."""
+    (callers treat a missing provider/model as "use the in-repo fallback").
+
+    When ``cache_only=True`` (non-blocking GUI read path), a cold cache never blocks on a remote
+    HTTP fetch: it seeds from a bundled copy when available, warms the remote manifest in the
+    background, and returns immediately."""
     cfg = _load_catalog_config()
     if not cfg["enabled"]:
         return {}
@@ -367,6 +371,13 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
     # installs (incl. the frozen Desktop runtime) still have a fallback.
     if disk_data is None and _seed_cache_from_bundled():
         disk_data, disk_mtime = _read_disk_cache()
+
+    if cache_only and not force_refresh:
+        if not _backing_off("manifest", cfg["url"]):
+            _spawn_catalog_swr_refresh(cfg["url"])
+        if disk_data is not None:
+            return _remember(disk_data, disk_mtime)
+        return {}
 
     if not force_refresh and disk_data is None and _backing_off("manifest", cfg["url"]):
         return {}
@@ -439,9 +450,11 @@ def _block_of(manifest: dict[str, Any] | None, provider: str) -> dict[str, Any] 
     return block if isinstance(block, dict) else None
 
 
-def _get_provider_block(provider: str) -> dict[str, Any] | None:
+def _get_provider_block(provider: str, *, cache_only: bool = False) -> dict[str, Any] | None:
     """Return the provider's manifest block, respecting per-provider overrides."""
-    return _block_of(_fetch_provider_override(provider), provider) or _block_of(get_catalog(), provider)
+    override = None if cache_only else _fetch_provider_override(provider)
+    catalog = get_catalog(cache_only=True) if cache_only else get_catalog()
+    return _block_of(override, provider) or _block_of(catalog, provider)
 
 
 def _block_ids(block: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
@@ -450,15 +463,15 @@ def _block_ids(block: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]
     return [(mid, m) for m in models if isinstance(m, dict) and (mid := str(m.get("id") or "").strip())]
 
 
-def get_curated_openrouter_models() -> list[tuple[str, str]] | None:
+def get_curated_openrouter_models(*, cache_only: bool = False) -> list[tuple[str, str]] | None:
     """OpenRouter's curated ``[(id, description), ...]`` from the manifest."""
-    rows = _block_ids(_get_provider_block("openrouter"))
+    rows = _block_ids(_get_provider_block("openrouter", cache_only=cache_only))
     return [(mid, str(m.get("description") or "")) for mid, m in rows] or None
 
 
-def get_curated_nous_models() -> list[str] | None:
+def get_curated_nous_models(*, cache_only: bool = False) -> list[str] | None:
     """Nous Portal's curated model ids from the manifest."""
-    return [mid for mid, _ in _block_ids(_get_provider_block("nous"))] or None
+    return [mid for mid, _ in _block_ids(_get_provider_block("nous", cache_only=cache_only))] or None
 
 
 def _default_model_from_block(block: dict[str, Any] | None) -> str | None:

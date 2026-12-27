@@ -8,6 +8,7 @@ import contextvars
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 # set (config-only change, no mtime) + platform; the TTL bounds staleness from in-place SKILL.md
 # edits, which no directory signature can see.
 _SKILLS_CACHE: dict = {}
+_SKILLS_CACHE_LOCK = threading.Lock()
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 # Deepest directory the signature descends to below a root (a skill sits at <cat>/<sub>/<skill>/).
 _SIGNATURE_MAX_DEPTH = 6
@@ -47,7 +49,8 @@ _SIGNATURE_MAX_DEPTH = 6
 
 def clear_skills_cache() -> None:
     """Drop the scanned catalog so the next listing re-scans (explicit reloads must not wait out the TTL)."""
-    _SKILLS_CACHE.clear()
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE.clear()
 
 
 def _walk_dir_tree_signature(
@@ -337,7 +340,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
     roots, _ = skill_search_dirs()
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     now = time.monotonic()
-    cached = _SKILLS_CACHE.get(cache_key)
+    with _SKILLS_CACHE_LOCK:
+        cached = _SKILLS_CACHE.get(cache_key)
     if cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
@@ -352,7 +356,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
         root_sig = root_sigs[idx] if (root_sigs is not None and tier != TIER_PROJECT) else None
         root_key = ("_root", tier, str(scan_dir)) if root_sig is not None else None
-        cached_root = _SKILLS_CACHE.get(root_key) if root_key is not None else None
+        with _SKILLS_CACHE_LOCK:
+            cached_root = _SKILLS_CACHE.get(root_key) if root_key is not None else None
         if cached_root is not None and cached_root[0] == root_sig and (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS:
             rows = cached_root[2]
         else:
@@ -377,11 +382,12 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 except Exception as e:
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
             if root_key is not None:
-                _SKILLS_CACHE.pop(root_key, None)
-                _SKILLS_CACHE[root_key] = (root_sig, now, rows)
-                root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
-                for stale_key in root_keys[:-64]:
-                    _SKILLS_CACHE.pop(stale_key, None)
+                with _SKILLS_CACHE_LOCK:
+                    _SKILLS_CACHE.pop(root_key, None)
+                    _SKILLS_CACHE[root_key] = (root_sig, now, rows)
+                    root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
+                    for stale_key in root_keys[:-64]:
+                        _SKILLS_CACHE.pop(stale_key, None)
         for skill_md, frontmatter, name, description in rows:
             scanned.append({
                 "name": name,
@@ -394,7 +400,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
               if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills)
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 
 

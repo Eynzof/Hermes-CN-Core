@@ -371,7 +371,7 @@ async def get_skills(profile: Optional[str] = None):
         _external_skill_names, _read_bundled_names, _read_hub_installed_names, activity_count, load_usage)
 
     def _run():
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             config = load_config()
             disabled = get_disabled_skills(config)
             skills = find_all_skills(skip_disabled=True)

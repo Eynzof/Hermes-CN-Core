@@ -370,12 +370,12 @@ def _plugin_profile_pdef(name: str) -> Optional[ProviderDef]:
                        auth_type=prof.auth_type or "api_key", source="plugin-profile")
 
 
-def get_label(provider_id: str) -> str:
+def get_label(provider_id: str, *, allow_network: bool = True) -> str:
     """Human-readable display name: label override, else models.dev name, else the id."""
     canonical = normalize_provider(provider_id)
     if canonical in _LABEL_OVERRIDES:
         return _LABEL_OVERRIDES[canonical]
-    pdef = get_provider(canonical)
+    pdef = get_provider(canonical) if allow_network else get_provider(canonical, allow_network=False)
     return pdef.name if pdef else canonical
 
 
@@ -384,7 +384,9 @@ def is_aggregator(provider: str) -> bool:
     provider_norm = normalize_provider(provider or "")
     if provider_norm.startswith("custom:"):
         return True
-    pdef = get_provider(provider_norm)
+    # is_aggregator is declared exclusively on static Hermes overlays, never in models.dev,
+    # so lookup never needs a foreground network fetch.
+    pdef = get_provider(provider_norm, allow_network=False)
     return pdef.is_aggregator if pdef else False
 
 

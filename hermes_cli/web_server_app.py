@@ -15,15 +15,30 @@ logger = logging.getLogger("hermes_cli.web_server")
 
 
 def _warm_platform_registry() -> None:
-    """[CN-fork] P-040: ``platform_registry.plugin_entries()`` imports every bundled IM adapter module
-    on first call (discord.py alone can take 10s+ on a cold install) and the Desktop calls
-    /api/messaging/platforms during its first boot paint. Lifespan fires this off-thread; never raises."""
+    """[CN-fork] P-040 / P-198: pre-discover platform & model-provider plugins off-thread at boot.
+
+    ``refresh_platform_plugins()`` discovers bundled/user plugins so ``platform_registry.plugin_entries()``
+    actually pre-imports adapter modules instead of seeing an empty registry, and
+    ``providers.list_providers()`` warms the provider profile catalog before the first ``GET /api/env``
+    or ``GET /api/messaging/platforms``. Lifespan fires this on a daemon thread; never raises."""
+    try:
+        from hermes_cli.catalog_platform_listing import refresh_platform_plugins
+
+        refresh_platform_plugins()
+    except Exception:  # health: allow BLE001 -- best-effort startup prewarm; logged at debug
+        logger.debug("startup prewarm: refresh_platform_plugins failed", exc_info=True)
     try:
         from gateway.platform_registry import platform_registry
 
         platform_registry.plugin_entries()
-    except Exception:
-        pass
+    except Exception:  # health: allow BLE001 -- best-effort startup prewarm; logged at debug
+        logger.debug("startup prewarm: platform_registry.plugin_entries failed", exc_info=True)
+    try:
+        import providers
+
+        providers.list_providers()
+    except Exception:  # health: allow BLE001 -- best-effort startup prewarm; logged at debug
+        logger.debug("startup prewarm: providers.list_providers failed", exc_info=True)
 
 def _unlink_pty_markers(app: FastAPI) -> None:
     """Second pass after ``PTY_REGISTRY.close_all()``: drop channel markers left in app state,
@@ -99,8 +114,13 @@ async def standalone_lifespan(app: "FastAPI"):
     # the Desktop's 10s ready-probe timed out (GH-73083).
     _warm_gateway_module()
 
-    # [CN-fork] P-040: pre-resolve the platform plugin registry off-thread (see _warm_platform_registry).
-    threading.Thread(target=_warm_platform_registry, name="cn-platform-registry-warm", daemon=True).start()
+    # [CN-fork] P-040 / P-198: pre-discover plugins & providers off-thread (see _warm_platform_registry).
+    threading.Thread(
+        target=contextvars.copy_context().run,
+        args=(_warm_platform_registry,),
+        name="cn-platform-registry-warm",
+        daemon=True,
+    ).start()
 
     # [CN-fork] P-028: warm the models.dev registry off-thread. Hot paths read it
     # non-blocking (cache/bundled snapshot); this only refreshes the shared disk cache.

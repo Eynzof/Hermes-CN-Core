@@ -83,11 +83,11 @@ def _env_write_errors(log_msg: str):
 
 @config_router.get("/api/config")
 async def get_config(profile: Optional[str] = None, include_defaults: bool = True):
-    # _profile_scope blocks on the process-wide _SKILLS_PROFILE_LOCK and
-    # load_config() reads from disk; a slow lock-holder on the event loop froze
-    # the whole gateway for >1s. asyncio.to_thread copies the contextvar
-    # context, so the profile override stays scoped to the worker thread.
-    # Opt in to saved values so clients can distinguish user choices from defaults.
+    # Pure read-only GET: run off-loop under _config_profile_scope (ContextVar
+    # home + secret scope, zero global _SKILLS_PROFILE_LOCK) so slow probes never
+    # head-of-line block config reads. ensure_starter_config_file() short-circuits
+    # lock-free when config.yaml exists and takes CONFIG_MUTATION_LOCK only on
+    # actual first creation.
     def _read():
         # CN fork: first Desktop launch materialises the starter config.yaml.
         from hermes_cli.config import ensure_starter_config_file
@@ -95,7 +95,7 @@ async def get_config(profile: Optional[str] = None, include_defaults: bool = Tru
             ensure_starter_config_file()
         return _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
 
-    config = await scoped_to_thread(profile, _read)
+    config = await config_scoped_to_thread(profile, _read)
     # Strip internal keys that the frontend shouldn't see or send back
     return {k: v for k, v in config.items() if not k.startswith("_")}
 
@@ -354,8 +354,8 @@ def _catalog_provider_env_metadata() -> dict:
 
 @router.get("/api/env")
 async def get_env_vars(profile: Optional[str] = None):
-    # _profile_scope takes _SKILLS_PROFILE_LOCK and load_env()/catalog
-    # discovery read from disk — keep the whole build off the event loop.
+    # Pure read-only GET: load_env() and catalog metadata read from disk — keep
+    # off the event loop under _config_profile_scope (no global _SKILLS_PROFILE_LOCK).
     return await asyncio.to_thread(_get_env_vars_sync, profile)
 
 
@@ -363,7 +363,7 @@ def _get_env_vars_sync(profile: Optional[str] = None):
     from hermes_cli.web_server_profiles import _is_other_profile
     catalog_meta = _catalog_provider_env_metadata()
     use_process_environment = not _is_other_profile(profile)
-    with _profile_scope(profile):
+    with _config_profile_scope(profile):
         env_on_disk = load_env()
         # CN fork: the running Core can authenticate with process-environment credentials
         # (Desktop-injected). Report those known settings too, without borrowing another
@@ -374,7 +374,7 @@ def _get_env_vars_sync(profile: Optional[str] = None):
                 value = get_env_value(key)
                 if value:
                     env_on_disk[key] = value
-    channel_keys = _channel_managed_env_keys()
+        channel_keys = _channel_managed_env_keys()
 
     def _row(var_name: str, info: dict, *, custom: bool = False) -> dict:
         value = env_on_disk.get(var_name)

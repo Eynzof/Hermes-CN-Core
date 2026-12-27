@@ -51,12 +51,6 @@ on:
         description: "Recover runtime-v<version> into a draft; enter the exact 40-character commit SHA of the existing tag"
         required: false
         type: string
-      darwin_arm64_runner:
-        description: "Runner for the macOS arm64 build; hermes-release-arm64 is the maintainer's single-use self-hosted Mac"
-        required: false
-        default: macos-15
-        type: choice
-        options: [macos-15, hermes-release-arm64]
       platforms:
         description: "Platforms to build on manual dispatch (all = 4 platforms; daily = win32-x64 + darwin-arm64; tag pushes always build all 4)"
         required: false
@@ -86,7 +80,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PLATFORMS: ${{ inputs.platforms || 'all' }}
-          DARWIN_ARM64_RUNNER: ${{ inputs.darwin_arm64_runner || 'macos-15' }}
           RECOVERY_SHA: ${{ inputs.recovery_source_sha }}
         run: |
           python3 - <<'PY'
@@ -94,7 +87,6 @@ jobs:
 
           event = os.environ["EVENT_NAME"]
           mode = os.environ.get("PLATFORMS") or "all"
-          arm_runner = os.environ.get("DARWIN_ARM64_RUNNER") or "macos-15"
           recovery = bool(os.environ.get("RECOVERY_SHA"))
           # Tag pushes and recovery dispatches always build all 4 platforms.
           if event != "workflow_dispatch" or recovery:
@@ -102,7 +94,7 @@ jobs:
 
           all_targets = {
               "win32-x64": {"runner": "windows-latest", "platform": "win32", "arch": "x64", "ext": ".exe"},
-              "darwin-arm64": {"runner": arm_runner, "platform": "darwin", "arch": "arm64", "ext": ""},
+              "darwin-arm64": {"runner": "macos-15", "platform": "darwin", "arch": "arm64", "ext": ""},
               "darwin-x64": {"runner": "macos-15-intel", "platform": "darwin", "arch": "x64", "ext": ""},
               "linux-x64": {"runner": "ubuntu-22.04", "platform": "linux", "arch": "x64", "ext": ""},
           }
@@ -209,10 +201,7 @@ jobs:
       # which carries SQLite 3.53.1 with FTS5/RTREE), the same one upstream CI and the fork main line use.
       # [CN-fork] v0.23: setup-pm bootstraps with the image's python3 and PM needs >= 3.11 (datetime.UTC,
       # tomllib); ubuntu-22.04 ships 3.10. Pin the bootstrap interpreter like upstream pm-bundle.yml does.
-      # On macOS the action installs into /Users/runner, which only hosted images have; the maintainer's single-use
-      # Mac (hermes-release-arm64) brings its own Python 3.13 on PATH.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        if: matrix.runner != 'hermes-release-arm64'
         with:
           python-version: "3.13"
 

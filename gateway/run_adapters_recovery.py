@@ -654,9 +654,12 @@ class GatewaySecondaryReconnectMixin:
                 logger.info(
                     "Secondary %s reconnect retry in %ds (profile: %s)", platform.value, backoff, profile_name
                 )
+                from gateway.run_wake import sleep_or_wake
                 slept_from = time.monotonic()
-                await asyncio.sleep(backoff)
+                woken = await sleep_or_wake(self, backoff)
                 discount_suspended_wait((queue_info,), slept_from, backoff)
+                if woken:
+                    attempts = 0
         finally:
             self._release_secondary_reconnect_slot(profile_name, platform, current_task)
 

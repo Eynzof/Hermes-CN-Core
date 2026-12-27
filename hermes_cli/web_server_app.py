@@ -5,6 +5,7 @@ import asyncio
 import contextvars
 import logging
 import os
+import sys
 import threading
 
 from fastapi import FastAPI
@@ -37,6 +38,27 @@ def _unlink_pty_markers(app: FastAPI) -> None:
             pass
 
 
+def _flush_and_close_state_stores() -> None:
+    """[CN-fork] P-191: Flush in-memory transcripts and close shared SQLite stores on graceful
+    ``POST /api/shutdown`` so ``StoreHolder.close()`` runs ``PRAGMA wal_checkpoint(PASSIVE)``
+    before process exit (eliminating Windows ``taskkill /F`` dirty WAL teardown)."""
+    tui_mod = sys.modules.get("tui_gateway.server")
+    flush_fn = getattr(tui_mod, "_flush_sessions_before_exit", None) if tui_mod is not None else None
+    if callable(flush_fn):
+        try:
+            flush_fn(budget_s=1.0)
+        except Exception:
+            logger.warning("Graceful shutdown session flush failed", exc_info=True)
+    try:
+        from persistence_assembly import close_all_stores
+
+        closed = close_all_stores()
+        if closed:
+            logger.debug("Graceful shutdown closed %d shared SQLite store(s)", closed)
+    except Exception:
+        logger.warning("Graceful shutdown SQLite store close failed", exc_info=True)
+
+
 @asynccontextmanager
 async def standalone_lifespan(app: "FastAPI"):
     from hermes_cli.web_server import (
@@ -49,6 +71,8 @@ async def standalone_lifespan(app: "FastAPI"):
     app.state.event_channels = {}  # dict[str, set]
     app.state.event_lock = asyncio.Lock()
     app.state.pty_active_session_files = {}  # dict[str, Path]
+    app.state.shutdown_requested = False
+    app.state._shutdown_scheduled = False
     # Serializes chat-argv resolution so concurrent /api/pty connections don't
     # overlap ``npm install`` / ``npm run build``. Locks live on app.state (not
     # module globals) so they bind to the running loop, not the import-time one.
@@ -233,6 +257,8 @@ async def standalone_lifespan(app: "FastAPI"):
             logger.warning("managed local runtime shutdown failed", exc_info=True)
         if desktop_owned:
             _terminate_desktop_managed_gateway()
+        if getattr(app.state, "shutdown_requested", False):
+            await asyncio.to_thread(_flush_and_close_state_stores)
 
 
 def _list_cloud_machines_at_boot() -> None:

@@ -1626,6 +1626,7 @@ def _start_server_runtime(
 
     config, server = _build_uvicorn_server(host, port, ssh_isolated=bool(ssh_session_token),
                                            external_supervisor=external_supervisor)
+    app.state.uvicorn_server = server
 
     # Flush-on-kill guard (#94724): chaining SIGTERM/SIGINT handlers persist
     # in-memory transcripts to state.db before shutdown. Installed BEFORE
@@ -1691,7 +1692,11 @@ def _start_server_runtime(
             if server.started:
                 await server.shutdown()
 
-    _run_serve(_serve, config, host, port, headless=headless)
+    try:
+        _run_serve(_serve, config, host, port, headless=headless)
+    finally:
+        if getattr(app.state, "uvicorn_server", None) is server:
+            app.state.uvicorn_server = None
 
 
 # CN fork (P-088 / P-102): history-content normalization used by

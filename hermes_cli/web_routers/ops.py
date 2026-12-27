@@ -7,10 +7,12 @@ reached through the late-binding seam (cycle-safe).
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import re
 import secrets
+import threading
 import time
 import zipfile
 from datetime import datetime, timezone, UTC
@@ -44,6 +46,8 @@ router = APIRouter()
 _discover_memory_provider_statuses = late("_discover_memory_provider_statuses", "hermes_cli.web_server_memory")
 _gateway_subcommand = late("_gateway_subcommand", "hermes_cli.web_server_gateway")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+_is_desktop_owned_backend = late("is_desktop_owned_backend", "hermes_cli.process_identity")
+_require_token = late("_require_token", "hermes_cli.web_server")
 _resolve_profile_dir = late("_resolve_profile_dir", "hermes_cli.web_server_profiles")
 _spawn_hermes_action = late("_spawn_hermes_action", "hermes_cli.web_server_gateway")
 _write_platform_enabled = late("_write_platform_enabled", "hermes_cli.web_server_messaging")
@@ -336,6 +340,160 @@ async def stop_gateway(profile: Optional[str] = None, interrupt: bool = False):
     with http_failure("Failed to spawn gateway stop", 500, "Failed to stop gateway"):
         proc = _spawn_hermes_action(_gateway_subcommand(profile, "stop") + ["--interrupt"] * interrupt, "gateway-stop")
     return {"ok": True, "pid": proc.pid, "name": "gateway-stop"}
+
+
+# --- [CN-fork] P-191: Desktop graceful shutdown & gateway system-wake recovery.
+
+_SHUTDOWN_DELAY_SECONDS = 0.05
+_LOOPBACK_PEER_ALIASES = frozenset({"localhost", "testclient"})
+_WAKE_DEBOUNCE_SECONDS = 2.0
+_WAKE_DEBOUNCE_LOCK = threading.Lock()
+_WAKE_LAST_AT: dict[str, float] = {}
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    """True only for direct loopback peers without reverse-proxy forwarding headers."""
+    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+        return False
+    host = (request.client.host if request.client else "") or ""
+    host = host.strip().lower()
+    if not host:
+        return False
+    if host in _LOOPBACK_PEER_ALIASES:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _trigger_dashboard_shutdown(app_state: Any) -> None:
+    """Signal the running uvicorn Server (or injected shutdown event) to exit cleanly."""
+    server = getattr(app_state, "uvicorn_server", None)
+    if server is not None:
+        server.should_exit = True
+        return
+    shutdown_event = getattr(app_state, "shutdown_event", None)
+    if shutdown_event is not None and callable(getattr(shutdown_event, "set", None)):
+        shutdown_event.set()
+
+
+@router.post("/api/shutdown")
+async def shutdown_dashboard(request: Request):
+    """[CN-fork] P-191: Authenticated, loopback-only graceful shutdown for Desktop-owned
+    dashboard backends so Windows Desktop exits cleanly without falling back to ``taskkill /F``."""
+    from hermes_cli.web_server_boundary import _LOOPBACK_HOST_VALUES
+
+    _require_token(request)
+    state = request.app.state
+    bound_host = (getattr(state, "bound_host", None) or "").strip().lower()
+    if (
+        not _is_loopback_peer(request)
+        or getattr(state, "auth_required", False)
+        or getattr(state, "gateway_runner", None) is not None
+        or (bound_host and bound_host not in _LOOPBACK_HOST_VALUES)
+        or not _is_desktop_owned_backend()
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Shutdown is only permitted for loopback Desktop-managed dashboard instances.",
+        )
+
+    state.shutdown_requested = True
+    if not getattr(state, "_shutdown_scheduled", False):
+        state._shutdown_scheduled = True
+        _log.info("Desktop graceful shutdown requested via POST /api/shutdown")
+        loop = asyncio.get_running_loop()
+        loop.call_later(_SHUTDOWN_DELAY_SECONDS, _trigger_dashboard_shutdown, state)
+    return {"ok": True, "shutting_down": True}
+
+
+def _resolve_wake_gateway_home(profile: Optional[str]) -> Path:
+    """Resolve the control-socket home of the gateway serving ``profile`` (blocking; run off-loop)."""
+    from gateway.host_attach import host_gateway_serving, launched_by_other_tenant
+    from hermes_cli.gateway import named_profile_served_by_running_multiplexer
+    from hermes_constants import get_default_hermes_root, profile_name_for_home
+
+    requested = (profile or "").strip()
+    if requested and requested.lower() != "current":
+        target_home = _resolve_profile_dir(requested).resolve()
+    else:
+        target_home = Path(get_hermes_home()).expanduser().resolve()
+    profile_name = profile_name_for_home(target_home) or "default"
+    try:
+        host = host_gateway_serving(profile_name)
+    except (OSError, RuntimeError, ValueError):
+        _log.debug("Host gateway probe failed during wake for %r", profile_name, exc_info=True)
+        host = None
+    if host is not None and getattr(host, "home", None) and not launched_by_other_tenant(host.home, target_home):
+        return Path(host.home)
+    if profile_name != "default" and named_profile_served_by_running_multiplexer(profile_name):
+        return get_default_hermes_root()
+    return target_home
+
+
+def _wake_is_debounced(target_key: str, now: float) -> bool:
+    with _WAKE_DEBOUNCE_LOCK:
+        last = _WAKE_LAST_AT.get(target_key)
+        return last is not None and (now - last) < _WAKE_DEBOUNCE_SECONDS
+
+
+def _record_wake_time(target_key: str, now: float) -> None:
+    with _WAKE_DEBOUNCE_LOCK:
+        if len(_WAKE_LAST_AT) > 64:
+            cutoff = now - _WAKE_DEBOUNCE_SECONDS
+            for key in [k for k, ts in _WAKE_LAST_AT.items() if ts <= cutoff]:
+                _WAKE_LAST_AT.pop(key, None)
+        _WAKE_LAST_AT[target_key] = now
+
+
+@router.post("/api/gateway/wake")
+async def wake_gateway_route(request: Request, profile: Optional[str] = None):
+    """[CN-fork] P-191: Notify the local running gateway (in-process or via control socket)
+    to execute an immediate IM liveness check and reconnect backoff reset, with a 2s debounce."""
+    _require_token(request)
+    now = time.monotonic()
+
+    runner = getattr(request.app.state, "gateway_runner", None)
+    if runner is not None:
+        target_key = f"in_process:{id(runner)}"
+        if _wake_is_debounced(target_key, now):
+            return {"ok": True, "debounced": True, "gateway_running": True}
+        from gateway.run_wake import wake_gateway_runner
+
+        result = await wake_gateway_runner(runner, debounce_seconds=_WAKE_DEBOUNCE_SECONDS)
+        _record_wake_time(target_key, now)
+        return {**result, "ok": True, "gateway_running": True, "mode": "in_process"}
+
+    gateway_home = await asyncio.to_thread(_resolve_wake_gateway_home, profile)
+    target_key = f"home:{gateway_home}"
+    if _wake_is_debounced(target_key, now):
+        return {"ok": True, "debounced": True, "gateway_running": True}
+
+    from gateway.control_socket import wake_gateway_checked
+
+    result, reached = await asyncio.to_thread(wake_gateway_checked, gateway_home)
+    if not reached:
+        return {"ok": True, "gateway_running": False}
+    _record_wake_time(target_key, now)
+    if result is None:
+        return {
+            "ok": True,
+            "gateway_running": True,
+            "debounced": False,
+            "supported": False,
+            "mode": "control_socket",
+        }
+    return {
+        **result,
+        "ok": True,
+        "gateway_running": True,
+        "debounced": bool(result.get("debounced", False)),
+        "mode": "control_socket",
+    }
 
 
 # --- Credential pool (auth.json -> credential_pool.<provider>[]): secrets are

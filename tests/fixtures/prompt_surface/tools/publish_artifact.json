@@ -1,0 +1,78 @@
+{
+  "description": "Publish a file or text deliverable directly into the Artifact Library. It appears immediately in the right-hand Artifacts panel and Artifact Library. Pass `file_path` (or `files` for multi-file bundles) for an existing file on disk (including .docx, .pdf, .xlsx, images, HTML, Markdown), OR pass `content` to publish text directly in one call. Omit `kind` to auto-detect from filename/content. To publish a new version of an existing artifact, pass `slug` and `base_version`.",
+  "name": "publish_artifact",
+  "parameters": {
+    "properties": {
+      "base_version": {
+        "description": "Current version number when updating an existing `slug`.",
+        "type": "integer"
+      },
+      "content": {
+        "description": "Inline UTF-8 content (Markdown, HTML, SVG, slides, or code) when publishing directly without a file on disk.",
+        "type": "string"
+      },
+      "entry_file": {
+        "description": "Optional relative filename inside the artifact (e.g. `report.md`, `index.html`).",
+        "type": "string"
+      },
+      "file_path": {
+        "description": "Path to a local file to publish (relative to workspace or absolute; supports binary files like .docx/.pdf/.png).",
+        "type": "string"
+      },
+      "files": {
+        "description": "Multiple local file paths to bundle together (e.g. HTML + JS/CSS or multi-file assets). Optional `local_path:rel_dest` mapping.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "kind": {
+        "description": "Optional; auto-inferred from file extension or content when omitted.",
+        "enum": [
+          "page",
+          "markdown",
+          "slides",
+          "files",
+          "svg",
+          "code",
+          "image",
+          "pdf",
+          "link"
+        ],
+        "type": "string"
+      },
+      "label": {
+        "description": "Optional version note (e.g. `v2 polish`).",
+        "type": "string"
+      },
+      "language": {
+        "description": "Optional code language when `kind` is `code`.",
+        "type": "string"
+      },
+      "project": {
+        "description": "Optional project/folder tag.",
+        "type": "string"
+      },
+      "slug": {
+        "description": "Existing artifact slug to publish a new version (requires `base_version`).",
+        "type": "string"
+      },
+      "summary": {
+        "description": "Optional 1-2 sentence summary for search/cards (auto-extracted when omitted).",
+        "type": "string"
+      },
+      "title": {
+        "description": "Display title shown in the Artifact Library.",
+        "type": "string"
+      },
+      "url": {
+        "description": "External URL when `kind` is `link`.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "type": "object"
+  }
+}

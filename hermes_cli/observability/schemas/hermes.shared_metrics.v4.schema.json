@@ -3653,6 +3653,7 @@
           "properties": {
             "toolset": {
               "enum": [
+                "artifacts",
                 "bot_room",
                 "browser",
                 "catalog",
@@ -5646,6 +5647,7 @@
                 "memory",
                 "patch",
                 "process_manage",
+                "publish_artifact",
                 "react_to_message",
                 "read_file",
                 "read_terminal",

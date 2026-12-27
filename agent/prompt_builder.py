@@ -722,6 +722,20 @@ PLATFORM_HINTS = {
     # 'desktop' or 'tui'). If a real WebUI chat surface ships, write a hint from its actual renderer.
 }
 
+# [CN-fork] P-197: CN Desktop renderer uses the native Artifact Library (`publish_artifact`) and
+# standard Markdown images rather than upstream Electron's `MEDIA:` / `desktop_preview` / `::preview`.
+CN_DESKTOP_PLATFORM_HINT = (
+    "You are chatting inside the Hermes CN Desktop app, a graphical chat surface. "
+    "GitHub-flavored Markdown renders inline (tables, code, math via $...$, task lists, callouts). "
+    "Display local or remote images with standard Markdown `![alt](/abs/path/or/url)`. "
+    "Never emit `MEDIA:` tags, `::preview{file=...}`, or call `desktop_preview` (unsupported here). "
+    "To deliver a file or place any deliverable in the Artifact Library (Word/PDF/Excel, HTML, "
+    "Markdown, slides, SVG, images, code, or multi-file bundles), call "
+    "`publish_artifact(title, file_path or content)` directly in one call — it auto-detects `kind`, "
+    "binds this session, and refreshes the Artifacts panel immediately. "
+    "Use `hermes artifact edit` only for targeted incremental text patches on an existing artifact."
+)
+
 # Telegram rich-messages extension — injected only with
 # ``platforms.telegram.extra.rich_messages: true`` (gateway.* or top-level).
 # NOTE: a "webui" hint lived here until 2026-08-29. It was a ghost (verified in the all-platform hint audit,

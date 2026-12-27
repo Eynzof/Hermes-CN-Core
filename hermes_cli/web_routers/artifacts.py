@@ -25,13 +25,16 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from hermes_cli.artifacts import (
+    ARTIFACT_EVENTS,
     ArtifactEditConflictError,
     ArtifactNotFoundError,
     ArtifactPathError,
     ArtifactStore,
     ArtifactValidationError,
     ArtifactVersionConflictError,
+    artifact_event_payload,
     content_type_header,
+    emit_artifact_event,
 )
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import (
@@ -46,32 +49,13 @@ router = APIRouter()
 
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 
-ARTIFACT_EVENTS: tuple[str, ...] = ("artifact.created", "artifact.updated", "artifact.deleted")
+_artifact_event_payload = artifact_event_payload
 _STREAM_CHUNK_BYTES = 64 * 1024
-
-
-def _artifact_event_payload(detail: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "slug": detail["slug"],
-        "title": detail["title"],
-        "kind": detail["kind"],
-        "source": detail["source"],
-        "current_version": int(detail["current_version"]),
-        "session_id": detail.get("session_id"),
-        "updated_at": detail["updated_at"],
-    }
 
 
 def _emit_artifact_event(event_name: str, payload: dict[str, Any]) -> None:
     """Broadcast an artifact lifecycle event over the gateway WS bus, silently degrading if inactive."""
-    try:
-        from tui_gateway.server import _broadcast_global_event
-    except ImportError:
-        return
-    try:
-        _broadcast_global_event(event_name, payload)
-    except (RuntimeError, ValueError, TypeError, OSError):
-        _log.debug("artifact WS broadcast skipped for %s", event_name, exc_info=True)
+    emit_artifact_event(event_name, payload)
 
 
 def _store_for_profile(profile: Optional[str]) -> ArtifactStore:

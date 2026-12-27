@@ -7,6 +7,7 @@ import json
 import mimetypes
 import re
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -230,6 +231,166 @@ def validate_source(source: str) -> ArtifactSource:
     if cleaned not in ARTIFACT_SOURCES:
         raise ArtifactValidationError(f"unsupported artifact source: {source!r}")
     return cast(ArtifactSource, cleaned)
+
+
+_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"})
+_MARKDOWN_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".mdx"})
+_HTML_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm"})
+_FILES_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".doc",
+        ".xls",
+        ".ppt",
+        ".csv",
+        ".tsv",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".7z",
+        ".rar",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".m4a",
+        ".flac",
+        ".mp4",
+        ".webm",
+        ".mov",
+        ".avi",
+    }
+)
+_CODE_EXTENSION_LANGUAGES: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".rs": "rust",
+    ".go": "go",
+    ".sql": "sql",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "zsh",
+    ".ps1": "powershell",
+    ".css": "css",
+    ".scss": "scss",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".hpp": "cpp",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".swift": "swift",
+    ".rb": "ruby",
+    ".php": "php",
+    ".xml": "xml",
+}
+
+
+def _select_primary_filename(entry_file: str | None, file_names: Sequence[str] | None) -> str | None:
+    if entry_file and entry_file.strip():
+        return entry_file.strip()
+    cleaned = [name.strip() for name in (file_names or ()) if isinstance(name, str) and name.strip()]
+    if not cleaned:
+        return None
+    for preferred in ("index.html", "index.htm", "asset.json", "slides.md"):
+        for candidate in cleaned:
+            if PurePosixPath(candidate.replace("\\", "/")).name.lower() == preferred:
+                return candidate
+    return cleaned[0]
+
+
+def _prefix_text(content: str | None, entry_bytes: bytes | None) -> str:
+    if content is not None:
+        return content.lstrip("\ufeff").lstrip()[:1024]
+    if entry_bytes:
+        return entry_bytes[:2048].decode("utf-8", errors="ignore").lstrip("\ufeff").lstrip()[:1024]
+    return ""
+
+
+def _infer_kind_from_filename(
+    filename: str,
+    *,
+    content: str | None,
+    entry_bytes: bytes | None,
+    language: str | None,
+) -> tuple[ArtifactKind, str | None]:
+    clean_lang = language.strip().lower() if isinstance(language, str) and language.strip() else None
+    basename = PurePosixPath(filename.replace("\\", "/")).name.lower()
+    suffix = Path(basename).suffix.lower()
+    if basename == "asset.json":
+        return "files", None
+    if suffix in _HTML_EXTENSIONS:
+        return "page", None
+    if suffix in _MARKDOWN_EXTENSIONS:
+        head = _prefix_text(content, entry_bytes).lower()
+        if basename == "slides.md" or basename.endswith(".slides.md") or "<!-- aspect:" in head:
+            return "slides", None
+        return "markdown", None
+    if suffix == ".svg":
+        return "svg", None
+    if suffix in _IMAGE_EXTENSIONS:
+        return "image", None
+    if suffix == ".pdf":
+        return "pdf", None
+    if suffix in _FILES_EXTENSIONS:
+        return "files", None
+    if suffix in _CODE_EXTENSION_LANGUAGES:
+        return "code", clean_lang or _CODE_EXTENSION_LANGUAGES[suffix]
+    if clean_lang:
+        return "code", clean_lang
+    return "files", None
+
+
+def infer_artifact_kind(
+    *,
+    kind: str | None = None,
+    entry_file: str | None = None,
+    file_names: Sequence[str] | None = None,
+    content: str | None = None,
+    language: str | None = None,
+    url: str | None = None,
+    entry_bytes: bytes | None = None,
+) -> tuple[ArtifactKind, str | None]:
+    """Resolve ``(kind, language)`` from explicit input, filenames, URL, or inline content."""
+    clean_lang = language.strip().lower() if isinstance(language, str) and language.strip() else None
+    primary = _select_primary_filename(entry_file, file_names)
+
+    if isinstance(kind, str) and kind.strip():
+        valid_kind = validate_kind(kind)
+        if valid_kind == "code" and not clean_lang and primary:
+            suffix = Path(primary).suffix.lower()
+            clean_lang = _CODE_EXTENSION_LANGUAGES.get(suffix)
+        return valid_kind, clean_lang
+
+    has_files = bool(file_names)
+    if url and url.strip() and not has_files and content is None:
+        return "link", None
+
+    if primary is not None:
+        return _infer_kind_from_filename(primary, content=content, entry_bytes=entry_bytes, language=clean_lang)
+
+    head = _prefix_text(content, entry_bytes).lower()
+    if head.startswith(("<!doctype html", "<html")):
+        return "page", None
+    if head.startswith("<svg") or (head.startswith("<?xml") and "<svg" in head):
+        return "svg", None
+    if "<!-- aspect:" in head:
+        return "slides", None
+    if clean_lang:
+        return "code", clean_lang
+    return "markdown", None
 
 
 def default_entry_file(kind: str, language: str | None = None) -> str:

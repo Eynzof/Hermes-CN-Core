@@ -88,6 +88,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.agent_swarm",  # [CN-fork]
     "tools.context_engine_tools",  # [CN-fork] P-039
     "tools.annotate_preview_tool",
+    "tools.artifact_tool",  # [CN-fork] P-197
     "tools.browser_cdp_tool",
     "tools.browser_dialog_tool",
     "tools.browser_use_cli",

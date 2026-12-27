@@ -20,8 +20,9 @@ from agent.delegation_context import owned_kanban_task
 from agent.prompt_cache_scope import conversation_id
 from agent.tool_search_activation import reachable_tool_names
 from agent.prompt_builder import (
-    DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
-    HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
+    CN_DESKTOP_PLATFORM_HINT, DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS,
+    GOOGLE_MODEL_OPERATIONAL_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE,
+    HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
     PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
     SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
@@ -431,10 +432,29 @@ def _active_profile_line(agent: Any) -> str:
     )
 
 
+_CN_DESKTOP_CLIENT_NAMES = frozenset({"hermes-cn-desktop", "hermes_cn_desktop"})
+
+
+def _is_cn_desktop_session() -> bool:
+    """[CN-fork] P-197: True for CN Desktop sessions (managed runtime or CN Desktop client label)."""
+    if os.environ.get("HERMES_DESKTOP_MANAGED") == "1":
+        return True
+    try:
+        from hermes_cli.plugin_session import session_client  # health: allow PLC0415 -- avoid circular import at prompt module load
+        client = session_client() or {}
+        name = str(client.get("name") or "").strip().lower()
+        return name in _CN_DESKTOP_CLIENT_NAMES
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+
+
 def _default_platform_hint(platform_key: str, tool_names: Any = ()) -> str:
     """Built-in hint, else the plugin adapter's ``platform_hint`` plus its ``platform_hint_tool_notes`` for
     tools in *tool_names* (the session's toolset), else ``""``."""
-    hint = PLATFORM_HINTS.get(platform_key, "")
+    if platform_key == "desktop" and _is_cn_desktop_session():
+        hint = CN_DESKTOP_PLATFORM_HINT
+    else:
+        hint = PLATFORM_HINTS.get(platform_key, "")
     if not hint and platform_key:
         try:
             from gateway.platform_registry import platform_registry

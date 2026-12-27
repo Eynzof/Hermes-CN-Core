@@ -338,6 +338,23 @@ def _project_gateway_platforms(gateway_platforms: dict, configured: set[str] | N
     return {}
 
 
+def _active_agents_known(gateway_running: bool, runtime: Any) -> bool:
+    """[CN-fork] P-203 (#11): Distinguish a verified ``active_agents`` reading from a running
+    gateway whose runtime state file was missing or contained an unparseable value (which still
+    degrades ``active_agents`` to 0 for legacy callers)."""
+    if not gateway_running:
+        return True
+    if not isinstance(runtime, dict) or "active_agents" not in runtime:
+        return False
+    raw = runtime.get("active_agents")
+    if isinstance(raw, bool) or raw is None:
+        return False
+    try:
+        return int(raw) >= 0
+    except (TypeError, ValueError):
+        return False
+
+
 async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> dict[str, Any]:
     """Liveness + runtime-state readout (running/pid/state/platforms/exit_reason/updated_at
     plus the raw ``runtime`` document).
@@ -662,6 +679,7 @@ async def get_status(profile: Optional[str] = None,
         # count + liveness via gateway.status. Liveness keys off gateway_running, NEVER
         # gateway_updated_at — a stale heartbeat is reported separately, not treated as death.
         active_agents = parse_active_agents((gateway["runtime"] or {}).get("active_agents", 0))
+        active_agents_known = _active_agents_known(gateway_running, gateway["runtime"])
         # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
         # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
         restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
@@ -683,6 +701,7 @@ async def get_status(profile: Optional[str] = None,
             # Non-null only for a profile served by the shared multiplexer: every profile that process carries.
             "gateway_shared_with": gateway["gateway_shared_with"],
             "active_agents": active_agents,
+            "active_agents_known": active_agents_known,
             "gateway_busy": derive_gateway_busy(
                 gateway_running=gateway_running, gateway_state=gateway_state,
                 active_agents=active_agents),

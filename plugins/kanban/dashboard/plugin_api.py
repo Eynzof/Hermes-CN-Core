@@ -1053,6 +1053,39 @@ class ReclaimBody(BaseModel):
     reason: Optional[str] = None
 
 
+@router.post("/dispatch/freeze")
+def freeze_dispatch_endpoint(
+    request: Request,
+    timeout_seconds: float = Query(5.0, ge=0.0, le=15.0),
+):
+    """Freeze Kanban dispatch in this process and wait for in-flight claim/spawn
+    operations to drain before reclaiming workers during single-process Desktop
+    managed Gateway shutdown ([CN-fork] P-203).
+
+    Requires a same-user native-HTTP host grant (``request.state.native_http_principal``)
+    so browser/remote webapp or companion callers cannot freeze Kanban dispatch."""
+    if not getattr(request.state, "native_http_principal", None):
+        raise HTTPException(
+            status_code=403,
+            detail="Kanban dispatch freeze requires a native host grant",
+        )
+    state = kbn.freeze_kanban_dispatch(timeout_seconds=timeout_seconds)
+    return {"ok": True, **state}
+
+
+@router.post("/dispatch/unfreeze")
+def unfreeze_dispatch_endpoint(request: Request):
+    """Clear the process-local Kanban dispatch freeze if a planned shutdown is
+    aborted ([CN-fork] P-203). Requires a same-user native-HTTP host grant."""
+    if not getattr(request.state, "native_http_principal", None):
+        raise HTTPException(
+            status_code=403,
+            detail="Kanban dispatch unfreeze requires a native host grant",
+        )
+    kbn.unfreeze_kanban_dispatch()
+    return {"ok": True, "frozen": False}
+
+
 @router.post("/tasks/{task_id}/reclaim")
 def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[str] = Query(None)):
     """Release an active worker claim without waiting for the claim TTL
@@ -1323,6 +1356,8 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
     """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+    if kbn.is_kanban_dispatch_frozen():
+        raise _conflict("Kanban dispatch is frozen for gateway shutdown")
     with _board_conn(board) as (board, conn):
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
         try:

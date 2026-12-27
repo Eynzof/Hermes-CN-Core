@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 400
+   "undecided": 402
   },
   "rpc": {
    "authority": 123,
@@ -292,6 +292,7 @@
   {"current_path": "hermes_cli.web_routers.actions:restart_gateway", "decision": "undecided", "handler": "POST /api/gateway/restart", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:start_gateway", "decision": "undecided", "handler": "POST /api/gateway/start", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:stop_gateway", "decision": "undecided", "handler": "POST /api/gateway/stop", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.ops:wake_gateway_route", "decision": "undecided", "handler": "POST /api/gateway/wake", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.git:git_branch_switch_route", "decision": "undecided", "handler": "POST /api/git/branch/switch", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.git:git_commit_route", "decision": "undecided", "handler": "POST /api/git/review/commit", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.git:git_create_pr_route", "decision": "undecided", "handler": "POST /api/git/review/create-pr", "kind": "http", "ref": ""},
@@ -368,6 +369,7 @@
   {"current_path": "hermes_cli.web_routers.sessions:import_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/import", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:backfill_session_owner_profiles", "decision": "undecided", "handler": "POST /api/sessions/owner-backfill", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:prune_sessions_endpoint", "decision": "undecided", "handler": "POST /api/sessions/prune", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.ops:shutdown_dashboard", "decision": "undecided", "handler": "POST /api/shutdown", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:create_skill", "decision": "undecided", "handler": "POST /api/skills", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:install_skill_hub", "decision": "undecided", "handler": "POST /api/skills/hub/install", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:uninstall_skill_hub", "decision": "undecided", "handler": "POST /api/skills/hub/uninstall", "kind": "http", "ref": ""},

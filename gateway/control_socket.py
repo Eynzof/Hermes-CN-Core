@@ -727,3 +727,16 @@ def reload_gateway_plugins(home: Path, *, profile_home: Optional[Path] = None,
     session; only handlers go live."""
     params = {"home": str(profile_home or home)}
     return query_gateway_control(home, "reload-plugins", params=params, timeout=timeout)
+
+
+def wake_gateway_checked(
+    home: Path, *, timeout: float = 8.0,
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """Ask the gateway serving ``home`` to run an immediate system-wake liveness check and
+    reconnect backoff reset (``wake`` control verb). Returns ``(result, reached)``."""
+    return query_gateway_control_checked(home, "wake", timeout=timeout)
+
+
+def wake_gateway(home: Path, *, timeout: float = 8.0) -> Optional[dict[str, Any]]:
+    """Convenience wrapper over :func:`wake_gateway_checked`."""
+    return wake_gateway_checked(home, timeout=timeout)[0]

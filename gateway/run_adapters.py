@@ -737,36 +737,28 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     async def _platform_reconnect_watcher(self) -> None:
         """Periodically retry failed platforms: backoff 30s → 300s cap, retryable failures retry
         forever (self-heal), non-retryable drop out. Pausing is manual only (``/platforms pause``)."""
-        async def _idle(seconds: int, until_queued: bool = False) -> bool:
-            """Sleep in 1s steps; False once the runner stops (or, if asked, once work is queued). The
-            empty-queue wait measures each step: a fatal queued during it just before the host sleeps
-            must not age by the suspend either. The post-pass wait is measured once by its caller."""
-            for _ in range(seconds):
-                if not self._running:
-                    return False
-                if until_queued and self._failed_platforms:
-                    break
-                step_from = time.monotonic()
-                await asyncio.sleep(1)
-                if until_queued:
-                    discount_suspended_wait(self._failed_platforms.values(), step_from, 1)
-            return True
+        from gateway.run_wake import wait_reconnect_idle
 
         started = time.monotonic()
         await asyncio.sleep(10)  # initial delay — let startup finish
         discount_suspended_wait(self._failed_platforms.values(), started, 10)  # startup-queued entries
         while self._running:
             if not self._failed_platforms:
-                if not await _idle(30, until_queued=True):
+                if not await wait_reconnect_idle(
+                    self, 30, until_queued=True, monotonic=time.monotonic, discount_fn=discount_suspended_wait,
+                ):
                     return
                 continue
+            wake_epoch = getattr(self, "_reconnect_wake_epoch", 0)
             now = time.monotonic()
             for platform in list(self._failed_platforms.keys()):
                 if not self._running:
                     return
                 await self._reconnect_failed_platform(platform, now)
+            if getattr(self, "_reconnect_wake_epoch", 0) != wake_epoch:
+                continue
             idle_from = time.monotonic()
-            if not await _idle(10):  # re-check every 10 seconds
+            if not await wait_reconnect_idle(self, 10, monotonic=time.monotonic):
                 return
             discount_suspended_wait(self._failed_platforms.values(), idle_from, 10)
 

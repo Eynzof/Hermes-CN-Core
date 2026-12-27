@@ -16,6 +16,24 @@ class TerminalFailureText(DiagnosticText):
     surfaces drop this copy whatever its length or shape (#72131)."""
 
 
+class RetryWaitText(DiagnosticText):
+    """[CN-fork] P-208: diagnostic retry wait text carrying structured countdown fields across
+    the legacy two-argument ``status_callback(kind, message)`` seam."""
+
+    retry_meta: dict
+
+    def __new__(cls, text: str, **meta):
+        obj = super().__new__(cls, text)
+        obj.retry_meta = {k: v for k, v in meta.items() if v is not None}
+        return obj
+
+
+def retry_wait_metadata(message) -> dict:
+    """Extract structured retry countdown fields attached to a ``RetryWaitText`` message."""
+    meta = getattr(message, "retry_meta", None)
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
 def is_warning_status(event_type: str, message: str) -> bool:
     return event_type == "warn" or isinstance(message, DiagnosticText)
 

@@ -844,46 +844,33 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
         settle("resolved")
 
 
-def _status_update(sid: str, kind: str, text: str | None = None):
+_STATUS_RETRY_KEYS = ("attempt", "max_attempts", "retry_in_s", "retry_at_ms", "can_retry_now")
+
+
+def _status_update(sid: str, kind: str, text: str | None = None, *, extra: dict | None = None):
     if not (body := (text if text is not None else kind).strip()):
         return
     out_kind = kind if text is not None else "status"
-    _emit("status.update", sid, {"kind": out_kind, "text": body})
+    payload = {"kind": out_kind, "text": body}
+    if isinstance(extra, dict):
+        for key in _STATUS_RETRY_KEYS:
+            if extra.get(key) is not None:
+                payload[key] = extra[key]
+    _emit("status.update", sid, payload)
     if out_kind == "compacting":
         _emit_turn_phase(sid, "compacting")  # CN fork (P-096)
 
 
-# CN fork (P-096): coarse turn phases for a steady "what is it doing" status line while
+# CN fork (P-096 / P-208): coarse turn phases for a steady "what is it doing" status line while
 # nothing else streams (connecting, waiting for the first token, retry backoff,
 # compaction). Event type ``turn.phase``; older Desktops ignore it.
-_PHASE_LABELS = {
-    "connecting": "连接模型中",
-    "waiting_first_token": "等待首个 token",
-    "streaming": "正在生成",
-    "compacting": "上下文压缩中",
-}
-
-
-def _phase_text(phase: str, info: dict) -> str:
-    if phase == "retrying":
-        n = info.get("attempt")
-        reason = str(info.get("reason") or "").strip()
-        head = f"重试第 {n} 次" if n else "重试中"
-        wait = info.get("retry_in_s")
-        tail = f"，{wait:g} 秒后" if isinstance(wait, (int, float)) and wait > 0 else ""
-        return f"{head}（{reason}）{tail}" if reason else f"{head}{tail}"
-    if phase == "rate_limited":
-        wait = info.get("retry_in_s")
-        if isinstance(wait, (int, float)) and wait > 0:
-            return f"被限流，{wait:g} 秒后重试"
-        return "被限流，稍后重试"
-    return _PHASE_LABELS.get(phase, phase)
+from agent.turn_phase import PHASE_LABELS as _PHASE_LABELS
+from agent.turn_phase import build_turn_phase_payload as _build_turn_phase_payload
+from agent.turn_phase import format_phase_text as _phase_text
 
 
 def _emit_turn_phase(sid: str, phase: str, info: dict | None = None) -> None:
-    info = dict(info or {})
-    payload = {**info, "phase": phase, "text": _phase_text(phase, info), "at": time.time()}
-    _emit("turn.phase", sid, payload)
+    _emit("turn.phase", sid, _build_turn_phase_payload(phase, info))
 
 
 def _phase_callback(sid: str):

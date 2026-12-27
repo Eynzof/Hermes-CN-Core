@@ -96,6 +96,22 @@ method("session.edit", params=SessionEditParams, result=SessionEditResult,
        doc="CN: edit user message row_id and resend it (optionally keeping the original in a branch).")
 
 
+# ── retry-now immediate backoff wake (P-208) ──────────────────────────────────────────────────
+
+
+class SessionRetryNowParams(SessionParams):
+    pass
+
+
+class SessionRetryNowResult(Result):
+    ok: bool
+    woke: bool
+
+
+method("session.retry_now", params=SessionRetryNowParams, result=SessionRetryNowResult,
+       doc="CN: immediately wake a session parked in API retry backoff without interrupting the turn.")
+
+
 # ── events ────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -104,11 +120,17 @@ class _OpenPayload(Payload):
 
 
 class TurnPhasePayload(_OpenPayload):
-    """``server._emit_turn_phase`` (P-096): the agent's ``phase_callback`` info plus a display text."""
+    """``server._emit_turn_phase`` (P-096 / P-208): the agent's ``phase_callback`` info plus a display text."""
 
     phase: str
     text: str | None = None
     at: float | None = None
+    attempt: int | None = None
+    max_attempts: int | None = None
+    retry_in_s: float | None = None
+    retry_at_ms: int | None = None
+    can_retry_now: bool | None = None
+    reason: str | None = None
 
 
 class ToolCallsCommittedPayload(Payload):

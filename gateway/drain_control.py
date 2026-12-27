@@ -97,7 +97,7 @@ def restart_wait_socket_ticket(runner, method, path, query, body: bytes | None =
 # ``runtime_draining`` exactly like the REST writes above.
 RESTART_WAIT_WS_METHODS = frozenset({
     "ping", "runtime.describe", "session.resume", "session.detach", "session.events.since",
-    "session.info", "session.list", "prompt.submit", "prompt.receipt", "session.interrupt",
+    "session.info", "session.list", "prompt.submit", "prompt.receipt", "session.interrupt", "session.retry_now",
     "approval.pending", "approval.received", "approval.respond", "clarify.respond", "clarify.lock",
     # The folded handshake a reconnecting interactive client opens with: it reads replay and applies
     # the connection's capabilities, what ``session.events.since`` above may already do in the wait.

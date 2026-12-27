@@ -353,10 +353,16 @@ def retry_invalid_response(
 
     wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
     agent._buffer_vprint(f"⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...")
-    # [fork P-096] structured phase for UIs that show a steady status line.
-    agent._emit_phase(
-        "retrying", attempt=retry_count, max_attempts=max_retries,
-        retry_in_s=round(float(wait_time), 1), reason=str(_failure_hint)[:120] or "invalid response",
+    # [fork P-096 / P-208] structured retry countdown on both status.update and turn.phase.
+    from agent.retry_wait import emit_retry_wait_events
+    emit_retry_wait_events(
+        agent,
+        f"⏳ waiting on provider — retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})",
+        phase="retrying",
+        wait_time=wait_time,
+        attempt=retry_count,
+        max_attempts=max_retries,
+        reason=str(_failure_hint)[:120] or "invalid response",
     )
     logger.warning("Invalid API response (retry %d/%d): %s | Provider: %s", retry_count, max_retries, ', '.join(error_details), provider_name)
 

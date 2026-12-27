@@ -118,7 +118,7 @@ _WS_WAITING_READ_LIMIT = 8
 # these on the session's ``execution_generation`` under the event-stream lock
 # (``gateway/session_busy_controls.py::correct`` → ``check_approval_generation``), so a control
 # frame that arrives out of order is refused as stale rather than silently mis-applied.
-_WS_CONTROL_METHODS = frozenset({"session.interrupt", "session.redirect", "session.steer",
+_WS_CONTROL_METHODS = frozenset({"session.interrupt", "session.retry_now", "session.redirect", "session.steer",
                                  "prompt.cancel", "prompt.replace_queued", "prompt.steer_queued"})
 # Control frames buffered ahead of the control lane; past it the reader parks on
 # ``control_pending.put`` (bounded by ``_WS_READER_PARK_DEADLINE_S``), keeping strict arrival order

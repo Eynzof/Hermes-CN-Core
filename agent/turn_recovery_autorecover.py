@@ -75,6 +75,7 @@ def auto_recover_after_exhaustion(
     when the wait completed (caller zeroes ``retry_count`` and re-enters the retry loop),
     ``{"action": "break"}`` when a steering correction arrived mid-wait, ``{"action": "return",
     "result": …}`` when the user interrupted, and ``None`` when the ladder does not apply or is spent."""
+    from agent.retry_wait import emit_retry_wait_events
     from agent.turn_recovery import interruptible_backoff_sleep
 
     if not ladder_eligible(agent, classified):
@@ -91,9 +92,17 @@ def auto_recover_after_exhaustion(
     wait_s = ladder_wait_seconds(cycle, api_error)
     notice = ladder_notice(agent, wait_s=wait_s, cycle=cycle, total=total)
     # Durable line on every surface (CLI print, TUI status.update, gateway bubble, api_server SSE)
-    # plus the live wait line (spinner / thinking.delta / activity heartbeat).
+    # plus the live wait line (spinner / status.update / turn.phase / activity heartbeat).
     agent._emit_diagnostic_status(notice)
-    agent._emit_diagnostic_wait(notice)
+    emit_retry_wait_events(
+        agent,
+        notice,
+        phase="retrying",
+        wait_time=wait_s,
+        attempt=cycle,
+        max_attempts=total,
+        reason=classified.reason.value,
+    )
     logger.warning(
         "%sProvider unavailable (%s) — auto-recovery cycle %d/%d, retrying in %.0fs %s",
         agent.log_prefix, classified.reason.value, cycle, total, wait_s, agent._client_log_context(),

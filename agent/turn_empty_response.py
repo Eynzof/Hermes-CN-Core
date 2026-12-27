@@ -138,9 +138,15 @@ def _retry_empty(
     agent._buffer_diagnostic_status(
         f"⚠️ Empty response from model — retrying ({n}/{budget}) in {wait_time:.0f}s{_budget_note}"
     )
-    # [fork P-096] structured phase for UIs that show a steady status line.
-    agent._emit_phase(
-        "retrying", attempt=n, max_attempts=budget, retry_in_s=round(float(wait_time), 1),
+    # [fork P-096 / P-208] structured retry countdown on both status.update and turn.phase.
+    from agent.retry_wait import emit_retry_wait_events
+    emit_retry_wait_events(
+        agent,
+        f"⏳ waiting on provider — retrying in {wait_time:.0f}s (attempt {n}/{budget})",
+        phase="retrying",
+        wait_time=wait_time,
+        attempt=n,
+        max_attempts=budget,
         reason="empty response",
     )
     _interrupted = interruptible_backoff_sleep(

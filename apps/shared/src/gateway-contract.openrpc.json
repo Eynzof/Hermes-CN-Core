@@ -3769,6 +3769,24 @@
       }
     },
     {
+      "name": "session.retry_now",
+      "summary": "CN: immediately wake a session parked in API retry backoff without interrupting the turn.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionRetryNowParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionRetryNowResult"
+        }
+      }
+    },
+    {
       "name": "session.save",
       "summary": "Export the transcript to ~/.hermes/sessions/saved (classic /save).",
       "params": [
@@ -45183,6 +45201,51 @@
         "title": "SessionResumedResult",
         "type": "object"
       },
+      "SessionRetryNowParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionRetryNowParams",
+        "type": "object"
+      },
+      "SessionRetryNowResult": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "woke": {
+            "title": "Woke",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "woke"
+        ],
+        "title": "SessionRetryNowResult",
+        "type": "object"
+      },
       "SessionSaveParams": {
         "additionalProperties": false,
         "properties": {
@@ -49313,6 +49376,66 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attempt"
+          },
+          "max_attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Attempts"
+          },
+          "retry_in_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry In S"
+          },
+          "retry_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry At Ms"
+          },
+          "can_retry_now": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Can Retry Now"
           }
         },
         "required": [
@@ -52729,7 +52852,7 @@
       },
       "TurnPhasePayload": {
         "additionalProperties": true,
-        "description": "``server._emit_turn_phase`` (P-096): the agent's ``phase_callback`` info plus a display text.",
+        "description": "``server._emit_turn_phase`` (P-096 / P-208): the agent's ``phase_callback`` info plus a display text.",
         "properties": {
           "phase": {
             "title": "Phase",
@@ -52758,6 +52881,78 @@
             ],
             "default": null,
             "title": "At"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attempt"
+          },
+          "max_attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Attempts"
+          },
+          "retry_in_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry In S"
+          },
+          "retry_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry At Ms"
+          },
+          "can_retry_now": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Can Retry Now"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
           }
         },
         "required": [
@@ -56992,6 +57187,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/CanonicalSnapshot"
+        }
+      }
+    },
+    {
+      "name": "session.retry_now",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalSessionParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionRetryNowResult"
         }
       }
     },

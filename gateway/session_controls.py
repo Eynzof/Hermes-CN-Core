@@ -124,7 +124,7 @@ _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
-                               'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
+                               'session.interrupt', 'session.retry_now', 'session.events.since', 'session.mutate', 'session.stats',
                                'session.account_usage',
                                'approval.respond', 'clarify.respond'})
 
@@ -298,7 +298,7 @@ class AuthorityConnection:
                     'prompt.submit': self.submit,
                     'prompt.receipt': self.receipt, 'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
-                    'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
+                    'session.interrupt': self.interrupt, 'session.retry_now': self.retry_now, 'session.events.since': self.events_since,
                     'approval.respond': self.respond, 'approval.save_rule': self.save_rule,
                     'clarify.respond': self.respond_clarify}
         from gateway.session_busy_controls import handlers as busy_handlers
@@ -1119,6 +1119,27 @@ class AuthorityConnection:
         if params.get('hold_queue') is True:
             hold(self.authority, ref, params.get('execution_generation'))
         return asdict(handle)
+
+    async def retry_now(self, ref, params):
+        """[CN-fork] P-208: immediately wake a running turn parked in API retry backoff (idempotent)."""
+        from agent.interrupt_control import trigger_agent_retry_now
+        from gateway.session_busy_controls import authorize
+        if set(params) - {'session_id', 'profile'} or not ref.session_id:
+            raise AuthorityRefusal('invalid_params')
+        authorize(self, ref, params, 'session:control')
+        live = self.authority.sessions.get(ref.session_id)
+        if live is None:
+            return {'ok': True, 'woke': False}
+        handle = self.authority._handle(ref)
+        if handle.execution_state != 'running':
+            return {'ok': True, 'woke': False}
+        with live.event_stream.lock:
+            adopted_generation, agent = self.authority.adopted.get(ref.session_id, (None, None))
+            if adopted_generation != handle.execution_generation:
+                agent = self.authority.agent(ref) if self.authority._runs_own_agent(ref) else None
+        if agent is None:
+            return {'ok': True, 'woke': False}
+        return {'ok': True, 'woke': bool(trigger_agent_retry_now(agent))}
 
     def _resolve_response(self, frame):
         from gateway.session_presence import seen

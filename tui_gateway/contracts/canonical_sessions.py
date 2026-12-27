@@ -15,6 +15,7 @@ from .connectors_operation import ConnectionRequestPayload
 from .sessions import OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
+from .cn_fork import SessionRetryNowResult
 from .registry import canonical_method
 
 
@@ -399,6 +400,7 @@ for _name, _params, _result in (
     ('session.resume', CanonicalResumeParams, CanonicalSnapshot),
     ('session.list', CanonicalListParams, CanonicalListResult),
     ('session.interrupt', CanonicalInterruptParams, CanonicalSessionHandle),
+    ('session.retry_now', CanonicalSessionParams, SessionRetryNowResult),
     ('session.steer', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.redirect', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.events.since', CanonicalEventsParams, CanonicalEventsResult),

@@ -123,6 +123,24 @@ def _(rid, params: dict) -> dict:
                 logger.debug("session.interrupt wake resume failed", exc_info=True)
 
 
+@method("session.retry_now")
+def _(rid, params: dict) -> dict:
+    """[CN-fork] P-208: immediately wake a session parked in API retry backoff (idempotent)."""
+    sid = str(params.get("session_id") or "")
+    session = _sessions.get(sid) if sid else None  # ty: ignore[unresolved-reference]
+    if not session:
+        return _ok(rid, {"ok": True, "woke": False})  # ty: ignore[unresolved-reference]
+    _note_user_input(session)
+    if _session_uses_compute_host(session):  # ty: ignore[unresolved-reference]
+        return _ok(rid, {"ok": True, "woke": False})  # ty: ignore[unresolved-reference]
+    agent = session.get("agent")
+    if agent is None or not session.get("running"):
+        return _ok(rid, {"ok": True, "woke": False})  # ty: ignore[unresolved-reference]
+    from agent.interrupt_control import trigger_agent_retry_now
+    woke = bool(trigger_agent_retry_now(agent))
+    return _ok(rid, {"ok": True, "woke": woke})  # ty: ignore[unresolved-reference]
+
+
 def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str,
                       voice: str | None = None) -> dict:
     """``agent.<verb>(text)``; on acceptance record it on the live turn (mid-turn resume rebuilds the bubble)

@@ -769,11 +769,9 @@ def try_recover_primary_transport(
         if live_entry is not None:
             agent._swap_credential(live_entry)
         wait_time = min(3 + retry_count, 8)
-        agent._vprint(
-            f"{agent.log_prefix}🔁 Transient {error_type} on {agent.provider} — "
-            f"rebuilt client, waiting {wait_time}s before one last primary attempt.", force=True, diagnostic=True,
-        )
-        time.sleep(wait_time)
+        agent._vprint(f"{agent.log_prefix}🔁 Transient {error_type} on {agent.provider} — rebuilt client, waiting {wait_time}s before one last primary attempt.", force=True, diagnostic=True)
+        from agent.retry_wait import run_primary_recovery_wait
+        run_primary_recovery_wait(agent, wait_time, retry_count=retry_count, max_retries=max_retries, error_type=error_type)
         return True
     except Exception as e:
         logger.warning("Primary transport recovery failed: %s", e)

@@ -49,6 +49,11 @@ Lanes:
   set of tests reads, so a one-entry PR need not run 23k tests on three OSes.
   ``plugin-catalog/README.md`` is not entry data (a docs page mirrors it), and
   any other file in the diff brings the full Python suite back.
+* ``macos_os``        — the macOS OS-specific unit tests (``os-tests-macos`` in
+  ``tests-os.yml``). Path-gated on PRs to macOS/POSIX-host, packaging,
+  runtime, installer, process, keychain, and test-harness paths so
+  OS-independent PRs skip ``macos-latest`` runners; push, dispatch, and
+  release runs fail open.
 * ``remote_backends`` — the SSH and Docker terminal backends against a real
   sshd container and the runner's Docker daemon (remote-backends.yml). Every
   other test of those backends is mocked, so a change to the backends, the
@@ -286,6 +291,50 @@ _WINDOWS_ARM64_PATHS = (
     "scripts/windows-build-deps.ps1",
     "scripts/build/windows-deps.ps1",
 )
+
+# [CN-fork] macOS OS-specific unit tests run on PRs only when packaging,
+# platform, installer, runtime, launchd/keychain, process/terminal, or test
+# harness paths change; push, dispatch, and release runs fail open.
+_MACOS_OS_PATHS = (
+    "pm/",
+    "hermes_platform/",
+    "pyproject.toml",
+    "uv.lock",
+    "scripts/install.sh",
+    "setup-hermes.sh",
+    "scripts/desktop-update/",
+    "scripts/sign_macos_runtime_payload.sh",
+    "scripts/normalize_macos_pyinstaller_runtime.py",
+    "scripts/audit_macos_deployment_targets.py",
+    "scripts/build_macos_intel_openssl.sh",
+    "scripts/verify_macos_intel_crypto.py",
+    "scripts/macos-runtime.entitlements.plist",
+    "scripts/macos-node.entitlements.plist",
+    "scripts/run_tests",
+    "hermes_cli/macos_tcc_anchor.py",
+    "hermes_cli/gateway_launchd.py",
+    "hermes_cli/gateway.py",
+    "hermes_cli/main_desktop",
+    "hermes_cli/update_",
+    "hermes_cli/clipboard.py",
+    "agent/ssl_verify.py",
+    "agent/vault",
+    "agent/file_safety",
+    "gateway/control_socket",
+    "tools/computer_use",
+    "tools/environments/",
+    "tools/terminal_tool",
+    "speech/",
+    "tests/hermes_platform/",
+    "tests/pm/",
+    "tests/computer_use/",
+    "tests/terminal_backends/",
+    "tests/scripts/install/test_install_sh_",
+    "tests/scripts/desktop_update/test_desktop_update_posix_",
+    "tests/conftest.py",
+    "tests/_fixtures/",
+)
+_MACOS_OS_KEYWORDS = ("macos", "darwin", "launchd", "keychain", "launchctl")
 
 # The slow lanes and the paths that start each one on a pull request. A path
 # belongs here when the lane is the only CI that exercises it for real: the
@@ -712,6 +761,11 @@ def _is_rust(p: str) -> bool:
     )
 
 
+def _is_macos_os(p: str) -> bool:
+    lowered = p.lower()
+    return p.startswith(_MACOS_OS_PATHS) or any(tok in lowered for tok in _MACOS_OS_KEYWORDS)
+
+
 def _slow_lanes(files: list[str]) -> dict[str, bool]:
     """The slow lanes a pull request with this diff runs; see ``_E2E_LANES``."""
     lanes = {
@@ -764,6 +818,7 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
         ),
         "desktop_updater": any(_is_desktop_updater(f) for f in files),
         "windows_arm64": any(f.startswith(_WINDOWS_ARM64_PATHS) for f in files),
+        "macos_os": any(_is_macos_os(f) for f in files),
         "rust": any(_is_rust(f) for f in files),
         "remote_backends": any(f.startswith(_REMOTE_BACKEND_PATHS) for f in files),
         "catalog": catalog,
@@ -787,6 +842,7 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
         ret["bootstrap"] = True
         ret["desktop_updater"] = True
         ret["windows_arm64"] = True
+        ret["macos_os"] = True
         ret["rust"] = True
         ret["remote_backends"] = True
         ret["catalog"] = True

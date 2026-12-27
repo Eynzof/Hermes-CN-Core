@@ -66,6 +66,9 @@ outputs:
   windows_arm64:
     description: Run Windows ARM64 OS-specific tests (pm, platform, lockfiles, Windows installers and build deps).
     value: ${{ steps.classify.outputs.windows_arm64 }}
+  macos_os:
+    description: Run macOS OS-specific unit tests (platform, packaging, installers, runtime, keychain/launchd, process/terminal).
+    value: ${{ steps.classify.outputs.macos_os }}
   rust:
     description: Run `cargo test` for the Tauri bootstrap installer.
     value: ${{ steps.classify.outputs.rust }}

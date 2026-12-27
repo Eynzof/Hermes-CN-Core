@@ -48,6 +48,7 @@ DEFAULT = {
     "bootstrap": True,
     "desktop_updater": True,
     "windows_arm64": True,
+    "macos_os": True,
     "rust": True,
     "remote_backends": True,
     "catalog": True,
@@ -56,7 +57,7 @@ DEFAULT = {
 SLOW_LANES = {"docker", "nix", "e2e", "e2e_upgrade", "e2e_desktop_core", "e2e_desktop_update"}
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, windows_arm64=False, rust=False, docker_meta=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, remote_backends=False, catalog=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, windows_arm64=False, macos_os=False, rust=False, docker_meta=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, remote_backends=False, catalog=False) -> dict[str, bool]:
     # python_prod tracks python except for tests-only diffs; default it to
     # python so the majority of cases don't need to spell it out.
     #
@@ -84,6 +85,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_
         "bootstrap": bootstrap,
         "desktop_updater": desktop_updater,
         "windows_arm64": windows_arm64,
+        "macos_os": macos_os,
         "rust": rust,
         "remote_backends": remote_backends,
         "catalog": catalog,
@@ -124,9 +126,9 @@ CASES = {
     # install, so they start those slow lanes on the PR itself.
     "dep manifest → python": (
         ["pyproject.toml"],
-        _lanes(python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, windows_arm64=True, docker=True, nix=True, e2e_upgrade=True),
+        _lanes(python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, windows_arm64=True, macos_os=True, docker=True, nix=True, e2e_upgrade=True),
     ),
-    "uv.lock → python": (["uv.lock"], _lanes(python=True, uv_lock=True, windows_arm64=True, docker=True, nix=True, e2e_upgrade=True)),
+    "uv.lock → python": (["uv.lock"], _lanes(python=True, uv_lock=True, windows_arm64=True, macos_os=True, docker=True, nix=True, e2e_upgrade=True)),
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
@@ -250,13 +252,13 @@ CASES = {
     # the install + update journey, so it starts e2e_upgrade as well.
     "windows.ps1 → desktop_updater": (
         ["scripts/desktop-update/windows.ps1"],
-        _lanes(python=True, desktop_updater=True, windows_arm64=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(python=True, desktop_updater=True, windows_arm64=True, macos_os=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     # The shipped updater page is exercised by the desktop Electron suite;
     # a page-only change must run that suite as well as the server tests.
     "updater ui.html → frontend + desktop_updater": (
         ["scripts/desktop-update/ui.html"],
-        _lanes(python=True, frontend=True, desktop_updater=True, windows_arm64=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(python=True, frontend=True, desktop_updater=True, windows_arm64=True, macos_os=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     # tests-js/desktop-build-cache-inputs.test.mjs checks the key owner against the Node graph.
     "desktop cache key owner → python + frontend": (
@@ -306,11 +308,11 @@ CASES = {
     # The shared harness can break every Python E2E suite.
     "conftest → python + desktop_updater + python e2e": (
         ["tests/conftest.py"],
-        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     "conftest fixture module → python + desktop_updater + python e2e": (
         ["tests/_fixtures/platform_gating.py"],
-        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     "tests + prod source → both lanes": (
         ["tests/agent/test_foo.py", "agent/x.py"],
@@ -322,19 +324,19 @@ CASES = {
     # .py/.pth payloads are what it scans for).
     "test runner script → python_prod stays on": (
         ["scripts/run_tests_parallel.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, scan=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     "runner launch module → same lanes as the runner": (
         ["scripts/run_tests_launch.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, scan=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     "fork-server child → same lanes as the runner": (
         ["scripts/run_tests_fork_child.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, scan=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     "bytecode precompile step → same lanes as the runner": (
         ["scripts/run_tests/precompile.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(python=True, scan=True, macos_os=True, e2e=True, e2e_upgrade=True),
     ),
     # Supply-chain lanes
     ".pth file → scan": (["evil.pth"], _lanes(python=True, scan=True)),
@@ -384,11 +386,11 @@ CASES = {
     # and the Tauri app's non-Rust sources.
     "install.sh → bootstrap lane": (
         ["scripts/install.sh"],
-        _lanes(python=True, bootstrap=True, python_prod=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(python=True, bootstrap=True, macos_os=True, python_prod=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     "setup-hermes.sh → bootstrap lane": (
         ["setup-hermes.sh"],
-        _lanes(python=True, bootstrap=True, python_prod=True, e2e_upgrade=True),
+        _lanes(python=True, bootstrap=True, macos_os=True, python_prod=True, e2e_upgrade=True),
     ),
     "tauri installer source → bootstrap + rust": (
         ["apps/bootstrap-installer/src-tauri/src/lib.rs"],
@@ -407,16 +409,16 @@ CASES = {
     # Real SSH/Docker backend lane: the backends, the terminal tool, the real tests
     # and their sshd harness start it; neighbouring tools code does not.
     "ssh backend → remote_backends": (
-        ["terminal_backends/ssh.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["terminal_backends/ssh.py"], _lanes(python=True, scan=True, macos_os=True, remote_backends=True)),
     "docker backend → remote_backends": (
-        ["terminal_backends/docker.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["terminal_backends/docker.py"], _lanes(python=True, scan=True, macos_os=True, remote_backends=True)),
     "terminal tool sibling → remote_backends": (
-        ["terminal_backends/backends.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["terminal_backends/backends.py"], _lanes(python=True, scan=True, macos_os=True, remote_backends=True)),
     "real docker backend test → remote_backends": (
         ["tests/tools/test_docker_backend_real.py"],
         _lanes(python=True, python_prod=False, scan=True, remote_backends=True)),
     "mocked docker unit test → no remote_backends": (
-        ["tests/terminal_backends/test_docker_environment.py"], _lanes(python=True, python_prod=False, scan=True)),
+        ["tests/terminal_backends/test_docker_environment.py"], _lanes(python=True, python_prod=False, scan=True, macos_os=True)),
     "sshd harness → remote_backends": (
         ["scripts/ci/start_test_sshd.sh"], _lanes(python=True, remote_backends=True)),
     "sshd container setup → remote_backends": (
@@ -435,15 +437,18 @@ CASES = {
     ),
     "updater → e2e_upgrade + desktop update": (
         ["hermes_cli/update_cmd_git.py"],
-        _lanes(python=True, scan=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(python=True, scan=True, macos_os=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
-    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(python=True, scan=True, windows_arm64=True, e2e_upgrade=True, docker=True)),
-    "hermes_platform → windows_arm64": (["hermes_platform/host/facts.py"], _lanes(python=True, scan=True, windows_arm64=True, e2e_upgrade=True, e2e_desktop_update=True)),
+    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(python=True, scan=True, windows_arm64=True, macos_os=True, e2e_upgrade=True, docker=True)),
+    "hermes_platform → windows_arm64": (["hermes_platform/host/facts.py"], _lanes(python=True, scan=True, windows_arm64=True, macos_os=True, e2e_upgrade=True, e2e_desktop_update=True)),
     "setup-hermes.ps1 → windows_arm64": (["setup-hermes.ps1"], _lanes(python=True, windows_arm64=True)),
-    "main_desktop.py → windows_arm64": (["hermes_cli/main_desktop.py"], _lanes(python=True, scan=True, desktop_updater=True, windows_arm64=True, e2e_upgrade=True, e2e_desktop_update=True)),
+    "main_desktop.py → windows_arm64": (["hermes_cli/main_desktop.py"], _lanes(python=True, scan=True, desktop_updater=True, windows_arm64=True, macos_os=True, e2e_upgrade=True, e2e_desktop_update=True)),
     "windows_ssh_runtime.py → windows_arm64": (["hermes_cli/windows_ssh_runtime.py"], _lanes(python=True, scan=True, windows_arm64=True)),
     "windows build deps → windows_arm64": (["scripts/windows-build-deps.ps1"], _lanes(python=True, windows_arm64=True)),
     "windows deps entrypoint → windows_arm64": (["scripts/build/windows-deps.ps1"], _lanes(python=True, windows_arm64=True, e2e_upgrade=True, e2e_desktop_update=True, docker=True)),
+    "macos signing script → macos_os": (["scripts/sign_macos_runtime_payload.sh"], _lanes(python=True, macos_os=True)),
+    "macos keychain test → macos_os": (["tests/agent/test_anthropic_keychain.py"], _lanes(python=True, python_prod=False, scan=True, macos_os=True)),
+    "launchd gateway module → macos_os": (["hermes_cli/gateway_launchd.py"], _lanes(python=True, scan=True, macos_os=True, e2e_upgrade=True)),
     # The update pipeline lives beyond the update_* family too: the entry
     # point, launch-time recovery, the gateway restart/pause surface.
     # main.py is also `hermes desktop --build-only`, the update's Desktop rebuild.
@@ -551,7 +556,8 @@ def test_every_slow_lane_path_matches_a_tracked_file():
     files = [_mod.original_path(f) for f in tracked.stdout.splitlines()]
     tables = {**_mod._E2E_LANES, "docker": _mod._DOCKER_PATHS, "nix": _mod._NIX_LANE_PATHS,
               "remote_backends": _mod._REMOTE_BACKEND_PATHS,
-              "windows_arm64": _mod._WINDOWS_ARM64_PATHS}
+              "windows_arm64": _mod._WINDOWS_ARM64_PATHS,
+              "macos_os": _mod._MACOS_OS_PATHS}
     dead = {
         (lane, prefix)
         for lane, prefixes in tables.items()

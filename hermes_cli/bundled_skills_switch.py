@@ -30,21 +30,23 @@ def _bundled_names() -> set[str]:
 
 
 def switch_status(config: dict) -> dict[str, Any]:
-    from agent.skill_utils import ESSENTIAL_SKILLS
+    from agent.skill_utils import REQUIRED_BUNDLED_SKILLS
     from hermes_cli.skills_config import get_disabled_skills
     bundled, restore = _bundled_names(), _restore_names(config)
     return {
         "off": restore is not None,
         "total": len(bundled),
         "enabled": len(bundled - get_disabled_skills(config)),
-        "restore_disabled": sorted((restore or set()) & bundled),
-        "essential": sorted(ESSENTIAL_SKILLS & bundled),
+        "restore_disabled": sorted(((restore or set()) & bundled) - REQUIRED_BUNDLED_SKILLS),
+        "essential": sorted(REQUIRED_BUNDLED_SKILLS & bundled),
     }
 
 
 def apply_switch(config: dict, action: str, names: Iterable[str] = ()) -> dict[str, Any]:
     """Run *action* and save the config once. ``enable`` / ``disable`` act on *names* (one category), which must
-    all be built-ins: this route never touches the user's own skills. Raises ``ValueError`` otherwise."""
+    all be built-ins: this route never touches the user's own skills. Required core skills are always skipped
+    when disabling. Raises ``ValueError`` otherwise."""
+    from agent.skill_utils import REQUIRED_BUNDLED_SKILLS
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
     if action not in ACTIONS:
         raise ValueError(f"unknown action {action!r}")
@@ -55,15 +57,15 @@ def apply_switch(config: dict, action: str, names: Iterable[str] = ()) -> dict[s
             raise ValueError("names is required")
         if unknown := sorted(chosen - bundled):
             raise ValueError(f"not built-in skills: {', '.join(unknown)}")
-        disabled = disabled | chosen if action == "disable" else disabled - chosen
+        disabled = disabled | (chosen - REQUIRED_BUNDLED_SKILLS) if action == "disable" else disabled - chosen
     elif action == "off":
         # Pressing it again keeps the first snapshot: the current list is mostly this switch's own work.
-        restore = disabled & bundled if restore is None else restore
-        disabled = disabled | bundled
+        restore = ((disabled & bundled) if restore is None else restore) - REQUIRED_BUNDLED_SKILLS
+        disabled = (disabled | bundled) - REQUIRED_BUNDLED_SKILLS
     elif action == "restore":
         if restore is None:
             raise ValueError("nothing to restore")
-        disabled, restore = (disabled - bundled) | (restore & bundled), None
+        disabled, restore = (disabled - bundled) | ((restore & bundled) - REQUIRED_BUNDLED_SKILLS), None
     else:
         disabled, restore = disabled - bundled, None
     skills = config.get("skills")
@@ -76,10 +78,11 @@ def apply_switch(config: dict, action: str, names: Iterable[str] = ()) -> dict[s
 
 def keep_new_bundled_off(new_names: Iterable[str]) -> list[str]:
     """Disable the built-ins a sync just added, when the switch is off; the names it disabled."""
+    from agent.skill_utils import is_required_skill
     from hermes_cli.config import load_config
     from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
-    names = set(new_names)
+    names = {name for name in new_names if not is_required_skill(name)}
     if not names:
         return []
     with CONFIG_MUTATION_LOCK:

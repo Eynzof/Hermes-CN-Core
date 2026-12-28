@@ -2069,12 +2069,12 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     if opencode_provider_family(st.target_provider) is not None and isinstance(st.base_url, str):
         st.base_url = normalize_opencode_base_url(st.target_provider, st.api_mode, st.base_url)
 
-    capabilities = get_model_capabilities(st.target_provider, st.new_model, allow_network=True)
+    capabilities = get_model_capabilities(st.target_provider, st.new_model, allow_network=False)  # [CN-fork] P-211 / P-028
     from agent.native_compaction import resolve_native_compaction_capabilities
     runtime_capabilities = resolve_native_compaction_capabilities(
         model=st.new_model, base_url=st.base_url, provider=st.target_provider,
         is_codex_backend=st.target_provider.strip().lower() == "openai-codex")
-    model_info = get_model_info(st.target_provider, st.new_model, allow_network=True)
+    model_info = get_model_info(st.target_provider, st.new_model, allow_network=False)  # [CN-fork] P-211 / P-028
 
     warnings = [w for w in (st.validation.get("message"), _check_hermes_model_warning(st.new_model)) if w]
 

@@ -6,11 +6,112 @@ The acquire path imports the ownership check lazily to avoid an import cycle.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 from gateway import status as _status
+
+
+def publish_json_excl(path: Path, record: dict[str, Any]) -> None:
+    """[CN-fork] P-201: Publish ``record`` to ``path`` without overwriting an existing file and
+    without exposing a 0-byte window between create and write. Uses raw ``os.open``/``os.write``
+    on a sibling temp file + ``os.link`` (fails with ``FileExistsError`` if ``path`` exists) and
+    falls back to ``O_CREAT|O_EXCL`` only if the filesystem does not support hardlinks."""
+    payload = json.dumps(record).encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    try:
+        tmp_fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(tmp_fd, view[written:])
+        finally:
+            os.close(tmp_fd)
+        try:
+            os.link(tmp_path, path)
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            pass
+    finally:
+        _status._unlink_quietly(tmp_path)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, view[written:])
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        _status._unlink_quietly(path)
+        raise
+    else:
+        os.close(fd)
+
+
+def read_or_clear_empty_scoped_lock(lock_path: Path) -> Optional[dict[str, Any]]:
+    """[CN-fork] P-201: Read ``lock_path``; if it exists but is temporarily empty/unparseable
+    because a legacy writer is between ``O_EXCL`` create and ``json.dump``, wait briefly for the
+    write to finish instead of unlinking a live legacy claim."""
+    existing = _status._read_json_file(lock_path)
+    if existing is not None or not lock_path.exists():
+        return existing
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return None
+    if age < 1.0:
+        for _ in range(10):
+            time.sleep(0.05)
+            existing = _status._read_json_file(lock_path)
+            if existing is not None or not lock_path.exists():
+                return existing
+    _status._unlink_quietly(lock_path)
+    return None
+
+
+@contextlib.contextmanager
+def _scoped_lock_mutex(lock_path: Path):
+    """[CN-fork] P-201: Serialize acquire, stale recovery, and release of a cross-install
+    scoped lock with a stable sidecar OS lock (``.mutex``, never unlinked and ignored by
+    ``*.lock`` globs) using raw OS fds so callers/tests mocking ``builtins.open`` are unaffected."""
+    mutex_path = lock_path.with_name(lock_path.name + ".mutex")
+    _status.make_user_dir(mutex_path.parent, parents=True, exist_ok=True)
+    fd = os.open(mutex_path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if _status._IS_WINDOWS:
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    os.lseek(fd, _status._WINDOWS_LOCK_OFFSET, os.SEEK_SET)
+                    _status.msvcrt.locking(fd, _status.msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+        else:
+            _status.fcntl.flock(fd, _status.fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if _status._IS_WINDOWS:
+                    os.lseek(fd, _status._WINDOWS_LOCK_OFFSET, os.SEEK_SET)
+                    _status.msvcrt.locking(fd, _status.msvcrt.LK_UNLCK, 1)
+                else:
+                    _status.fcntl.flock(fd, _status.fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def scoped_lock_pid_is_ours(record: dict[str, Any]) -> bool:
@@ -123,9 +224,12 @@ def release_scoped_lock(scope: str, identity: str) -> None:
     """Release a scope lock owned by this PID. No start_time equality check: on-disk null vs a live
     fingerprint would wedge reconnects."""
     lock_path = _status._get_scope_lock_path(scope, identity)
-    record = _status._read_json_file(lock_path) or {}
-    if record.get("pid") == os.getpid() and scoped_lock_pid_is_ours(record):
-        _status._unlink_quietly(lock_path)
+    if not lock_path.exists():
+        return
+    with _scoped_lock_mutex(lock_path):
+        record = _status._read_json_file(lock_path) or {}
+        if record.get("pid") == os.getpid() and scoped_lock_pid_is_ours(record):
+            _status._unlink_quietly(lock_path)
 
 
 def release_all_scoped_locks(
@@ -138,13 +242,15 @@ def release_all_scoped_locks(
         return 0
     removed = 0
     for lock_file in lock_dir.glob("*.lock"):
-        if owner_pid is not None:
-            record = _status._read_json_file(lock_file) or {}
-            if _status._pid_from_record(record) != owner_pid or not scoped_lock_pid_is_ours(record) or (
-                owner_start_time is not None and record.get("start_time") != owner_start_time
-            ):
-                continue
-        with contextlib.suppress(OSError):
-            lock_file.unlink(missing_ok=True)
-            removed += 1
+        with _scoped_lock_mutex(lock_file):
+            if owner_pid is not None:
+                record = _status._read_json_file(lock_file) or {}
+                if _status._pid_from_record(record) != owner_pid or not scoped_lock_pid_is_ours(record) or (
+                    owner_start_time is not None and record.get("start_time") != owner_start_time
+                ):
+                    continue
+            with contextlib.suppress(OSError):
+                if lock_file.exists():
+                    lock_file.unlink(missing_ok=True)
+                    removed += 1
     return removed

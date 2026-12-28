@@ -1070,14 +1070,10 @@ def write_pid_file() -> None:
 
 
 def _write_json_excl(path: Path, record: dict[str, Any]) -> None:
-    """Create ``path`` with O_CREAT|O_EXCL and dump ``record``; unlinks on a failed write."""
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(record, handle)
-    except Exception:
-        _unlink_quietly(path)
-        raise
+    """Create ``path`` exclusively with full JSON visible atomically (no 0-byte window)."""
+    from gateway.status_scoped_locks import publish_json_excl
+
+    publish_json_excl(path, record)
 
 
 def _apply_set_fields(target: dict[str, Any], fields) -> None:
@@ -1626,51 +1622,51 @@ def acquire_scoped_lock(
 def _acquire_scoped_lock_at(
     lock_path: Path, scope: str, identity: str, metadata: Optional[dict[str, Any]]
 ) -> tuple[bool, Optional[dict[str, Any]]]:
-    from gateway.status_scoped_locks import _scoped_lock_record_is_stale
+    from gateway.status_scoped_locks import (
+        _scoped_lock_mutex,
+        _scoped_lock_record_is_stale,
+        read_or_clear_empty_scoped_lock,
+    )
 
     make_user_dir(lock_path.parent, parents=True, exist_ok=True)
-    # An existing lock this token may not read (left by an elevated gateway) must raise here:
-    # ``_read_json_file`` would call it empty and O_EXCL "in use", a conflict with no holder.
-    with contextlib.suppress(FileNotFoundError), open(lock_path, "rb"):
-        pass
-    record = {
-        **_build_pid_record(), "scope": scope, "identity_hash": _scope_hash(identity),
-        "metadata": metadata or {}, "updated_at": _utc_now_iso(),
-    }
-    # Profile label for cross-profile conflict diagnostics ("token already in use (PID 559)" alone
-    # does not say WHICH profile). Omitted when not inferable; readers fall back to hermes_home.
-    profile = _profile_label_for_home(_get_process_hermes_home())
-    if profile:
-        record["profile"] = profile
-    existing = _read_json_file(lock_path)
-    if existing is None and lock_path.exists():
-        # Empty/invalid JSON: previous process died between O_EXCL create and json.dump().
-        _unlink_quietly(lock_path)
-    if existing:
-        existing_pid = _pid_from_record(existing)
-        # Same live PID as this process: always self-reacquire. ``start_time`` is a PID-reuse guard for
-        # *other* PIDs; it cannot distinguish two processes that share the caller's own PID (impossible
-        # while we are alive). Requiring start_time equality here falsely rejects reconnects when the
-        # on-disk record has ``start_time: null`` (older writers / psutil failure at first write) while the fresh
-        # record has a real value — the gateway then reports itself as the foreign squatter of its token (#81468).
-        from gateway.status_scoped_locks import scoped_lock_pid_is_ours
-        if existing_pid == os.getpid() and scoped_lock_pid_is_ours(existing):
-            _write_json_file(lock_path, record)
-            return True, existing
-        if not _scoped_lock_record_is_stale(existing, existing_pid):
-            return False, existing
-        # Rename to a tombstone instead of unlink(): with unlink()+O_EXCL two racing starters
-        # could both win. os.replace() lets exactly one claim it; a failed replace means another
-        # racer claimed it and O_EXCL below decides.
-        with contextlib.suppress(OSError):
-            tombstone = lock_path.with_name(lock_path.name + ".stale")
-            os.replace(lock_path, tombstone)
-            _unlink_quietly(tombstone)
-    try:
-        _write_json_excl(lock_path, record)
-    except FileExistsError:
-        return False, _read_json_file(lock_path)
-    return True, None
+    with _scoped_lock_mutex(lock_path):
+        # An existing lock this token may not read (left by an elevated gateway) must raise here:
+        # ``_read_json_file`` would call it empty and treat it as corrupt, masking an EACCES conflict.
+        with contextlib.suppress(FileNotFoundError), open(lock_path, "rb"):
+            pass
+        record = {
+            **_build_pid_record(), "scope": scope, "identity_hash": _scope_hash(identity),
+            "metadata": metadata or {}, "updated_at": _utc_now_iso(),
+        }
+        # Profile label for cross-profile conflict diagnostics ("token already in use (PID 559)" alone
+        # does not say WHICH profile). Omitted when not inferable; readers fall back to hermes_home.
+        profile = _profile_label_for_home(_get_process_hermes_home())
+        if profile:
+            record["profile"] = profile
+        existing = read_or_clear_empty_scoped_lock(lock_path)
+        if existing:
+            existing_pid = _pid_from_record(existing)
+            # Same live PID as this process: always self-reacquire. ``start_time`` is a PID-reuse guard for
+            # *other* PIDs; it cannot distinguish two processes that share the caller's own PID (impossible
+            # while we are alive). Requiring start_time equality here falsely rejects reconnects when the
+            # on-disk record has ``start_time: null`` (older writers / psutil failure at first write) while the fresh
+            # record has a real value — the gateway then reports itself as the foreign squatter of its token (#81468).
+            from gateway.status_scoped_locks import scoped_lock_pid_is_ours
+            if existing_pid == os.getpid() and scoped_lock_pid_is_ours(existing):
+                _write_json_file(lock_path, record)
+                return True, existing
+            if not _scoped_lock_record_is_stale(existing, existing_pid):
+                return False, existing
+            # Keep tombstone + O_EXCL inside .mutex for mixed-version safety.
+            with contextlib.suppress(OSError):
+                tombstone = lock_path.with_name(lock_path.name + ".stale")
+                os.replace(lock_path, tombstone)
+                _unlink_quietly(tombstone)
+        try:
+            _write_json_excl(lock_path, record)
+        except FileExistsError:
+            return False, _read_json_file(lock_path)
+        return True, None
 
 
 # ── --replace takeover marker ─────────────────────────────────────────

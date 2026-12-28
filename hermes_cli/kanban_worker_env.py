@@ -38,7 +38,8 @@ _HOST_NAMES = frozenset({
     # lock's busy timeout.
     "HERMES_HOME", "HERMES_REAL_HOME", "HERMES_SCRATCH_DIR", "HERMES_RUNTIME_DIR", "HERMES_INSTALL_ROOT",
     "HERMES_PYTHON_SRC_ROOT", "HERMES_DATA_DIR_SUFFIX", "HERMES_HOME_MODE", "HERMES_MANAGED",
-    "HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_GATEWAY_LOCK_DIR", "HERMES_DISABLE_LAZY_INSTALLS",
+    "HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_GATEWAY_LOCK_DIR", "HERMES_GATEWAY_RUNTIME_DIR",
+    "HERMES_DISABLE_LAZY_INSTALLS",
     "HERMES_INSTALL_STATE_DIR", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BUSY_TIMEOUT_MS",
     # [CN-fork] P-147: the CN Desktop's marker. The app finds the workers and gateways of its own runtime
     # by it when it quits; without it a gateway this client cold-started was left running after the app.

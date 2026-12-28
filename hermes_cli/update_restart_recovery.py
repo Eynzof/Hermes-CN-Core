@@ -175,6 +175,9 @@ def _host_state_dir() -> str:
     This module imports no Hermes code at runtime — importing the freshly pulled tree is exactly
     what aborted the phase that calls us — so the rule is duplicated here rather than shared.
     """
+    runtime_dir = os.environ.get("HERMES_GATEWAY_RUNTIME_DIR")
+    if runtime_dir:
+        return os.path.join(runtime_dir, "host-state")
     override = os.environ.get("HERMES_GATEWAY_LOCK_DIR")
     if override:
         return override

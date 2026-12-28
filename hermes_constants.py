@@ -1167,12 +1167,30 @@ def socket_safe_tmpdir() -> str:
 LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
                                   "HERMES_INSTALL_STATE_DIR", "HERMES_POOL_CLAIM_SECRET"})
 
+# [CN-fork] P-201: Under Desktop unified managed Gateway (`HERMES_DESKTOP_MANAGED=1`),
+# dotenv files and config scalar bridges must never override launch-supplied managed
+# isolation/multiplex settings or re-enable process-wide `HERMES_YOLO_MODE`.
+_DESKTOP_MANAGED_LAUNCH_ONLY_KEYS = frozenset({
+    "HERMES_DESKTOP_MANAGED",
+    "GATEWAY_MULTIPLEX_PROFILES",
+    "HERMES_GATEWAY_RUNTIME_DIR",
+    "HERMES_GATEWAY_LOCK_DIR",
+    "HERMES_YOLO_MODE",
+    "HERMES_WEBAPP_DIST",
+    "HERMES_DESKTOP_UPDATE_REGISTRY",
+})
+
 
 def is_launch_only_env_key(name: str) -> bool:
     """True when ``name`` is a launch-only key in any letter case. Windows env names are
     case-insensitive, so ``hermes_managed_dir=`` in a ``.env`` would set ``HERMES_MANAGED_DIR``;
     folding on POSIX too is harmless (a lowercase name there is a distinct var nothing reads)."""
-    return name.upper() in LAUNCH_ONLY_ENV_KEYS
+    upper = name.upper()
+    if upper in LAUNCH_ONLY_ENV_KEYS:
+        return True
+    if os.environ.get("HERMES_DESKTOP_MANAGED") == "1" and upper in _DESKTOP_MANAGED_LAUNCH_ONLY_KEYS:
+        return True
+    return False
 
 
 # ---- Managed mode (NixOS declarative config) ----

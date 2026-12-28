@@ -64,6 +64,12 @@ for name in (*PLATFORMS, "wecom_callback"):
     assert entry.check_fn(), f"platform {name}: requirements are not met"
     print(f"platform {name}: OK")
 
+# [CN-fork] P-210: built-in Telegram platform must also report its SDK ready with zero PM requests.
+tg_entry = platform_registry.get("telegram")
+assert tg_entry is not None, "platform telegram did not register"
+assert tg_entry.check_fn() is True, "platform telegram: requirements are not met"
+print("platform telegram: OK")
+
 # [CN-fork] P-184 / P-185 / P-189: desktop capability probe keys must appear in the exported messaging env schema.
 from hermes_cli.web_routers.messaging import _messaging_platform_payload
 from hermes_cli.web_server_messaging import _messaging_platform_catalog

@@ -1261,6 +1261,10 @@ _READER_REASONS = {
 
 def _reader_argv(path: Path, byte_limit: int) -> list[str]:
     """The reader process's command line (tests swap it for a child that misbehaves)."""
+    # [CN-fork] P-210: in a PyInstaller bundle sys.executable is the frozen CLI, which
+    # refuses arbitrary .py paths and dispatches allowlisted worker modules via -m.
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "-I", "-S", "-B", "-m", "cron.script_reader", str(path), str(byte_limit)]
     return [sys.executable, "-I", "-S", "-B", script_reader.__file__, str(path), str(byte_limit)]
 
 

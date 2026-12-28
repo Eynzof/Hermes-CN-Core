@@ -71,3 +71,53 @@ from agent.i18n import t
 # Without the bundled catalogs every CLI and gateway message shows its key instead of its text.
 assert t("cli.session.exit_resume_hint", lang="zh") == "恢复此会话：", t("cli.session.exit_resume_hint", lang="zh")
 print("Translations OK")
+
+# [CN-fork] P-210: python-telegram-bot[webhooks] (and tornado) must ship frozen so Telegram is ready out of the box.
+import importlib
+
+for _tg_mod in (
+    "telegram",
+    "telegram.constants",
+    "telegram.error",
+    "telegram.ext",
+    "telegram.ext._utils.webhookhandler",
+    "telegram.request",
+    "tornado",
+    "tornado.httpserver",
+    "tornado.web",
+):
+    importlib.import_module(_tg_mod)
+import telegram
+import tornado
+from plugins.platforms.telegram.adapter import telegram_deps_present
+
+assert telegram_deps_present() is True, "telegram_deps_present() returned False in frozen runtime"
+print(f"Telegram SDK OK: python-telegram-bot {telegram.__version__}, tornado {tornado.version}")
+
+# [CN-fork] P-210: cron create --script must scan scripts via the frozen `-m cron.script_reader` worker.
+from cron.jobs import create_job, remove_job
+from cron.lifecycle_guard import GatewayLifecycleBlocked, scan_gateway_lifecycle
+from hermes_constants import get_hermes_home
+
+scripts_dir = get_hermes_home() / "scripts"
+scripts_dir.mkdir(parents=True, exist_ok=True)
+safe_script = scripts_dir / "smoke_h193_safe.sh"
+danger_script = scripts_dir / "smoke_h193_danger.sh"
+safe_script.write_text("#!/bin/sh\necho h193-smoke-ok\n", encoding="utf-8")
+danger_script.write_text("#!/bin/sh\nhermes gateway restart\n", encoding="utf-8")
+try:
+    assert scan_gateway_lifecycle(f"bash {safe_script.name}", cwd=str(scripts_dir)) == (False, None)
+    assert scan_gateway_lifecycle(f"bash {danger_script.name}", cwd=str(scripts_dir)) == (True, None)
+    job = create_job(prompt="smoke check", schedule="every 1h", script=safe_script.name)
+    remove_job(job["id"])
+    try:
+        create_job(prompt="smoke check", schedule="every 1h", script=danger_script.name)
+    except GatewayLifecycleBlocked as exc:
+        assert "gateway lifecycle command" in str(exc), str(exc)
+        assert "could not scan" not in str(exc), str(exc)
+    else:
+        raise AssertionError("dangerous cron script was not blocked by lifecycle_guard")
+finally:
+    safe_script.unlink(missing_ok=True)
+    danger_script.unlink(missing_ok=True)
+print("Frozen cron lifecycle_guard script reader OK")

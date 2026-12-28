@@ -335,6 +335,7 @@ def test_cn_desktop_extra_bundles_every_desktop_backend():
         "parallel-web",
         "ddgs",
         "feishu",
+        "telegram",
     ):
         assert f"[{sub}]" in blob, f"cn-desktop is missing the {sub} extra"
     # [CN-fork] P-110: v0.23.6 dropped the dingtalk/wecom extras with the adapters; the mirrored
@@ -866,3 +867,28 @@ def test_runtime_workflow_p0_caching_scoping_and_platform_plan():
     plan_script = _workflow_step_script("plan", "Plan runtime build matrix")
     assert 'if event != "workflow_dispatch" or recovery:' in plan_script
     assert workflow["jobs"]["release"]["if"] == "needs.plan.outputs.run_release_join == 'true'"
+
+
+def test_runtime_workflow_freezes_telegram_sdk_and_webhooks():
+    """[CN-fork] P-210: frozen desktop runtime must bundle python-telegram-bot[webhooks] and tornado."""
+    workflow = _workflow_text()
+    pyproject = tomllib.loads((_repo_root() / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
+    optional = pyproject["project"]["optional-dependencies"]
+    assert any("[telegram]" in e for e in optional["cn-desktop"])
+    assert any(spec.startswith("python-telegram-bot[webhooks]==") for spec in optional["telegram"])
+
+    start = workflow.index("for m in (") + len("for m in (")
+    body = workflow[start : workflow.index("):", start)]
+    import_list = body.replace("\n", " ").replace('"', " ").replace(",", " ").split()
+    for mod in ("telegram", "tornado"):
+        assert mod in import_list, f"build-env import gate missing {mod}"
+
+    for mod in ("telegram", "tornado", "plugins.platforms.telegram"):
+        assert f"--collect-submodules {mod}" in workflow, f"missing --collect-submodules {mod}"
+    for dist in ("python-telegram-bot", "tornado"):
+        assert f"--copy-metadata {dist}" in workflow, f"missing --copy-metadata {dist}"
+    verified = _frozen_verify_packages()
+    for pkg in ("python_telegram_bot", "tornado"):
+        assert pkg in verified, f"frozen-output verify list does not assert {pkg} dist-info"
+    assert "__run-script scripts/smoke_runtime_core.py" in workflow
+    assert "__run-script scripts/smoke_runtime_bundled_plugins.py" in workflow

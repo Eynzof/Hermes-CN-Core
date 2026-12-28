@@ -999,24 +999,65 @@ def _wire_desktop_sinks() -> None:
             return ""
         with _sessions_lock:
             return next((sid for sid, s in _sessions.items() if str(s.get("session_key") or "") == session_key), "")
-    # CN fork (P-047): Claude Code / Codex CLI delegation tracker (idempotent; emit is injected to
+    def _mark_sink(fn, **attrs):
+        for key, value in attrs.items():
+            setattr(fn, key, value)
+        return fn
+
+    # CN fork (P-047 / P-212): CLI delegation tracker (idempotent; emit is injected to
     # avoid an import cycle). Foreground output feeds it directly; background output rides the
-    # process-registry sink below as a second consumer.
+    # process-registry sink below as a chained consumer that coexists with canonical gateway sinks.
     from tui_gateway import cli_delegation
     with contextlib.suppress(Exception):
         cli_delegation.tracker.configure(emit=_emit, is_alive=lambda sid: sid in _sessions)
-        from tools.terminal_output_stream import set_foreground_output_sink
-        set_foreground_output_sink(cli_delegation.tracker.on_foreground_chunk)
+        from tools.terminal_output_stream import get_foreground_output_sink, set_foreground_output_sink
+        existing_fg = get_foreground_output_sink()
+        target_fg = cli_delegation.tracker.on_foreground_chunk
+        if existing_fg is None:
+            set_foreground_output_sink(target_fg)
+        elif existing_fg is not target_fg and not getattr(existing_fg, "_feeds_cli_delegation", False):
+            def _chained_fg(tool_call_id: str, chunk: str) -> None:
+                with contextlib.suppress(Exception):
+                    existing_fg(tool_call_id, chunk)
+                target_fg(tool_call_id, chunk)
 
-    def _emit_agent_terminal_output(session, chunk):
-        _emit("agent.terminal.output", _owner_sid(session), {"process_id": session.id, "chunk": chunk})
-        with contextlib.suppress(Exception):
-            cli_delegation.tracker.on_chunk(session, chunk)
+            set_foreground_output_sink(_mark_sink(_chained_fg, _feeds_cli_delegation=True))
 
-    if getattr(process_registry, "on_output", None) is None:
-        process_registry.on_output = _emit_agent_terminal_output
-    if getattr(process_registry, "on_close", None) is None:
-        process_registry.on_close = lambda session, pid: _emit("terminal.close", _owner_sid(session), {"process_id": pid})
+    prev_output = getattr(process_registry, "on_output", None)
+    if "tui_gateway" not in getattr(prev_output, "_wrapped_sinks", ()):
+        def _emit_agent_terminal_output(session, chunk):
+            sid = _owner_sid(session)
+            if sid or prev_output is None:
+                _emit("agent.terminal.output", sid, {"process_id": session.id, "chunk": chunk})
+                with contextlib.suppress(Exception):
+                    cli_delegation.tracker.on_chunk(session, chunk)
+                return
+            prev_output(session, chunk)
+            if not getattr(prev_output, "_feeds_cli_delegation", False):
+                with contextlib.suppress(Exception):
+                    cli_delegation.tracker.on_chunk(session, chunk)
+
+        process_registry.on_output = _mark_sink(
+            _emit_agent_terminal_output,
+            _tui_gateway_sink=True,
+            _feeds_cli_delegation=True,
+            _wrapped_sinks=getattr(prev_output, "_wrapped_sinks", frozenset()) | {"tui_gateway"},
+        )
+
+    prev_close = getattr(process_registry, "on_close", None)
+    if "tui_gateway" not in getattr(prev_close, "_wrapped_sinks", ()):
+        def _emit_terminal_close(session, pid):
+            sid = _owner_sid(session)
+            if sid or prev_close is None:
+                _emit("terminal.close", sid, {"process_id": pid})
+                return
+            prev_close(session, pid)
+
+        process_registry.on_close = _mark_sink(
+            _emit_terminal_close,
+            _tui_gateway_sink=True,
+            _wrapped_sinks=getattr(prev_close, "_wrapped_sinks", frozenset()) | {"tui_gateway"},
+        )
     if not _desktop_ui_wired:
         with contextlib.suppress(Exception):
             from tools import desktop_ui

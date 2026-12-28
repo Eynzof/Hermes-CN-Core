@@ -12,8 +12,13 @@ from tui_gateway.cli_delegation import (
     classify_cli_delegation,
     extract_claude_result,
     extract_codex_result,
+    extract_dsh_result,
+    extract_gemini_result,
+    normalize_output_line,
     parse_claude_stream_json_line,
     parse_codex_jsonl_line,
+    parse_dsh_jsonl_line,
+    parse_gemini_stream_json_line,
 )
 
 # ── 共享 fixture 表（与 Desktop cli-delegation.test.ts 保持字面一致） ──────
@@ -283,6 +288,315 @@ FIXTURES = [
         "args": {},
         "expect": None,
     },
+    # ── P-212: 取值型 flag 白名单回归 ─────────────────────────────────────
+    {
+        "name": "codex-exec-effort-and-output-last-message",
+        "command": (
+            'codex exec -m gpt-6.3-astra --effort high --sandbox workspace-write '
+            '--json -o codex_last_msg.txt "你现在是执行开发者，负责修复回归"'
+        ),
+        "args": {"background": True, "pty": True},
+        "expect": {
+            "agent": "codex",
+            "mode": "exec",
+            "prompt": "你现在是执行开发者，负责修复回归",
+            "flags": {
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "sandbox": "workspace-write",
+                "json": True,
+                "background": True,
+                "pty": True,
+            },
+        },
+    },
+    {
+        "name": "codex-exec-config-and-extended-value-flags",
+        "command": (
+            "codex exec -c model_reasoning_effort=high --add-dir /extra "
+            "-a never --color never --enable web --disable foo "
+            "--web-search live --reasoning-summary concise --verbosity high "
+            "--service-tier fast --approvals-reviewer auto-review 'Audit auth flow'"
+        ),
+        "args": {},
+        "expect": {
+            "agent": "codex",
+            "mode": "exec",
+            "prompt": "Audit auth flow",
+        },
+    },
+    {
+        "name": "codex-global-config-before-exec-subcommand",
+        "command": "codex -c model_reasoning_effort=high --effort=max exec 'Fix race condition'",
+        "args": {},
+        "expect": {
+            "agent": "codex",
+            "mode": "exec",
+            "prompt": "Fix race condition",
+            "flags": {"effort": "max"},
+        },
+    },
+    {
+        "name": "codex-double-dash-terminator",
+        "command": "codex exec --effort high -- --fix-leading-dash-prompt",
+        "args": {},
+        "expect": {
+            "agent": "codex",
+            "mode": "exec",
+            "prompt": "--fix-leading-dash-prompt",
+            "flags": {"effort": "high"},
+        },
+    },
+    {
+        "name": "claude-print-effort-and-extended-value-flags",
+        "command": (
+            "claude -p --effort high --agent reviewer -n sprint-audit "
+            "--max-budget-usd 2.5 --tools Read,Edit --plugin-dir /opt/p "
+            "'Review gateway callbacks'"
+        ),
+        "args": {},
+        "expect": {
+            "agent": "claude-code",
+            "mode": "print",
+            "prompt": "Review gateway callbacks",
+            "flags": {"print": True, "effort": "high"},
+        },
+    },
+    {
+        "name": "claude-double-dash-terminator-allows-help-in-prompt",
+        "command": "claude -p --effort=high -- --help",
+        "args": {},
+        "expect": {
+            "agent": "claude-code",
+            "mode": "print",
+            "prompt": "--help",
+            "flags": {"print": True, "effort": "high"},
+        },
+    },
+    {
+        "name": "claude-effort-before-utility-subcommand-excluded",
+        "command": "claude --effort high mcp list",
+        "args": {},
+        "expect": None,
+    },
+    # ── P-212: dsh (DeepSeek Harness) ─────────────────────────────────────
+    {
+        "name": "dsh-headless-json",
+        "command": "dsh headless --json --approval-policy never 'Add unit tests for parser'",
+        "args": {"workdir": "/proj", "background": True},
+        "expect": {
+            "agent": "dsh",
+            "mode": "headless",
+            "prompt": "Add unit tests for parser",
+            "workdir": "/proj",
+            "flags": {"json": True, "approval_policy": "never", "background": True},
+        },
+    },
+    {
+        "name": "dsh-profile-before-headless",
+        "command": (
+            "dsh --profile dev --patch ./model.yml -C /repo headless --json "
+            "--permission-mode workspace-write --add-dir /repo/.git 'Fix parser bug'"
+        ),
+        "args": {},
+        "expect": {
+            "agent": "dsh",
+            "mode": "headless",
+            "prompt": "Fix parser bug",
+            "workdir": "/repo",
+            "flags": {
+                "profile": "dev",
+                "json": True,
+                "permission_mode": "workspace-write",
+            },
+        },
+    },
+    {
+        "name": "dsh-profile-headless-shorthand",
+        "command": "dsh --profile headless --from-default-profile headless --json 'Summarize boundaries'",
+        "args": {},
+        "expect": {
+            "agent": "dsh",
+            "mode": "headless",
+            "prompt": "Summarize boundaries",
+            "flags": {"profile": "headless", "json": True},
+        },
+    },
+    {
+        "name": "dsh-headless-resume",
+        "command": "dsh headless --json --session-id session-xyz --approval-policy never 'Continue fix'",
+        "args": {},
+        "expect": {
+            "agent": "dsh",
+            "mode": "resume",
+            "prompt": "Continue fix",
+            "flags": {"json": True, "resume_session": "session-xyz"},
+        },
+    },
+    {
+        "name": "dsh-headless-stdin-dash",
+        "command": "git diff | dsh headless --json --approval-policy never -",
+        "args": {},
+        "expect": {
+            "agent": "dsh",
+            "mode": "headless",
+            "prompt": "",
+            "flags": {"json": True, "approval_policy": "never"},
+        },
+    },
+    {
+        "name": "dsh-help-excluded",
+        "command": "dsh headless --help",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-version-excluded",
+        "command": "dsh --version",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-dump-config-excluded",
+        "command": "dsh headless --dump-config",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-dump-default-config-excluded",
+        "command": "dsh --profile headless --dump-default-config",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-plugin-excluded",
+        "command": "dsh plugin --profile headless add @scope/pkg",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-auth-excluded",
+        "command": "dsh auth status",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-login-excluded",
+        "command": "dsh login",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-config-excluded",
+        "command": "dsh config show",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-web-excluded",
+        "command": "dsh web",
+        "args": {},
+        "expect": None,
+    },
+    # ── P-212: gemini (Gemini CLI) ────────────────────────────────────────
+    {
+        "name": "gemini-prompt-stream-json",
+        "command": (
+            "gemini -p 'Add retry logic to HTTP client' -m pro "
+            "--approval-mode auto_edit --include-directories ../shared -o stream-json"
+        ),
+        "args": {"background": True, "workdir": "/backend"},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Add retry logic to HTTP client",
+            "workdir": "/backend",
+            "flags": {
+                "print": True,
+                "model": "pro",
+                "approval_mode": "auto_edit",
+                "output_format": "stream-json",
+                "background": True,
+            },
+        },
+    },
+    {
+        "name": "gemini-long-prompt-flag-json",
+        "command": "gemini --model=gemini-2.5-pro --output-format=json --prompt 'Explain server lifecycle'",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Explain server lifecycle",
+            "flags": {
+                "print": True,
+                "model": "gemini-2.5-pro",
+                "output_format": "json",
+            },
+        },
+    },
+    {
+        "name": "gemini-resume-with-prompt",
+        "command": "gemini --resume latest -p 'Now add unit tests' --approval-mode auto_edit -o json",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "resume",
+            "prompt": "Now add unit tests",
+            "flags": {
+                "resume_session": "latest",
+                "print": True,
+                "approval_mode": "auto_edit",
+                "output_format": "json",
+            },
+        },
+    },
+    {
+        "name": "gemini-positional-prompt-with-sandbox-value",
+        "command": "gemini --sandbox docker -m gemini-2.5-flash 'Audit auth module'",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Audit auth module",
+            "flags": {"sandbox": "docker", "model": "gemini-2.5-flash"},
+        },
+    },
+    {
+        "name": "gemini-positional-prompt-with-boolean-sandbox",
+        "command": "gemini --sandbox 'Audit auth module'",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Audit auth module",
+            "flags": {"sandbox": True},
+        },
+    },
+    {
+        "name": "gemini-list-sessions-excluded",
+        "command": "gemini --list-sessions",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "gemini-version-excluded",
+        "command": "gemini --version",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "gemini-help-excluded",
+        "command": "gemini --help",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "gemini-mcp-utility-excluded",
+        "command": "gemini mcp list",
+        "args": {},
+        "expect": None,
+    },
 ]
 
 
@@ -418,3 +732,163 @@ def test_extract_codex_result_from_jsonl_tail():
     result = extract_codex_result(output)
     assert result is not None and result["output_tokens"] == 4
     assert extract_codex_result("no json here") is None
+
+
+def test_parse_dsh_jsonl_lines_and_result():
+    assert parse_dsh_jsonl_line(
+        '{"type":"session","sessionId":"session-abc","cwd":"/repo"}'
+    ) == [{"kind": "init", "session_id": "session-abc", "workdir": "/repo"}]
+
+    status = parse_dsh_jsonl_line(
+        '{"type":"status","phase":"step_end","turn":1,"step":2,'
+        '"usage":{"input_tokens":120,"output_tokens":45,"cached_input_tokens":30}}'
+    )
+    assert status == [{
+        "kind": "result",
+        "num_turns": 2,
+        "input_tokens": 120,
+        "output_tokens": 45,
+        "cached_input_tokens": 30,
+    }]
+    assert parse_dsh_jsonl_line('{"type":"status","phase":"turn_start","turn":1}') == []
+
+    tool = parse_dsh_jsonl_line(
+        '{"type":"tool_call","callId":"c1","tool":"shell","input":{"command":"pytest -q"}}'
+    )
+    assert tool == [{"kind": "tool_use", "tool_name": "shell", "text": "pytest -q"}]
+
+    assert parse_dsh_jsonl_line(
+        '{"type":"tool_result","callId":"c1","status":"completed","result":"ok"}'
+    ) == []
+    assert parse_dsh_jsonl_line(
+        '{"type":"tool_result","callId":"c2","status":"error","error":"permission denied"}'
+    ) == [{"kind": "text", "text": "permission denied", "is_error": True}]
+
+    assert parse_dsh_jsonl_line('{"type":"text","text":"Working on tests"}') == [
+        {"kind": "text", "text": "Working on tests"}
+    ]
+
+    final = parse_dsh_jsonl_line(
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"All tests pass"}'
+    )
+    assert final == [{
+        "kind": "result",
+        "session_id": "session-abc",
+        "subtype": "completed",
+        "is_error": False,
+        "text": "All tests pass",
+    }]
+
+    err = parse_dsh_jsonl_line('{"type":"error","message":"DEEPSEEK_API_KEY missing"}')
+    assert err == [{"kind": "text", "text": "DEEPSEEK_API_KEY missing", "is_error": True}]
+
+    # Plain-text fallback
+    assert normalize_output_line("dsh", "dsh: loading profile headless") == [
+        {"kind": "raw", "text": "dsh: loading profile headless"}
+    ]
+
+    stream = "\n".join([
+        '{"type":"session","sessionId":"session-abc","cwd":"/repo"}',
+        '{"type":"status","phase":"step_end","turn":1,"step":3,"usage":{"inputTokens":200,"outputTokens":80}}',
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"Done"}',
+    ])
+    extracted = extract_dsh_result(stream)
+    assert extracted == {
+        "session_id": "session-abc",
+        "workdir": "/repo",
+        "num_turns": 3,
+        "input_tokens": 200,
+        "output_tokens": 80,
+        "subtype": "completed",
+        "is_error": False,
+        "text": "Done",
+    }
+
+    err_extracted = extract_dsh_result('{"type":"error","message":"driver crashed"}')
+    assert err_extracted == {"is_error": True, "text": "driver crashed"}
+    assert extract_dsh_result("plain output") is None
+
+
+def test_parse_gemini_stream_json_and_whole_json_result():
+    assert parse_gemini_stream_json_line(
+        '{"type":"init","session_id":"gem-1","model":"gemini-2.5-pro","cwd":"/backend"}'
+    ) == [{"kind": "init", "session_id": "gem-1", "model": "gemini-2.5-pro", "workdir": "/backend"}]
+
+    assert parse_gemini_stream_json_line(
+        '{"type":"message","role":"user","content":"ignored prompt echo"}'
+    ) == []
+    assert parse_gemini_stream_json_line(
+        '{"type":"message","role":"assistant","content":"Checking server.ts","delta":true}'
+    ) == [{"kind": "text", "text": "Checking server.ts"}]
+
+    assert parse_gemini_stream_json_line(
+        '{"type":"tool_use","tool_name":"run_shell_command","tool_id":"t1","parameters":{"command":"npm test"}}'
+    ) == [{"kind": "tool_use", "tool_name": "run_shell_command", "text": "npm test"}]
+
+    assert parse_gemini_stream_json_line(
+        '{"type":"tool_result","tool_id":"t1","status":"success","output":"14 passed"}'
+    ) == []
+    assert parse_gemini_stream_json_line(
+        '{"type":"tool_result","tool_id":"t2","status":"error","error":{"message":"sandbox denied"}}'
+    ) == [{"kind": "text", "text": "sandbox denied", "is_error": True}]
+
+    assert parse_gemini_stream_json_line(
+        '{"type":"error","message":"rate limited"}'
+    ) == [{"kind": "text", "text": "rate limited", "is_error": True}]
+
+    res = parse_gemini_stream_json_line(
+        '{"type":"result","status":"success","stats":{"input_tokens":120,"output_tokens":45,"cached":20,"total_tokens":165}}'
+    )
+    assert res == [{
+        "kind": "result",
+        "subtype": "success",
+        "is_error": False,
+        "input_tokens": 120,
+        "output_tokens": 45,
+        "cached_input_tokens": 20,
+        "total_tokens": 165,
+    }]
+
+    assert normalize_output_line("gemini", "Loaded cached credentials") == [
+        {"kind": "raw", "text": "Loaded cached credentials"}
+    ]
+
+    # Whole -o json single object (including stats.models nested shape)
+    whole_json = """{
+      "session_id": "gem-json-1",
+      "response": "Server handles requests in 3 phases.",
+      "stats": {
+        "models": {
+          "gemini-2.5-pro": {
+            "tokens": {"prompt": 354, "candidates": 128, "cached": 100, "total": 482}
+          }
+        }
+      }
+    }"""
+    extracted_whole = extract_gemini_result(whole_json)
+    assert extracted_whole == {
+        "session_id": "gem-json-1",
+        "model": "gemini-2.5-pro",
+        "text": "Server handles requests in 3 phases.",
+        "input_tokens": 354,
+        "output_tokens": 128,
+        "cached_input_tokens": 100,
+        "total_tokens": 482,
+    }
+
+    # Stream -o stream-json extraction
+    stream_out = "\n".join([
+        '{"type":"init","session_id":"gem-s-2","model":"gemini-2.5-flash"}',
+        '{"type":"message","role":"assistant","content":"All clear"}',
+        '{"type":"result","status":"success","stats":{"prompt_tokens":50,"response_tokens":10,"total_tokens":60}}',
+    ])
+    assert extract_gemini_result(stream_out) == {
+        "session_id": "gem-s-2",
+        "model": "gemini-2.5-flash",
+        "subtype": "success",
+        "is_error": False,
+        "input_tokens": 50,
+        "output_tokens": 10,
+        "total_tokens": 60,
+    }
+    assert extract_gemini_result("plain output") is None

@@ -18,11 +18,11 @@ from dataclasses import replace
 from pathlib import Path
 
 TICKETS_PROTOCOL = 1
-# [CN-fork] P-201: Advertised only when probed under HERMES_DESKTOP_MANAGED=1 so
+# [CN-fork] P-201/P-203: Advertised only when probed under HERMES_DESKTOP_MANAGED=1 so
 # Desktop never launches unified Managed Gateway against an older Core that lacks
 # host-state isolation / Kanban freeze / Basic Auth Web Access.
-MANAGED_LIFECYCLE_REVISION = 0
-MANAGED_CAPABILITIES: tuple[str, ...] = ("host_state_isolation_v1",)
+MANAGED_LIFECYCLE_REVISION = 1
+MANAGED_CAPABILITIES: tuple[str, ...] = ("host_state_isolation_v1", "kanban_dispatch_freeze_v1")
 # What ``--serve`` mints. The two profile purposes are the grants Desktop's Profiles screen uses: ``native-profile-create``
 # for ``POST /api/profiles``, ``native-profile-registry`` for ``PATCH``/``DELETE /api/profiles/<name>``
 # (hermes_cli/dashboard_auth/native_http.py decides what each one may do).

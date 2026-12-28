@@ -7,12 +7,15 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
 from typing import Iterable
+from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
@@ -26,6 +29,90 @@ if TYPE_CHECKING:
 _NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
 _SCALAR_TYPES = (str, int, float, bool)
+
+# [CN-fork] P-203: process-local shutdown freeze + in-flight drain barrier for
+# single-process managed Gateway exits (Desktop freezes Kanban dispatch while the
+# Gateway is still serving, waits for any in-flight claim/spawn/_set_worker_pid
+# to commit, reclaims running workers, then initiates planned stop; or unfreezes
+# on aborted stop). Lives in core kanban_db_notify so plugins/kanban/dashboard/
+# plugin_api.py invokes it via its existing `kbn` import without adding a new
+# plugin->gateway crossing.
+_DISPATCH_FREEZE_COND = threading.Condition()
+_DISPATCH_FROZEN = False
+_ACTIVE_DISPATCH_COUNT = 0
+
+
+@contextlib.contextmanager
+def kanban_dispatch_guard() -> Iterator[bool]:
+    """Atomically enter an in-flight claim/spawn section unless dispatch is frozen.
+
+    Yields ``True`` when the caller holds an active dispatch slot (tracked until
+    exit so :func:`freeze_kanban_dispatch` waits for it to finish), or ``False``
+    when shutdown freeze is already active.
+    """
+    global _ACTIVE_DISPATCH_COUNT
+    with _DISPATCH_FREEZE_COND:
+        if _DISPATCH_FROZEN:
+            entered = False
+        else:
+            _ACTIVE_DISPATCH_COUNT += 1
+            entered = True
+    if not entered:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with _DISPATCH_FREEZE_COND:
+            _ACTIVE_DISPATCH_COUNT = max(0, _ACTIVE_DISPATCH_COUNT - 1)
+            if _ACTIVE_DISPATCH_COUNT == 0:
+                _DISPATCH_FREEZE_COND.notify_all()
+
+
+def run_guarded_kanban_dispatch(fn, *args: Any, **kwargs: Any) -> bool:
+    """Run one claim/spawn lane task inside :func:`kanban_dispatch_guard`."""
+    with kanban_dispatch_guard() as allowed:
+        return bool(fn(*args, **kwargs)) if allowed else False
+
+
+def freeze_kanban_dispatch(timeout_seconds: float = 5.0) -> dict[str, Any]:
+    """Freeze Kanban dispatch in this process and wait for in-flight spawns to drain."""
+    global _DISPATCH_FROZEN
+    wait_s = max(0.0, float(timeout_seconds))
+    deadline = time.monotonic() + wait_s
+    with _DISPATCH_FREEZE_COND:
+        _DISPATCH_FROZEN = True
+        while _ACTIVE_DISPATCH_COUNT > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _DISPATCH_FREEZE_COND.wait(timeout=remaining)
+        in_flight = _ACTIVE_DISPATCH_COUNT
+    return {"frozen": True, "drained": in_flight == 0, "in_flight": in_flight}
+
+
+def unfreeze_kanban_dispatch() -> bool:
+    """Clear the process-local dispatch freeze (rollback when a planned stop aborts)."""
+    global _DISPATCH_FROZEN
+    with _DISPATCH_FREEZE_COND:
+        _DISPATCH_FROZEN = False
+        _DISPATCH_FREEZE_COND.notify_all()
+    return True
+
+
+def is_kanban_dispatch_frozen() -> bool:
+    """Return True while shutdown freeze is engaged in this process."""
+    with _DISPATCH_FREEZE_COND:
+        return _DISPATCH_FROZEN
+
+
+def reset_kanban_dispatch_freeze_for_tests() -> None:
+    """Clear the process-local dispatch freeze and active counter (test helper only)."""
+    global _DISPATCH_FROZEN, _ACTIVE_DISPATCH_COUNT
+    with _DISPATCH_FREEZE_COND:
+        _DISPATCH_FROZEN = False
+        _ACTIVE_DISPATCH_COUNT = 0
+        _DISPATCH_FREEZE_COND.notify_all()
 
 # Subscription primary key predicate; every per-row statement below binds
 # ``(task_id, platform, chat_id, thread_id or "")`` against it.

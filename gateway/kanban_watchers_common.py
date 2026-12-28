@@ -14,6 +14,13 @@ from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from hermes_cli.kanban_db_notify import (
+    freeze_kanban_dispatch,
+    is_kanban_dispatch_frozen,
+    reset_kanban_dispatch_freeze_for_tests,
+    unfreeze_kanban_dispatch,
+)
+
 # Keep the logger name run.py used so extracted log records are unchanged.
 logger = logging.getLogger("gateway.run")
 
@@ -107,11 +114,13 @@ def _gc_retention_days() -> int:
 
 
 def _kanban_dispatch_allowed() -> bool:
-    """False while the global emergency stop (`hermes pause`) is engaged.
+    """False while shutdown freeze or the global emergency stop (`hermes pause`) is engaged.
 
-    Checked every tick before spawning, so a pause applies on the next tick;
+    Checked every tick before spawning, so a freeze or pause applies on the next tick;
     in-flight workers are never touched. Fails open if estop is unimportable.
     """
+    if is_kanban_dispatch_frozen():
+        return False
     try:
         from agent.estop import check_paused
     except ImportError:

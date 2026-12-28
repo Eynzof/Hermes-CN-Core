@@ -2196,7 +2196,7 @@ def _dispatch_once_locked(
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
-    if not may_spawn:
+    if not may_spawn or _kbn.is_kanban_dispatch_frozen():
         return result
 
     ready_rows = _lane_rows(conn, "ready")
@@ -2248,7 +2248,7 @@ def _dispatch_once_locked(
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
             if not row_assignee:
                 continue
-        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
+        if _kbn.run_guarded_kanban_dispatch(_dispatch_lane_task, conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
@@ -2261,7 +2261,7 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+        if _kbn.run_guarded_kanban_dispatch(_dispatch_lane_task, conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
     return result
 
@@ -2738,12 +2738,12 @@ def run_daemon(
             traceback.print_exc()
         stop_event.wait(timeout=interval)
 
-
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
+from hermes_cli import kanban_db_notify as _kbn
 from hermes_cli import kanban_db_workspace as _kbw
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it

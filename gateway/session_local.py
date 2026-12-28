@@ -341,8 +341,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     private_secrets = dict(trusted_secrets or {})
     client_key = params.get('api_key')  # the client's own; an alias's key is the owner's expansion
     if trusted_policy is not None:
-        policy = trusted_policy
+        policy, config = trusted_policy, None
     elif any(params.get(name) is True for name in BYPASS_FIELDS):
+        config = {}  # no implicit default, and never consult a bypassed profile
         policy = _bypass_policy(params, private_secrets=private_secrets, client_local=client_local)
     else:
         from gateway.session_local_route import entry_default_model, resolve_launch_route
@@ -406,6 +407,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
             if key is None or not hmac.compare_digest(key, params.get('api_key') or ''):
                 raise AuthorityRefusal('admission_conflict')
         return restore_local_session(authority, sid)
+    # [CN-fork] P-209: guard a new non-default launch before binding credentials or writing the row.
+    from gateway.session_local_route import guard_launch_route
+    guard_launch_route(policy, config, params)
     if params.get('project_id'):
         from hermes_cli.projects_db import is_active_project_id
         if not is_active_project_id(store.scope.profile_dir, params['project_id']):
@@ -442,12 +446,15 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     return staged
 
 
-def publish_local_policy(authority, session_id, *, evict=True):
+def publish_local_policy(authority, session_id, *, evict=True, policy=None):
     from gateway.session_policy import restore_policy
     live = authority.sessions[session_id]
     from gateway.session_local_recovery import local_adapter_map
     adapter = local_adapter_map(authority)[Platform.LOCAL]
-    adapter.policies[live.source.chat_id] = restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
+    # [CN-fork] P-209: async writers already hold the committed policy read off-loop.
+    if policy is None:
+        policy = restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
+    adapter.policies[live.source.chat_id] = policy
     if evict:
         authority.runner._evict_cached_agent(live.route)
 

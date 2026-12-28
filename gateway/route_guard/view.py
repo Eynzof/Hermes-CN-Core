@@ -85,10 +85,8 @@ def target_matches(pick, config) -> bool:
     original = str(pick[1] or "").strip()
     if original == provider:
         return True
-    block = {"provider": original}
-    if original.lower() == "custom":
-        block["base_url"] = identity(config.get("model") or {}, config)[1]
-    return canonical_profile_target({**config, "model": block})[1] == provider
+    # [CN-fork] P-209: the old marker has no URL. A newer endpoint is no proof of its owner.
+    return canonical_profile_target({**config, "model": {"provider": original}})[1] == provider
 
 
 def route_values(model, block, config):
@@ -107,26 +105,34 @@ def route_token(session_id, values):
     return "rt1:" + hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
+def pending_view(sid, values, state="queued"):
+    return PendingRouteView(model=values["model"], provider=values["provider"], token=route_token(sid, values),
+                            state=state)
+
+
 def pending_route(sid, pick, config, profile):
+    state = "awaiting_confirm" if "awaiting_confirm" in pick else "queued"
+    if "preview" in pick:
+        # [CN-fork] P-209: keep the client's target stable until the switch is revalidated at claim.
+        return PendingRouteView(**pick["preview"], state=state)
+    # Compatibility for slots stored before previews were recorded.
     payload = pick["payload"]
     model = payload["model"]
     if model.lower() == "reset":
-        config = profile or config
+        config = profile or {}
         block = config.get("model") or {}
-        model = block.get("default")
+        model = block.get("default") or block.get("model")
     else:
         block = config.get("model") or {}
         if payload.get("provider"):
             target = {"provider": payload["provider"]}
             if identity(target, config)[0] != identity(block, config)[0]:
                 block = target
-    values = route_values(model, block, config)
-    return PendingRouteView(model=values["model"], provider=values["provider"], token=route_token(sid, values),
-                            state="awaiting_confirm" if "awaiting_confirm" in pick else "queued")
+    return pending_view(sid, route_values(model, block, config), state)
 
 
 def resolve_effective_session_route(session_id, policy, profile, revision=0, *, deferred=None, conflict=None,
-                                    picked=False, default_model=None) -> RouteView:
+                                    picked=False, default_model=None, pending_profile=None) -> RouteView:
     """Pure selection from an already-read profile and policy. No agent, secret lookup or stored execution."""
     config, model = policy.effective(secrets=False, profile=profile)
     block = config.get("model") or {}
@@ -140,6 +146,10 @@ def resolve_effective_session_route(session_id, policy, profile, revision=0, *, 
         source = "session_pick"
     view = RouteView(**values, source=source, revision=revision, token=route_token(session_id, values))
     if deferred and "application_id" in deferred:
+        if pending_profile is not None:
+            from gateway.session_mutation_model import with_provider_catalog
+            config = with_provider_catalog(config, pending_profile)
+            profile = pending_profile
         view["pending"] = pending_route(session_id, deferred, config, profile)
     if conflict:
         view["conflict"] = conflict

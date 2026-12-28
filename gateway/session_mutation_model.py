@@ -70,11 +70,55 @@ def _repair_reset(authority, prepared, old, current, config, report):
     return dict(prepared, policy=asdict(old), selected_route=selected, model_report=report, same_route=True)
 
 
+def _resolve_pick(authority, old, config, current, payload):
+    """[CN-fork] P-209: one provider, alias and transport resolver for preview and commit."""
+    from gateway.route_guard.view import route_values
+    from hermes_cli.config import get_compatible_custom_providers
+    from hermes_cli.model_switch import switch_model
+    resolution = config if old.follows_profile else _provider_resolution_config(
+        authority, config, old.ignore_user_config)
+    result = switch_model(raw_input=payload['model'], current_provider=current.provider,
+                          current_model=current.model, current_base_url=current.base_url,
+                          current_api_key=current.api_key, explicit_provider=payload.get('provider', ''),
+                          is_global=False, user_providers=resolution.get('providers'),
+                          custom_providers=get_compatible_custom_providers(resolution))
+    if not result.success:
+        raise AuthorityRefusal('model_resolution_failed')
+    selected = route_values(result.new_model, {'provider': result.target_provider, 'base_url': result.base_url,
+                                               'api_mode': result.api_mode}, resolution)
+    return resolution, result, selected
+
+
+def preview_pick(authority, ref, payload):
+    """Resolve off-loop without applying, confirming, or recording any provider credentials."""
+    from gateway.route_guard.snapshot import snapshot
+    from gateway.route_guard.view import pending_view
+    from gateway.session_authorities import owner_scope
+    from gateway.session_policy import policy_for_source, profile_read_scope
+    live = authority.sessions.get(ref.session_id)
+    old = policy_for_source(authority.runner, live.source) if live else None
+    reset = is_model_reset(payload)
+    if old is None:
+        return None
+    with owner_scope(authority), profile_read_scope(old, authority):
+        route = snapshot(authority, ref, policy=old, deferred=None)
+        config, current = _current_route(authority, live, old)
+        target = _reset_payload(authority, old, current, config) if reset else payload
+        try:
+            values = route if 'status' in target else _resolve_pick(authority, old, config, current, target)[2]
+        except AuthorityRefusal as exc:
+            if exc.reason != 'model_resolution_failed':
+                raise
+            # A currently unavailable target still gets a named refusal at the turn boundary.
+            return snapshot(authority, ref, policy=old, deferred={'application_id': '', 'payload': payload})
+        route['pending'] = pending_view(ref.session_id, values)
+        return route
+
+
 async def prepare_model(authority, live, payload, prepared, *, legacy_target=None):
     from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds, route_launch_key
     from gateway.session_policy_credentials import recover_config_secrets
-    from hermes_cli.model_switch import apply_model_selection, switch_model
-    from hermes_cli.config import get_compatible_custom_providers
+    from hermes_cli.model_switch import apply_model_selection
     # [CN-fork] P-209: a structured pick can never be a slash command.
     from gateway.route_guard.view import canonical_profile_target, route_values
     if '--provider' in payload['model'] or any(c.isspace() for c in payload['model']):
@@ -86,25 +130,8 @@ async def prepare_model(authority, live, payload, prepared, *, legacy_target=Non
         payload = await asyncio.to_thread(_reset_payload, authority, old, current, config)
         if 'status' in payload:
             return await asyncio.to_thread(_repair_reset, authority, prepared, old, current, config, payload)
-    # A pick is an explicit user action: it resolves against the owning profile's CURRENT named
-    # providers, as CLI/TUI ``/model`` do (#139740). A following session's ``config`` already is
-    # the profile's current read; every other session keeps ``config`` for its own route below.
-    resolution = config if old.follows_profile else await asyncio.to_thread(
-        _provider_resolution_config, authority, config, old.ignore_user_config)
-
-    def switch(**kwargs):
-        result = switch_model(**kwargs)
-        return result, _alias_credential(authority, result)
-    result, alias_credential = await asyncio.to_thread(switch, raw_input=payload['model'],
-        current_provider=current.provider, current_model=current.model, current_base_url=current.base_url,
-        current_api_key=current.api_key, explicit_provider=payload.get('provider', ''),
-        is_global=False, user_providers=resolution.get('providers'),
-        custom_providers=get_compatible_custom_providers(resolution))
-    if not result.success:
-        raise AuthorityRefusal('model_resolution_failed')
-    # The configured default is the user's own choice: a reset is never held behind a cost ask.
-    selected = route_values(result.new_model, {'provider': result.target_provider, 'base_url': result.base_url,
-                                                'api_mode': result.api_mode}, resolution)
+    resolution, result, selected = await asyncio.to_thread(_resolve_pick, authority, old, config, current, payload)
+    alias_credential = await asyncio.to_thread(_alias_credential, authority, result)
     if legacy_target is not None and selected != legacy_target:
         raise AuthorityRefusal('legacy_route_changed')
     active = route_values(current.model, config.get('model') or {}, config)
@@ -262,6 +289,11 @@ def _provider_resolution_config(authority, config, bypass=False):
     if bypass:
         return config
     current = load_profile_config(authority_persistence(authority).scope.profile_dir)
+    return with_provider_catalog(config, current)
+
+
+def with_provider_catalog(config, current):
+    # [CN-fork] P-209: queued and committed picks resolve against the same provider catalog.
     if not isinstance(current, dict):
         return config
     resolved = dict(config)

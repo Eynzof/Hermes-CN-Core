@@ -37,6 +37,28 @@ def test_a_deferred_model_pick_receipt_names_the_shown_model(backend, scope_a):
     assert store.runtime.deferred_pick(SESSION).pick["payload"] == {"model": "reset"}
 
 
+@pytest.mark.parametrize("model, shown", [("second-model", None), ("reset", "second-model")])
+def test_deferred_receipt_names_target_and_preserves_active_route(backend, scope_a, model, shown):
+    # [CN-fork] P-209: the nested route is the selection, the top-level name is ACP's queued target.
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    payload = {"model": model}
+    key, digest = mutation_receipt_key("p", SESSION, "next", operation="model", payload=payload, expected_revision=0)
+    route = {"model": "local-wire-stub", "provider": "custom", "source": "frozen", "revision": 0,
+             "token": "rt1:" + "0" * 32, "pending": {"model": "second-model", "provider": "custom:second",
+                                                      "token": "rt1:" + "1" * 32, "state": "queued"}}
+
+    def defer(view):
+        pick = DeferredPick("model", "p", "next", payload, shown=shown, route=view)
+        return store.runtime.defer_model_pick(epoch, key=key, digest=digest, session_id=SESSION, pick=pick)
+
+    receipt = defer(route)
+    assert receipt["model"] == "second-model"
+    assert receipt["provider"] == "custom:second"
+    assert receipt["route"] == route
+    assert defer(dict(route, model="later")) == receipt
+
+
 def test_defer_model_pick_keeps_the_latest_pick_and_its_receipt(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)

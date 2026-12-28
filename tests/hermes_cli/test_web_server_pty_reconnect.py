@@ -45,6 +45,8 @@ def pty_client(monkeypatch, _isolate_hermes_home):
 
     monkeypatch.setattr(ws, "_DASHBOARD_EMBEDDED_CHAT_ENABLED", True)
     monkeypatch.setattr(_web_server_chat.PtyBridge, "spawn", _OneFrameBridge.spawn)
+    # [CN-fork] P-209: this client skips lifespan startup after a prior pooled app shut down.
+    monkeypatch.setattr(_web_server_chat.PTY_REGISTRY, "_closed", False)
     ws.app.state.pty_active_session_files = {}
 
     client = TestClient(ws.app)

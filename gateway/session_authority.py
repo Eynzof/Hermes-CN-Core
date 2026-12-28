@@ -1500,8 +1500,11 @@ class SessionAuthority:
                 from gateway.session_mutation_policy import apply_pending_workspace
                 await apply_pending_workspace(self, ref, live)
                 from gateway.route_guard.legacy import reconcile_legacy_bot_chat_pick
-                await reconcile_legacy_bot_chat_pick(self, ref, live)
-                await apply_deferred_pick(self, ref, live)
+                # [CN-fork] P-209: a background drain has no RPC-bound owner or secrets.
+                from gateway.session_authorities import async_owner_scope
+                async with async_owner_scope(self):
+                    await reconcile_legacy_bot_chat_pick(self, ref, live)
+                    await apply_deferred_pick(self, ref, live)
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)

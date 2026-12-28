@@ -2,25 +2,15 @@
 from __future__ import annotations
 
 from gateway.route_guard.gates import active_claim, mismatch_result
-from gateway.route_guard.view import endpoint, executed_route, execution_fields, route_values
+from gateway.route_guard.view import executed_route, execution_fields, route_values
 
 
 def _matches(selected, actual):
-    if actual["model"] != selected["model"] or actual["provider"] != selected["provider"]:
-        return False
-    url, mode = selected.get("base_url"), selected.get("api_mode")
-    if not url or not mode:
-        from hermes_cli.auth import PROVIDER_REGISTRY
-        from hermes_cli.providers import TRANSPORT_TO_API_MODE, get_provider
-        from hermes_cli.runtime_provider import _detect_api_mode_for_url
-        provider = selected["provider"]
-        definition = get_provider(provider, allow_network=False)
-        builtin = PROVIDER_REGISTRY.get(provider)
-        default = getattr(builtin, "inference_base_url", None) or getattr(definition, "base_url", "")
-        url = url or endpoint(default)
-        transport = getattr(definition, "transport", None)
-        mode = mode or _detect_api_mode_for_url(url) or TRANSPORT_TO_API_MODE.get(transport, "chat_completions")
-    return url == actual["base_url"] and mode == actual["api_mode"]
+    # [CN-fork] P-209: an implicit endpoint is chosen by the runtime resolver (key, region,
+    # per-model protocol and profile environment), never by the provider registry alone.
+    return ((not selected.get("model") or actual["model"] == selected["model"])
+            and (selected["provider"] == "auto" or actual["provider"] == selected["provider"])
+            and all(not selected.get(k) or selected[k] == actual[k] for k in ("base_url", "api_mode")))
 
 
 def _fallback_active(agent):
@@ -28,34 +18,37 @@ def _fallback_active(agent):
                ("_pre_agent_fallback", "_provider_fallback_active", "_fallback_activated"))
 
 
-def check_agent(agent, selected, config, *, resolved_fallback=None):
-    """The retained agent can still hold last turn's provider or a primary in cooldown."""
+def check_agent(agent, selected, config):
+    """Restore the previous turn's primary first. A cooldown can keep its backup active."""
     if getattr(agent, "_fallback_activated", False) is True:
         agent._restore_primary_runtime()
-    if resolved_fallback is not None:
-        # The primary failed authentication during resolution. Fence the actual fallback too.
-        target = route_values(resolved_fallback["model"], resolved_fallback["runtime"], config)
-        return _matches(target, executed_route(agent, config))
     primary = getattr(agent, "_primary_runtime", None)
-    if _fallback_active(agent) and isinstance(primary, dict):
+    if _fallback_active(agent) and isinstance(primary, dict) and not getattr(agent, "_pre_agent_fallback", False):
         return _matches(selected, route_values(primary.get("model"), primary, config))
     return _matches(selected, executed_route(agent, config))
 
 
-def acquisition_failure(agent, resolved_model, resolved_runtime):
+def _verified_primary(selected, primary):
+    return (isinstance(primary, dict)
+            and all(key in primary for key in ("model", "provider", "base_url", "api_mode"))
+            and _matches(selected, primary))
+
+
+def acquisition_failure(agent, resolved_model, resolved_runtime, *, override=None, fallback_primary=None):
     claim = active_claim.get()
     if claim is None or claim.expected is None:
         return None
     config = claim.policy.effective(secrets=False, profile=claim.profile)[0]
-    pre = getattr(agent, "_pre_agent_fallback", False) is True
-    fallback = None
-    if pre:
+    resolved = route_values(resolved_model, resolved_runtime, config)
+    # [CN-fork] P-209: authenticate the resolver against the selection, then the acquired
+    # agent against that concrete runtime (or the admission's explicit one-turn replacement).
+    primary = resolved
+    if getattr(agent, "_pre_agent_fallback", False) is True:
         primary = getattr(agent, "_pre_agent_primary_route", None)
-        if not isinstance(primary, dict) or any(
-                primary.get(key) != claim.route[key] for key in ("model", "provider", "base_url", "api_mode")):
-            return mismatch_result(claim.route, claim.expected)
-        fallback = {"model": resolved_model, "runtime": resolved_runtime}
-    if not check_agent(agent, claim.route, config, resolved_fallback=fallback):
+    elif override is not None and fallback_primary is not None:
+        primary = fallback_primary
+    target = resolved if override is None else route_values(override["model"], override["runtime"], config)
+    if not _verified_primary(claim.route, primary) or not check_agent(agent, target, config):
         return mismatch_result(claim.route, claim.expected)
     return None
 
@@ -114,8 +107,13 @@ def managed_turn(agent, frame, run):
     if not selected:
         return run()
     config = json.loads(frame["policy"]["config_json"])
-    if request.get("expected_route_v1") is not None and not check_agent(agent, selected, config):
-        return mismatch_result(selected, request["expected_route_v1"])
+    if request.get("expected_route_v1") is not None:
+        if getattr(agent, "_pre_agent_fallback", False) is True:
+            valid = _verified_primary(selected, getattr(agent, "_pre_agent_primary_route", None))
+        else:
+            valid = check_agent(agent, selected, config)
+        if not valid:
+            return mismatch_result(selected, request["expected_route_v1"])
     result = run()
     result.update(execution(agent, selected, config))
     return result

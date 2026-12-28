@@ -116,7 +116,10 @@ class RuntimeMetaMixin:
                 value = {**entry, **({"reasoning": current["reasoning"]} if older else {})}
                 picked = {"model": pick.shown or pick.payload["model"]}
                 if pick.route:
-                    picked = {"route": pick.route, "model": pick.route["model"], "provider": pick.route["provider"]}
+                    # [CN-fork] P-209: preserve the queued name, including a resolved reset.
+                    picked.update(route=pick.route, provider=(pick.route.get("pending") or pick.route)["provider"])
+                    if pick.route.get("pending"):
+                        value["preview"] = {k: pick.route["pending"][k] for k in ("model", "provider", "token")}
             result = {"session_id": session_id, "operation": pick.operation, "status": "deferred", **picked,
                       "revision": runtime["revision"], "execution_generation": runtime["generation"]}
             meta[slot] = canonical_json(value)

@@ -12,8 +12,13 @@ def resolve_launch_route(params: dict, config: dict) -> dict:
     model id (no alias, no qualifier) is returned untouched; explicit ``--base-url``/``--api-key``
     launches already carry their route.
     """
-    model = params.get('model')
-    if not isinstance(model, str) or not model.strip() or 'base_url' in params or 'api_key' in params:
+    # [CN-fork] P-209: validate before launch alias expansion strips surrounding whitespace.
+    from gateway.session_policy import validate_launch_model
+    if 'model' not in params:
+        return params
+    model = params['model']
+    validate_launch_model(model)
+    if 'base_url' in params or 'api_key' in params:
         return params
     from hermes_cli.model_switch import resolve_startup_model_route
     model_cfg = config.get('model')
@@ -36,6 +41,26 @@ def resolve_launch_route(params: dict, config: dict) -> dict:
         # An alias key is a launch key: authority memory only, revoked by restart (bind_launch_key).
         resolved['api_key'] = route.api_key
     return resolved
+
+
+def guard_launch_route(policy, config, params):
+    """[CN-fork] P-209: a protected override needs the existing session.mutate confirmation exchange."""
+    from gateway.route_guard.view import canonical_profile_target, route_values
+    from hermes_cli.model_selection_guards import selection_warnings
+    from persistence.core.errors import AuthorityRefusal
+
+    if config is None or not {"model", "provider", "base_url"}.intersection(params):
+        return
+    frozen = policy.config()
+    selected = route_values(policy.model, frozen.get("model"), frozen)
+    default = route_values(canonical_profile_target(config)[0], config.get("model"), config)
+    if not selected["model"] or selected == default:
+        return
+    warnings = selection_warnings(selected["model"], provider=selected["provider"],
+                                  base_url=selected["base_url"], allow_network=False)
+    if warnings:
+        raise AuthorityRefusal("confirmation_required", field="model",
+                               detail="Create with the profile default, then confirm this selection via session.mutate.")
 
 
 def entry_default_model(params: dict, config: dict) -> str:

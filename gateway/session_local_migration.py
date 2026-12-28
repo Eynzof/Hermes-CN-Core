@@ -252,7 +252,9 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
     The caller re-binds the private values without the followed sections, so a frozen key never
     reaches the profile's route.
     """
-    from gateway.session_policy import FOLLOW_ADOPTED, SESSION_PINS, present_sections, profile_target
+    from gateway.session_policy import FOLLOW_ADOPTED, SESSION_PINS, present_sections
+    # [CN-fork] P-209: remember the original provider identity while its catalog is known.
+    from gateway.route_guard.view import canonical_profile_target
     if (policy.follows_profile or policy.ignore_user_config
             or 'follow_profile_config' in json.loads(policy.request_json)):
         return policy
@@ -271,7 +273,7 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
     if composer_pick_holds(owner, live) or ('model' in picked and model.get('selection_profile') is None):
         # Recorded the way a create records a pick: it holds until the profile's model or provider moves.
         # A ``/model`` committed while the chat was frozen is such a pick too (its receipt, in *picked*).
-        config.setdefault('model', {})['selection_profile'] = list(profile_target(live))
+        config.setdefault('model', {})['selection_profile'] = list(canonical_profile_target(live))
     pins = config.get(SESSION_PINS) if isinstance(config.get(SESSION_PINS), dict) else {}
     if 'reasoning' in picked and not isinstance(pins.get('reasoning'), bool):
         config[SESSION_PINS] = {**pins, 'reasoning': True}

@@ -26,10 +26,12 @@ def defer_pick(authority, actor, ref, params):
     parse_mutation(operation, params['payload'])
     shown = route = None
     if operation == 'model':
-        from gateway.session_mutation_model import configured_default, is_model_reset
-        from gateway.route_guard.snapshot import snapshot
-        route = snapshot(authority, ref, deferred={'application_id': params['request_id'], 'payload': params['payload']})
-        if is_model_reset(params['payload']):  # a queued reset shows the default it adopts, not "reset"
+        from gateway.session_mutation_model import configured_default, is_model_reset, preview_pick
+        # [CN-fork] P-209: reserve the exact credential-free target, including aliases and resets.
+        route = preview_pick(authority, ref, params['payload'])
+        if route:
+            shown = route['pending']['model']
+        elif is_model_reset(params['payload']):
             shown = configured_default(authority)[0]
     key, digest = mutation_receipt_key(actor.subject, ref.session_id, params['request_id'], operation=operation,
                                        payload=params['payload'], expected_revision=params.get('expected_revision'),

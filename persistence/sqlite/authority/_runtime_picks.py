@@ -247,7 +247,10 @@ def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_i
             value = {**pick, **({'reasoning': current['reasoning']} if older else {})}
             picked = {'model': shown or payload['model']}
             if route:
-                picked = {'route': route, 'model': route['model'], 'provider': route['provider']}
+                # [CN-fork] P-209: ACP names the pending target. The active selection stays in route.
+                picked.update(route=route, provider=(route.get('pending') or route)['provider'])
+                if route.get('pending'):
+                    value['preview'] = {k: route['pending'][k] for k in ('model', 'provider', 'token')}
         result = {'session_id': session_id, 'operation': operation, 'status': 'deferred', **picked,
                   'revision': row[0], 'execution_generation': row[1]}
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',

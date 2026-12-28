@@ -75,14 +75,16 @@ def daemon(tmp_path):
 
 
 async def _reachable_interface(addresses, port):
-    for address in sorted(addresses):
-        try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout=3)
-        except OSError:
-            continue
-        writer.close()
-        await writer.wait_closed()
-        return address
+    # [CN-fork] P-209: a VM bridge can accept TCP yet never forward a dashboard response.
+    async with httpx.AsyncClient(trust_env=False, timeout=3) as probe:
+        for address in sorted(addresses):
+            try:
+                response = await probe.get(f"http://{address}:{port}/api/config",
+                                           headers={"Host": f"127.0.0.1:{port}"})
+            except httpx.TransportError:
+                continue
+            if response.status_code == 401:
+                return address
     pytest.fail("no non-loopback interface reached the test gateway")
 
 
@@ -283,3 +285,19 @@ def test_native_http_principal_satisfies_route_local_token_policy(tmp_path):
                               headers=headers(ticket(home, descriptor)))
         assert oauth.status_code == 400, oauth.text
         assert client.delete('/api/providers/oauth/__not_a_real_provider__').status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_http_probe_skips_a_bridge_that_accepts_tcp_but_never_responds(monkeypatch):
+    # [CN-fork] P-209: choose an interface that reaches the HTTP auth gate.
+    seen = []
+
+    async def get(client, url, **kwargs):
+        seen.append(url)
+        if len(seen) == 1:
+            raise httpx.ReadTimeout("bridge")
+        return httpx.Response(401)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    assert await _reachable_interface({"192.0.2.1", "192.0.2.2"}, 8080) == "192.0.2.2"
+    assert len(seen) == 2

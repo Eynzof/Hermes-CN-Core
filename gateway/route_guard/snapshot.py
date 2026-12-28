@@ -54,8 +54,14 @@ def from_store(store, sid, policy, profile, *, conflict=None, deferred=...):
         conflict = conflict or conflict_for(candidate, "legacy_pick_unverified")
     else:
         conflict = None
+    # [CN-fork] P-209: a frozen session can explicitly select a provider added after creation.
+    # The live catalog applies only to the queued target, never to the active selection.
+    pending_profile = None
+    if pending and "preview" not in pending and not policy.followed_sections and not policy.ignore_user_config:
+        from gateway.session_policy import read_owned_profile
+        pending_profile = read_owned_profile(store.scope.profile_dir)
     return resolve_effective_session_route(
-        sid, policy, profile, row.runtime_generation, deferred=pending, conflict=conflict,
+        sid, policy, profile, row.runtime_generation, deferred=pending, pending_profile=pending_profile, conflict=conflict,
         picked=not policy.follows_profile and "model" in store.runtime.policy_picks(sid),
         default_model=_welcome_model(policy, profile))
 

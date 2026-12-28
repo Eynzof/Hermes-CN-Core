@@ -73,10 +73,10 @@ async def create(ws, home):
     return reply["result"]
 
 
-async def turn(ws, session, message):
+async def turn(ws, session, message, **params):
     sid = session["session_id"]
     token = session["info"]["route"]["token"]
-    reply = await rpc(ws, "prompt.submit", session_id=sid, submission_id=message, expected_route=token, text=message)
+    reply = await rpc(ws, "prompt.submit", session_id=sid, submission_id=message, expected_route=token, text=message, **params)
     assert "result" in reply, reply
     admission = reply["result"]["admission_id"]
     async with asyncio.timeout(45):
@@ -88,6 +88,24 @@ async def turn(ws, session, message):
                        replay_epoch=session["replay_epoch"], last_sequence=session["last_sequence"])
     return {item["type"]: item["payload"] for item in result["result"]["events"]
             if item.get("admission_id") == admission or item["payload"].get("admission_id") == admission}
+
+
+def test_expected_route_allows_only_the_explicit_one_turn_override(tmp_path, monkeypatch):
+    with serving(tmp_path, monkeypatch) as (server, home, desc):
+        async def exercise():
+            async with websocket(home, desc) as ws:
+                session = await create(ws, home)
+                sid = session["session_id"]
+                override = {"model": "one-turn", "provider": "custom:strata"}
+                events = await turn(ws, session, "ONCE", model_override=override)
+                assert events["message.complete"]["status"] == "complete", events
+                assert events["message.complete"]["executed_route"]["model"] == "one-turn"
+                assert not events["message.complete"]["fallback_from"]
+                assert stored(home, sid)[0] == "primary"
+                assert (await turn(ws, session, "NEXT"))["message.complete"]["status"] == "complete"
+                assert [row["model"] for row in server.requests] == ["one-turn", "primary"]
+
+        asyncio.run(exercise())
 
 
 def test_cached_agent_and_post_acquisition_drift(tmp_path, monkeypatch):

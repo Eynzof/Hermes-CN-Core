@@ -469,6 +469,14 @@ def present_sections(config):
     return config
 
 
+def validate_launch_model(model):
+    # [CN-fork] P-209: reject malformed ids before an alias resolver can strip the evidence.
+    if not isinstance(model, str) or not model.strip():
+        _refuse('model', 'must be a non-empty string')
+    if '--provider' in model or any(c.isspace() for c in model):
+        _refuse('model', 'model id must not contain flags or whitespace')
+
+
 def build_policy(params, config, *, private_secrets=None, profile_terminal=True, workspace_posture=False,
                  client_local=False):
     from agent.runtime_cwd import resolve_agent_cwd
@@ -491,8 +499,8 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     if 'api_key' in params and (not isinstance(params['api_key'], str) or not params['api_key'].strip()):
         _refuse('api_key', 'must be a non-empty string')
     model = params.get('model')
-    if 'model' in params and (not isinstance(model, str) or not model.strip()):
-        _refuse('model', 'must be a non-empty string')
+    if 'model' in params:
+        validate_launch_model(model)
     cwd_named = 'cwd' in params
     cwd = params['cwd'] if cwd_named else str(resolve_agent_cwd())
     if params.get('cwd_explicit') is False and cwd_named:

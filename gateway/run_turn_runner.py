@@ -1526,6 +1526,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 failure_for_route, fallback_for_route, route_snapshot, take_pending_fallback, take_pending_primary_auth_failure)
             pending_fallback_notice, primary_route = pending_fallback = take_pending_fallback()
             pending_primary_auth = take_pending_primary_auth_failure()
+            # [CN-fork] P-209: keep the pre-override resolver result local to this turn.
+            resolved_runtime = dict(runtime_kwargs)
             resolved_model, resolved_route = model, route_snapshot(runtime_kwargs)
             from gateway.session_api_turn import prepare_api_runtime
             model, runtime_kwargs = prepare_api_runtime(model, runtime_kwargs)
@@ -1539,7 +1541,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             model, runtime_kwargs = one_turn_route(self, policy, model, runtime_kwargs)
             # Another route runs (an API caller's or a one-turn override): its refusals are its own.
             pending_primary_auth = failure_for_route(pending_primary_auth, resolved_route, runtime_kwargs)
-            pending_fallback_notice, primary_route = (None, None) if turn_selects_route(self) else fallback_for_route(
+            explicit_route = turn_selects_route(self)
+            pending_fallback_notice, primary_route = (None, None) if explicit_route else fallback_for_route(
                 pending_fallback, (resolved_model, resolved_route), model, runtime_kwargs)
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
@@ -1586,7 +1589,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent._pre_agent_primary_route = primary_route
         # [CN-fork] P-209: guard the acquired object, including a cache hit, before preparing user history.
         from gateway.route_guard.execution import acquisition_failure, execution_for_claim
-        if refusal := acquisition_failure(agent, resolved_model, runtime_kwargs):
+        if refusal := acquisition_failure(agent, resolved_model, resolved_runtime,
+                                          override=turn_route if explicit_route else None,
+                                          fallback_primary=pending_fallback[1]):
             return self._refuse_route(refusal, stream_consumer)
         # The displaced agent already announced this very fallback in-run: say it once.
         shown = getattr(self, "_displaced_agent", None)

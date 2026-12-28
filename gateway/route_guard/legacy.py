@@ -49,6 +49,12 @@ def validated_target(candidate, profile):
 
 async def reconcile_legacy_bot_chat_pick(authority, ref, live):
     """The caller holds the mutation lock. A queued head must not block its own repair."""
+    from gateway.session_authorities import async_owner_scope
+    async with async_owner_scope(authority):
+        await _reconcile(authority, ref, live)
+
+
+async def _reconcile(authority, ref, live):
     from gateway.session_mutations import write_mutation
     sid = ref.session_id
     evidence = await asyncio.to_thread(_candidate, authority, sid, live)

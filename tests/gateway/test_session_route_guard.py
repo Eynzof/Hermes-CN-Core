@@ -226,7 +226,9 @@ def guard(monkeypatch):
 async def test_pending_target_binds_next_input_and_confirmation_refuses_claim(bot, monkeypatch):
     result = await defer(bot)
     pending = result["route"]["pending"]
-    assert result["status"] == "deferred" and result["model"] == DEFAULT
+    # [CN-fork] P-209: ACP reads the receipt's target, Composer reads the active RouteView.
+    assert result["status"] == "deferred" and result["model"] == PICK
+    assert result["route"]["model"] == DEFAULT
     assert pending == dict(model=PICK, provider=PROVIDER, state="queued", token=token(bot.sid, PICK))
     stale = (await submit(bot, result["route"]["token"]))["error"]
     assert stale["code"] == 4009 and stale["data"]["route"]["pending"] == pending
@@ -424,3 +426,174 @@ async def test_rest_pre_policy_heals_custom_with_owner_catalog_only(bot):
     assert detail["route"]["token"] == token(sid, PICK)
     assert bot.store.sessions.get(sid) == before
     assert not bot.store.bindings.binding_marks(sid).policy
+
+
+async def test_background_claim_migrates_secondary_bot_without_rpc_context(monkeypatch):
+    from agent import models_dev, secret_scope
+    from gateway import run
+    from gateway.config import GatewayConfig
+
+    home = get_hermes_home()
+    chief = home / "profiles" / "chief"
+    chief.mkdir(parents=True)
+    configure(home, "launch-only", url="http://127.0.0.1:2/v1")
+    configure(chief)
+    monkeypatch.setattr(run, "_hermes_home", home)
+    monkeypatch.setattr(models_dev, "fetch_models_dev", lambda *args, **kwargs: {})
+    with run._profile_runtime_scope(chief):
+        sessions, runner, authority, owner = _owner(chief, profile_id=str(chief))
+    runner.config = GatewayConfig(multiplex_profiles=True)
+    _bind_resolver(runner)
+    authority._schedule = lambda ref: None
+    prev = secret_scope.is_multiplex_active()
+    secret_scope.set_multiplex_active(True)
+    try:
+        made = await owner.dispatch({"id": 1, "method": "session.create", "params": {
+            "source": "gui", "title": "Bot Chat", "request_id": "chief", "toolsets": [],
+            "cwd": str(chief), "follow_profile_config": True}})
+        assert "result" in made, made
+        sid = made["result"]["session_id"]
+        assert authority.persistence.scope.profile_dir.resolve() == chief.resolve()
+        split(SimpleNamespace(sid=sid, store=authority.persistence), after=True)
+        sent = await owner.dispatch({"id": 2, "method": "prompt.submit", "params": {
+            "session_id": sid, "submission_id": "chief-direct", "text": "hello"}})
+        assert "result" in sent, sent
+        assert secret_scope.current_secret_scope() is None
+        live = authority.sessions[sid]
+        head, _ = await authority._claim_next(SessionRef(str(chief), sid), live)
+        assert head["status"] == "started"
+        assert live.route_claim.route["model"] == PICK
+        assert not getattr(live, "route_conflict", None)
+        assert authority.persistence.bindings.receipt(sid).policy["model"] == PICK
+        assert secret_scope.current_secret_scope() is None
+    finally:
+        secret_scope.set_multiplex_active(prev)
+        await owner.close()
+        sessions.close_all_db_handles()
+
+
+@pytest.mark.parametrize("model", ["a\nb", "bad id", "bad--provider", " qwen3:32b"])
+async def test_create_refuses_unstructured_model_before_resolving_alias(bot, model):
+    reply = await bot.owner.dispatch({"id": 2, "method": "session.create", "params": {
+        "source": "gui", "request_id": "bad", "model": model, "cwd": str(bot.home)}})
+    assert reply["error"]["data"]["reason"] == "invalid_params", reply
+    assert reply["error"]["data"]["field"] == "model"
+
+
+async def test_create_cannot_bypass_protected_pick_or_leave_a_row(bot):
+    from persistence.authority.bindings import local_session_id
+
+    params = {"source": "gui", "request_id": "protected", "model": "llama-4-contributor",
+              "provider": PROVIDER, "cwd": str(bot.home)}
+    sid = local_session_id(bot.authority.profile_id, bot.owner.actor.subject, "protected")
+    reply = await bot.owner.dispatch({"id": 2, "method": "session.create", "params": params})
+    assert reply["error"]["data"]["reason"] == "confirmation_required", reply
+    assert bot.store.sessions.get(sid) is None
+    # A profile default is already selected, even when the client spells its provider differently.
+    configure(bot.home, params["model"], provider="strata")
+    result = await bot.owner.dispatch({"id": 3, "method": "session.create", "params": params})
+    assert result["result"]["info"]["model"] == params["model"]
+
+
+async def test_unqualified_custom_marker_does_not_borrow_the_new_endpoint(bot):
+    from gateway.route_guard.view import target_matches
+    profile = json.loads((bot.home / "config.yaml").read_text())
+    assert target_matches([DEFAULT, "strata"], profile)
+    assert not target_matches([DEFAULT, "custom"], profile)
+    split(bot, composer_override_profile={"model": DEFAULT, "provider": "custom"})
+    info = (await bot.rpc("session.resume"))["result"]["info"]
+    assert info["route"]["model"] == DEFAULT
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "deepseek"])
+async def test_pending_preview_is_the_resolved_pick_including_alias_and_wire_mode(bot, monkeypatch, provider):
+    from gateway.session_deferred_pick import defer_pick
+    from hermes_cli import model_switch
+
+    def resolve(**kwargs):
+        return model_switch.ModelSwitchResult(success=True, new_model="expanded-model", target_provider=provider,
+                                              base_url="https://mirror.invalid/v1",
+                                              api_mode="anthropic_messages" if provider == "anthropic" else "chat_completions")
+
+    monkeypatch.setattr(model_switch, "switch_model", resolve)
+    result = defer_pick(bot.authority, bot.owner.actor, bot.ref, {
+        "request_id": "cross-provider", "payload": {"model": "short", "provider": provider}})
+    pending = result["route"]["pending"]
+    assert result["model"] == pending["model"] == "expanded-model"
+    assert result["provider"] == pending["provider"] == provider
+    assert (await bot.rpc("session.info"))["result"]["route"]["pending"] == pending
+    assert "result" in await submit(bot, pending["token"])
+    head, _ = await bot.authority._claim_next(bot.ref, bot.live)
+    assert head["status"] == "started"
+    assert bot.live.route_claim.route["token"] == pending["token"]
+
+
+async def test_refresh_projects_the_same_read_as_its_settings(bot, monkeypatch):
+    from gateway import session_local
+    from gateway.session_policy_refresh import commit_refresh
+
+    configure(bot.home, "before-refresh", agent={"max_turns": 81})
+    load = session_local.load_profile_config
+
+    def moving_profile(home):
+        profile = load(home)
+        configure(home, "later-edit", agent={"max_turns": 82})
+        return profile
+
+    monkeypatch.setattr(session_local, "load_profile_config", moving_profile)
+    assert await commit_refresh(bot.authority, bot.ref)
+    assert bot.store.sessions.get(bot.sid).model == "before-refresh"
+    assert (await bot.rpc("session.info"))["result"]["model"] == "later-edit"
+
+
+async def test_model_replay_skips_a_detached_session_and_reads_receipt_off_loop(bot, monkeypatch):
+    import threading
+    from gateway.session_mutations import _project_result
+    from gateway import session_local
+
+    bindings = type(bot.store.bindings)
+    original, readers = bindings.receipt, []
+    owner = threading.get_ident()
+
+    def receipt(self, *args, **kwargs):
+        readers.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(bindings, "receipt", receipt)
+    monkeypatch.setattr(session_local, "publish_local_session_info", lambda *a: None)
+    result = {"execution_generation": bot.store.sessions.get(bot.sid).runtime_generation, "route": bot.created["info"]["route"]}
+    for live in (bot.live, None):
+        await _project_result(bot.authority, bot.ref, live, {"operation": "model"}, result, None, applied=False)
+    assert readers and owner not in readers
+    assert not bot.evicted
+
+
+async def test_frozen_bot_adoption_records_canonical_default(bot):
+    from dataclasses import replace
+    from gateway.session_policy import restore_policy
+    from gateway.session_local_migration import follow_bot_chat
+
+    frozen = replace(restore_policy(bot.store.bindings.receipt(bot.sid).policy), request_json='{"source":"gui"}')
+    configure(bot.home, provider="strata")
+    profile = json.loads((bot.home / "config.yaml").read_text())
+    adopted = follow_bot_chat(bot.authority, bot.sid, frozen, profile, picked={"model"})
+    assert json.loads(adopted.config_json)["model"]["selection_profile"] == [DEFAULT, PROVIDER]
+
+
+async def test_deferred_alias_records_only_resolved_public_fields(bot):
+    from gateway.session_deferred_pick import defer_pick
+
+    alias = {"model": "expanded-id", "provider": "custom", "base_url": "http://127.0.0.1:2/v1",
+             "api_key": "alias-credential"}
+    configure(bot.home, model_aliases={"named-shortcut": alias})
+    reply = defer_pick(bot.authority, bot.owner.actor, bot.ref, {
+        "request_id": "defer-alias", "payload": {"model": "named-shortcut"}})
+    pending = reply["route"]["pending"]
+    assert pending["model"] == reply["model"] == alias["model"]
+    stored = bot.store.runtime.deferred_pick(bot.sid).pick
+    assert alias["api_key"] not in json.dumps([reply, stored])
+    assert "result" in await submit(bot, pending["token"])
+    head, _ = await bot.authority._claim_next(bot.ref, bot.live)
+    assert head["status"] == "started"
+    assert bot.live.route_claim.route["token"] == pending["token"]
+    assert bot.live.route_claim.route["base_url"] == alias["base_url"]

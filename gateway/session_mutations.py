@@ -240,10 +240,14 @@ def _runtime_owns_authority(authority) -> bool:
 
 
 async def _model_fields(authority, ref, result):
-    # [CN-fork] P-209: a deferred target never replaces the active model in the wire receipt.
+    # [CN-fork] P-209: a legacy deferred receipt already names its target, even after a newer pick.
     from gateway.route_guard.snapshot import snapshot
     from gateway.route_guard.view import fields
-    result.update(fields(await asyncio.to_thread(snapshot, authority, ref)))
+    route = await asyncio.to_thread(snapshot, authority, ref)
+    if result.get('status') == 'deferred' and route:
+        result['route'] = route
+    else:
+        result.update(fields(route))
 
 
 async def write_mutation(authority, ref, params, editor_servers, *, principal_id, history=None, commit_lock=None,
@@ -376,7 +380,11 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     of the committed receipt, so exact retries repeat them (like delete's retirement); only the
     one-shot event is fenced."""
     operation = params['operation']
-    current = authority_persistence(authority).sessions.get(ref.session_id)
+    # [CN-fork] P-209: an exact replay may have no attached live projection left.
+    if operation == 'model' and live is None:
+        return
+    store = authority_persistence(authority)
+    current = await asyncio.to_thread(store.sessions.get, ref.session_id)
     owns_projection = current is not None and (
         current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
     if operation == 'compress' and applied and owns_projection and live is not None:
@@ -405,13 +413,15 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             except Exception:  # health: allow BLE001 -- the move is committed: it must still publish
                 logger.warning('Session %s moved without dropping its terminal environment', ref.session_id,
                                exc_info=True)
-        if operation == 'model' and not applied:
-            # [CN-fork] P-209: a retry must repair a lost publication, but a published
-            # policy must not evict the agent already built from this very receipt.
+        policy = None
+        if operation in _POLICY:
             from gateway.session_policy import policy_for_source, restore_policy
-            stored = authority_persistence(authority).bindings.receipt(ref.session_id)
-            same_route = policy_for_source(authority.runner, live.source) == restore_policy(stored.policy)
-        _project_committed(authority, ref, operation, result, same_route=same_route)
+            stored = await asyncio.to_thread(store.bindings.receipt, ref.session_id)
+            policy = restore_policy(stored.policy)
+            if operation == 'model' and not applied and live is not None:
+                # A retry repairs lost publication without evicting an already-published agent.
+                same_route = policy_for_source(authority.runner, live.source) == policy
+        _project_committed(authority, ref, operation, result, same_route=same_route, policy=policy)
     if operation == 'model' and 'route' not in result:
         await _model_fields(authority, ref, result)
     if live is not None:
@@ -423,12 +433,12 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             announce_tools_changed(live, ref.session_id, result)
 
 
-def _project_committed(authority, ref, operation, result, *, same_route=False):
+def _project_committed(authority, ref, operation, result, *, same_route=False, policy=None):
     """Publish a committed receipt's runtime projections (safe to repeat on exact retry)."""
     if operation in _POLICY:
         from gateway.session_local import publish_local_policy
         # The edit policy is read per edit, never by the built agent: it keeps its agent (and prompt cache).
-        publish_local_policy(authority, ref.session_id, evict=operation != 'edit_policy' and not same_route)
+        publish_local_policy(authority, ref.session_id, evict=operation != 'edit_policy' and not same_route, policy=policy)
         # A drain that ran while the receipt committed off-loop saw the new stored policy beside
         # the old live one and paused; with both now equal, queued input must run, not wait for
         # the next submit or restart.

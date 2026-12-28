@@ -697,3 +697,166 @@ def test_huge_numeric_ret_or_errcode_is_bounded_and_never_echoes_numeric_token(m
     assert len(retrying2) == 1
     assert short_numeric_token not in (retrying2[0]["error_message"] + "\n" + caplog.text)
 
+
+# --- [CN-fork] P-213 R4 (P1-1 / P1-2): redirect-hop stall & post-headers partial-body timeout -------------------
+
+
+def test_redirect_hop_connect_stall_does_not_inherit_request_sent_or_mark_connected(monkeypatch):
+    """P-213 R4 (P1-1): 307 redirect whose next hop stalls in connect/TLS must fail, never fold into ret=0."""
+    import aiohttp
+    import pytest
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+
+    async def _run():
+        stall_forever = asyncio.Event()
+
+        async def _redirect_handler(reader, writer):
+            await reader.read(4096)
+            writer.write(
+                b"HTTP/1.1 307 Temporary Redirect\r\n"
+                b"Location: http://stalled-hop.invalid/ilink/bot/getupdates\r\n"
+                b"Content-Length: 0\r\n\r\n"
+            )
+            await writer.drain()
+            writer.close()
+
+        srv = await asyncio.start_server(_redirect_handler, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+
+        class _RedirectStallConnector(aiohttp.TCPConnector):
+            async def _create_connection(self, req, traces, timeout):
+                if req.url.host == "stalled-hop.invalid":
+                    await stall_forever.wait()
+                return await super()._create_connection(req, traces, timeout)
+
+        monkeypatch.setattr(weixin, "_make_ssl_connector", lambda: _RedirectStallConnector())
+        session = weixin._new_poll_session()
+        try:
+            with pytest.raises(aiohttp.ConnectionTimeoutError):
+                await weixin._get_updates(
+                    session,
+                    base_url=f"http://127.0.0.1:{port}",
+                    token="tok",
+                    sync_buf="buf-redir",
+                    timeout_ms=150,
+                )
+        finally:
+            await session.close()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monkeypatch):
+    """P-213 R4 (P1-2): once response headers arrive, a stalled partial body (502 or 200) must fail, never ret=0."""
+    import aiohttp
+    import pytest
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+
+    async def _run():
+        hold_body = asyncio.Event()
+        mode = {"status": 502}
+
+        async def _partial_body_handler(reader, writer):
+            await reader.read(4096)
+            if mode["status"] == 502:
+                writer.write(
+                    b"HTTP/1.1 502 Bad Gateway\r\n"
+                    b"Content-Length: 123\r\n\r\n"
+                    b"14-bytes-only!"
+                )
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Length: 123\r\n\r\n"
+                    b'{"ret":0,"msgs'
+                )
+            await writer.drain()
+            await hold_body.wait()
+            writer.close()
+
+        srv = await asyncio.start_server(_partial_body_handler, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        monkeypatch.setattr(weixin, "_make_ssl_connector", lambda: None)
+        session = weixin._new_poll_session()
+        try:
+            # 1) 502 partial body stalled past timeout_ms -> must raise (HTTP 502 or ServerTimeoutError), never ret=0.
+            mode["status"] = 502
+            with pytest.raises((weixin._ILinkHTTPError, aiohttp.ServerTimeoutError)):
+                await weixin._get_updates(
+                    session,
+                    base_url=f"http://127.0.0.1:{port}",
+                    token="tok",
+                    sync_buf="buf-502",
+                    timeout_ms=120,
+                )
+
+            # 2) 200 partial body stalled past timeout_ms -> must raise ServerTimeoutError, never ret=0.
+            mode["status"] = 200
+            with pytest.raises(aiohttp.ServerTimeoutError):
+                await weixin._get_updates(
+                    session,
+                    base_url=f"http://127.0.0.1:{port}",
+                    token="tok",
+                    sync_buf="buf-200",
+                    timeout_ms=120,
+                )
+
+            # 3) End-to-end _poll_loop already in retrying: 502 partial body stalls -> stays retrying, never connected.
+            mode["status"] = 502
+            adapter = _adapter(weixin)
+            adapter._base_url = f"http://127.0.0.1:{port}"
+            adapter._poll_session = session
+            events: list[dict] = []
+            sleeps: list[float] = []
+            real_api_post = weixin._api_post
+            real_wait_for = asyncio.wait_for
+            step = 0
+
+            async def _scripted_api_post(sess, **kwargs):
+                nonlocal step
+                step += 1
+                if step <= 3:
+                    raise ConnectionRefusedError("down")
+                if step <= 6:
+                    return await real_api_post(sess, **kwargs)
+                adapter._running = False
+                raise asyncio.CancelledError()
+
+            async def _fast_wait_for(coro, timeout):
+                return await real_wait_for(coro, timeout=min(timeout, 0.08))
+
+            async def _fake_sleep(delay):
+                sleeps.append(delay)
+
+            async def _fake_recycle():
+                return None
+
+            monkeypatch.setattr(weixin, "_api_post", _scripted_api_post)
+            monkeypatch.setattr(weixin.asyncio, "wait_for", _fast_wait_for)
+            monkeypatch.setattr(weixin, "_load_sync_buf", lambda *a, **k: "")
+            monkeypatch.setattr(weixin, "_save_sync_buf", lambda *a, **k: None)
+            monkeypatch.setattr(weixin.asyncio, "sleep", _fake_sleep)
+            monkeypatch.setattr(type(adapter), "name", property(lambda self: "Weixin"), raising=False)
+            monkeypatch.setattr(adapter, "_recycle_poll_session", _fake_recycle, raising=False)
+            monkeypatch.setattr(
+                adapter,
+                "_write_runtime_status_safe",
+                lambda ctx, **kw: events.append({"context": ctx, **kw}),
+                raising=False,
+            )
+            await adapter._poll_loop()
+            assert [e["platform_state"] for e in events] == ["retrying", "retrying"]
+            assert adapter.send_path_degraded is True
+            assert len(sleeps) == 6
+        finally:
+            hold_body.set()
+            await session.close()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+

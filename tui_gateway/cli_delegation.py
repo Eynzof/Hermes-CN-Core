@@ -183,12 +183,17 @@ def _normalize_command_name(token: str) -> str:
 
 
 _SHELL_DELIMITERS = frozenset("|&;()<>")
-_WINDOWS_PATH_START_EXTRA = frozenset("._-@+")
+_WINDOWS_PATH_START_FORBIDDEN = _SHELL_DELIMITERS | frozenset("\"'*?\\")
+_WINDOWS_REL_PATH_START_EXTRA = frozenset("._-@+~[")
 _POSIX_ESCAPED_METACHARS = _SHELL_DELIMITERS | frozenset("\"'*?")
 
 
-def _is_valid_windows_path_start_char(ch: str) -> bool:
-    return ch.isalnum() or ch in _WINDOWS_PATH_START_EXTRA
+def _is_valid_abs_windows_path_start_char(ch: str) -> bool:
+    return not ch.isspace() and ch not in _WINDOWS_PATH_START_FORBIDDEN
+
+
+def _is_valid_rel_windows_path_start_char(ch: str) -> bool:
+    return ch.isalnum() or ch in _WINDOWS_REL_PATH_START_EXTRA
 
 
 def _is_unquoted_windows_path_start(command: str, idx: int) -> bool:
@@ -199,12 +204,14 @@ def _is_unquoted_windows_path_start(command: str, idx: int) -> bool:
         and command[idx].isalpha()
         and command[idx + 1] == ":"
         and command[idx + 2] == "\\"
-        and _is_valid_windows_path_start_char(command[idx + 3])
+        and _is_valid_abs_windows_path_start_char(command[idx + 3])
     ):
         return True
-    for prefix in ("\\\\", ".\\", "..\\"):
+    if command.startswith("\\\\", idx) and idx + 2 < n and _is_valid_abs_windows_path_start_char(command[idx + 2]):
+        return True
+    for prefix in (".\\", "..\\"):
         end = idx + len(prefix)
-        if command.startswith(prefix, idx) and end < n and _is_valid_windows_path_start_char(command[end]):
+        if command.startswith(prefix, idx) and end < n and _is_valid_rel_windows_path_start_char(command[end]):
             return True
     return False
 

@@ -1106,6 +1106,9 @@ def test_unquoted_windows_drive_and_unc_paths_classify_and_preserve_posix_escapi
     """[CN-fork] P-213 R2 (P1-4): unquoted Windows X:\\ and \\\\server\\share paths survive POSIX tokenization."""
     cases = [
         (r'C:\Users\foo\codex.cmd exec test', "codex", "exec", "test", None),
+        (r'C:\[tools]\codex.cmd exec test', "codex", "exec", "test", None),
+        (r'C:\~tools\codex.cmd exec test', "codex", "exec", "test", None),
+        (r'\\server\share\[tools]\dsh.exe headless --json test', "dsh", "headless", "test", None),
         (r'C:\Users\foo\AppData\Roaming\npm\claude.exe -p "fix \"quotes\""', "claude-code", "print", 'fix "quotes"', None),
         (r'C:\Tools\dsh.exe headless --json "inspect repo"', "dsh", "headless", "inspect repo", None),
         (r"C:\Users\foo\gemini.cmd -p 'review diff' -o stream-json", "gemini", "print", "review diff", None),

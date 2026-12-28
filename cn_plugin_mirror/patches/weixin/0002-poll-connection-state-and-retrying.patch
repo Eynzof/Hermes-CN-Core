@@ -1,5 +1,5 @@
 diff --git a/weixin/adapter.py b/weixin/adapter.py
-index 76546684cbc..f45294eb52e 100644
+index 76546684cbc..f4a4ff94235 100644
 --- a/weixin/adapter.py
 +++ b/weixin/adapter.py
 @@ -59,6 +59,9 @@ EP_GET_UPDATES, EP_SEND_MESSAGE, EP_SEND_TYPING = "ilink/bot/getupdates", "ilink
@@ -21,22 +21,38 @@ index 76546684cbc..f45294eb52e 100644
          "unknown error",
          "prepare failed",
      }
-@@ -130,6 +133,44 @@ def _new_session(**kwargs: Any) -> aiohttp.ClientSession:
+@@ -130,6 +133,60 @@ def _new_session(**kwargs: Any) -> aiohttp.ClientSession:
      return aiohttp.ClientSession(trust_env=gateway_trust_env(), connector=_make_ssl_connector(), **kwargs)
 
 
 +def _make_poll_trace_config() -> Any:
-+    """Build a frozen aiohttp TraceConfig marking ``trace_request_ctx['request_sent']`` once headers go out."""
++    """Build a frozen aiohttp TraceConfig tracking per-hop ``request_sent`` and ``headers_received`` state."""
 +    if aiohttp is None:
 +        return None
 +    trace = aiohttp.TraceConfig()
++
++    async def _reset_hop(_session: Any, ctx: Any, _params: Any) -> None:
++        req_ctx = getattr(ctx, "trace_request_ctx", None)
++        if isinstance(req_ctx, dict):
++            req_ctx["request_sent"] = False
++            req_ctx["headers_received"] = False
 +
 +    async def _on_request_headers_sent(_session: Any, ctx: Any, _params: Any) -> None:
 +        req_ctx = getattr(ctx, "trace_request_ctx", None)
 +        if isinstance(req_ctx, dict):
 +            req_ctx["request_sent"] = True
 +
++    async def _on_response_chunk_received(_session: Any, ctx: Any, _params: Any) -> None:
++        req_ctx = getattr(ctx, "trace_request_ctx", None)
++        if isinstance(req_ctx, dict):
++            req_ctx["headers_received"] = True
++
++    trace.on_request_start.append(_reset_hop)
++    trace.on_request_redirect.append(_reset_hop)
++    trace.on_connection_create_start.append(_reset_hop)
++    trace.on_dns_resolvehost_start.append(_reset_hop)
 +    trace.on_request_headers_sent.append(_on_request_headers_sent)
++    trace.on_response_chunk_received.append(_on_response_chunk_received)
 +    trace.freeze()
 +    return trace
 +
@@ -66,7 +82,7 @@ index 76546684cbc..f45294eb52e 100644
  def check_weixin_requirements() -> bool:
      return AIOHTTP_AVAILABLE and CRYPTO_AVAILABLE
 
-@@ -139,6 +180,108 @@ def _safe_id(value: Optional[str], keep: int = 8) -> str:
+@@ -139,6 +196,108 @@ def _safe_id(value: Optional[str], keep: int = 8) -> str:
      return raw[:keep] if raw else "?"
 
 
@@ -175,7 +191,7 @@ index 76546684cbc..f45294eb52e 100644
  def _pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
      pad_len = block_size - (len(data) % block_size)
      return data + bytes([pad_len] * pad_len)
-@@ -284,22 +427,32 @@ def _guess_chat_type(message: dict[str, Any], account_id: str) -> tuple[str, str
+@@ -284,22 +443,38 @@ def _guess_chat_type(message: dict[str, Any], account_id: str) -> tuple[str, str
  # "Timeout context manager should be used inside a task" under run_coroutine_threadsafe() from cron.
  async def _api_request(
      session: aiohttp.ClientSession, method: str, *, base_url: str, endpoint: str, headers: dict[str, str], timeout_ms: int, body: Optional[str] = None,
@@ -189,11 +205,18 @@ index 76546684cbc..f45294eb52e 100644
 +        if trace_request_ctx is not None:
 +            kwargs["trace_request_ctx"] = trace_request_ctx
          async with getattr(session, method.lower())(f"{base_url.rstrip('/')}/{endpoint}", headers=headers, **kwargs) as response:
-             raw = await response.text()
+-            raw = await response.text()
++            if trace_request_ctx is not None:
++                trace_request_ctx["headers_received"] = True
              if not response.ok:
 -                raise RuntimeError(f"iLink {method} {endpoint} HTTP {response.status}: {raw[:200]}")
++                try:
++                    raw = await asyncio.wait_for(response.text(), timeout=min(2.0, timeout_ms / 1000))
++                except TimeoutError:
++                    raw = ""
 +                preview = _sanitize_error_detail(raw, token=token or "", max_len=200) if raw.strip() else ""
 +                raise _ILinkHTTPError(method, endpoint, response.status, preview)
++            raw = await response.text()
              return json.loads(raw)
      return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
@@ -211,7 +234,7 @@ index 76546684cbc..f45294eb52e 100644
 
 
  async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: str, timeout_ms: int) -> dict[str, Any]:
-@@ -308,9 +461,28 @@ async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: s
+@@ -308,9 +483,33 @@ async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: s
 
 
  async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: str, sync_buf: str, timeout_ms: int) -> dict[str, Any]:
@@ -221,7 +244,7 @@ index 76546684cbc..f45294eb52e 100644
 +        existing_traces = getattr(session, "_trace_configs", None)
 +        if _POLL_TRACE_CONFIG is not None and isinstance(existing_traces, list) and _POLL_TRACE_CONFIG not in existing_traces:
 +            existing_traces.append(_POLL_TRACE_CONFIG)
-+        trace_ctx = {"request_sent": False}
++        trace_ctx = {"request_sent": False, "headers_received": False}
 +        post_kwargs["trace_request_ctx"] = trace_ctx
      try:
 -        return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPDATES, payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms)
@@ -231,18 +254,23 @@ index 76546684cbc..f45294eb52e 100644
 +            payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms, **post_kwargs,
 +        )
 +    except TimeoutError as exc:
-+        # Connection-phase / aiohttp client timeouts or any wait_for timeout that fired before HTTP request
-+        # headers were actually transmitted are transport failures, NOT normal idle long-poll expiry.
++        # Only a wait_for timeout AFTER headers were sent for the current hop AND BEFORE response headers
++        # arrived is a normal idle long-poll expiry. Any connect/redirect-hop/partial-body timeout is a failure.
 +        if aiohttp is not None and isinstance(exc, aiohttp.ClientError):
 +            raise
-+        if trace_ctx is not None and not trace_ctx.get("request_sent"):
-+            if aiohttp is not None:
-+                raise aiohttp.ConnectionTimeoutError("connect timed out before request was sent") from exc
-+            raise
++        if trace_ctx is not None:
++            if trace_ctx.get("headers_received"):
++                if aiohttp is not None:
++                    raise aiohttp.ServerTimeoutError("response body timed out") from exc
++                raise
++            if not trace_ctx.get("request_sent"):
++                if aiohttp is not None:
++                    raise aiohttp.ConnectionTimeoutError("connect timed out before request was sent") from exc
++                raise
          return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
 
-@@ -811,6 +983,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -811,6 +1010,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
      MAX_MESSAGE_LENGTH = 2000
      SUPPORTS_MESSAGE_EDITING = False  # WeChat cannot edit; streaming must send-final-only so the cursor (▉) is never left visible
      _SPLIT_THRESHOLD = 1800  # iLink chunks at ~2048 chars
@@ -254,7 +282,7 @@ index 76546684cbc..f45294eb52e 100644
 
      def __init__(self, config: PlatformConfig):
          super().__init__(config, Platform(PLATFORM_NAME))
-@@ -821,6 +998,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -821,6 +1025,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
          self._poll_session: Optional[aiohttp.ClientSession] = None
          self._send_session: Optional[aiohttp.ClientSession] = None
          self._poll_task: Optional[asyncio.Task] = None
@@ -263,7 +291,7 @@ index 76546684cbc..f45294eb52e 100644
          self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
          self._seen_message_ids: dict[str, float] = {}
          self._seen_message_order: list[str] = []
-@@ -862,6 +1041,68 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -862,6 +1068,68 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
          items = value.split(",") if isinstance(value, str) else value if isinstance(value, (list, tuple, set)) else [value]
          return [str(item).strip() for item in items if str(item).strip()]
 
@@ -332,7 +360,7 @@ index 76546684cbc..f45294eb52e 100644
      async def connect(self, *, is_reconnect: bool = False) -> bool:
          preflight = (
              (check_weixin_requirements(), "weixin_missing_dependency", "aiohttp and cryptography are required"),
-@@ -877,15 +1118,24 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -877,15 +1145,24 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                  return False
          except Exception as exc:
              logger.debug("[%s] Token lock unavailable (non-fatal): %s", self.name, exc)
@@ -360,7 +388,7 @@ index 76546684cbc..f45294eb52e 100644
          if self._group_policy != "disabled":
              logger.warning(
                  "[%s] WEIXIN_GROUP_POLICY=%s is set, but QR-login connects an iLink bot identity (e.g. ...@im.bot) "
-@@ -899,6 +1149,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -899,6 +1176,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
      async def disconnect(self) -> None:
          _LIVE_ADAPTERS.pop(self._token, None)
          self._running = False
@@ -369,7 +397,7 @@ index 76546684cbc..f45294eb52e 100644
          for task in self._pending_text_batch_tasks.values():
              if not task.done():
                  task.cancel()
-@@ -930,13 +1182,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -930,13 +1209,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
          while self._running:
              try:
                  response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms)
@@ -387,7 +415,7 @@ index 76546684cbc..f45294eb52e 100644
                          self._set_fatal_error(
                              "weixin_session_expired",
                              "Weixin session expired; re-authenticate with QR login",
-@@ -944,15 +1196,35 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -944,15 +1223,35 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                          )
                          await self._notify_fatal_error()
                          break
@@ -426,7 +454,7 @@ index 76546684cbc..f45294eb52e 100644
                      asyncio.create_task(self._process_message_safe(message))
                  # atomic_json_write fsyncs + renames: persist off the loop, and only when the cursor
                  # moved (an empty long-poll echoes the same buffer back every cycle).
-@@ -962,8 +1234,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -962,8 +1261,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
              except asyncio.CancelledError:
                  break
              except Exception as exc:
@@ -441,7 +469,7 @@ index 76546684cbc..f45294eb52e 100644
                  consecutive_failures = await backoff()
                  if consecutive_failures == 0:
                      # Full failure streak: recycle the session. Failed connects through a local proxy (e.g.
-@@ -980,7 +1257,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -980,7 +1284,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
          """Swap in a fresh ``_poll_session`` *then* close the old one, so concurrent tasks never see a closed session."""
          if not self._running or aiohttp is None:
              return

@@ -134,17 +134,33 @@ def _new_session(**kwargs: Any) -> aiohttp.ClientSession:
 
 
 def _make_poll_trace_config() -> Any:
-    """Build a frozen aiohttp TraceConfig marking ``trace_request_ctx['request_sent']`` once headers go out."""
+    """Build a frozen aiohttp TraceConfig tracking per-hop ``request_sent`` and ``headers_received`` state."""
     if aiohttp is None:
         return None
     trace = aiohttp.TraceConfig()
+
+    async def _reset_hop(_session: Any, ctx: Any, _params: Any) -> None:
+        req_ctx = getattr(ctx, "trace_request_ctx", None)
+        if isinstance(req_ctx, dict):
+            req_ctx["request_sent"] = False
+            req_ctx["headers_received"] = False
 
     async def _on_request_headers_sent(_session: Any, ctx: Any, _params: Any) -> None:
         req_ctx = getattr(ctx, "trace_request_ctx", None)
         if isinstance(req_ctx, dict):
             req_ctx["request_sent"] = True
 
+    async def _on_response_chunk_received(_session: Any, ctx: Any, _params: Any) -> None:
+        req_ctx = getattr(ctx, "trace_request_ctx", None)
+        if isinstance(req_ctx, dict):
+            req_ctx["headers_received"] = True
+
+    trace.on_request_start.append(_reset_hop)
+    trace.on_request_redirect.append(_reset_hop)
+    trace.on_connection_create_start.append(_reset_hop)
+    trace.on_dns_resolvehost_start.append(_reset_hop)
     trace.on_request_headers_sent.append(_on_request_headers_sent)
+    trace.on_response_chunk_received.append(_on_response_chunk_received)
     trace.freeze()
     return trace
 
@@ -436,10 +452,16 @@ async def _api_request(
         if trace_request_ctx is not None:
             kwargs["trace_request_ctx"] = trace_request_ctx
         async with getattr(session, method.lower())(f"{base_url.rstrip('/')}/{endpoint}", headers=headers, **kwargs) as response:
-            raw = await response.text()
+            if trace_request_ctx is not None:
+                trace_request_ctx["headers_received"] = True
             if not response.ok:
+                try:
+                    raw = await asyncio.wait_for(response.text(), timeout=min(2.0, timeout_ms / 1000))
+                except TimeoutError:
+                    raw = ""
                 preview = _sanitize_error_detail(raw, token=token or "", max_len=200) if raw.strip() else ""
                 raise _ILinkHTTPError(method, endpoint, response.status, preview)
+            raw = await response.text()
             return json.loads(raw)
     return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
@@ -467,7 +489,7 @@ async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: 
         existing_traces = getattr(session, "_trace_configs", None)
         if _POLL_TRACE_CONFIG is not None and isinstance(existing_traces, list) and _POLL_TRACE_CONFIG not in existing_traces:
             existing_traces.append(_POLL_TRACE_CONFIG)
-        trace_ctx = {"request_sent": False}
+        trace_ctx = {"request_sent": False, "headers_received": False}
         post_kwargs["trace_request_ctx"] = trace_ctx
     try:
         return await _api_post(
@@ -475,14 +497,19 @@ async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: 
             payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms, **post_kwargs,
         )
     except TimeoutError as exc:
-        # Connection-phase / aiohttp client timeouts or any wait_for timeout that fired before HTTP request
-        # headers were actually transmitted are transport failures, NOT normal idle long-poll expiry.
+        # Only a wait_for timeout AFTER headers were sent for the current hop AND BEFORE response headers
+        # arrived is a normal idle long-poll expiry. Any connect/redirect-hop/partial-body timeout is a failure.
         if aiohttp is not None and isinstance(exc, aiohttp.ClientError):
             raise
-        if trace_ctx is not None and not trace_ctx.get("request_sent"):
-            if aiohttp is not None:
-                raise aiohttp.ConnectionTimeoutError("connect timed out before request was sent") from exc
-            raise
+        if trace_ctx is not None:
+            if trace_ctx.get("headers_received"):
+                if aiohttp is not None:
+                    raise aiohttp.ServerTimeoutError("response body timed out") from exc
+                raise
+            if not trace_ctx.get("request_sent"):
+                if aiohttp is not None:
+                    raise aiohttp.ConnectionTimeoutError("connect timed out before request was sent") from exc
+                raise
         return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
 

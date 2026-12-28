@@ -264,3 +264,66 @@ def test_expired_entry_emits_lost(rig):
     completed = _events_of(collected, "delegation.cli.completed")
     assert completed[-1]["status"] == "lost"
     assert tracker._entries == {}
+
+
+def test_background_early_output_watermark_deduplicates_late_on_chunk(rig):
+    """P2-2: real ProcessSession early output buffered before bind is neither duplicated nor lost."""
+    from terminal_backends.process_registry import ProcessSession
+
+    tracker, processes, _collected = rig
+    proc = ProcessSession(id="proc_wm", command="codex exec --json 'x'")
+    proc.append_output("EARLY_LINE\n")
+    processes[proc.id] = proc
+
+    args = {"command": "codex exec --json 'x'", "background": True}
+    tracker.handle_tool_start("sid-wm", "deleg-wm", "terminal", args)
+    tracker.handle_tool_complete(
+        "sid-wm", "deleg-wm", "terminal", {"session_id": proc.id, "exit_code": 0}
+    )
+
+    # Late reader on_chunk for the already-buffered chunk must be deduplicated by offset watermark.
+    tracker.on_chunk(proc, "EARLY_LINE\n")
+    assert tracker._entries["deleg-wm"].pending == "EARLY_LINE\n"
+
+    # Subsequent chunks append strictly once.
+    proc.append_output("NEXT_LINE\n")
+    tracker.on_chunk(proc, "NEXT_LINE\n")
+    assert tracker._entries["deleg-wm"].pending == "EARLY_LINE\nNEXT_LINE\n"
+
+
+def test_ensure_watcher_starts_single_thread_and_checks_identity_on_exit(monkeypatch):
+    """P2-1: concurrent _ensure_watcher spawns only one watcher; stale thread exit does not clear a newer watcher."""
+    import threading
+    from tests.waiting import wait_until
+
+    monkeypatch.setattr(cli_delegation, "FLUSH_INTERVAL_S", 0.02)
+    tracker = DelegationTracker()
+    tracker.configure(emit=lambda *_a: None, is_alive=lambda _sid: True)
+    tracker.handle_tool_start("sid-w", "call-w", "terminal", {"command": "claude -p 'x'"})
+
+    created_threads: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    def _spy_thread(*args, **kwargs):
+        t = real_thread(*args, **kwargs)
+        created_threads.append(t)
+        return t
+
+    monkeypatch.setattr(cli_delegation.threading, "Thread", _spy_thread)
+    barrier = threading.Barrier(4)
+
+    def _worker():
+        barrier.wait()
+        tracker._ensure_watcher()
+
+    callers = [real_thread(target=_worker) for _ in range(4)]
+    for t in callers:
+        t.start()
+    for t in callers:
+        t.join(timeout=2.0)
+
+    assert len(created_threads) == 1
+    assert tracker._watcher is created_threads[0]
+
+    tracker.reset()
+    assert wait_until(lambda: tracker._watcher is None, timeout=2.0)

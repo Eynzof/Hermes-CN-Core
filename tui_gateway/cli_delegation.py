@@ -32,6 +32,7 @@ hermes 通过 ``claude-code`` / ``codex`` / ``dsh`` / ``gemini-cli`` 技能把�
 from __future__ import annotations
 
 
+import contextlib
 import json
 import re
 import shlex
@@ -75,13 +76,15 @@ _CODEX_UTILITY_SUBCOMMANDS = {
 # dsh 的非委派子命令与常驻 profile（仅 headless 视为编码委派）。
 _DSH_UTILITY_SUBCOMMANDS = {
     "plugin", "plugins", "auth", "login", "logout", "config",
-    "doctor", "update", "install", "uninstall", "help",
+    "doctor", "update", "upgrade", "install", "uninstall", "mcp", "help",
     "web", "acp", "desktop", "sdk", "sdk-preset", "sdk-minimal", "cua-mcp",
 }
-_DSH_VALUE_FLAGS = {
-    "--profile", "--patch", "--from-default-profile", "-C", "--cwd",
+_DSH_LAUNCHER_VALUE_FLAGS = {
+    "--profile", "-p", "--patch", "--from-default-profile", "-C", "--cwd", "--cd",
+}
+_DSH_VALUE_FLAGS = _DSH_LAUNCHER_VALUE_FLAGS | {
     "--session-id", "--permission-mode", "--approval-policy", "--add-dir",
-    "--model", "-m", "--output-format",
+    "--model", "-m", "--effort", "--max-turns", "--output-format", "-o",
 }
 
 # gemini 的运维开关 / 子命令与取值型 flag。
@@ -98,9 +101,11 @@ _GEMINI_VALUE_FLAGS = {
     "--approval-mode", "--include-directories",
     "-r", "--resume", "--allowed-mcp-server-names", "--allowed-tools",
     "-e", "--extensions", "--policy", "--admin-policy",
+    "--session-id", "-C", "--cwd",
 }
 _GEMINI_SANDBOX_VALUES = {
-    "true", "false", "docker", "podman", "seatbelt", "sandbox-exec", "none",
+    "true", "false", "1", "0", "docker", "podman", "seatbelt",
+    "sandbox-exec", "none", "auto", "default",
 }
 
 _VERSION_HELP_FLAGS = {"--version", "-v", "--help", "-h", "-V"}
@@ -274,6 +279,33 @@ def _parse_flag_walk(
     return values, positionals
 
 
+def _find_first_positional_index(
+    rest: list[str],
+    value_flags: set[str],
+    optional_value_flags: dict[str, Callable[[str], bool]] | None = None,
+) -> int:
+    """Return index of the first positional token before ``--``, or ``-1``."""
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            return -1
+        if tok.startswith("-") and tok != "-":
+            opt_pred = optional_value_flags.get(tok) if optional_value_flags else None
+            has_next = idx + 1 < len(rest) and not rest[idx + 1].startswith("-")
+            takes_value = has_next and (
+                tok in value_flags or (opt_pred is not None and opt_pred(rest[idx + 1]))
+            )
+            idx += 2 if takes_value else 1
+            continue
+        return idx
+    return -1
+
+
+def _strip_stdin_dash(token: str) -> str:
+    return "" if token == "-" else token
+
+
 def _classify_claude(words: list[str], args: dict) -> Optional[DelegationSpec]:
     rest = words[1:]
     pre_dd = _split_before_double_dash(rest)
@@ -282,25 +314,14 @@ def _classify_claude(words: list[str], args: dict) -> Optional[DelegationSpec]:
         return None
     # 首个位置参数若是运维子命令（claude mcp list / claude update …）→ 非委派。
     # print 模式下位置参数是 prompt（`claude -p mcp` 是提示词），不做此判定。
-    if not ({"-p", "--print"} & tokens):
-        idx = 0
-        while idx < len(pre_dd):
-            tok = pre_dd[idx]
-            if tok.startswith("-"):
-                skip = (
-                    tok in _CLAUDE_VALUE_FLAGS
-                    and idx + 1 < len(pre_dd)
-                    and not pre_dd[idx + 1].startswith("-")
-                )
-                idx += 2 if skip else 1
-                continue
-            if tok in _CLAUDE_UTILITY_SUBCOMMANDS:
-                return None
-            break
+    print_mode = bool({"-p", "--print"} & tokens)
+    if not print_mode:
+        first_idx = _find_first_positional_index(rest, _CLAUDE_VALUE_FLAGS)
+        if first_idx >= 0 and rest[first_idx] in _CLAUDE_UTILITY_SUBCOMMANDS:
+            return None
 
     values, positionals = _parse_flag_walk(rest, _CLAUDE_VALUE_FLAGS)
 
-    print_mode = bool({"-p", "--print"} & tokens)
     continue_mode = bool({"-c", "--continue"} & tokens)
     resume_id = values.get("--resume") or values.get("-r")
     resume_mode = continue_mode or resume_id is not None or "--resume" in tokens or "-r" in tokens
@@ -334,7 +355,7 @@ def _classify_claude(words: list[str], args: dict) -> Optional[DelegationSpec]:
     if "--dangerously-skip-permissions" in tokens:
         flags["dangerously_skip_permissions"] = True
 
-    prompt = positionals[0] if positionals else ""
+    prompt = _strip_stdin_dash(positionals[0]) if positionals else ""
     mode = "resume" if resume_mode else ("print" if print_mode else "interactive")
     return DelegationSpec(
         agent=CLAUDE_AGENT,
@@ -354,24 +375,14 @@ def _classify_codex(words: list[str], args: dict) -> Optional[DelegationSpec]:
 
     subcommand = ""
     sub_index = -1
-    idx = 0
-    while idx < len(pre_dd):
-        tok = pre_dd[idx]
-        if tok.startswith("-"):
-            # 跳过全局 flag；取值型 flag 连它的值一起跳过（`-C /work exec …`、`-c k=v exec …`）。
-            skip = (
-                tok in _CODEX_VALUE_FLAGS
-                and idx + 1 < len(pre_dd)
-                and not pre_dd[idx + 1].startswith("-")
-            )
-            idx += 2 if skip else 1
-            continue
+    first_idx = _find_first_positional_index(rest, _CODEX_VALUE_FLAGS)
+    if first_idx >= 0:
+        tok = rest[first_idx]
         if tok in _CODEX_UTILITY_SUBCOMMANDS:
             return None
         if tok in _CODEX_DELEGATION_SUBCOMMANDS:
             subcommand = "exec" if tok == "e" else tok
-            sub_index = idx
-        break
+            sub_index = first_idx
 
     scan = rest[:sub_index] + rest[sub_index + 1:] if sub_index >= 0 else rest
     values, positionals = _parse_flag_walk(scan, _CODEX_VALUE_FLAGS)
@@ -394,13 +405,13 @@ def _classify_codex(words: list[str], args: dict) -> Optional[DelegationSpec]:
         flags["effort"] = values["--effort"]
 
     workdir = _static_workdir(values.get("--cd") or values.get("-C"))
-    prompt = positionals[0] if positionals else ""
+    prompt = _strip_stdin_dash(positionals[0]) if positionals else ""
     mode = subcommand or "interactive"
     if mode == "resume":
         # `codex resume <session-id> [prompt]`：首位置参数是会话 id。
         if positionals:
             flags["resume_session"] = positionals[0]
-            prompt = positionals[1] if len(positionals) > 1 else ""
+            prompt = _strip_stdin_dash(positionals[1]) if len(positionals) > 1 else ""
     return DelegationSpec(
         agent=CODEX_AGENT,
         mode=mode,
@@ -420,40 +431,23 @@ def _classify_dsh(words: list[str], args: dict) -> Optional[DelegationSpec]:
     if any(tok.startswith("--dump-") for tok in pre_dd):
         return None
 
-    launcher_profile = ""
-    subcommand = ""
-    sub_index = -1
-    idx = 0
-    while idx < len(pre_dd):
-        tok = pre_dd[idx]
-        if tok == "--profile" and idx + 1 < len(pre_dd) and not pre_dd[idx + 1].startswith("-"):
-            launcher_profile = pre_dd[idx + 1]
-            idx += 2
-            continue
-        if tok.startswith("--profile="):
-            launcher_profile = tok.partition("=")[2]
-            idx += 1
-            continue
-        if tok.startswith("-"):
-            skip = (
-                tok in _DSH_VALUE_FLAGS
-                and idx + 1 < len(pre_dd)
-                and not pre_dd[idx + 1].startswith("-")
-            )
-            idx += 2 if skip else 1
-            continue
-        if tok in _DSH_UTILITY_SUBCOMMANDS:
+    first_idx = _find_first_positional_index(rest, _DSH_LAUNCHER_VALUE_FLAGS)
+    headless_index = -1
+    if first_idx >= 0:
+        first_pos = rest[first_idx]
+        if first_pos in _DSH_UTILITY_SUBCOMMANDS:
             return None
-        if tok == "headless":
-            subcommand = "headless"
-            sub_index = idx
-        break
+        if first_pos == "headless":
+            headless_index = first_idx
 
-    if subcommand != "headless" and launcher_profile != "headless":
-        return None
-
-    scan = rest[:sub_index] + rest[sub_index + 1:] if sub_index >= 0 else rest
+    scan = rest[:headless_index] + rest[headless_index + 1:] if headless_index >= 0 else rest
     values, positionals = _parse_flag_walk(scan, _DSH_VALUE_FLAGS)
+
+    profile = values.get("--profile") or values.get("-p")
+    # Only explicit `headless` subcommand or `--profile headless` counts as headless delegation
+    # (`--from-default-profile headless` with another profile like `web` is NOT headless).
+    if headless_index < 0 and profile != "headless":
+        return None
 
     flags: dict[str, Any] = {
         "background": bool(args.get("background")),
@@ -461,8 +455,8 @@ def _classify_dsh(words: list[str], args: dict) -> Optional[DelegationSpec]:
     }
     if "--json" in tokens:
         flags["json"] = True
-    if values.get("--profile"):
-        flags["profile"] = values["--profile"]
+    if profile:
+        flags["profile"] = profile
     if values.get("--permission-mode"):
         flags["permission_mode"] = values["--permission-mode"]
     if values.get("--approval-policy"):
@@ -474,8 +468,8 @@ def _classify_dsh(words: list[str], args: dict) -> Optional[DelegationSpec]:
     if resume_id:
         flags["resume_session"] = resume_id
 
-    workdir = _static_workdir(values.get("--cwd") or values.get("-C"))
-    prompt_words = [tok for tok in positionals if tok != "-"]
+    workdir = _static_workdir(values.get("--cwd") or values.get("-C") or values.get("--cd"))
+    prompt_words = [] if positionals == ["-"] else positionals
     prompt = " ".join(prompt_words)
     mode = "resume" if resume_id else "headless"
     return DelegationSpec(
@@ -487,10 +481,21 @@ def _classify_dsh(words: list[str], args: dict) -> Optional[DelegationSpec]:
     )
 
 
-def _parse_gemini_flags(rest: list[str]) -> tuple[dict[str, str], list[str], Any]:
+def _is_gemini_sandbox_value(value: str) -> bool:
+    return value.lower() in _GEMINI_SANDBOX_VALUES
+
+
+_GEMINI_OPTIONAL_VALUE_FLAGS: dict[str, Callable[[str], bool]] = {
+    "--sandbox": _is_gemini_sandbox_value,
+    "-s": _is_gemini_sandbox_value,
+}
+
+
+def _parse_gemini_flags(rest: list[str]) -> tuple[dict[str, str], list[str], set[str], Any]:
     """Walk Gemini CLI flags, supporting both boolean ``--sandbox`` and value ``--sandbox docker``."""
     values: dict[str, str] = {}
     positionals: list[str] = []
+    flags_seen: set[str] = set()
     sandbox_val: Any = None
     i = 0
     while i < len(rest):
@@ -499,56 +504,55 @@ def _parse_gemini_flags(rest: list[str]) -> tuple[dict[str, str], list[str], Any
             positionals.extend(rest[i + 1:])
             break
         if tok in ("-s", "--sandbox"):
-            if i + 1 < len(rest) and rest[i + 1].lower() in _GEMINI_SANDBOX_VALUES:
+            flags_seen.add(tok)
+            if i + 1 < len(rest) and not rest[i + 1].startswith("-") and _is_gemini_sandbox_value(rest[i + 1]):
                 sandbox_val = rest[i + 1]
                 i += 2
             else:
                 sandbox_val = True
                 i += 1
             continue
-        if tok.startswith("--sandbox="):
-            sandbox_val = tok.partition("=")[2] or True
+        if tok.startswith("-") and tok != "-" and "=" in tok:
+            name, _, val = tok.partition("=")
+            flags_seen.add(name)
+            if name in ("-s", "--sandbox"):
+                sandbox_val = val or True
+            elif name in _GEMINI_VALUE_FLAGS:
+                values[name] = val
             i += 1
             continue
         if tok in _GEMINI_VALUE_FLAGS:
+            flags_seen.add(tok)
             if i + 1 < len(rest) and not rest[i + 1].startswith("-"):
                 values[tok] = rest[i + 1]
                 i += 2
             else:
                 i += 1
             continue
-        if tok.startswith("-") and tok != "-" and "=" in tok:
-            name, _, val = tok.partition("=")
-            if name in _GEMINI_VALUE_FLAGS:
-                values[name] = val
-            i += 1
-            continue
         if tok.startswith("-") and tok != "-":
+            flags_seen.add(tok)
             i += 1
             continue
         positionals.append(tok)
         i += 1
-    return values, positionals, sandbox_val
+    return values, positionals, flags_seen, sandbox_val
 
 
 def _classify_gemini(words: list[str], args: dict) -> Optional[DelegationSpec]:
     """Classify ``gemini -p …`` / ``gemini --prompt …`` / ``gemini --resume …`` / positional prompt."""
     rest = words[1:]
-    pre_dd = _split_before_double_dash(rest)
-    tokens = set(pre_dd)
-    if tokens & (_VERSION_HELP_FLAGS | _GEMINI_UTILITY_FLAGS):
-        return None
-    if any(tok.startswith("--delete-session=") for tok in pre_dd):
+    values, positionals, flags_seen, sandbox_val = _parse_gemini_flags(rest)
+    if flags_seen & (_VERSION_HELP_FLAGS | _GEMINI_UTILITY_FLAGS):
         return None
 
-    values, positionals, sandbox_val = _parse_gemini_flags(rest)
     prompt_val = values.get("--prompt") or values.get("-p")
-    has_prompt_flag = prompt_val is not None or bool({"-p", "--prompt"} & tokens)
+    has_prompt_flag = prompt_val is not None or bool({"-p", "--prompt"} & flags_seen)
     resume_id = values.get("--resume") or values.get("-r")
-    has_resume = resume_id is not None or bool({"-r", "--resume"} & tokens)
+    has_resume = resume_id is not None or bool({"-r", "--resume"} & flags_seen)
 
-    if not has_prompt_flag and not has_resume and positionals:
-        if positionals[0] in _GEMINI_UTILITY_SUBCOMMANDS:
+    if not has_prompt_flag:
+        first_idx = _find_first_positional_index(rest, _GEMINI_VALUE_FLAGS, _GEMINI_OPTIONAL_VALUE_FLAGS)
+        if first_idx >= 0 and rest[first_idx] in _GEMINI_UTILITY_SUBCOMMANDS:
             return None
 
     flags: dict[str, Any] = {
@@ -566,20 +570,22 @@ def _classify_gemini(words: list[str], args: dict) -> Optional[DelegationSpec]:
     approval_mode = values.get("--approval-mode")
     if approval_mode:
         flags["approval_mode"] = approval_mode
-    if {"-y", "--yolo"} & tokens or approval_mode == "yolo":
+    if {"-y", "--yolo"} & flags_seen or approval_mode == "yolo":
         flags["yolo"] = True
     if sandbox_val is not None:
         flags["sandbox"] = sandbox_val
     if resume_id:
         flags["resume_session"] = resume_id
 
-    prompt = prompt_val if prompt_val is not None else (positionals[0] if positionals else "")
+    raw_prompt = prompt_val if prompt_val is not None else (positionals[0] if positionals else "")
+    prompt = _strip_stdin_dash(raw_prompt)
     mode = "resume" if has_resume else ("print" if (has_prompt_flag or prompt) else "interactive")
+    workdir = _static_workdir(values.get("--cwd") or values.get("-C"))
     return DelegationSpec(
         agent=GEMINI_AGENT,
         mode=mode,
         prompt_excerpt=_oneline(prompt, PROMPT_EXCERPT_CAP),
-        workdir=None,
+        workdir=workdir,
         flags=flags,
     )
 
@@ -826,10 +832,12 @@ def _first_int(*values: Any) -> Optional[int]:
 
 def _extract_tool_detail(params: Any) -> str:
     if isinstance(params, dict):
-        for key in ("command", "cmd", "path", "file_path", "pattern", "query"):
+        for key in ("command", "cmd", "path", "file_path", "file", "query", "pattern", "url"):
             val = params.get(key)
-            if val:
-                return str(val)
+            if isinstance(val, str) and val.strip():
+                return val
+            if isinstance(val, list) and val:
+                return " ".join(str(item) for item in val)
         return ""
     return str(params) if isinstance(params, str) else ""
 
@@ -851,8 +859,13 @@ def _extract_usage_tokens(usage: Any) -> dict[str, int]:
         ),
         "cached_input_tokens": _first_int(
             usage.get("cached_input_tokens"), usage.get("cachedInputTokens"),
-            usage.get("cache_read_input_tokens"), usage.get("cacheReadInputTokens"),
             usage.get("cached_tokens"), usage.get("cached"),
+        ),
+        "cache_creation_input_tokens": _first_int(
+            usage.get("cache_creation_input_tokens"), usage.get("cacheCreationInputTokens"),
+        ),
+        "cache_read_input_tokens": _first_int(
+            usage.get("cache_read_input_tokens"), usage.get("cacheReadInputTokens"),
         ),
         "total_tokens": _first_int(
             usage.get("total_tokens"), usage.get("totalTokens"), usage.get("total"),
@@ -862,9 +875,14 @@ def _extract_usage_tokens(usage: Any) -> dict[str, int]:
 
 
 def _extract_error_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
     if isinstance(value, dict):
-        return str(value.get("message") or value.get("error") or "")
-    return str(value or "")
+        for key in ("message", "error", "detail", "reason"):
+            val = value.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
 
 
 def parse_dsh_jsonl_line(line: str) -> list[dict]:
@@ -894,36 +912,45 @@ def parse_dsh_jsonl_line(line: str) -> list[dict]:
         return [ev]
     if otype == "tool_result":
         if obj.get("status") == "error" or obj.get("error"):
-            err = _extract_error_text(obj.get("error") or obj.get("result"))
+            err = _extract_error_text(obj.get("error")) or _extract_error_text(obj.get("result"))
             if err:
                 return [{"kind": "text", "text": _clip(err), "is_error": True}]
         return []
     if otype == "status":
-        tokens = _extract_usage_tokens(obj.get("usage"))
-        if not tokens:
-            return []
-        ev = {"kind": "result", **tokens}
-        step = _first_int(obj.get("step"), obj.get("turn"))
-        if step is not None:
-            ev["num_turns"] = step
-        return [ev]
+        # Intermediate status/step_end frames are aggregated on completion in extract_dsh_result,
+        # not emitted as timeline result rows.
+        return []
     if otype == "final":
         reason = obj.get("reason")
-        reason_kind = reason.get("kind") if isinstance(reason, dict) else (str(reason) if reason else None)
+        reason_kind = (
+            reason.get("kind") if isinstance(reason, dict)
+            else (reason if isinstance(reason, str) and reason else None)
+        )
+        is_error = (obj.get("is_error") is True) or (
+            reason_kind is not None and reason_kind not in ("completed", "success")
+        )
+        final_text = _clip(obj.get("text")) if obj.get("text") else None
+        if not final_text:
+            err_from_reason = _extract_error_text(reason)
+            if err_from_reason:
+                final_text = _clip(err_from_reason)
         ev = {
             "kind": "result",
             "session_id": obj.get("sessionId") or obj.get("session_id"),
+            "model": obj.get("model"),
+            "workdir": obj.get("cwd") or obj.get("workdir"),
             "subtype": reason_kind,
-            "is_error": (reason_kind is not None and reason_kind != "completed"),
-            "text": _clip(obj.get("text")) if obj.get("text") else None,
+            "is_error": is_error,
+            "text": final_text,
             **_extract_usage_tokens(obj.get("usage")),
         }
         return [{k: v for k, v in ev.items() if v is not None}]
     if otype == "error":
-        msg = _extract_error_text(obj.get("message") or obj.get("error"))
+        msg = _extract_error_text(obj) or _extract_error_text(obj.get("error"))
+        ev = {"kind": "result", "is_error": True}
         if msg:
-            return [{"kind": "text", "text": _clip(msg), "is_error": True}]
-        return [{"kind": "result", "is_error": True}]
+            ev["text"] = _clip(msg)
+        return [ev]
     return []
 
 
@@ -935,6 +962,8 @@ def _extract_gemini_stats(stats: Any) -> dict[str, Any]:
     session = stats.get("session")
     if isinstance(session, dict) and session.get("id"):
         out["session_id"] = session["id"]
+    if isinstance(stats.get("model"), str) and stats["model"]:
+        out["model"] = stats["model"]
     tokens = _extract_usage_tokens(stats)
     if not tokens and isinstance(stats.get("tokens"), dict):
         tokens = _extract_usage_tokens(stats.get("tokens"))
@@ -972,7 +1001,7 @@ def parse_gemini_stream_json_line(line: str) -> list[dict]:
     if otype == "init":
         event = {
             "kind": "init",
-            "session_id": obj.get("session_id"),
+            "session_id": obj.get("session_id") or obj.get("sessionId"),
             "model": obj.get("model"),
             "workdir": obj.get("cwd") or obj.get("workdir"),
         }
@@ -980,7 +1009,7 @@ def parse_gemini_stream_json_line(line: str) -> list[dict]:
     if otype == "message":
         if obj.get("role") == "user":
             return []
-        text = _gemini_message_text(obj.get("content"))
+        text = _gemini_message_text(obj.get("content") or obj.get("text"))
         return [{"kind": "text", "text": _clip(text)}] if text else []
     if otype == "tool_use":
         ev: dict[str, Any] = {
@@ -993,34 +1022,32 @@ def parse_gemini_stream_json_line(line: str) -> list[dict]:
         return [ev]
     if otype == "tool_result":
         if obj.get("status") in ("error", "failed") or obj.get("error"):
-            err = _extract_error_text(obj.get("error") or obj.get("output"))
+            err = _extract_error_text(obj.get("error")) or _extract_error_text(obj.get("output"))
             if err:
                 return [{"kind": "text", "text": _clip(err), "is_error": True}]
         return []
     if otype == "error":
-        msg = _extract_error_text(obj.get("message") or obj.get("error"))
+        msg = _extract_error_text(obj) or _extract_error_text(obj.get("error"))
         if msg:
             return [{"kind": "text", "text": _clip(msg), "is_error": True}]
         return [{"kind": "result", "is_error": True}]
     if otype == "result":
-        status_val = obj.get("status")
-        is_error = (status_val in ("error", "failed")) or bool(obj.get("error"))
+        status_val = obj.get("status") or obj.get("subtype")
+        is_error = (obj.get("is_error") is True) or (status_val in ("error", "failed")) or bool(obj.get("error"))
+        stats_meta = _extract_gemini_stats(obj.get("stats") or obj.get("usage"))
+        err_text = _extract_error_text(obj.get("error"))
+        resp_text = obj.get("response") or obj.get("text")
+        text_val = _clip(err_text) if err_text else (_clip(resp_text) if resp_text else None)
         ev = {
             "kind": "result",
-            **_extract_gemini_stats(obj.get("stats")),
-            "session_id": obj.get("session_id"),
-            "model": obj.get("model"),
+            **stats_meta,
+            "session_id": obj.get("session_id") or obj.get("sessionId") or stats_meta.get("session_id"),
+            "model": obj.get("model") or stats_meta.get("model"),
             "workdir": obj.get("cwd") or obj.get("workdir"),
             "subtype": str(status_val) if status_val else None,
-            "is_error": is_error if (status_val is not None or obj.get("error")) else None,
-            "text": _clip(obj.get("response")) if obj.get("response") else None,
+            "is_error": is_error if (status_val is not None or obj.get("error") or obj.get("is_error") is not None) else None,
+            "text": text_val,
         }
-        # Preserve stats-derived session_id/model if top-level omitted them.
-        stats_meta = _extract_gemini_stats(obj.get("stats"))
-        if not ev.get("session_id") and stats_meta.get("session_id"):
-            ev["session_id"] = stats_meta["session_id"]
-        if not ev.get("model") and stats_meta.get("model"):
-            ev["model"] = stats_meta["model"]
         return [{k: v for k, v in ev.items() if v is not None}]
     return []
 
@@ -1116,22 +1143,31 @@ def extract_codex_result(output: str) -> Optional[dict]:
 
 
 def extract_dsh_result(output: str) -> Optional[dict]:
-    """从 DSH ``--json`` 输出中汇总 session/workdir/tokens/final 状态。"""
+    """从 DSH ``--json`` 输出中汇总 session/workdir/累计 tokens/final 状态。"""
     if not output:
         return None
     result: dict[str, Any] = {}
-    last_error = ""
+    step_totals: dict[str, int] = {}
     for line in output.splitlines()[-400:]:
+        obj = _load_json_line(line)
+        if obj is not None and obj.get("type") == "status":
+            turn = _first_int(obj.get("step"), obj.get("turn"))
+            if turn is not None and turn > result.get("num_turns", 0):
+                result["num_turns"] = turn
+            usage = _extract_usage_tokens(obj.get("usage"))
+            if obj.get("phase") == "turn_end":
+                result.update(usage)
+            else:
+                for key, val in usage.items():
+                    step_totals[key] = step_totals.get(key, 0) + val
         for event in parse_dsh_jsonl_line(line):
-            kind = event.get("kind")
-            if kind in {"init", "result"}:
-                for key, value in event.items():
-                    if key != "kind" and value is not None:
-                        result[key] = value
-            elif kind == "text" and event.get("is_error") and event.get("text"):
-                last_error = str(event["text"])
-    if not result and last_error:
-        result = {"is_error": True, "text": last_error}
+            if event.get("kind") not in {"init", "result"}:
+                continue
+            for key, value in event.items():
+                if key != "kind" and value is not None:
+                    result[key] = value
+    for key, val in step_totals.items():
+        result.setdefault(key, val)
     return result or None
 
 
@@ -1147,31 +1183,30 @@ def extract_gemini_result(output: str) -> Optional[dict]:
             whole = candidate if isinstance(candidate, dict) else None
         except (TypeError, ValueError):
             whole = None
-    if whole is not None and (
-        whole.get("type") == "result"
-        or any(key in whole for key in ("response", "stats", "session_id", "error"))
+    if (
+        whole is not None
+        and "type" not in whole
+        and any(key in whole for key in ("response", "stats", "session_id", "sessionId", "error"))
     ):
-        stats_meta = _extract_gemini_stats(whole.get("stats"))
+        stats_meta = _extract_gemini_stats(whole.get("stats") or whole.get("usage"))
         merged: dict[str, Any] = {**stats_meta}
+        err_text = _extract_error_text(whole.get("error"))
         for key, raw in (
-            ("session_id", whole.get("session_id")),
+            ("session_id", whole.get("session_id") or whole.get("sessionId")),
             ("model", whole.get("model")),
             ("workdir", whole.get("cwd") or whole.get("workdir")),
-            ("text", _clip(whole.get("response")) if whole.get("response") else None),
+            ("text", _clip(err_text) if err_text else (_clip(whole.get("response")) if whole.get("response") else None)),
         ):
             if raw is not None:
                 merged[key] = raw
         if whole.get("error"):
             merged["is_error"] = True
-            if not merged.get("text"):
-                err_text = _extract_error_text(whole.get("error"))
-                if err_text:
-                    merged["text"] = _clip(err_text)
         return merged or None
 
+    lines = [json.dumps(whole)] if whole is not None else output.splitlines()[-400:]
     result: dict[str, Any] = {}
     last_error = ""
-    for line in output.splitlines()[-400:]:
+    for line in lines:
         for event in parse_gemini_stream_json_line(line):
             kind = event.get("kind")
             if kind in {"init", "result"}:
@@ -1222,6 +1257,7 @@ class _Entry:
     is_alive: Optional[Callable[[str], bool]] = None
     created_at: float = field(default_factory=time.time)
     process_session_id: Optional[str] = None
+    process_offset: int = 0
     pending: str = ""
     remainder: str = ""
     streamed: int = 0
@@ -1385,14 +1421,24 @@ class DelegationTracker:
         if entry.spec.flags.get("background"):
             process_session_id = str((parsed or {}).get("session_id") or "")
             if process_session_id and not failed:
-                # Seed any early output written before handle_tool_complete bound _by_process.
+                # Bind under proc._lock -> self._lock so early output already buffered in
+                # ProcessSession is seeded with an exact char watermark and never duplicated
+                # or lost against concurrent reader on_chunk callbacks.
                 proc = self._lookup_process(process_session_id)
-                early = str(getattr(proc, "output_buffer", "") or "") if proc is not None else ""
-                with self._lock:
-                    if early and not entry.pending:
-                        entry.pending = _strip_ansi(early)[-PENDING_BUFFER_CAP:]
-                    entry.process_session_id = process_session_id
-                    self._by_process[process_session_id] = entry.entry_key
+                proc_lock = getattr(proc, "_lock", None) if proc is not None else None
+                with proc_lock if proc_lock is not None else contextlib.nullcontext():
+                    early = str(getattr(proc, "output_buffer", "") or "") if proc is not None else ""
+                    total_chars = (
+                        max(int(getattr(proc, "total_output_chars", 0) or 0), len(early))
+                        if proc is not None
+                        else 0
+                    )
+                    with self._lock:
+                        if early and entry.process_offset == 0 and not entry.pending:
+                            entry.pending = _strip_ansi(early)[-PENDING_BUFFER_CAP:]
+                        entry.process_offset = total_chars
+                        entry.process_session_id = process_session_id
+                        self._by_process[process_session_id] = entry.entry_key
                 self._ensure_watcher()
                 return
             # 后台启动失败：直接终态。
@@ -1422,29 +1468,46 @@ class DelegationTracker:
         psid = str(getattr(process_session, "id", "") or "")
         if not psid:
             return
-        with self._lock:
-            entry_key = self._by_process.get(psid)
-            if entry_key is None:
-                return
-            entry = self._entries.get(entry_key)
-            if entry is None:
-                return
-            entry.pending += _strip_ansi(str(chunk))
-            if len(entry.pending) > PENDING_BUFFER_CAP:
-                entry.pending = entry.pending[-PENDING_BUFFER_CAP:]
+        proc_lock = getattr(process_session, "_lock", None)
+        has_watermark = hasattr(process_session, "total_output_chars")
+        # Always preserve lock order: proc._lock -> self._lock.
+        with proc_lock if proc_lock is not None else contextlib.nullcontext():
+            buf = str(getattr(process_session, "output_buffer", "") or "") if has_watermark else ""
+            total_chars = (
+                max(int(getattr(process_session, "total_output_chars", 0) or 0), len(buf))
+                if has_watermark
+                else 0
+            )
+            with self._lock:
+                entry_key = self._by_process.get(psid)
+                if entry_key is None:
+                    return
+                entry = self._entries.get(entry_key)
+                if entry is None:
+                    return
+                if has_watermark:
+                    delta = total_chars - entry.process_offset
+                    if delta <= 0:
+                        return
+                    fresh = buf[-min(delta, len(buf)):] if buf else str(chunk)
+                    entry.process_offset = total_chars
+                else:
+                    fresh = str(chunk)
+                entry.pending += _strip_ansi(fresh)
+                if len(entry.pending) > PENDING_BUFFER_CAP:
+                    entry.pending = entry.pending[-PENDING_BUFFER_CAP:]
 
     def on_foreground_chunk(self, tool_call_id: str, chunk: str) -> None:
         """Accept live stdout/stderr from a foreground terminal invocation."""
         if not tool_call_id or not chunk:
             return
         with self._lock:
-            entry = self._entries.get(tool_call_id)
-            if entry is None:
-                keys = self._foreground_by_call_id.get(tool_call_id)
-                # Fail closed if multiple profiles concurrently reuse the same foreground tool_call_id.
-                if not keys or len(keys) != 1:
-                    return
-                entry = self._entries.get(keys[0])
+            keys = self._foreground_by_call_id.get(tool_call_id)
+            # Fail closed if multiple sessions/profiles concurrently share the same foreground
+            # tool_call_id; never allow a legacy background entry with the same id to shadow it.
+            if not keys or len(keys) != 1:
+                return
+            entry = self._entries.get(keys[0])
             if entry is None or entry.spec.flags.get("background"):
                 return
             entry.pending += _strip_ansi(str(chunk))
@@ -1467,15 +1530,17 @@ class DelegationTracker:
                 target=self._watch_loop, name="cli-delegation-watch", daemon=True
             )
             self._watcher = thread
-        thread.start()
+            thread.start()
 
     def _watch_loop(self) -> None:
+        current = threading.current_thread()
         while True:
             time.sleep(FLUSH_INTERVAL_S)
             with self._lock:
                 active = self._active_entries_locked()
                 if not active:
-                    self._watcher = None
+                    if self._watcher is current:
+                        self._watcher = None
                     return
             for entry in active:
                 try:
@@ -1491,7 +1556,8 @@ class DelegationTracker:
             self._sweep()
             with self._lock:
                 if not self._active_entries_locked():
-                    self._watcher = None
+                    if self._watcher is current:
+                        self._watcher = None
                     return
 
     def _tick_entry(self, entry: _Entry) -> None:

@@ -493,6 +493,36 @@ FIXTURES = [
         "expect": None,
     },
     {
+        "name": "dsh-short-profile-cd-effort-max-turns",
+        "command": "dsh -p headless --cd /work --effort high --max-turns 5 -o json 'Refactor parser'",
+        "args": {},
+        "expect": {
+            "agent": "dsh",
+            "mode": "headless",
+            "prompt": "Refactor parser",
+            "workdir": "/work",
+            "flags": {"profile": "headless"},
+        },
+    },
+    {
+        "name": "dsh-non-headless-profile-from-default-headless-excluded",
+        "command": "dsh --profile web --from-default-profile headless",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-upgrade-excluded",
+        "command": "dsh upgrade",
+        "args": {},
+        "expect": None,
+    },
+    {
+        "name": "dsh-mcp-excluded",
+        "command": "dsh mcp list",
+        "args": {},
+        "expect": None,
+    },
+    {
         "name": "dsh-web-excluded",
         "command": "dsh web",
         "args": {},
@@ -519,6 +549,69 @@ FIXTURES = [
                 "background": True,
             },
         },
+    },
+    {
+        "name": "gemini-session-id-cwd-sandbox-auto",
+        "command": "gemini --session-id gem-9 -C /repo --sandbox auto 'Audit auth'",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Audit auth",
+            "workdir": "/repo",
+            "flags": {"sandbox": "auto"},
+        },
+    },
+    {
+        "name": "gemini-cwd-and-numeric-sandbox",
+        "command": "gemini --cwd /repo --sandbox 1 -p 'Check config'",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "Check config",
+            "workdir": "/repo",
+            "flags": {"print": True, "sandbox": "1"},
+        },
+    },
+    {
+        "name": "gemini-double-dash-allows-utility-word-as-prompt",
+        "command": "gemini -- mcp",
+        "args": {},
+        "expect": {
+            "agent": "gemini",
+            "mode": "print",
+            "prompt": "mcp",
+        },
+    },
+    {
+        "name": "stdin-dash-stripped-claude",
+        "command": "cat diff.patch | claude -p -",
+        "args": {},
+        "expect": {"agent": "claude-code", "mode": "print", "prompt": ""},
+    },
+    {
+        "name": "stdin-dash-stripped-codex-exec",
+        "command": "cat prompt.txt | codex exec --json -",
+        "args": {},
+        "expect": {"agent": "codex", "mode": "exec", "prompt": "", "flags": {"json": True}},
+    },
+    {
+        "name": "stdin-dash-stripped-codex-resume",
+        "command": "cat prompt.txt | codex resume 019a-xyz -",
+        "args": {},
+        "expect": {
+            "agent": "codex",
+            "mode": "resume",
+            "prompt": "",
+            "flags": {"resume_session": "019a-xyz"},
+        },
+    },
+    {
+        "name": "stdin-dash-stripped-gemini",
+        "command": "cat diff.patch | gemini -p -",
+        "args": {},
+        "expect": {"agent": "gemini", "mode": "print", "prompt": "", "flags": {"print": True}},
     },
     {
         "name": "gemini-long-prompt-flag-json",
@@ -739,17 +832,11 @@ def test_parse_dsh_jsonl_lines_and_result():
         '{"type":"session","sessionId":"session-abc","cwd":"/repo"}'
     ) == [{"kind": "init", "session_id": "session-abc", "workdir": "/repo"}]
 
-    status = parse_dsh_jsonl_line(
+    # Intermediate status/step_end frames must NOT emit kind="result" timeline rows.
+    assert parse_dsh_jsonl_line(
         '{"type":"status","phase":"step_end","turn":1,"step":2,'
         '"usage":{"input_tokens":120,"output_tokens":45,"cached_input_tokens":30}}'
-    )
-    assert status == [{
-        "kind": "result",
-        "num_turns": 2,
-        "input_tokens": 120,
-        "output_tokens": 45,
-        "cached_input_tokens": 30,
-    }]
+    ) == []
     assert parse_dsh_jsonl_line('{"type":"status","phase":"turn_start","turn":1}') == []
 
     tool = parse_dsh_jsonl_line(
@@ -768,41 +855,79 @@ def test_parse_dsh_jsonl_lines_and_result():
         {"kind": "text", "text": "Working on tests"}
     ]
 
-    final = parse_dsh_jsonl_line(
-        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"All tests pass"}'
+    final_completed = parse_dsh_jsonl_line(
+        '{"type":"final","sessionId":"session-abc","model":"deepseek-v4","cwd":"/repo",'
+        '"reason":{"kind":"completed"},"text":"All tests pass"}'
     )
-    assert final == [{
+    assert final_completed == [{
         "kind": "result",
         "session_id": "session-abc",
+        "model": "deepseek-v4",
+        "workdir": "/repo",
         "subtype": "completed",
         "is_error": False,
         "text": "All tests pass",
     }]
 
+    # Both reason="success" and reason.kind="success" are non-error; explicit is_error=True wins.
+    final_success = parse_dsh_jsonl_line(
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"success"},"text":"OK"}'
+    )
+    assert final_success[0]["is_error"] is False
+    assert final_success[0]["subtype"] == "success"
+
+    final_explicit_err = parse_dsh_jsonl_line(
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},'
+        '"is_error":true,"text":"partial"}'
+    )
+    assert final_explicit_err[0]["is_error"] is True
+
+    final_reason_err = parse_dsh_jsonl_line(
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"error","message":"tool failed"}}'
+    )
+    assert final_reason_err[0]["is_error"] is True
+    assert final_reason_err[0]["text"] == "tool failed"
+
     err = parse_dsh_jsonl_line('{"type":"error","message":"DEEPSEEK_API_KEY missing"}')
-    assert err == [{"kind": "text", "text": "DEEPSEEK_API_KEY missing", "is_error": True}]
+    assert err == [{"kind": "result", "is_error": True, "text": "DEEPSEEK_API_KEY missing"}]
 
     # Plain-text fallback
     assert normalize_output_line("dsh", "dsh: loading profile headless") == [
         {"kind": "raw", "text": "dsh: loading profile headless"}
     ]
 
+    # Multi-step step_end usage accumulates rather than overwriting.
     stream = "\n".join([
         '{"type":"session","sessionId":"session-abc","cwd":"/repo"}',
-        '{"type":"status","phase":"step_end","turn":1,"step":3,"usage":{"inputTokens":200,"outputTokens":80}}',
-        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"Done"}',
+        '{"type":"status","phase":"step_end","turn":1,"step":1,'
+        '"usage":{"inputTokens":100,"outputTokens":40,"cacheReadInputTokens":10}}',
+        '{"type":"status","phase":"step_end","turn":1,"step":2,'
+        '"usage":{"inputTokens":150,"outputTokens":60,"cacheReadInputTokens":25}}',
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"success"},"text":"Done"}',
     ])
     extracted = extract_dsh_result(stream)
     assert extracted == {
         "session_id": "session-abc",
         "workdir": "/repo",
-        "num_turns": 3,
-        "input_tokens": 200,
-        "output_tokens": 80,
-        "subtype": "completed",
+        "num_turns": 2,
+        "input_tokens": 250,
+        "output_tokens": 100,
+        "cache_read_input_tokens": 35,
+        "subtype": "success",
         "is_error": False,
         "text": "Done",
     }
+
+    # turn_end carries authoritative cumulative usage when present.
+    stream_turn_end = "\n".join([
+        '{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"input_tokens":100,"output_tokens":40}}',
+        '{"type":"status","phase":"turn_end","turn":1,"usage":{"input_tokens":260,"output_tokens":95}}',
+        '{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"Done"}',
+    ])
+    extracted_turn = extract_dsh_result(stream_turn_end)
+    assert extracted_turn is not None
+    assert extracted_turn["input_tokens"] == 260
+    assert extracted_turn["output_tokens"] == 95
 
     err_extracted = extract_dsh_result('{"type":"error","message":"driver crashed"}')
     assert err_extracted == {"is_error": True, "text": "driver crashed"}
@@ -848,6 +973,24 @@ def test_parse_gemini_stream_json_and_whole_json_result():
         "cached_input_tokens": 20,
         "total_tokens": 165,
     }]
+
+    # Result error without `response` falls back to `error` message.
+    res_err = parse_gemini_stream_json_line(
+        '{"type":"result","status":"error","error":{"message":"quota exceeded"}}'
+    )
+    assert res_err == [{
+        "kind": "result",
+        "subtype": "error",
+        "is_error": True,
+        "text": "quota exceeded",
+    }]
+
+    # Single-line stream-json result with `type` must NOT be swallowed by `-o json` branch.
+    assert extract_gemini_result('{"type":"result","status":"error","error":"quota exceeded"}') == {
+        "subtype": "error",
+        "is_error": True,
+        "text": "quota exceeded",
+    }
 
     assert normalize_output_line("gemini", "Loaded cached credentials") == [
         {"kind": "raw", "text": "Loaded cached credentials"}

@@ -1014,8 +1014,11 @@ def _wire_desktop_sinks() -> None:
         existing_fg = get_foreground_output_sink()
         target_fg = cli_delegation.tracker.on_foreground_chunk
         if existing_fg is None:
-            set_foreground_output_sink(target_fg)
-        elif existing_fg is not target_fg and not getattr(existing_fg, "_feeds_cli_delegation", False):
+            def _fg_sink(tool_call_id: str, chunk: str) -> None:
+                target_fg(tool_call_id, chunk)
+
+            set_foreground_output_sink(_mark_sink(_fg_sink, _feeds_cli_delegation=True))
+        elif existing_fg != target_fg and not getattr(existing_fg, "_feeds_cli_delegation", False):
             def _chained_fg(tool_call_id: str, chunk: str) -> None:
                 with contextlib.suppress(Exception):
                     existing_fg(tool_call_id, chunk)

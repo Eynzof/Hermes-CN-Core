@@ -457,3 +457,152 @@ def test_messaging_turn_never_emits_cli_delegation_events(isolated_delegation_en
 
     assert frames == []
     assert cli_delegation.tracker._entries == {}
+
+
+def test_foreground_sink_wire_then_tool_start_delivers_chunk_once(
+    isolated_delegation_env, monkeypatch
+):
+    """P1-1: repeated foreground sink installs (wire + tool_start + tui_gateway) must deliver each chunk once."""
+    monkeypatch.setattr(cli_delegation.DelegationTracker, "_ensure_watcher", lambda self: None)
+    stream = SessionEvents()
+    authority = SimpleNamespace(
+        profile_id="/profiles/default",
+        sessions={"canon-once": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-once", session_key="agent:main:local:dm:once"
+    )
+    agent = SimpleNamespace(_interrupt_requested=False)
+
+    # First turn path: wire installs sinks, then combined_tool_start_callback invokes _install_process_sinks again.
+    local_viewer_events.wire(turn, agent)
+    args = {"command": "claude -p 'Check once'"}
+    turn.combined_tool_start_callback("call-fg-once", "terminal", args)
+    local_desktop_ui._install_foreground_output_sink()
+    monkeypatch.setattr(tui_server, "_emit", lambda *_a, **_k: True)
+    monkeypatch.setattr(tui_server, "_sessions", {})
+    monkeypatch.setattr(tui_server, "_sessions_lock", threading.RLock())
+    tui_server._wire_desktop_sinks()
+
+    terminal_output_stream.emit_foreground_output("call-fg-once", "HELLO\n")
+    keys = cli_delegation.tracker._foreground_by_call_id["call-fg-once"]
+    assert len(keys) == 1
+    assert cli_delegation.tracker._entries[keys[0]].pending == "HELLO\n"
+
+    # Also verify pre-existing raw bound method target does not get double-wrapped.
+    terminal_output_stream.set_foreground_output_sink(cli_delegation.tracker.on_foreground_chunk)
+    local_desktop_ui._install_foreground_output_sink()
+    terminal_output_stream.emit_foreground_output("call-fg-once", "WORLD\n")
+    assert cli_delegation.tracker._entries[keys[0]].pending == "HELLO\nWORLD\n"
+
+
+def test_foreground_chunk_legacy_and_canonical_collision_and_background_shadowing(
+    isolated_delegation_env, monkeypatch
+):
+    """P1-2: shared tool_call_id across legacy/canonical fails closed on fg/fg and never shadows canonical fg with legacy bg."""
+    monkeypatch.setattr(cli_delegation.DelegationTracker, "_ensure_watcher", lambda self: None)
+    legacy_emitted: list[tuple] = []
+    cli_delegation.tracker.configure(
+        emit=lambda ev, sid, payload: legacy_emitted.append((ev, sid, payload)),
+        is_alive=lambda _sid: True,
+    )
+
+    stream = SessionEvents()
+    authority = SimpleNamespace(
+        profile_id="/profiles/default",
+        sessions={"canon-col": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-col", session_key="agent:main:local:dm:col"
+    )
+
+    # Case 1: Legacy foreground + Canonical foreground sharing exact tool_call_id -> fail closed (no cross-leak).
+    cli_delegation.tracker.handle_tool_start("legacy-fg", "call-dup", "terminal", {"command": "claude -p 'L'"})
+    turn.combined_tool_start_callback("call-dup", "terminal", {"command": "codex exec 'C'"})
+    cli_delegation.tracker.on_foreground_chunk("call-dup", "LEAK_TEST\n")
+
+    assert cli_delegation.tracker._entries["call-dup"].pending == ""
+    canon_dup_keys = [k for k in cli_delegation.tracker._foreground_by_call_id["call-dup"] if k != "call-dup"]
+    assert len(canon_dup_keys) == 1
+    assert cli_delegation.tracker._entries[canon_dup_keys[0]].pending == ""
+
+    # Case 2: Legacy BACKGROUND + Canonical FOREGROUND sharing exact tool_call_id -> canonical fg receives chunk.
+    cli_delegation.tracker.handle_tool_start(
+        "legacy-bg", "call-mix", "terminal", {"command": "claude -p 'Lbg'", "background": True}
+    )
+    turn.combined_tool_start_callback("call-mix", "terminal", {"command": "codex exec 'Cfg'"})
+    cli_delegation.tracker.on_foreground_chunk("call-mix", "CANON_FG_ONLY\n")
+
+    assert cli_delegation.tracker._entries["call-mix"].pending == ""
+    mix_keys = cli_delegation.tracker._foreground_by_call_id["call-mix"]
+    assert len(mix_keys) == 1
+    assert cli_delegation.tracker._entries[mix_keys[0]].pending == "CANON_FG_ONLY\n"
+
+
+def test_retiring_and_retired_authority_sweeps_delegation_and_blocks_new_starts(
+    isolated_delegation_env, monkeypatch
+):
+    """P1-3: retiring/retired profile authorities stop tracking and drop references even while sessions dict stays populated."""
+    monkeypatch.setattr(cli_delegation, "FLUSH_INTERVAL_S", 0.02)
+    processes = isolated_delegation_env
+
+    stream = SessionEvents()
+    frames = _attach_observer(stream)
+    authority = SimpleNamespace(
+        profile_id="/profiles/retire-me",
+        sessions={"canon-ret": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+        retiring=False,
+        retired=False,
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-ret", session_key="agent:ret:local:dm:1"
+    )
+    args = {"command": "codex exec --json 'long task'", "background": True}
+    turn.combined_tool_start_callback("call-ret-1", "terminal", args)
+    proc = _FakeProcess(id="proc_ret_1", session_key="agent:ret:local:dm:1")
+    processes[proc.id] = proc
+    turn.combined_tool_complete_callback("call-ret-1", "terminal", args, {"session_id": proc.id, "exit_code": 0})
+    assert proc.id in cli_delegation.tracker._by_process
+
+    # _retire_profile_authority flips retiring=True without clearing authority.sessions.
+    authority.retiring = True
+    assert wait_until(lambda: proc.id not in cli_delegation.tracker._by_process, timeout=2.0)
+    assert wait_until(lambda: cli_delegation.tracker._watcher is None, timeout=2.0)
+    assert _event_params(frames, "delegation.cli.completed") == []
+
+    # Retired authority refuses new delegation tracking even when session_id remains in sessions.
+    authority.retiring = False
+    authority.retired = True
+    before_started = len(_event_params(frames, "delegation.cli.started"))
+    turn.combined_tool_start_callback("call-ret-2", "terminal", args)
+    assert len(_event_params(frames, "delegation.cli.started")) == before_started
+    assert cli_delegation.tracker._entries == {}
+
+
+def test_concurrent_sink_install_wraps_each_layer_once(isolated_delegation_env, monkeypatch):
+    """P2-4: concurrent _install_process_sinks calls serialize under _lock without duplicate wrapping."""
+    monkeypatch.setattr(cli_delegation.DelegationTracker, "_ensure_watcher", lambda self: None)
+    pre_out, pre_fg = [], []
+    process_registry.on_output = lambda s, chunk: pre_out.append((s.id, chunk))
+    terminal_output_stream.set_foreground_output_sink(lambda cid, chunk: pre_fg.append((cid, chunk)))
+
+    barrier = threading.Barrier(6)
+
+    def _install():
+        barrier.wait()
+        local_desktop_ui._install_process_sinks()
+
+    threads = [threading.Thread(target=_install) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+
+    cli_delegation.tracker.handle_tool_start("s1", "fg-race", "terminal", {"command": "claude -p 'x'"})
+    terminal_output_stream.emit_foreground_output("fg-race", "ONCE\n")
+    assert pre_fg == [("fg-race", "ONCE\n")]
+    assert cli_delegation.tracker._entries["fg-race"].pending == "ONCE\n"
+
+    proc = _FakeProcess(id="proc_race", session_key="unknown-sk")
+    process_registry.on_output(proc, "OUT\n")
+    assert pre_out == [("proc_race", "OUT\n")]

@@ -681,7 +681,7 @@ def is_routable_provider(provider: Optional[str]) -> bool:
         from hermes_cli.providers import resolve_provider_full
         rp = _rp()
         config = rp.load_config()
-        return resolve_provider_full(name, config.get("providers"), rp.get_compatible_custom_providers(config)) is not None
+        return resolve_provider_full(name, config.get("providers"), rp.get_compatible_custom_providers(config), allow_network=False) is not None  # [CN-fork] P-211 / P-028
     except Exception:
         return False
 

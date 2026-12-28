@@ -449,11 +449,11 @@ async def _selection_guard_refusal(authority, live, payload, snapshot, current, 
         # persisted usage anchor still measures the context at stake, so the large-context guard
         # does not go quiet on exactly the switch that follows another one.
         context = await asyncio.to_thread(_persisted_selection_context, authority, snapshot, current)
-    # Off-loop: pricing lookups may hit models.dev on a cache miss.
+    # Off-loop: read result.model_info + local models.dev cache/snapshot only ([CN-fork] P-211 / P-028).
     warnings = await asyncio.to_thread(
         selection_warnings, result.new_model, provider=result.target_provider,
         base_url=result.base_url or current.base_url, api_key=switch_probe_key(result, current.api_key, current.base_url),
-        model_info=result.model_info, selection_context=context)
+        model_info=result.model_info, selection_context=context, allow_network=False)
     if not warnings:
         return None
     binding = {'target': [result.new_model, result.target_provider, normalize_route_base_url(result.base_url),

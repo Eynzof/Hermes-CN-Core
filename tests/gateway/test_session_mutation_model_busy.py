@@ -147,17 +147,64 @@ async def test_a_retried_deferred_pick_does_not_undo_a_newer_pick(tmp_path, monk
         snap = session_row(db, ref.session_id)
         first = await _mutate(owner, db, ref, 'pick-a', 'model-a', snap)
         assert first['result']['status'] == 'deferred', first
+        # [CN-fork] P-209: never pair the target receipt with the next pick's pending token.
+        assert first['result']['model'] == first['result']['route']['pending']['model'] == 'model-a'
+        assert first['result']['route']['model'] == 'frozen'
         newer = await _mutate(owner, db, ref, 'pick-b', 'model-b', call=2)
         assert newer['result']['status'] == 'deferred', newer
         # A's reply was lost: the client retries it with the same identity and fences.
         retry = await _mutate(owner, db, ref, 'pick-a', 'model-a', snap, call=3)
         assert retry['result'] == first['result']
+        live = authority.sessions[ref.session_id]
+        updates = [event['payload'] for event in live.event_stream.since(live.event_stream.watermark()[0], 0)['events']
+                   if event['type'] == 'session.updated' and event['payload'].get('status') == 'deferred']
+        assert [u['route']['pending']['model'] for u in updates] == ['model-a', 'model-b']
+        assert all(u['route']['model'] == 'frozen' for u in updates)
         release.set()
         await _run_turn(authority, owner, db, ref, 'NEXT')
         assert seen[-1] == ('NEXT', 'model-b')
         assert session_row(db, ref.session_id)['model'] == 'model-b'
     finally:
         release.set()
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"model": "reset"}, {"model": "second-model", "provider": "second"}])
+async def test_frozen_deferred_target_uses_its_owners_current_catalog(tmp_path, monkeypatch, payload):
+    # [CN-fork] P-209: a later profile edit supplies the queued endpoint, never the running selection.
+    import json
+    from gateway import run
+    from gateway.route_guard.snapshot import stored_fields
+    from gateway.route_guard.view import route_token
+    from gateway.session_deferred_pick import defer_pick
+
+    from hermes_cli.model_switch import switch_model
+    from agent import models_dev
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, None)
+    monkeypatch.setattr('hermes_cli.model_switch.switch_model', switch_model)
+    monkeypatch.setattr(models_dev, 'fetch_models_dev', lambda *a, **k: {})
+    try:
+        url = 'http://127.0.0.1:9/second/v1'
+        profile = {'model': {'default': 'second-model', 'provider': 'custom:second'},
+                   'providers': {'second': {'name': 'second', 'base_url': url, 'api_key': 'loopback-only'}}}
+        (db.scope.profile_dir / 'config.yaml').write_text(json.dumps(profile), encoding='utf-8')
+        monkeypatch.setattr(run, '_load_gateway_config', lambda *a: profile)
+        receipt = defer_pick(authority, owner.actor, ref, {'request_id': 'pick-second', 'payload': payload})
+        route = receipt['route']
+        selected = dict(model='second-model', provider='custom:second', base_url=url, api_mode='chat_completions')
+        assert (receipt['model'], receipt['provider']) == ('second-model', 'custom:second')
+        assert route['model'] == 'frozen'
+        assert route['pending'] == dict(model='second-model', provider='custom:second', state='queued',
+                                        token=route_token(ref.session_id, selected))
+        assert stored_fields(db, ref.session_id)['route'] == route
+        from gateway.session_deferred_pick import apply_deferred_pick
+        await apply_deferred_pick(authority, ref, authority.sessions[ref.session_id])
+        committed = stored_fields(db, ref.session_id)['route']
+        assert committed['token'] == route['pending']['token']
+        assert 'pending' not in committed
+    finally:
         await owner.close()
         store.close_all_db_handles()
 

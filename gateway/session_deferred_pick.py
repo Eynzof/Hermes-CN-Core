@@ -24,10 +24,14 @@ def defer_pick(authority, actor, ref, params):
     from persistence.authority.runtime import DeferredPick, mutation_receipt_key, parse_mutation
     operation = params.get('operation', 'model')
     parse_mutation(operation, params['payload'])
-    shown = None
+    shown = route = None
     if operation == 'model':
-        from gateway.session_mutation_model import configured_default, is_model_reset
-        if is_model_reset(params['payload']):  # a queued reset shows the default it adopts, not "reset"
+        from gateway.session_mutation_model import configured_default, is_model_reset, preview_pick
+        # [CN-fork] P-209: reserve the exact credential-free target, including aliases and resets.
+        route = preview_pick(authority, ref, params['payload'])
+        if route:
+            shown = route['pending']['model']
+        elif is_model_reset(params['payload']):
             shown = configured_default(authority)[0]
     key, digest = mutation_receipt_key(actor.subject, ref.session_id, params['request_id'], operation=operation,
                                        payload=params['payload'], expected_revision=params.get('expected_revision'),
@@ -35,7 +39,7 @@ def defer_pick(authority, actor, ref, params):
     result = authority_persistence(authority).runtime.defer_model_pick(
         authority.epoch, key=key, digest=digest, session_id=ref.session_id, pick=DeferredPick(
             operation=operation, principal_id=actor.subject, request_id=params['request_id'], payload=params['payload'],
-            shown=shown))
+            shown=shown, route=route))
     return result
 
 
@@ -103,6 +107,8 @@ async def apply_deferred_pick(authority, ref, live):
     claiming, so no turn is running. A pick that no longer resolves is dropped and announced."""
     import asyncio
     from gateway.session_persistence import authority_persistence
+    # [CN-fork] P-209: both refusal paths publish the surviving selection.
+    from gateway.session_mutations import _model_fields
     store = authority_persistence(authority)
     stored = await asyncio.to_thread(store.runtime.deferred_pick, ref.session_id)
     if stored is None:
@@ -132,6 +138,7 @@ async def apply_deferred_pick(authority, ref, live):
         current = await asyncio.to_thread(store.sessions.get, ref.session_id)
         provider = current.model_config.get('provider') if current else None
         # The committed selection rides along, so a viewer that declines paints it back.
+        await _model_fields(authority, ref, result)
         live.event_stream.publish(ref.session_id, {
             **result, 'payload': pick['payload'], 'committed_model': current.model if current else None,
             **({'committed_provider': provider} if provider else {})}, event_type='session.updated')
@@ -141,8 +148,6 @@ async def apply_deferred_pick(authority, ref, live):
         logger.warning('Deferred model pick on %s not applied: %s', ref.session_id, result.get('reason'))
         # Named for the viewers that showed "applies from your next message": the target that was
         # refused, and the committed model they must show again.
-        current = await asyncio.to_thread(store.sessions.get, ref.session_id)
-        provider = current.model_config.get('provider') if current else None
+        await _model_fields(authority, ref, result)
         live.event_stream.publish(ref.session_id, {
-            **result, 'target_model': pick['payload']['model'], 'model': current.model if current else None,
-            **({'provider': provider} if provider else {})}, event_type='session.updated')
+            **result, 'target_model': pick['payload']['model']}, event_type='session.updated')

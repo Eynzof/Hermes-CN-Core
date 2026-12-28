@@ -261,7 +261,10 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
     on_create = getattr(receipt, 'on_create', None)
     if on_create is not None:
         on_create.read()  # its file read: in the caller's thread, outside the write transaction
+    # [CN-fork] P-209: the immutable receipt and row share a primary route.
+    from gateway.route_guard.snapshot import creation_route
     binding = NewSessionBinding(
+        selected_route=creation_route(receipt['policy']),
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
@@ -338,8 +341,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     private_secrets = dict(trusted_secrets or {})
     client_key = params.get('api_key')  # the client's own; an alias's key is the owner's expansion
     if trusted_policy is not None:
-        policy = trusted_policy
+        policy, config = trusted_policy, None
     elif any(params.get(name) is True for name in BYPASS_FIELDS):
+        config = {}  # no implicit default, and never consult a bypassed profile
         policy = _bypass_policy(params, private_secrets=private_secrets, client_local=client_local)
     else:
         from gateway.session_local_route import entry_default_model, resolve_launch_route
@@ -403,6 +407,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
             if key is None or not hmac.compare_digest(key, params.get('api_key') or ''):
                 raise AuthorityRefusal('admission_conflict')
         return restore_local_session(authority, sid)
+    # [CN-fork] P-209: guard a new non-default launch before binding credentials or writing the row.
+    from gateway.session_local_route import guard_launch_route
+    guard_launch_route(policy, config, params)
     if params.get('project_id'):
         from hermes_cli.projects_db import is_active_project_id
         if not is_active_project_id(store.scope.profile_dir, params['project_id']):
@@ -439,12 +446,15 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     return staged
 
 
-def publish_local_policy(authority, session_id, *, evict=True):
+def publish_local_policy(authority, session_id, *, evict=True, policy=None):
     from gateway.session_policy import restore_policy
     live = authority.sessions[session_id]
     from gateway.session_local_recovery import local_adapter_map
     adapter = local_adapter_map(authority)[Platform.LOCAL]
-    adapter.policies[live.source.chat_id] = restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
+    # [CN-fork] P-209: async writers already hold the committed policy read off-loop.
+    if policy is None:
+        policy = restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
+    adapter.policies[live.source.chat_id] = policy
     if evict:
         authority.runner._evict_cached_agent(live.route)
 
@@ -452,15 +462,12 @@ def publish_local_policy(authority, session_id, *, evict=True):
 def _lazy_model(authority, policy):
     """The model a not-yet-built session will run: with no provider pinned, the free tier's agent
     build pins ``nous/welcome`` (``pin_model_for_route``), so the configured default is not it."""
-    import json
-    model = policy.current_model(authority) if policy else None
-    if (policy is None or json.loads(policy.request_json).get('model')
-            or str(policy.provider or '').strip().lower() not in {'', 'auto'}):
-        return model
+    from gateway.route_guard.snapshot import _welcome_model
     from gateway.session_authorities import owner_scope
-    from hermes_cli.anon_auth import GUEST_MODEL, free_tier_route
+    if policy is None:
+        return None
     with owner_scope(authority):
-        return GUEST_MODEL if free_tier_route() else model
+        return _welcome_model(policy, policy.read_profile(authority)) or policy.current_model(authority)
 
 
 def _resolved_provider_identity(provider, requested_provider, base_url, model, *, config=None):
@@ -617,17 +624,25 @@ def service_tier_fast(authority, ref, tier: str) -> bool:
 def local_session_info(authority, ref):
     live = authority.sessions[ref.session_id]
     agent = authority.agent(ref)
-    from gateway.session_authorities import served_profile_name
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, live.source)
+    # [CN-fork] P-209: model, provider and effort controls observe the same owner read.
+    from gateway.session_policy import profile_read_scope
+    with profile_read_scope(policy, authority) if policy else nullcontext():
+        return _selection_info(authority, ref, live, agent, policy)
+
+
+def _selection_info(authority, ref, live, agent, policy):
+    from gateway.session_authorities import served_profile_name
+    from gateway.route_guard.snapshot import snapshot
+    from gateway.route_guard.view import fields
     if live.source is None:  # a history mount: what its stored row says
         source = authority_persistence(authority).sessions.get(ref.session_id).source
     else:
         source = policy.source if policy else live.source.platform.value
-    info = {'source': source,
-            'model': (getattr(agent, 'model', policy.current_model(authority) if policy else None) if agent is not None
-                      else _lazy_model(authority, policy)),
-            'provider': _session_provider(authority, agent, policy),
+    selection = fields(snapshot(authority, ref, policy=policy)) if policy else {
+        'model': getattr(agent, 'model', None), 'provider': _session_provider(authority, agent, None)}
+    info = {'source': source, **selection,
             'lazy': agent is None,
             'profile_id': authority.profile_id, 'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
             # Main's TUI labels a named profile's composer (``alpha ❯``) from this field.

@@ -139,6 +139,8 @@ def test_blocked_resolvers_bound_outstanding_attempts_and_drain(gateway, monkeyp
         assert release.wait(30)
         raise socket.gaierror('resolver unavailable')
 
+    # [CN-fork] P-209: count the four loopback destinations even with a system HTTP proxy.
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
     monkeypatch.setattr(socket, 'getaddrinfo', blocked_lookup)
     for index, target in enumerate(targets):
         service.owe_grant_revoke(room_id=f'ended-{index}', member_id='peer', grant=f'grant-{index}',

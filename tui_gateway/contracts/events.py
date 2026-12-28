@@ -137,7 +137,14 @@ class ErrorPayload(Payload):
     """Session-level error event (``tui_gateway/session_registry.py`` and pre-turn refusals)."""
 
     message: str
-    code: str | None = None
+    code: str | int | None = None
+    reason: str | None = None
+    reason_code: str | None = None
+    expected_route: str | None = None
+    status: str | None = None
+    submission_id: str | None = None
+    admission_id: str | None = None
+    route: dict[str, JsonValue] | None = None
     error_surface: ErrorSurface | None = None
 
 
@@ -156,12 +163,25 @@ event("notice", NoticePayload, doc="Informational one-liner for the session (cap
 # ── turn stream ───────────────────────────────────────────────────────────────────────────────
 
 
+# [CN-fork] P-209: the initially selected and actually served models can differ.
+class FallbackFrom(Payload):
+    model: str
+    provider: str
+
+
+class ExecutedRoute(FallbackFrom):
+    base_url: str | None = None
+    api_mode: str | None = None
+
+
 class MessageStartPayload(Payload):
     """``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission;
     ``gateway/session_authority._stamp_claim`` adds an automation admission's async-result card
     (``session_automation.admission_display``: a background-process completion) and its model
     text, so a viewer that did not submit the turn paints the same header the submitter would."""
 
+    executed_route: ExecutedRoute | None = None
+    fallback_from: FallbackFrom | None = None
     display_kind: str | None = None
     display_text: str | None = None
     notification_category: str | None = None
@@ -327,6 +347,8 @@ class MessageCompletePayload(Payload):
     ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text``, plus ``status`` for a completed child) /
     ``compute_host_bridge`` (``text`` + ``status``)."""
 
+    executed_route: ExecutedRoute | None = None
+    fallback_from: FallbackFrom | None = None
     text: str | JsonValue = ""
     usage: Usage | None = None
     status: TurnStatus | None = None

@@ -78,13 +78,17 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     # A Kanban card's turn is the dispatcher's: finite (a card admitted before cards were finite keeps
     # its committed payload) and never a person's; a `chat -q` a Hermes turn ran says so itself.
     card = policy.kanban_json is not None
-    request = dict(json.loads(policy.request_json), turn_v1={
+    request: dict = dict(json.loads(policy.request_json), turn_v1={
         'finite': row['payload'].get('finite', False) or card, 'unattended': row['payload'].get('unattended') is True,
         'yolo': _session_yolo(authority, live.route, policy),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
+    # [CN-fork] P-209: the private child also checks the exact selected route before inference.
+    from gateway.route_guard.gates import active_claim
+    if claim := active_claim.get():
+        request.update(claimed_route_v1=claim.route, expected_route_v1=claim.expected)
     request['construct_v1'] = construct_inputs(authority, policy, live.source.chat_id, live.source)
     # This owner consumes the worker's ACTIVITY_FRAME, often enough for its wedge timeout.
     from gateway.run import _float_env
@@ -695,6 +699,17 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
             session_id, None, accepted.get('refused_turn_boundary_row_id'))
 
 
+def _accepted_turn(result):
+    accepted, usage = accept_result(result)
+    if accepted.get('reason_code') == 'route_mismatch':
+        from gateway.route_guard.gates import active_claim, mismatch_result
+        claim = active_claim.get()
+        if claim is None:
+            raise ValueError('unexpected managed route refusal')
+        accepted = mismatch_result(claim.route, claim.expected)
+    return accepted, usage
+
+
 async def execute_managed(authority, ref, row, policy):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
@@ -759,7 +774,7 @@ async def execute_managed(authority, ref, row, policy):
                 continue
             if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
                 try:
-                    accepted, usage = accept_result(frame['result'])
+                    accepted, usage = _accepted_turn(frame['result'])
                 except ValueError as exc:
                     raise AuthorityRefusal('invalid_worker_result') from exc
                 authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)

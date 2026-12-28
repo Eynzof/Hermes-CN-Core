@@ -69,7 +69,9 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
             runtime.get('provider') or fallback_entry.get('provider') or 'unknown',
             fallback_entry.get('model') or 'default')
         if record_notice:
-            set_pending_fallback(notice, {"provider": provider, "model": model})
+            # [CN-fork] P-209: authenticate the entire primary even if auth selects a backup before acquisition.
+            from gateway.route_guard.view import route_values
+            set_pending_fallback(notice, route_values(model, frozen.get("model") or {}, frozen))
         return fallback_entry['model'], _runtime_agent_kwargs(runtime)
     kwargs = _runtime_agent_kwargs(runtime)
     return _default_model_if_unset(model, kwargs), kwargs
@@ -91,27 +93,12 @@ def _default_model_if_unset(model, runtime_kwargs: dict):
 
 def _recover_or_remember_model(runner, skey, model):
     """Last step of ``_resolve_session_agent_runtime``: remember a good model, recover an empty one."""
-    # Final safety net: an empty model (transient config-cache miss) makes every API call 400 and
-    # the session goes silent — reuse the last model resolved for this session, else process-wide.
-    if not model:
-        _lr_state = runner._peek_session_state(skey) if skey else None
-        _lr_star = runner._peek_session_state("*")
-        _recovered = (
-            (_lr_state.conversation.last_resolved_model if _lr_state else "")
-            or (_lr_star.conversation.last_resolved_model if _lr_star else "")
-        )
-        if _recovered:
-            logger.warning(
-                "Empty model resolved for session=%s — recovering "
-                "last-known-good model %s (config read likely returned "
-                "empty; see #35314)", skey or "", _recovered,
-            )
-            model = _recovered
-    else:
-        # Cache the good resolution for future recovery turns.
-        if skey:
+    # [CN-fork] P-209: the profile-qualified session key is the only recovery domain.
+    if skey and skey != "*":
+        if model:
             runner._session_state(skey).conversation.last_resolved_model = model
-        runner._session_state("*").conversation.last_resolved_model = model
+        elif state := runner._peek_session_state(skey):
+            model = state.conversation.last_resolved_model or model
     return model
 
 
@@ -436,9 +423,7 @@ class GatewayTurnPrepareMixin:
         return route
 
     def _sync_session_model_from_agent(self, session_id: str, agent: Any) -> None:
-        """Persist the runtime model/provider a gateway turn actually used (provider fallback can
-        switch them after the row was created). Runs in the ``run_sync`` executor thread, so it
-        calls the plain verbs, not their awaitable view."""
+        """Record a successful turn's route without replacing the user's selected primary."""
         store = self.persistence
         if not session_id or agent is None or store is None:
             return
@@ -447,7 +432,7 @@ class GatewayTurnPrepareMixin:
             return
         from hermes_cli.runtime_provider_custom import session_provider_identity
         from persistence.conversation.sessions import ReplaceSessionConfig
-        # A fallback serves this turn only: the column records it, the session's route stays the primary (#167360).
+        # [CN-fork] P-209: a fallback is reported as execution metadata only.
         pre = getattr(agent, "_pre_agent_fallback", False) is True
         primary = getattr(agent, "_pre_agent_primary_route" if pre else "_primary_runtime", None)
         use_primary = (pre or getattr(agent, "_provider_fallback_active", False) is True) and isinstance(primary, dict) \
@@ -466,19 +451,10 @@ class GatewayTurnPrepareMixin:
             row = store.sessions.get(session_id)
             if not row:
                 return
-            # Legacy backfill: canonical Bot Chats created BEFORE the follow_profile_config contract existed
-            # carry no marker, yet they are still the plugin-owned forever-DM. The plugin's own identity
-            # rule is "the profile's session titled exactly 'Bot Chat'" (UNIQUE(title) makes that an exact
-            # registry, and pre-policy rows may be visible OR hidden), so mirror that rule here. Without
-            # this, every Bot Chat that already exists in the field stays pinned to its stale stored
-            # provider until the user deletes it — the exact live-report shape (#89497 / #94818).
-            config = dict(row.model_config)
-            gateway_runtime = dict(config.get("gateway_runtime") or {})
-            if pre and gateway_runtime.get("provider"):
-                runtime = {**gateway_runtime, "fallback_active": True}
-            if row.model == model and all(gateway_runtime.get(k) == v for k, v in runtime.items()):
+            from gateway.route_guard.execution import sync_outcome
+            model, config = sync_outcome(store, row, agent, runtime)
+            if row.model == model and config == row.model_config:
                 return
-            config["gateway_runtime"] = runtime
             store.sessions.replace_session_config(session_id, ReplaceSessionConfig(model_config=config, model=model))
         except Exception:
             logger.debug("Failed to sync gateway session model metadata", exc_info=True)

@@ -61,6 +61,9 @@ def completion_payload(row, settled, response, captured):
     # Only the agent's reuse site sets this (never inferred from equal text): the
     # final repeats a reply the viewer already painted, so it settles in place.
     captured_result = (captured or {}).get('result') or {}
+    # [CN-fork] P-209: only the final serving agent knows whether fallback ran.
+    if 'executed_route' in captured_result:
+        complete.update(executed_route=captured_result['executed_route'], fallback_from=captured_result.get('fallback_from'))
     # A gateway-owned refusal brings its own descriptor (``session_cron.execute``); every other failed
     # turn gets the one the TUI path builds from the same result, so the viewer shows the right card.
     surface = captured_result.get('error_surface')
@@ -119,6 +122,11 @@ def _publish_completion(authority, live, ref, row, settled, response, captured, 
         # ``warning`` is the slot every surface already renders on message.complete (Ink activity
         # line, Desktop toast), so a turn the owner's stop cut short says why (#134889 F1).
         complete['warning'] = notice
+    result = (captured or {}).get('result') or {}
+    if result.get('reason_code') == 'route_mismatch':
+        from gateway.route_guard.gates import publish_failure, publish_selection
+        publish_selection(authority, ref, result['route'])
+        publish_failure(live, ref.session_id, row, result)
     live.event_stream.publish(ref.session_id, complete)
 
 

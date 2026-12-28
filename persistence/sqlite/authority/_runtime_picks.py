@@ -54,12 +54,11 @@ def model_in_transaction(holder, conn, session_id, payload, prepared):
     target = snapshot['target']
     # Keep the transcript and cached prompt byte-stable; the explicit model switch
     # is a client/provider boundary, not an implicit reload of launch defaults.
-    row = conn.execute('SELECT model_config FROM sessions WHERE id=?', (target,)).fetchone()
-    model_config = json.loads(row[0] or '{}')
-    model_config['provider'] = config['provider']
-    conn.execute('UPDATE sessions SET model=?,model_config=? WHERE id=?', (model, _json(model_config), target))
-    # This selection is newer than any model pick still waiting for a turn boundary: that pick is superseded.
-    # A level deferred beside it stays unless this selection carries its own, as defer_pick keeps it.
+    # [CN-fork] P-209: only a model mutation supersedes the old composer's marker.
+    from ._local import project_route_to_session_row
+    route = prepared.get('selected_route') or {**config, 'model': model}
+    for sid in {session_id, target}:
+        project_route_to_session_row(conn, sid, route, clear_override=True)
     key = DEFERRED_PICK_PREFIX + session_id
     row = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
     level = json.loads(row[0]).get('reasoning') if row is not None and 'reasoning' not in payload else None
@@ -67,7 +66,8 @@ def model_in_transaction(holder, conn, session_id, payload, prepared):
         conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
     else:
         conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_sqlite_payload_json({'reasoning': level}), key))
-    return {session_id, target}, {'model': model, 'provider': config['provider'], 'execution_generation': generation,
+    return {session_id, target}, {'model': model, 'provider': route.get('provider', ''), 'execution_generation': generation,
+                                  **prepared.get('model_report', {}),
                                   **({'effort': payload['reasoning']} if 'reasoning' in payload else {})}
 
 
@@ -154,7 +154,7 @@ def policy_picks(holder, session_id):
         return picks_on(conn, session_id)
 
 
-def commit_refreshed_policy(holder, *, epoch, session_id, old, new, generation):
+def commit_refreshed_policy(holder, *, epoch, session_id, old, new, generation, selected_route=None):
     """The owner's config refresh of an idle session: *new* replaces exactly *old* at *generation* (a
     concurrent mutation or turn wins) and opens the next policy generation. Returns that generation."""
     from ._runtime_guards import require_idle
@@ -166,6 +166,10 @@ def commit_refreshed_policy(holder, *, epoch, session_id, old, new, generation):
         current = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (session_id,)).fetchone()
         if snapshot['receipt']['policy'] != old or current is None or current[0] != generation:
             raise AuthorityRefusal('revision_conflict')
+        from ._local import project_route_to_session_row
+        if selected_route is not None:
+            for sid in {session_id, snapshot['target']}:
+                project_route_to_session_row(conn, sid, selected_route)
         return _commit_policy(holder, conn, session_id, {'snapshot': snapshot, 'policy': new})[1]
     return holder._execute_write(write)
 
@@ -210,7 +214,7 @@ def commit_chat_pick(holder, *, epoch, key, digest, session_id, params, result):
     return holder._execute_write(write)
 
 
-def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_id, request_id, payload, shown=None):
+def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_id, request_id, payload, shown=None, route=None):
     """Record the ``model`` or ``reasoning`` pick *payload* (an authorized mutation refused only because a turn
     is running) under the receipt *key* and *digest*.
 
@@ -242,6 +246,11 @@ def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_i
             older = 'reasoning' in current and 'reasoning' not in payload
             value = {**pick, **({'reasoning': current['reasoning']} if older else {})}
             picked = {'model': shown or payload['model']}
+            if route:
+                # [CN-fork] P-209: ACP names the pending target. The active selection stays in route.
+                picked.update(route=route, provider=(route.get('pending') or route)['provider'])
+                if route.get('pending'):
+                    value['preview'] = {k: route['pending'][k] for k in ('model', 'provider', 'token')}
         result = {'session_id': session_id, 'operation': operation, 'status': 'deferred', **picked,
                   'revision': row[0], 'execution_generation': row[1]}
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',

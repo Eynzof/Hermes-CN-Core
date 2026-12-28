@@ -74,6 +74,20 @@ def daemon(tmp_path):
                     process.wait(timeout=5)
 
 
+async def _reachable_interface(addresses, port):
+    # [CN-fork] P-209: a VM bridge can accept TCP yet never forward a dashboard response.
+    async with httpx.AsyncClient(trust_env=False, timeout=3) as probe:
+        for address in sorted(addresses):
+            try:
+                response = await probe.get(f"http://{address}:{port}/api/config",
+                                           headers={"Host": f"127.0.0.1:{port}"})
+            except httpx.TransportError:
+                continue
+            if response.status_code == 401:
+                return address
+    pytest.fail("no non-loopback interface reached the test gateway")
+
+
 def ticket(home, descriptor, purpose='native-http', **overrides):
     return control(home, 'session-ticket', {
         'profile_id': str(home.resolve()), 'instance_id': descriptor['instance_id'],
@@ -237,7 +251,9 @@ async def test_native_http_preserves_gated_auth_and_actual_socket_boundary(tmp_p
                          for info in entries if info.family == socket.AF_INET
                          and not ipaddress.ip_address(info.address).is_loopback}
             assert addresses, 'real non-loopback interface required for this invariant'
-            address = min(addresses)
+            # [CN-fork] P-209: a bridge can sort first on a Mac with several VM networks.
+            # Require a real non-loopback connection to this fixture's own listener.
+            address = await _reachable_interface(addresses, port)
             async with httpx.AsyncClient(base_url=f'http://{address}:{port}', trust_env=False) as remote:
                 assert (await remote.get('/api/config', headers={**headers(mint()),
                     'X-Forwarded-For': '127.0.0.1', 'Host': f'127.0.0.1:{port}'})).status_code == 401
@@ -269,3 +285,19 @@ def test_native_http_principal_satisfies_route_local_token_policy(tmp_path):
                               headers=headers(ticket(home, descriptor)))
         assert oauth.status_code == 400, oauth.text
         assert client.delete('/api/providers/oauth/__not_a_real_provider__').status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_http_probe_skips_a_bridge_that_accepts_tcp_but_never_responds(monkeypatch):
+    # [CN-fork] P-209: choose an interface that reaches the HTTP auth gate.
+    seen = []
+
+    async def get(client, url, **kwargs):
+        seen.append(url)
+        if len(seen) == 1:
+            raise httpx.ReadTimeout("bridge")
+        return httpx.Response(401)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    assert await _reachable_interface({"192.0.2.1", "192.0.2.2"}, 8080) == "192.0.2.2"
+    assert len(seen) == 2

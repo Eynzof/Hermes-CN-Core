@@ -115,6 +115,11 @@ class RuntimeMetaMixin:
                 older = "reasoning" in current and "reasoning" not in pick.payload
                 value = {**entry, **({"reasoning": current["reasoning"]} if older else {})}
                 picked = {"model": pick.shown or pick.payload["model"]}
+                if pick.route:
+                    # [CN-fork] P-209: preserve the queued name, including a resolved reset.
+                    picked.update(route=pick.route, provider=(pick.route.get("pending") or pick.route)["provider"])
+                    if pick.route.get("pending"):
+                        value["preview"] = {k: pick.route["pending"][k] for k in ("model", "provider", "token")}
             result = {"session_id": session_id, "operation": pick.operation, "status": "deferred", **picked,
                       "revision": runtime["revision"], "execution_generation": runtime["generation"]}
             meta[slot] = canonical_json(value)
@@ -197,7 +202,8 @@ class RuntimeMetaMixin:
     def policy_picks(self, session_id: str) -> set[str]:
         return self._picks_on(self._state().snapshot, session_id)
 
-    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int) -> int:
+    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int,
+                                selected_route: Mapping[str, str] | None = None) -> int:  # [CN-fork] P-209
         state = self._state()
         with state.transaction() as staged:
             authority, tables = staged.authority, staged.scope
@@ -208,6 +214,9 @@ class RuntimeMetaMixin:
             if snapshot.receipt["policy"] != old or row is None or authority["sessions"].get(session_id, {}).get("generation", 0) != generation:
                 raise rows.revision_conflict(session_id)
             rows.local_receipt(authority, session_id)["policy"] = rows.encode(dict(new))
+            if selected_route is not None:
+                for sid in {session_id, snapshot.target}:
+                    rows.project_selection(tables["sessions"][sid], selected_route)
             runtime = session_runtime(authority, session_id)
             runtime["generation"] += 1
             return runtime["generation"]

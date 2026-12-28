@@ -33,6 +33,16 @@ _TURN_WORKER_PREFIXES = ("prompt-submit-", "prompt-turn-")
 
 
 @pytest.fixture(autouse=True)
+def _preserve_storage_threading(monkeypatch):
+    # [CN-fork] P-209: TUI tests inline dispatcher threads by patching threading.Thread.
+    # The Darwin holder scan starts under its own lock and must still run concurrently.
+    if sys.platform == "darwin":
+        from types import SimpleNamespace
+        from persistence.sqlite._state import darwinfds
+        monkeypatch.setattr(darwinfds, "threading", SimpleNamespace(**vars(threading)))
+
+
+@pytest.fixture(autouse=True)
 def _reopen_full_duplex_mic():
     """A test that drives ``_shutdown_sessions`` closes the one-way full-duplex mic fence; lower it after."""
     yield

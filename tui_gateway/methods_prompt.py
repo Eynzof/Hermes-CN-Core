@@ -296,6 +296,13 @@ def _hosted_submit_error(rid, session, hosted_task, hosted_terminal_callback, ho
     return None if valid else _err(rid, 4120, "invalid hosted room turn proof")
 
 
+def _prompt_owner_error(rid, session, params, hosted, task, callback, images):
+    from tui_gateway.agent_factory import _coordination_error
+    err = _hosted_submit_error(rid, session, task, callback, images) if hosted else _legacy_group_fence_error(
+        rid, session, params)
+    return err or _coordination_error(rid, session)
+
+
 def _legacy_group_fence_error(rid, session, params):
     """Fence direct prompts into a hosted room from older Desktop builds (they know the
     ``Group: <room-id>`` title but not the authority marker; a direct prompt would start a
@@ -908,9 +915,9 @@ def _(rid, params: dict) -> dict:
     hosted_images = params.get("_hosted_images")
     internal_hosted_submit = (
         hosted_task is not None or hosted_terminal_callback is not None or hosted_images is not None)
-    err = (
-        _hosted_submit_error(rid, session, hosted_task, hosted_terminal_callback, hosted_images)
-        if internal_hosted_submit else _legacy_group_fence_error(rid, session, params))
+    # [CN-fork] P-209: refuse before submit persists the user row or edits a busy queue.
+    err = _prompt_owner_error(rid, session, params, internal_hosted_submit, hosted_task,
+                              hosted_terminal_callback, hosted_images)
     if err is not None:
         return err
     if (limit_message := _ensure_active_session_slot(sid, session)) is not None:

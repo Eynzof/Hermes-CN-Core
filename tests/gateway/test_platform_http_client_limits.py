@@ -42,7 +42,8 @@ async def test_platform_http_client_is_ssrf_guarded_with_shared_limits():
     async def caller_hook(response):
         return None
 
-    client = platform_http_client(event_hooks={"response": [caller_hook]})
+    # [CN-fork] P-209: exercise direct connect validation even on hosts with a system HTTP proxy.
+    client = platform_http_client(event_hooks={"response": [caller_hook]}, trust_env=False)
     try:
         assert client.event_hooks["response"] == [ssrf_redirect_guard, caller_hook]
         pool = client._transport._pool

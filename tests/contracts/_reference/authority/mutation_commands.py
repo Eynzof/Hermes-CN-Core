@@ -210,9 +210,9 @@ def _model(repo: Any, session_id: str, payload: Mapping[str, Any], prepared: Pre
     snapshot, generation = _commit_policy(repo, session_id, prepared)
     chosen = prepared.values["policy"]
     model, config = chosen["model"], json.loads(chosen["config_json"])["model"]
-    row = repo._tables()["sessions"][snapshot.target]
-    row["model"] = model
-    row["model_config"] = {**(row.get("model_config") or {}), "provider": config["provider"]}
+    route = prepared.values.get("selected_route") or {**config, "model": model}
+    for sid in {session_id, snapshot.target}:
+        rows.project_selection(repo._tables()["sessions"][sid], route, clear_override=True)
     meta = repo._state().snapshot["meta"]
     key = DEFERRED_PICK_PREFIX + session_id
     level = json.loads(meta[key]).get("reasoning") if key in meta and "reasoning" not in payload else None
@@ -220,7 +220,8 @@ def _model(repo: Any, session_id: str, payload: Mapping[str, Any], prepared: Pre
         meta.pop(key, None)
     else:
         meta[key] = canonical_json({"reasoning": level})
-    return {session_id, snapshot.target}, {"model": model, "provider": config["provider"], "execution_generation": generation,
+    return {session_id, snapshot.target}, {"model": model, "provider": route.get("provider", ""), "execution_generation": generation,
+                                           **prepared.values.get("model_report", {}),
                                            **({"effort": payload["reasoning"]} if "reasoning" in payload else {})}
 
 

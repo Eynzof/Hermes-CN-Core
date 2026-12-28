@@ -22,7 +22,7 @@ def _profile(home, model, port, key):
         'provider': 'custom', 'base_url': f'http://127.0.0.1:{port}/v1', 'default': model, 'api_key': key}}))
 
 
-def _owner(home):
+def _owner(home, *, profile_id='owned'):
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
@@ -33,7 +33,7 @@ def _owner(home):
                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: None,
                              _handle_message=None)
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
-    authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
+    authority = SessionAuthority(runner, profile_id=profile_id, instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
                                  epoch=db.runtime.begin_epoch(instance_id='owner'))
     runner.session_authority = authority
     return store, runner, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})

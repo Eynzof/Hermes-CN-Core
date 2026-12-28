@@ -103,7 +103,8 @@ class AdmissionWritesMixin:
         user_message = row["payload"].get("text") if isinstance(row["payload"], dict) else None
         authority["meta"][rows._result_key(row["admission_id"])] = rows.encode(encode_result(compact_result(result, user_message=user_message)))
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+    def cancel(self, *, epoch: int, admission_id: str,
+               failure_result: Mapping[str, Any] | None = None) -> AdmissionRecord:  # [CN-fork] P-209
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -114,7 +115,10 @@ class AdmissionWritesMixin:
             if row["status"] == "started" or row["outcome"] == STEERING:
                 raise rows.stale("admission", admission_id)
             if row["status"] == "queued":
-                row.update(status="terminal", outcome="cancelled")
+                if failure_result is not None:
+                    self._store_result(authority, row, failure_result)
+                    rows.bump_revision(authority, row["target_session_id"])
+                row.update(status="terminal", outcome="failed" if failure_result is not None else "cancelled")
             return rows.record(row)
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:

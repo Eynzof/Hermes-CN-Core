@@ -82,7 +82,9 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         request_id=request_id, payload=payload, intent=intent)
     if retired is not None:
         return retired, False
-    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
+    # [CN-fork] P-209: expected_route stays in retry_input, including terminal and rehomed receipts.
+    retry = retry_input(json.loads(stored_payload))
+    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry, 'intent': intent})
     def write(conn):
         _epoch(conn, epoch)
         _session(conn, session_id)
@@ -262,7 +264,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
     return holder._execute_write(write)
 
 
-def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
+def cancel_session_input(holder, *, epoch: int, admission_id: str, failure_result=None) -> dict:
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
@@ -271,7 +273,16 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
         # A steer in transfer reads as its running claim and settles with it: as started, not cancellable.
         if row['status'] == 'started' or row['outcome'] == STEERING:
             raise AuthorityRefusal('stale_generation')
-        if row['status'] == 'queued':
+        if row['status'] == 'queued' and failure_result is not None:
+            # [CN-fork] P-209: refuse without ever starting the claim or writing a transcript boundary.
+            from ._runtime import RESULT_PREFIX
+            encoded = _json(encode_result(compact_result(failure_result)))
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
+                         (RESULT_PREFIX + admission_id, _sqlite_text(encoded)))
+            conn.execute("UPDATE session_admissions SET status='terminal',outcome='failed' WHERE admission_id=?",
+                         (admission_id,))
+            conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+        elif row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)

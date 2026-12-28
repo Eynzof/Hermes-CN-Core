@@ -81,7 +81,7 @@ async def test_adopted_legacy_tui_session_keeps_saved_route_and_runtime_settings
         config = json.loads(policy['config_json'])
         assert policy['source'] == 'tui' and policy['model'] == 'gpt-6.1-sol-900k'
         assert config['model'] == {
-            'default': 'profile-model', 'provider': 'openai-codex',
+            'default': policy['model'], 'provider': 'openai-codex',  # [CN-fork] P-209: adopted launch model
             'base_url': 'https://chatgpt.com/backend-api/codex', 'api_mode': 'codex_responses'}
         assert config['agent']['reasoning_effort'] == 'xhigh'
         assert config['agent']['service_tier'] == 'priority'

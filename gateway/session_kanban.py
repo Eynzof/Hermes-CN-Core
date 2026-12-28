@@ -245,7 +245,9 @@ def run_worker_turns(agent, frame, history):
         # The agent consumes explicit one-turn attributes, not the ContextVar: arm them exactly as
         # the in-process runner does (voice route marker + surface note on the user message).
         arm_surface_turn(agent)
-        return _run_worker_turns(agent, frame, history)
+        # [CN-fork] P-209: acquisition gate on the isolated worker execution path.
+        from gateway.route_guard.execution import managed_turn
+        return managed_turn(agent, frame, lambda: _run_worker_turns(agent, frame, history))
 
 
 @contextlib.contextmanager

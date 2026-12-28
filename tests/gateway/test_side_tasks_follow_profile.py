@@ -94,7 +94,7 @@ def test_the_chats_main_model_stays_where_it_was(tmp_path, monkeypatch):
         cfg['auxiliary']['compression']['model'] = 'smaller'
         _write(config_path, cfg)
         effective = policy.config(owner())
-        assert effective['model']['default'] == 'primary-model'
+        assert effective['model']['default'] == policy.model == 'frozen'  # [CN-fork] P-209: explicit launch model
         assert effective['model']['base_url'] == main.base_url
         assert _compress(policy, owner) == 'smaller'
 

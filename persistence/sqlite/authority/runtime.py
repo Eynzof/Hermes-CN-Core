@@ -116,7 +116,7 @@ class SQLiteSessionRuntimeRepository:
             return _runtime_picks.defer_pick(
                 self._store.holder(), epoch=epoch, key=key, digest=digest, session_id=session_id,
                 operation=pick.operation, principal_id=pick.principal_id, request_id=pick.request_id,
-                payload=dict(pick.payload), shown=pick.shown)
+                payload=dict(pick.payload), shown=pick.shown, route=pick.route)
 
     def forget_deferred_pick(self, session_id: str, *, stored: str) -> None:
         with refused():
@@ -135,10 +135,12 @@ class SQLiteSessionRuntimeRepository:
             return _runtime_picks.commit_chat_pick(self._store.holder(), epoch=epoch, key=key, digest=digest,
                                                    session_id=session_id, params=_chat_params(params), result=dict(result))
 
-    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int) -> int:
+    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int,
+                                selected_route: Mapping[str, str] | None = None) -> int:  # [CN-fork] P-209
         with refused():
             return _runtime_picks.commit_refreshed_policy(self._store.holder(), epoch=epoch, session_id=session_id,
-                                                          old=dict(old), new=dict(new), generation=generation)
+                                                          old=dict(old), new=dict(new), generation=generation,
+                                                          selected_route=selected_route)
 
     def store_viewer_close(self, epoch: int, *, session_id: str, record: str) -> None:
         with refused():

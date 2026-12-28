@@ -673,7 +673,8 @@ async def test_guarded_model_target_commits_only_with_its_confirmation_token(tmp
         before = state()
         refused, _ = await mutate({'model': 'pricey'})
         assert refused['status'] == 'confirmation_required' and 'pricey IS EXPENSIVE' in refused['confirm_message']
-        assert 'model' not in refused, 'a refusal must not read as an applied switch'
+        # [CN-fork] P-209: the refusal names the active selection, never the guarded target.
+        assert refused['model'] == refused['route']['model'] == before[2] == 'frozen'
         wrong, _ = await mutate({'model': 'pricey', 'confirm': '0' * 64})
         other, _ = await mutate({'model': 'pricey-xl', 'confirm': refused['confirm']})
         assert wrong['status'] == other['status'] == 'confirmation_required'

@@ -234,12 +234,40 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     return config
 
 
+def _canonical_policy_owned(session, *, db=None):
+    """[CN-fork] P-209: a policy-owned route may only run or change on its canonical gateway."""
+    key = (session or {}).get("session_key")
+    if not key:
+        return False
+    from pathlib import Path
+    from hermes_constants import get_hermes_home
+    from persistence_assembly import Persistence, open_persistence_reader, profile_scope, store_exists
+    handle = db or session.get("session_db") or getattr(session.get("agent"), "_session_db", None)
+    if isinstance(handle, Persistence):
+        return handle.bindings.binding_marks(handle.bindings.lineage_owner(key)).policy
+    home = Path(session.get("profile_home") or get_hermes_home())
+    if not store_exists(profile_scope(home=home)):
+        return False
+    with open_persistence_reader(home) as reader:
+        return reader.bindings.binding_marks(reader.bindings.lineage_owner(key)).policy
+
+
+def _coordination_error(rid, session):
+    from tui_gateway.server import _err
+    if _canonical_policy_owned(session):
+        return _err(rid, 4001, "runtime_coordination_required", {"reason": "runtime_coordination_required"})
+    return None
+
+
 def _persist_live_session_runtime(session: dict | None) -> None:
     """Persist active session runtime so future resumes restore the same footer."""
     live = _live_session_agent_db(session)
     if live is None or session is None:
         return
     agent, session_key, db = live
+    if _canonical_policy_owned(session, db=db):
+        from persistence.core.errors import AuthorityRefusal
+        raise AuthorityRefusal("runtime_coordination_required")
     from persistence.conversation.sessions import ReplaceSessionConfig
     try:
         with _persistence_for(db) as persistence:

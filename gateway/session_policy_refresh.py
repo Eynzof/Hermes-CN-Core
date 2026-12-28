@@ -159,9 +159,17 @@ def _prepare(authority, session_id, mcp_only=False, adopt_only=False):
         from gateway.session_local_migration import desktop_bot_chat, follow_bot_chat
         base = desktop_bot_chat(authority, session_id, follow_bot_chat(authority, session_id, old, live, picked))
     if adopt_only:
-        return None if base is old else (stored, old, base, {}, set(), generation)
-    policy, secrets, replaced = refreshed_policy(base, live, terminal, picked=picked, mcp_only=mcp_only)
-    return None if policy is old else (stored, old, policy, secrets, replaced, generation)
+        policy, secrets, replaced = base, {}, set()
+    else:
+        policy, secrets, replaced = refreshed_policy(base, live, terminal, picked=picked, mcp_only=mcp_only)
+    if policy is old:
+        return None
+    # [CN-fork] P-209: derive the row from the same off-loop read that supplied the new settings.
+    from gateway.route_guard.view import resolve_effective_session_route
+    from gateway.session_policy import present_sections
+    profile = present_sections(live) if policy.followed_sections else None
+    selected = resolve_effective_session_route(session_id, policy, profile)
+    return stored, old, policy, secrets, replaced, generation, selected
 
 
 def _rebind(authority, session_id, old, policy, fresh, replaced):
@@ -227,7 +235,7 @@ async def _commit_refresh(authority, ref, mcp_only, adopt_only=False):
     if prepared is None:
         pending.discard(ref.session_id)
         return False
-    stored, old, policy, secrets, replaced, generation = prepared
+    stored, old, policy, secrets, replaced, generation, selected = prepared
     if (policy.follows_profile and not old.follows_profile) or policy.platform != old.platform:
         pending.add(ref.session_id)  # until this commit lands
     moved = json.loads(policy.terminal_json) != json.loads(old.terminal_json)
@@ -237,8 +245,8 @@ async def _commit_refresh(authority, ref, mcp_only, adopt_only=False):
     # stored policy ahead of the live one (restore_local_session refuses that pair).
     await tracked_write(authority, partial(authority_persistence(authority).runtime.commit_refreshed_policy,
                                            authority.epoch, session_id=ref.session_id, old=stored,
-                                           new=asdict(policy), generation=generation),
-                        then=lambda _generation: _publish(authority, ref, moved))
+                                           new=asdict(policy), generation=generation, selected_route=selected),
+                        then=lambda _generation: _publish(authority, ref, moved, policy=policy))
     pending.discard(ref.session_id)
     return True
 
@@ -288,7 +296,7 @@ def drop_session_terminal(authority, ref):
         cleanup_vm(key)
 
 
-async def _publish(authority, ref, moved=False):
+async def _publish(authority, ref, moved=False, *, policy=None):
     from gateway.session_local import publish_local_policy, publish_local_session_info
     if moved:  # before the drain can run a turn on the new binding with the old environment
         try:
@@ -297,7 +305,7 @@ async def _publish(authority, ref, moved=False):
             # Unpublished, restore refuses the stored/live pair and a retry sees nothing moved.
             logger.warning('Session %s refreshed without dropping its terminal environment', ref.session_id,
                            exc_info=True)
-    publish_local_policy(authority, ref.session_id)
+    publish_local_policy(authority, ref.session_id, policy=policy)
     # A drain that ran during the off-loop commit saw the new stored policy beside the old live one and
     # paused; with both equal again, anything admitted meanwhile runs.
     authority._schedule(ref)

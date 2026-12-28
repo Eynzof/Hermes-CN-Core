@@ -752,6 +752,9 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             if record is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
             session = record.as_session_row()
+        # [CN-fork] P-209: read only the selected profile's receipt and current config.
+        from gateway.route_guard.snapshot import stored_fields
+        session.update(stored_fields(store, sid))
         # Always stamp the owner: unowned default-profile rows made multi-profile
         # clients resolve them to whichever gateway happened to be active.
         session["profile"] = _serving_profile(profile)

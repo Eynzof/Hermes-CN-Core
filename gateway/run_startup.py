@@ -31,6 +31,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
+from gateway.run_adapters_recovery import adapter_has_fatal_error, adapter_live_status_fields
 from gateway.run_shutdown import _log_suppressed, _send_error
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
@@ -1335,17 +1336,16 @@ class GatewayStartupMixin:
                     platform, adapter, platform_config, str(exc), startup_retryable_errors
                 )
                 continue
-            if outcome == "ok":
+            if outcome == "ok" and not adapter_has_fatal_error(adapter):
                 self._publish_primary_adapter(platform, adapter)
                 connected_count += 1
-                # connect() may return True on a degraded (unconfirmed) receive path; don't stamp "connected".
-                _degraded = adapter.send_path_degraded
+                # connect() may return True while awaiting initial receive confirmation (connecting)
+                # or on a degraded receive path (retrying); never stamp "connected" prematurely.
+                _state, _err_code, _err_msg = adapter_live_status_fields(adapter)
                 self._update_platform_runtime_status(
-                    platform.value, platform_state="retrying" if _degraded else "connected",
-                    error_code=adapter.DEGRADED_STATUS_CODE if _degraded else None,
-                    error_message=adapter.DEGRADED_STATUS_MESSAGE if _degraded else None,
+                    platform.value, platform_state=_state, error_code=_err_code, error_message=_err_msg,
                 )
-                logger.info("\u2713 %s connected%s", platform.value, " (degraded)" if _degraded else "")
+                logger.info("\u2713 %s %s", platform.value, _state)
                 continue
             # outcome == "failed"
             logger.warning("\u2717 %s failed to connect", platform.value)

@@ -1101,3 +1101,33 @@ def test_windows_cmd_exe_still_excludes_utility_subcommands_and_remote_leaders()
     for cmd in excluded:
         assert classify_cli_delegation(cmd) is None, f"expected None for {cmd!r}"
 
+
+def test_unquoted_windows_drive_and_unc_paths_classify_and_preserve_posix_escaping():
+    """[CN-fork] P-213 R2 (P1-4): unquoted Windows X:\\ and \\\\server\\share paths survive POSIX tokenization."""
+    cases = [
+        (r'C:\Users\foo\codex.cmd exec test', "codex", "exec", "test", None),
+        (r'C:\Users\foo\AppData\Roaming\npm\claude.exe -p "fix \"quotes\""', "claude-code", "print", 'fix "quotes"', None),
+        (r'C:\Tools\dsh.exe headless --json "inspect repo"', "dsh", "headless", "inspect repo", None),
+        (r"C:\Users\foo\gemini.cmd -p 'review diff' -o stream-json", "gemini", "print", "review diff", None),
+        (r'\\server\share\bin\codex.cmd exec --json test', "codex", "exec", "test", None),
+        (r'\\server\share\bin\CLAUDE.EXE -p test', "claude-code", "print", "test", None),
+        (r'cd C:\Users\foo\repo && C:\Users\foo\codex.cmd exec test', "codex", "exec", "test", r"C:\Users\foo\repo"),
+        (r'echo foo\ bar && claude -p "hello \"world\""', "claude-code", "print", 'hello "world"', None),
+    ]
+    for cmd, agent, mode, prompt, workdir in cases:
+        spec = classify_cli_delegation(cmd)
+        assert spec is not None, f"expected delegation for {cmd!r}"
+        assert spec.agent == agent, cmd
+        assert spec.mode == mode, cmd
+        assert spec.prompt_excerpt == prompt, cmd
+        assert spec.workdir == workdir, cmd
+
+    excluded_win_paths = [
+        r"C:\Users\foo\codex.cmd login",
+        r"C:\Users\foo\CLAUDE.EXE doctor",
+        r"C:\Tools\dsh.exe plugin list",
+        r"C:\Users\foo\gemini.cmd mcp list",
+        r"C:\Windows\System32\OpenSSH\ssh.exe host C:\Users\foo\codex.cmd exec test",
+    ]
+    for cmd in excluded_win_paths:
+        assert classify_cli_delegation(cmd) is None, f"expected None for {cmd!r}"

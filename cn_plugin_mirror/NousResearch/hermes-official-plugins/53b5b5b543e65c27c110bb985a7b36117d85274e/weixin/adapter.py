@@ -59,6 +59,7 @@ EP_GET_UPDATES, EP_SEND_MESSAGE, EP_SEND_TYPING = "ilink/bot/getupdates", "ilink
 EP_GET_CONFIG, EP_GET_UPLOAD_URL = "ilink/bot/getconfig", "ilink/bot/getuploadurl"
 EP_GET_BOT_QR, EP_GET_QR_STATUS = "ilink/bot/get_bot_qrcode", "ilink/bot/get_qrcode_status"
 LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000, 15_000, 10_000, 35_000
+POLL_CONNECT_TIMEOUT_SECONDS = 10.0
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
@@ -79,7 +80,7 @@ _FENCE_RE = re.compile(r"^```([^\n`]*)\s*$")
 
 def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Optional[str]) -> bool:
     """Recognize stale-session variants of iLink's ``-2`` response, not real rate limits."""
-    return (ret == RATE_LIMIT_ERRCODE or errcode == RATE_LIMIT_ERRCODE) and (errmsg or "").lower() in {
+    return (ret == RATE_LIMIT_ERRCODE or errcode == RATE_LIMIT_ERRCODE) and isinstance(errmsg, str) and errmsg.lower() in {
         "unknown error",
         "prepare failed",
     }
@@ -130,6 +131,23 @@ def _new_session(**kwargs: Any) -> aiohttp.ClientSession:
     return aiohttp.ClientSession(trust_env=gateway_trust_env(), connector=_make_ssl_connector(), **kwargs)
 
 
+def _new_poll_session() -> Any:
+    """Create a poll session with a bounded TCP/proxy connect timeout and unbounded read timeout.
+
+    Connection-phase stalls raise ``aiohttp.ConnectionTimeoutError`` (an ``aiohttp.ClientError``)
+    instead of stalling until ``asyncio.wait_for`` and looking like a normal idle long-poll timeout.
+    """
+    assert aiohttp is not None
+    return _new_session(
+        timeout=aiohttp.ClientTimeout(
+            total=None,
+            connect=POLL_CONNECT_TIMEOUT_SECONDS,
+            sock_connect=POLL_CONNECT_TIMEOUT_SECONDS,
+            sock_read=None,
+        )
+    )
+
+
 def check_weixin_requirements() -> bool:
     return AIOHTTP_AVAILABLE and CRYPTO_AVAILABLE
 
@@ -139,20 +157,76 @@ def _safe_id(value: Optional[str], keep: int = 8) -> str:
     return raw[:keep] if raw else "?"
 
 
-_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
-_KV_TOKEN_RE = re.compile(r"\b(access_token|token)\s*[:=]\s*[^\s&;,\"']+", re.IGNORECASE)
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
+_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[^\s,\"';}&]+", re.IGNORECASE)
+_KV_TOKEN_RE = re.compile(
+    r'(["\']?\b(?:access_token|token|authorization)\b["\']?\s*[:=]\s*["\']?)[^\s&;,"\'}]+',
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)[^/\s]+@", re.IGNORECASE)
 
 
-def _sanitize_error_detail(detail: str, *, token: str = "") -> str:
-    """Return a concise single-line poll error reason with tokens and proxy credentials redacted."""
+def _redact_token_fragments(text: str, token: str, *, min_len: int = 8) -> str:
+    """Redact *token* and any contiguous fragment of length >= *min_len* (e.g. a mid-token truncated 502 echo)."""
+    if not token or not text:
+        return text
+    text = text.replace(token, "[redacted]")
+    if len(token) < min_len:
+        return text
+    for off in range(len(token) - min_len + 1):
+        anchor = token[off : off + min_len]
+        pos = text.find(anchor)
+        while pos != -1:
+            t_start, s_start = off, pos
+            while t_start > 0 and s_start > 0 and text[s_start - 1] == token[t_start - 1]:
+                t_start -= 1
+                s_start -= 1
+            t_end, s_end = off + min_len, pos + min_len
+            while t_end < len(token) and s_end < len(text) and text[s_end] == token[t_end]:
+                t_end += 1
+                s_end += 1
+            text = text[:s_start] + "[redacted]" + text[s_end:]
+            pos = text.find(anchor, s_start + len("[redacted]"))
+    return text
+
+
+def _sanitize_error_detail(detail: str, *, token: str = "", max_len: int = 200) -> str:
+    """Sanitize full *detail* (tokens, truncated token slices, URL userinfo, Bearer/KV) BEFORE truncating."""
     text = re.sub(r"\s+", " ", str(detail or "")).strip()
     if token:
-        text = text.replace(token, "[redacted]")
+        text = _redact_token_fragments(text, token)
     text = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
     text = _BEARER_TOKEN_RE.sub("Bearer [redacted]", text)
-    text = _KV_TOKEN_RE.sub(r"\1=[redacted]", text)
-    return text[:200] or "poll error"
+    text = _KV_TOKEN_RE.sub(r"\1[redacted]", text)
+    return text[:max_len] or "poll error"
+
+
+def _safe_int_code(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _is_zero_or_none(value: Any) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0)
+
+
+class _ILinkHTTPError(RuntimeError):
+    """Non-2xx HTTP response from iLink API (carries status code and sanitized preview)."""
+
+    def __init__(self, method: str, endpoint: str, status: int, body_preview: str = ""):
+        self.method = method
+        self.endpoint = endpoint
+        self.status = status
+        msg = f"iLink {method} {endpoint} HTTP {status}"
+        if body_preview:
+            msg = f"{msg}: {body_preview}"
+        super().__init__(msg)
+
+
+class _PollPayloadError(ValueError):
+    """Malformed getUpdates payload shape carrying a bounded static reason label."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
 
 
 def _pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
@@ -300,13 +374,15 @@ def _guess_chat_type(message: dict[str, Any], account_id: str) -> tuple[str, str
 # "Timeout context manager should be used inside a task" under run_coroutine_threadsafe() from cron.
 async def _api_request(
     session: aiohttp.ClientSession, method: str, *, base_url: str, endpoint: str, headers: dict[str, str], timeout_ms: int, body: Optional[str] = None,
+    token: Optional[str] = None,
 ) -> dict[str, Any]:
     async def _do() -> dict[str, Any]:
         kwargs = {"data": body} if body is not None else {}
         async with getattr(session, method.lower())(f"{base_url.rstrip('/')}/{endpoint}", headers=headers, **kwargs) as response:
             raw = await response.text()
             if not response.ok:
-                raise RuntimeError(f"iLink {method} {endpoint} HTTP {response.status}: {raw[:200]}")
+                preview = _sanitize_error_detail(raw, token=token or "", max_len=200) if raw.strip() else ""
+                raise _ILinkHTTPError(method, endpoint, response.status, preview)
             return json.loads(raw)
     return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
@@ -315,7 +391,10 @@ async def _api_post(
     session: aiohttp.ClientSession, *, base_url: str, endpoint: str, payload: dict[str, Any], token: Optional[str], timeout_ms: int,
 ) -> dict[str, Any]:
     body = json.dumps({**payload, "base_info": {"channel_version": CHANNEL_VERSION}}, ensure_ascii=False, separators=(",", ":"))
-    return await _api_request(session, "POST", base_url=base_url, endpoint=endpoint, headers=_headers(token, body), timeout_ms=timeout_ms, body=body)
+    return await _api_request(
+        session, "POST", base_url=base_url, endpoint=endpoint, headers=_headers(token, body),
+        timeout_ms=timeout_ms, body=body, token=token,
+    )
 
 
 async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: str, timeout_ms: int) -> dict[str, Any]:
@@ -326,7 +405,11 @@ async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: s
 async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: str, sync_buf: str, timeout_ms: int) -> dict[str, Any]:
     try:
         return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPDATES, payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms)
-    except TimeoutError:
+    except TimeoutError as exc:
+        # Connection-phase / aiohttp client timeouts (e.g. aiohttp.ConnectionTimeoutError,
+        # ServerTimeoutError) are transport failures, NOT normal idle long-poll expiry.
+        if aiohttp is not None and isinstance(exc, aiohttp.ClientError):
+            raise
         return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
 
@@ -886,8 +969,46 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return [str(item).strip() for item in items if str(item).strip()]
 
     @property
+    def connect_pending(self) -> bool:
+        return (
+            bool(getattr(self, "_running", False))
+            and not getattr(self, "_poll_confirmed", False)
+            and not getattr(self, "_poll_degraded", False)
+            and getattr(self, "_fatal_error_message", None) is None
+        )
+
+    @property
     def send_path_degraded(self) -> bool:
-        return not getattr(self, "_poll_confirmed", False) or bool(getattr(self, "_poll_degraded", False))
+        return bool(getattr(self, "_poll_degraded", False))
+
+    def _safe_poll_exception_reason(self, exc: BaseException) -> str:
+        """Classify a poll exception into a bounded safe category (never echoing raw HTTP bodies or credentials)."""
+        token = getattr(self, "_token", "")
+        if isinstance(exc, _ILinkHTTPError):
+            return f"HTTP {exc.status}"
+        if isinstance(exc, _PollPayloadError):
+            return f"invalid response ({exc.reason})"
+        if isinstance(exc, json.JSONDecodeError):
+            return "invalid JSON response"
+        shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, trust_env=gateway_trust_env()))
+        if shown:
+            return _sanitize_error_detail(shown, token=token)
+        if aiohttp is not None:
+            if isinstance(exc, aiohttp.ConnectionTimeoutError):
+                return "connection timeout"
+            if isinstance(exc, aiohttp.ServerTimeoutError):
+                return "server timeout"
+            if isinstance(exc, aiohttp.ClientProxyConnectionError):
+                return "proxy connection error"
+            if isinstance(exc, aiohttp.ClientConnectorError):
+                return "connection error"
+            if isinstance(exc, aiohttp.ClientError):
+                return f"network error ({type(exc).__name__})"
+        if isinstance(exc, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(exc, OSError):
+            return f"network error ({type(exc).__name__})"
+        return type(exc).__name__
 
     def _mark_poll_connected(self) -> None:
         if not self._running or getattr(self, "_fatal_error_message", None) is not None:
@@ -924,7 +1045,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 return False
         except Exception as exc:
             logger.debug("[%s] Token lock unavailable (non-fatal): %s", self.name, exc)
-        self._poll_session = _new_session()
+        self._poll_session = _new_poll_session()
         # total=None disables aiohttp's ClientTimeout so send() works via run_coroutine_threadsafe() from cron;
         # _api_post/_api_get enforce timeouts with asyncio.wait_for() instead.
         self._send_session = _new_session(timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None))
@@ -988,11 +1109,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         while self._running:
             try:
                 response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms)
+                if not isinstance(response, dict):
+                    raise _PollPayloadError("invalid_response_type")
                 suggested_timeout = response.get("longpolling_timeout_ms")
-                if isinstance(suggested_timeout, int) and suggested_timeout > 0:
+                if isinstance(suggested_timeout, int) and not isinstance(suggested_timeout, bool) and suggested_timeout > 0:
                     timeout_ms = suggested_timeout
                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
-                if ret not in {0, None} or errcode not in {0, None}:
+                if not _is_zero_or_none(ret) or not _is_zero_or_none(errcode):
                     if _is_session_expired(response, ret, errcode):
                         logger.error("[%s] Session expired; marking adapter fatal and stopping poll loop", self.name)
                         self._poll_degraded = False
@@ -1006,28 +1129,30 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     if not self._running:
                         break
                     consecutive_failures += 1
-                    errmsg = str(response.get("errmsg") or response.get("msg") or "").strip()
-                    safe_errmsg = _sanitize_error_detail(errmsg, token=self._token) if errmsg else ""
-                    logger.warning("[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)", self.name, ret, errcode,
-                                   safe_errmsg, consecutive_failures, MAX_CONSECUTIVE_FAILURES)
+                    ret_code, err_code = _safe_int_code(ret), _safe_int_code(errcode)
+                    parts = [
+                        p for p in (
+                            f"ret={ret_code}" if ret_code not in {0, None} else "",
+                            f"errcode={err_code}" if err_code not in {0, None} else "",
+                        ) if p
+                    ]
+                    summary = ", ".join(parts) if parts else "invalid_error_code"
+                    logger.warning("[%s] getUpdates failed (%s) (%d/%d)", self.name, summary,
+                                   consecutive_failures, MAX_CONSECUTIVE_FAILURES)
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        parts = [
-                            p for p in (
-                                f"ret={ret}" if ret not in {0, None} else "",
-                                f"errcode={errcode}" if errcode not in {0, None} else "",
-                                safe_errmsg,
-                            ) if p
-                        ]
-                        self._mark_poll_retrying(f"getUpdates failed ({', '.join(parts)})" if parts else "getUpdates failed")
+                        self._mark_poll_retrying(f"getUpdates failed ({summary})")
                     consecutive_failures = await backoff()
                     continue
+                msgs = response.get("msgs")
+                if msgs is not None and (not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs)):
+                    raise _PollPayloadError("invalid_msgs_field")
                 consecutive_failures = 0
                 if not self._running:
                     break
                 self._mark_poll_connected()
                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
-                for message in response.get("msgs") or []:
+                for message in msgs or []:
                     asyncio.create_task(self._process_message_safe(message))
                 # atomic_json_write fsyncs + renames: persist off the loop, and only when the cursor
                 # moved (an empty long-poll echoes the same buffer back every cycle).
@@ -1040,11 +1165,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if not self._running:
                     break
                 consecutive_failures += 1
-                shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, trust_env=gateway_trust_env()))
-                safe_exc = _sanitize_error_detail(shown or str(exc) or type(exc).__name__, token=self._token)
-                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, safe_exc)
+                safe_reason = self._safe_poll_exception_reason(exc)
+                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, safe_reason)
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                    self._mark_poll_retrying(safe_exc)
+                    self._mark_poll_retrying(safe_reason)
                 consecutive_failures = await backoff()
                 if consecutive_failures == 0:
                     # Full failure streak: recycle the session. Failed connects through a local proxy (e.g.
@@ -1061,7 +1185,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """Swap in a fresh ``_poll_session`` *then* close the old one, so concurrent tasks never see a closed session."""
         if not self._running or aiohttp is None:
             return
-        old, self._poll_session = self._poll_session, _new_session()
+        old, self._poll_session = self._poll_session, _new_poll_session()
         if old is not None and not old.closed:
             try:
                 await old.close()

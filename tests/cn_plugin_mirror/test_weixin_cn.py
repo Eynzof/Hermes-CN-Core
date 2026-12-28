@@ -192,10 +192,11 @@ def test_connect_stays_connecting_until_first_valid_poll(monkeypatch, tmp_path):
         assert ok is True
         await asyncio.wait_for(first_poll_started.wait(), timeout=2.0)
 
-        # Before the first valid poll completes, status is connecting (never connected) and degraded is True
-        # so GatewayRunner does not overwrite it to connected.
+        # Before the first valid poll completes (0 failures), status is connecting (never connected or retrying)
+        # with connect_pending=True and send_path_degraded=False so GatewayRunner keeps "connecting".
         assert [e["platform_state"] for e in status_events] == ["connecting"]
-        assert adapter.send_path_degraded is True
+        assert adapter.connect_pending is True
+        assert adapter.send_path_degraded is False
 
         poll_gate.set()
         await asyncio.wait_for(second_poll_started.wait(), timeout=2.0)
@@ -203,6 +204,7 @@ def test_connect_stays_connecting_until_first_valid_poll(monkeypatch, tmp_path):
         assert status_events[-1]["platform_state"] == "connected"
         assert status_events[-1]["error_code"] is None
         assert status_events[-1]["error_message"] is None
+        assert adapter.connect_pending is False
         assert adapter.send_path_degraded is False
 
         await adapter.disconnect()
@@ -315,4 +317,180 @@ def test_expired_session_after_connected_still_marks_fatal_and_stops(monkeypatch
     state_events = [e for e in events if e["context"] != "_sleep"]
     assert [e["platform_state"] for e in state_events] == ["connected", "fatal"]
 
+
+# --- [CN-fork] P-213 R2 (P1-1 / P1-2): connect-timeout, malformed payload, zero-leak redaction ------------------
+
+
+def test_connection_timeout_does_not_mark_connected_and_transitions_to_retrying(monkeypatch):
+    """P-213 R2 (P1-1): aiohttp.ConnectionTimeoutError / ServerTimeoutError must fail and enter retrying, never connected."""
+    import aiohttp
+    import pytest
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+
+    async def connect_timeout_post(*args, **kwargs):
+        raise aiohttp.ConnectionTimeoutError("connect to ilink timed out")
+
+    monkeypatch.setattr(weixin, "_api_post", connect_timeout_post)
+    with pytest.raises(aiohttp.ConnectionTimeoutError):
+        asyncio.run(
+            weixin._get_updates(object(), base_url=weixin.ILINK_BASE_URL, token="t", sync_buf="b", timeout_ms=100)
+        )
+
+    async def server_timeout_post(*args, **kwargs):
+        raise aiohttp.ServerTimeoutError("server connect timed out")
+
+    monkeypatch.setattr(weixin, "_api_post", server_timeout_post)
+    with pytest.raises(aiohttp.ServerTimeoutError):
+        asyncio.run(
+            weixin._get_updates(object(), base_url=weixin.ILINK_BASE_URL, token="t", sync_buf="b", timeout_ms=100)
+        )
+
+    # Drive real _get_updates inside _poll_loop across 3 consecutive connect timeouts.
+    adapter = _adapter(weixin)
+    adapter._poll_session = _FakeSession()
+    events: list[dict] = []
+    sleeps: list[float] = []
+    calls = 0
+
+    async def scripted_api_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise aiohttp.ConnectionTimeoutError("connect timed out")
+        adapter._running = False
+        return {"ret": 0, "msgs": []}
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    async def fake_recycle():
+        return None
+
+    monkeypatch.setattr(weixin, "_api_post", scripted_api_post)
+    monkeypatch.setattr(weixin, "_load_sync_buf", lambda *a, **k: "")
+    monkeypatch.setattr(weixin, "_save_sync_buf", lambda *a, **k: None)
+    monkeypatch.setattr(weixin.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(type(adapter), "name", property(lambda self: "Weixin"), raising=False)
+    monkeypatch.setattr(adapter, "_recycle_poll_session", fake_recycle, raising=False)
+    monkeypatch.setattr(
+        adapter, "_write_runtime_status_safe", lambda ctx, **kw: events.append({"context": ctx, **kw}), raising=False
+    )
+
+    asyncio.run(adapter._poll_loop())
+    assert [e["platform_state"] for e in events] == ["retrying"]
+    assert events[0]["error_code"] == "weixin_poll_error"
+    assert sleeps == [weixin.RETRY_DELAY_SECONDS, weixin.RETRY_DELAY_SECONDS, weixin.BACKOFF_DELAY_SECONDS]
+    assert adapter.send_path_degraded is True
+
+
+def test_malformed_poll_response_does_not_reset_streak_or_mark_connected(monkeypatch):
+    """P-213 R2 (P1-1): malformed msgs / non-dict response / bool ret must count as failure without clearing streak."""
+    weixin = load_mirror_plugin("weixin", "adapter")
+    outcomes = [
+        ConnectionRefusedError("down-1"),
+        ConnectionRefusedError("down-2"),
+        {"ret": 0, "msgs": 1},
+        ["unexpected-list"],
+        {"ret": False, "msgs": []},
+        {"ret": 0, "msgs": []},
+    ]
+    adapter, events, sleeps, notified, _recycled = _run_poll_with_status(monkeypatch, weixin, outcomes)
+
+    assert notified == []
+    # 3rd iteration ({"ret": 0, "msgs": 1}) must complete the 3-failure streak (30s backoff) and publish retrying.
+    assert sleeps[:3] == [weixin.RETRY_DELAY_SECONDS, weixin.RETRY_DELAY_SECONDS, weixin.BACKOFF_DELAY_SECONDS]
+    state_events = [e for e in events if e["context"] != "_sleep"]
+    assert [e["platform_state"] for e in state_events] == ["retrying", "connected"]
+    assert state_events[0]["error_code"] == "weixin_poll_error"
+
+
+def test_502_truncated_token_socks5_and_string_errcode_never_leak_to_status_or_logs(monkeypatch, caplog):
+    """P-213 R2 (P1-2): 502 half-truncated token, SOCKS5 credentials, and string errcode never leak into status or logs."""
+    import logging
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+    secret = "wx_tok_0123456789abcdef_ABCDEF0123456789_secret_tail_9988776655"
+    # Place token across the 200-byte boundary so naive raw[:200] slices right through the middle of secret.
+    body_with_half_token = ("X" * 165) + secret[:44] + " trailing-html"
+
+    class _FakeResp:
+        ok = False
+        status = 502
+
+        async def text(self):
+            return body_with_half_token
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeHttpSession:
+        closed = False
+
+        def post(self, *args, **kwargs):
+            return _FakeResp()
+
+        async def close(self):
+            self.closed = True
+
+    # 1) Direct _api_post HTTP 502 must sanitize BEFORE truncating so no 12+ char secret slice survives in exception.
+    err_seen = None
+    try:
+        asyncio.run(
+            weixin._api_post(
+                _FakeHttpSession(),
+                base_url=weixin.ILINK_BASE_URL,
+                endpoint=weixin.EP_GET_UPDATES,
+                payload={"get_updates_buf": ""},
+                token=secret,
+                timeout_ms=1000,
+            )
+        )
+    except Exception as exc:
+        err_seen = exc
+    assert err_seen is not None
+    assert secret[:12] not in str(err_seen)
+    assert secret[12:24] not in str(err_seen)
+
+    # 2) Drive _poll_loop with: 3x HTTP 502 (half-token), 3x SOCKS5 error, 3x spoofed string errcode/errmsg.
+    socks_url = "socks5://wxuser:socks5pass99@127.0.0.1:1080"
+    monkeypatch.setenv("HTTPS_PROXY", socks_url)
+    outcomes = [
+        err_seen,
+        err_seen,
+        err_seen,
+        OSError(f"proxy connect failed via {socks_url} with {secret[:36]}"),
+        OSError(f"proxy connect failed via {socks_url} with {secret[:36]}"),
+        OSError(f"proxy connect failed via {socks_url} with {secret[:36]}"),
+        {"ret": "raw-ret-secret-111", "errcode": f"fake-err-{secret[:32]}", "errmsg": f"raw-body-{secret[:36]}"},
+        {"ret": "raw-ret-secret-111", "errcode": f"fake-err-{secret[:32]}", "errmsg": f"raw-body-{secret[:36]}"},
+        {"ret": "raw-ret-secret-111", "errcode": f"fake-err-{secret[:32]}", "errmsg": f"raw-body-{secret[:36]}"},
+    ]
+    with caplog.at_level(logging.WARNING):
+        _adapter_inst, events, _sleeps, _notified, _recycled = _run_poll_with_status(
+            monkeypatch, weixin, outcomes, token=secret
+        )
+
+    retrying_msgs = [e["error_message"] for e in events if e.get("platform_state") == "retrying"]
+    assert len(retrying_msgs) == 3
+    assert "HTTP 502" in retrying_msgs[0]
+
+    combined = "\n".join(retrying_msgs) + "\n" + caplog.text
+    for forbidden in (
+        secret,
+        secret[:12],
+        secret[12:24],
+        secret[24:36],
+        "XXXX",
+        "trailing-html",
+        "socks5pass99",
+        "wxuser",
+        "raw-ret-secret-111",
+        "fake-err-",
+        "raw-body-",
+    ):
+        assert forbidden not in combined, f"leaked {forbidden!r} in status/logs: {combined!r}"
 

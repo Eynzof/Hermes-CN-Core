@@ -158,3 +158,39 @@ def test_profile_switch_uses_the_largest_affected_group_context(home, group_toke
         assert _profile_model(home) == old_model
         assert _configure({**target, "confirm_expensive_model": True})["applied"]["model"] is True
     assert _profile_model(home) == new_model
+
+
+def test_profiles_configure_guard_enforces_allow_network_false_on_cold_cache(home, monkeypatch):
+    """[CN-fork] P-213 R2: profiles.configure selection guard stays offline on cold pricing caches."""
+    from agent import model_metadata, model_metadata_http, models_dev
+
+    monkeypatch.setattr(model_metadata, "_model_metadata_cache", {})
+    monkeypatch.setattr(model_metadata, "_model_metadata_cache_time", 0.0)
+    monkeypatch.setattr(models_dev, "_models_dev_cache", {})
+    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 0.0)
+    monkeypatch.setattr(models_dev, "_models_dev_retry_after", 0.0)
+
+    http_calls: list[tuple[str, tuple, dict]] = []
+
+    def _forbid_metadata_http(*args, **kwargs):
+        http_calls.append(("model_metadata_http.get", args, kwargs))
+        raise RuntimeError("offline: model_metadata_http.get blocked by P-028")
+
+    def _forbid_models_dev_http(*args, **kwargs):
+        http_calls.append(("models_dev.requests.get", args, kwargs))
+        raise RuntimeError("offline: models_dev.requests.get blocked by P-028")
+
+    monkeypatch.setattr(model_metadata_http, "get", _forbid_metadata_http)
+    monkeypatch.setattr(models_dev.requests, "get", _forbid_models_dev_http)
+
+    # Cold-cache unpriced OpenRouter pick must complete with 0 outbound HTTP pricing calls.
+    unpriced = _configure({"model": "unpriced/cold-cache-probe-p213", "provider": "openrouter"})
+    assert not unpriced.get("confirm_required")
+    assert unpriced["applied"].get("model") is True
+    assert http_calls == []
+
+    # Known expensive model still prompts offline with 0 HTTP calls.
+    expensive = _configure({"model": "openai/gpt-5.5-pro", "provider": "openrouter"})
+    assert expensive.get("confirm_required") is True
+    assert "EXPENSIVE MODEL WARNING" in (expensive.get("confirm_message") or "")
+    assert http_calls == []

@@ -1958,21 +1958,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def set_fatal_error_handler(self, handler: "Callable[[BasePlatformAdapter], Awaitable[None] | None]") -> None:
         self._fatal_error_handler = handler
 
-    #: Published when an adapter is installed and running but its receive
-    #: path is not yet confirmed (e.g. Telegram polling has not proven a
-    #: getUpdates round-trip). Same ``retrying`` platform_state the runner
-    #: uses for queued reconnects, so readers see "not delivering" (#101391).
+    #: Published when an adapter is running with an unconfirmed/degraded receive path (same ``retrying``
+    #: state as queued reconnects, #101391). ``DEGRADED_STATUS_CODE`` names the cause when set.
     DEGRADED_STATUS_MESSAGE = "connected but not yet confirmed active; recovering in background"
-    #: ``error_code`` published with it; an adapter whose degraded state has a named cause sets one.
     DEGRADED_STATUS_CODE: Optional[str] = None
 
     @property
-    def send_path_degraded(self) -> bool:
-        """True while connect() succeeded but delivery is not confirmed.
+    def connect_pending(self) -> bool:
+        """True while connect() succeeded and awaits initial receive-path confirmation (0 failures → ``connecting``)."""
+        return False
 
-        Adapters with a separately-proven receive path override this; the
-        default adapter is either connected or not.
-        """
+    @property
+    def send_path_degraded(self) -> bool:
+        """True while connect() succeeded but delivery is degraded; adapters with a separately-proven
+        receive path override this (default: False)."""
         return False
 
     def _mark_connected(self, *, listener_base: Optional[str] = None) -> None:

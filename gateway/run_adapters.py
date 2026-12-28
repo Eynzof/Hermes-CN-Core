@@ -32,6 +32,8 @@ from gateway.run_adapters_recovery import (
     _SecondaryConnectBatch,
     _StagedProfileAdapter,
     _adapter_unavailable_message,
+    adapter_has_fatal_error,
+    adapter_live_status_fields,
     discount_suspended_wait,
 )
 from gateway.adapter_cancel import contain_adapter_cancel  # [CN-fork] P-134 (#266)
@@ -875,7 +877,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 logger.info("Reconnect %s: superseded by a configuration change, discarding", platform.value)
                 await _dispose_unused_adapter(adapter)
                 return
-            if success:
+            if success and not adapter_has_fatal_error(adapter):
                 await self._install_reconnected_adapter(platform, adapter)
             elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
                 self._mark_platform_fatal(platform.value, adapter)
@@ -932,23 +934,26 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""
+        if adapter_has_fatal_error(adapter):
+            await self._safe_adapter_disconnect(adapter, platform)
+            _retryable = getattr(adapter, "fatal_error_retryable", True) is not False
+            if not _retryable:
+                self._failed_platforms.pop(platform, None)  # ty: ignore[missing-attribute]
+            self._update_platform_runtime_status(  # ty: ignore[missing-attribute]
+                platform.value, platform_state="retrying" if _retryable else "fatal",
+                error_code=getattr(adapter, "fatal_error_code", None),
+                error_message=getattr(adapter, "fatal_error_message", None),
+            )
+            return
         self._publish_primary_adapter(platform, adapter)
         self.delivery_router.adapters = self.adapters
         hand_over_held_inbound(self._failed_platforms.pop(platform).get("predecessor"), adapter)
-        # connect() returning True does not mean the receive path is confirmed -- Telegram's degraded
-        # reconnect returns True so the gateway stays up while its own ladder retries. Stamping "connected"
-        # here would undo the adapter's accurate status.
-        _degraded = adapter.send_path_degraded
+        _state, _err_code, _err_msg = adapter_live_status_fields(adapter)
         self._update_platform_runtime_status(
-            platform.value, platform_state="retrying" if _degraded else "connected",
-            error_code=adapter.DEGRADED_STATUS_CODE if _degraded else None,
-            error_message=adapter.DEGRADED_STATUS_MESSAGE if _degraded else None,
+            platform.value, platform_state=_state, error_code=_err_code, error_message=_err_msg,
             needs_attention=False, retrying_since=None,
         )
-        if _degraded:
-            logger.info("⚠ %s reconnected in degraded mode (receive path not yet confirmed)", platform.value)
-        else:
-            logger.info("✓ %s reconnected successfully", platform.value)
+        logger.info("✓ %s reconnected (%s)", platform.value, _state)
         self._schedule_restart_notice_replay()
         # Responses rejected while down are owned by this live process (startup recovery cannot claim them).
         with _log_suppressed(

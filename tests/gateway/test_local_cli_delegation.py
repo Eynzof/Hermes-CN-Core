@@ -652,3 +652,41 @@ def test_run_turn_progress_emits_delegations_for_windows_suffixed_clis(isolated_
     for ev in completed:
         EVENTS["delegation.cli.completed"].payload.model_validate(ev["payload"])
 
+
+def test_run_turn_progress_emits_delegations_for_unquoted_windows_paths(isolated_delegation_env):
+    """[CN-fork] P-213 R2 (P1-4): TurnRunner callbacks emit delegations for unquoted Windows X:\\ and UNC paths."""
+    stream = SessionEvents()
+    frames = _attach_observer(stream)
+    authority = SimpleNamespace(
+        profile_id="/profiles/win-unquoted",
+        sessions={"canon-win-path": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-win-path", session_key="agent:winp:local:dm:1"
+    )
+
+    samples = [
+        ("call-uwin-codex", r"C:\Users\foo\codex.cmd exec test", "codex", "exec", "test"),
+        ("call-uwin-claude", r"C:\Users\foo\claude.exe -p test", "claude-code", "print", "test"),
+        ("call-uwin-dsh", r"\\server\share\tools\dsh.exe headless test", "dsh", "headless", "test"),
+        ("call-uwin-gemini", r"C:\Users\foo\gemini.cmd -p test", "gemini", "print", "test"),
+    ]
+    for call_id, command, expected_agent, expected_mode, expected_prompt in samples:
+        args = {"command": command}
+        turn.combined_tool_start_callback(call_id, "terminal", args)
+        turn.combined_tool_complete_callback(call_id, "terminal", args, {"output": "ok\n", "exit_code": 0})
+
+    login_args = {"command": r"C:\Users\foo\codex.cmd login"}
+    turn.combined_tool_start_callback("call-uwin-login", "terminal", login_args)
+    turn.combined_tool_complete_callback("call-uwin-login", "terminal", login_args, {"output": "ok\n", "exit_code": 0})
+
+    started = _event_params(frames, "delegation.cli.started")
+    completed = _event_params(frames, "delegation.cli.completed")
+    assert [
+        (ev["payload"]["delegation_id"], ev["payload"]["agent"], ev["payload"]["mode"], ev["payload"]["prompt_excerpt"])
+        for ev in started
+    ] == [
+        (call_id, expected_agent, expected_mode, expected_prompt)
+        for call_id, _cmd, expected_agent, expected_mode, expected_prompt in samples
+    ]
+    assert [ev["payload"]["delegation_id"] for ev in completed] == [call_id for call_id, *_ in samples]

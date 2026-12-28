@@ -182,9 +182,75 @@ def _normalize_command_name(token: str) -> str:
     return name
 
 
+_SHELL_DELIMITERS = frozenset("|&;()<>")
+
+
+def _is_unquoted_windows_path_start(command: str, idx: int) -> bool:
+    """True when *command[idx:]* begins an unquoted Windows path (``X:\\...``, ``\\\\...``, ``.\\...``, ``..\\...``)."""
+    n = len(command)
+    if idx + 2 < n and command[idx].isalpha() and command[idx + 1] == ":" and command[idx + 2] == "\\":
+        return True
+    for prefix in ("\\\\", ".\\", "..\\"):
+        end = idx + len(prefix)
+        if command.startswith(prefix, idx) and end < n:
+            nxt = command[end]
+            if not nxt.isspace() and nxt not in _SHELL_DELIMITERS and nxt not in ("'", '"'):
+                return True
+    return False
+
+
+def _preserve_unquoted_windows_paths(command: str) -> str:
+    """Double backslashes inside unquoted Windows path tokens so POSIX ``shlex`` keeps path separators intact."""
+    if "\\" not in command:
+        return command
+    out: list[str] = []
+    n, i, quote, at_token_start = len(command), 0, "", True
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = ""
+            at_token_start = False
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+            else:
+                out.append(ch)
+                if ch == '"':
+                    quote = ""
+                i += 1
+            at_token_start = False
+        elif ch in ("'", '"'):
+            out.append(ch)
+            quote, at_token_start = ch, False
+            i += 1
+        elif ch.isspace() or ch in _SHELL_DELIMITERS:
+            out.append(ch)
+            at_token_start = True
+            i += 1
+        elif at_token_start and _is_unquoted_windows_path_start(command, i):
+            while i < n and not command[i].isspace() and command[i] not in _SHELL_DELIMITERS and command[i] not in ("'", '"'):
+                out.append("\\\\" if command[i] == "\\" else command[i])
+                i += 1
+            at_token_start = False
+        elif ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            at_token_start = False
+            i += 2
+        else:
+            out.append(ch)
+            at_token_start = ch == "="
+            i += 1
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str]:
-    """POSIX 分词，`|&;()<>` 作为独立 token；引号不平衡时回退空白切分。"""
-    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    """POSIX 分词，`|&;()<>` 作为独立 token；保留未引号包裹的 Windows 路径分隔符；引号不平衡时回退空白切分。"""
+    prepared = _preserve_unquoted_windows_paths(command)
+    lex = shlex.shlex(prepared, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
         return list(lex)

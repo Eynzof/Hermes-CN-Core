@@ -606,3 +606,87 @@ def test_concurrent_sink_install_wraps_each_layer_once(isolated_delegation_env, 
     proc = _FakeProcess(id="proc_race", session_key="unknown-sk")
     process_registry.on_output(proc, "OUT\n")
     assert pre_out == [("proc_race", "OUT\n")]
+
+
+def test_run_turn_progress_emits_delegations_for_windows_suffixed_clis(isolated_delegation_env):
+    """[CN-fork] P-213 (A10): TurnRunner progress callbacks emit delegation events for Windows .cmd/.exe CLIs."""
+    stream = SessionEvents()
+    frames = _attach_observer(stream)
+    authority = SimpleNamespace(
+        profile_id="/profiles/win-cli",
+        sessions={"canon-win": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-win", session_key="agent:win:local:dm:1"
+    )
+
+    samples = [
+        ("call-win-codex", "codex.cmd exec --json 'test codex'", "codex", "exec", "test codex"),
+        ("call-win-claude", "CLAUDE.EXE -p 'test claude'", "claude-code", "print", "test claude"),
+        ("call-win-dsh", "dsh.exe headless --json 'test dsh'", "dsh", "headless", "test dsh"),
+        ("call-win-gemini", "gemini.cmd -p 'test gemini'", "gemini", "print", "test gemini"),
+    ]
+    for call_id, command, expected_agent, expected_mode, expected_prompt in samples:
+        args = {"command": command}
+        turn.combined_tool_start_callback(call_id, "terminal", args)
+        turn.combined_tool_complete_callback(call_id, "terminal", args, {"output": "ok\n", "exit_code": 0})
+
+    # Maintenance subcommand with .cmd suffix must still be excluded.
+    login_args = {"command": "codex.cmd login"}
+    turn.combined_tool_start_callback("call-win-login", "terminal", login_args)
+    turn.combined_tool_complete_callback("call-win-login", "terminal", login_args, {"output": "ok\n", "exit_code": 0})
+
+    started = _event_params(frames, "delegation.cli.started")
+    completed = _event_params(frames, "delegation.cli.completed")
+    assert [
+        (ev["payload"]["delegation_id"], ev["payload"]["agent"], ev["payload"]["mode"], ev["payload"]["prompt_excerpt"])
+        for ev in started
+    ] == [
+        (call_id, expected_agent, expected_mode, expected_prompt)
+        for call_id, _cmd, expected_agent, expected_mode, expected_prompt in samples
+    ]
+    assert [ev["payload"]["delegation_id"] for ev in completed] == [call_id for call_id, *_ in samples]
+    assert all(ev["payload"]["status"] == "completed" for ev in completed)
+    for ev in started:
+        EVENTS["delegation.cli.started"].payload.model_validate(ev["payload"])
+    for ev in completed:
+        EVENTS["delegation.cli.completed"].payload.model_validate(ev["payload"])
+
+
+def test_run_turn_progress_emits_delegations_for_unquoted_windows_paths(isolated_delegation_env):
+    """[CN-fork] P-213 R2 (P1-4): TurnRunner callbacks emit delegations for unquoted Windows X:\\ and UNC paths."""
+    stream = SessionEvents()
+    frames = _attach_observer(stream)
+    authority = SimpleNamespace(
+        profile_id="/profiles/win-unquoted",
+        sessions={"canon-win-path": SimpleNamespace(event_stream=stream, tool_progress_mode=None)},
+    )
+    turn, _ = _make_turn(
+        authority=authority, session_id="canon-win-path", session_key="agent:winp:local:dm:1"
+    )
+
+    samples = [
+        ("call-uwin-codex", r"C:\Users\foo\codex.cmd exec test", "codex", "exec", "test"),
+        ("call-uwin-claude", r"C:\Users\foo\claude.exe -p test", "claude-code", "print", "test"),
+        ("call-uwin-dsh", r"\\server\share\tools\dsh.exe headless test", "dsh", "headless", "test"),
+        ("call-uwin-gemini", r"C:\Users\foo\gemini.cmd -p test", "gemini", "print", "test"),
+    ]
+    for call_id, command, expected_agent, expected_mode, expected_prompt in samples:
+        args = {"command": command}
+        turn.combined_tool_start_callback(call_id, "terminal", args)
+        turn.combined_tool_complete_callback(call_id, "terminal", args, {"output": "ok\n", "exit_code": 0})
+
+    login_args = {"command": r"C:\Users\foo\codex.cmd login"}
+    turn.combined_tool_start_callback("call-uwin-login", "terminal", login_args)
+    turn.combined_tool_complete_callback("call-uwin-login", "terminal", login_args, {"output": "ok\n", "exit_code": 0})
+
+    started = _event_params(frames, "delegation.cli.started")
+    completed = _event_params(frames, "delegation.cli.completed")
+    assert [
+        (ev["payload"]["delegation_id"], ev["payload"]["agent"], ev["payload"]["mode"], ev["payload"]["prompt_excerpt"])
+        for ev in started
+    ] == [
+        (call_id, expected_agent, expected_mode, expected_prompt)
+        for call_id, _cmd, expected_agent, expected_mode, expected_prompt in samples
+    ]
+    assert [ev["payload"]["delegation_id"] for ev in completed] == [call_id for call_id, *_ in samples]

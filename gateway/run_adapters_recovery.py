@@ -17,7 +17,7 @@ import functools
 import logging
 from pathlib import Path
 import time
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from agent.async_utils import consume_detached_task_result
 from gateway.config import Platform
@@ -32,6 +32,29 @@ logger = logging.getLogger("gateway.run")
 # configured port it has not bound yet would read as free and be recorded for this profile too.
 _ONE_PER_WAVE_PLATFORMS = frozenset({Platform.WHATSAPP})
 _MAX_PLUGIN_LOAD_REARMS = 3  # per queued platform: transient load failures heal, a broken plugin stops re-importing
+
+
+def adapter_has_fatal_error(adapter: Any) -> bool:
+    """Return True only when *adapter* explicitly reports ``has_fatal_error is True`` (ignores bare MagicMock attrs)."""
+    return getattr(adapter, "has_fatal_error", False) is True
+
+
+def adapter_live_status_fields(adapter: Any) -> tuple[str, Optional[str], Optional[str]]:
+    """Return ``(platform_state, error_code, error_message)`` for an adapter whose ``connect()`` succeeded.
+
+    Distinguishes ``send_path_degraded`` (``retrying``) from ``connect_pending`` (0 failures, awaiting
+    initial receive confirmation → ``connecting``) so ``GatewayRunner`` never overwrites ``connecting``
+    with ``retrying`` or ``connected``.
+    """
+    if getattr(adapter, "send_path_degraded", False) is True:
+        return (
+            "retrying",
+            getattr(adapter, "DEGRADED_STATUS_CODE", None),
+            getattr(adapter, "DEGRADED_STATUS_MESSAGE", None),
+        )
+    if getattr(adapter, "connect_pending", False) is True:
+        return ("connecting", None, None)
+    return ("connected", None, None)
 
 
 def _adapter_unavailable_message(platform: Platform, *, retrying: bool = True) -> str:

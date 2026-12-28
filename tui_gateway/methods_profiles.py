@@ -600,7 +600,12 @@ def _configure_model(profile_dir, params, applied):
         context = _try(lambda: _profile_group_selection_context(profile_dir, model), None)
         with _hermes_home_scope(profile_dir):
             confirm_message = _try(
-                lambda: getattr(warn(model, provider=provider, selection_context=context), "message", None), None)
+                lambda: getattr(
+                    warn(model, provider=provider, selection_context=context, allow_network=False),
+                    "message", None,
+                ),
+                None,
+            )
     if confirm_message is None:
         applied["model"] = _best_effort(lambda: _pin_profile_model(profile_dir, provider, model))
     return confirm_message

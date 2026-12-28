@@ -166,13 +166,119 @@ def _static_workdir(value: Any) -> Optional[str]:
     return text
 
 
+_WINDOWS_EXECUTABLE_SUFFIXES = (".cmd", ".exe")
+
+
 def _basename(token: str) -> str:
     return re.split(r"[\\/]", token.strip())[-1]
 
 
+def _normalize_command_name(token: str) -> str:
+    """Return lowercased basename with at most one trailing Windows ``.cmd`` / ``.exe`` suffix stripped."""
+    name = _basename(token).lower()
+    for suffix in _WINDOWS_EXECUTABLE_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+_SHELL_DELIMITERS = frozenset("|&;()<>")
+_WINDOWS_PATH_START_FORBIDDEN = _SHELL_DELIMITERS | frozenset("\"'*?\\")
+_WINDOWS_REL_PATH_START_EXTRA = frozenset("._-@+~[")
+_POSIX_ESCAPED_METACHARS = _SHELL_DELIMITERS | frozenset("\"'*?")
+
+
+def _is_valid_abs_windows_path_start_char(ch: str) -> bool:
+    return not ch.isspace() and ch not in _WINDOWS_PATH_START_FORBIDDEN
+
+
+def _is_valid_rel_windows_path_start_char(ch: str) -> bool:
+    return ch.isalnum() or ch in _WINDOWS_REL_PATH_START_EXTRA
+
+
+def _is_unquoted_windows_path_start(command: str, idx: int) -> bool:
+    """True when *command[idx:]* begins an unquoted Windows path (``X:\\...``, ``\\\\...``, ``.\\...``, ``..\\...``)."""
+    n = len(command)
+    if (
+        idx + 3 < n
+        and command[idx].isalpha()
+        and command[idx + 1] == ":"
+        and command[idx + 2] == "\\"
+        and _is_valid_abs_windows_path_start_char(command[idx + 3])
+    ):
+        return True
+    if command.startswith("\\\\", idx) and idx + 2 < n and _is_valid_abs_windows_path_start_char(command[idx + 2]):
+        return True
+    for prefix in (".\\", "..\\"):
+        end = idx + len(prefix)
+        if command.startswith(prefix, idx) and end < n and _is_valid_rel_windows_path_start_char(command[end]):
+            return True
+    return False
+
+
+def _append_windows_path_token(command: str, start: int, out: list[str]) -> int:
+    """Emit an unquoted Windows path token into *out*, keeping POSIX escaped metacharacters intact."""
+    i, n = start, len(command)
+    while i < n and not command[i].isspace() and command[i] not in _SHELL_DELIMITERS and command[i] not in ("'", '"'):
+        if command[i] == "\\" and i + 1 < n and command[i + 1] in _POSIX_ESCAPED_METACHARS:
+            out.append(command[i : i + 2])
+            i += 2
+            continue
+        out.append("\\\\" if command[i] == "\\" else command[i])
+        i += 1
+    return i
+
+
+def _preserve_unquoted_windows_paths(command: str) -> str:
+    """Double backslashes inside unquoted Windows path tokens so POSIX ``shlex`` keeps path separators intact."""
+    if "\\" not in command:
+        return command
+    out: list[str] = []
+    n, i, quote, at_token_start = len(command), 0, "", True
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = ""
+            at_token_start = False
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+            else:
+                out.append(ch)
+                if ch == '"':
+                    quote = ""
+                i += 1
+            at_token_start = False
+        elif ch in ("'", '"'):
+            out.append(ch)
+            quote, at_token_start = ch, False
+            i += 1
+        elif ch.isspace() or ch in _SHELL_DELIMITERS:
+            out.append(ch)
+            at_token_start = True
+            i += 1
+        elif at_token_start and _is_unquoted_windows_path_start(command, i):
+            i = _append_windows_path_token(command, i, out)
+            at_token_start = False
+        elif ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            at_token_start = False
+            i += 2
+        else:
+            out.append(ch)
+            at_token_start = ch == "="
+            i += 1
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str]:
-    """POSIX 分词，`|&;()<>` 作为独立 token；引号不平衡时回退空白切分。"""
-    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    """POSIX 分词，`|&;()<>` 作为独立 token；保留未引号包裹的 Windows 路径分隔符；引号不平衡时回退空白切分。"""
+    prepared = _preserve_unquoted_windows_paths(command)
+    lex = shlex.shlex(prepared, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
         return list(lex)
@@ -604,7 +710,7 @@ def _classify_segment(
     words = _strip_wrappers(words)
     if not words:
         return None
-    base = _basename(words[0])
+    base = _normalize_command_name(words[0])
     if base in _EXCLUDED_LEADERS:
         return None
     if base in _SHELLS:
@@ -660,11 +766,12 @@ def classify_cli_delegation(command: str, args: dict | None = None) -> Optional[
     """
     if not command:
         return None
+    lowered = str(command).lower()
     if (
-        "claude" not in command
-        and "codex" not in command
-        and "dsh" not in command
-        and "gemini" not in command
+        "claude" not in lowered
+        and "codex" not in lowered
+        and "dsh" not in lowered
+        and "gemini" not in lowered
     ):
         return None
     return _classify_command(str(command), dict(args or {}))

@@ -269,6 +269,7 @@ class CanonicalModelOverride(Params):
 
 
 class CanonicalSubmitParams(CanonicalSessionParams):
+    expected_route: str | None = None  # [CN-fork] P-209: rendered route token
     text: str
     submission_id: str | None = None
     input_id: str | None = None
@@ -322,6 +323,7 @@ class CanonicalReplaceQueuedParams(CanonicalSessionParams):
 
     admission_id: str
     submission_id: str
+    expected_route: str | None = None  # [CN-fork] P-209: rendered route token
     text: str
     attachments: list[CanonicalAttachment] | None = None
     display_kind: Literal['hidden'] | None = None

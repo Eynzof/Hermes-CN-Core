@@ -170,10 +170,15 @@ def _update_token_counts_in_transaction(
         and (existing.get("model") != model or existing.get("billing_provider") != billing_provider)
     )
     if first_accounted_route:
+        # [CN-fork] P-209: the first billable request may already be a fallback or --once.
+        from .local import POLICY_PREFIX, local_lineage_owner
+        owner = local_lineage_owner(conn, session_id)
+        selected = conn.execute("SELECT 1 FROM state_meta WHERE key=?", (POLICY_PREFIX + owner,)).fetchone()
+        selected_model = existing.get("model") if selected else model
         conn.execute("""UPDATE sessions
                    SET model = ?, billing_provider = ?,
                    billing_base_url = ?, billing_mode = ?
-                   WHERE id = ?""", (model, billing_provider, billing_base_url, billing_mode, session_id))
+                   WHERE id = ?""", (selected_model, billing_provider, billing_base_url, billing_mode, session_id))
     conn.execute(sql, params)
     if prompt_cache_clock is not None:
         conn.execute("UPDATE sessions SET prompt_cache_clock = ? WHERE id = ?", (prompt_cache_clock, session_id))

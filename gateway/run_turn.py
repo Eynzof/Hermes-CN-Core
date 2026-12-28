@@ -151,7 +151,6 @@ from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
-
     def _event_thread_metadata(self, event, source):
         """Thread metadata for a send that replies to ``event`` on ``source``."""
         return self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
@@ -213,9 +212,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
-            # A queued (/queue) chain answered the LAST message of the chain: the outer final send (bracketed
-            # against this event) is ledgered under that message's id, and only if that turn's reply is public.
             if isinstance(agent_result, dict):
+                if agent_result.get("reason_code") == "route_mismatch":  # [CN-fork] P-209: no failure history.
+                    await self._hmwa_stop_typing_for_turn(event, source)
+                    return None
                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
                 if _terminal_inbound:
                     event.ledger_message_id = str(_terminal_inbound)

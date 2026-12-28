@@ -128,6 +128,7 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
+    selected_route: Mapping[str, str] | None = None  # [CN-fork] P-209: public row projection
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))

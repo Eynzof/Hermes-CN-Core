@@ -38,7 +38,9 @@ def _refusal_data(exc: AuthorityRefusal) -> dict:
         # Nothing of this request was admitted: bot_relay.deliver's sender may finalize with
         # ``bot_relay.settle``; groups.send's words may come back for editing.
         data['admitted'] = False
-    # Flat keys: the client keeps only scalar ``error.data`` values (``gateway_client._bounded_error_data``).
+    # [CN-fork] P-209: the client allows the bounded route object alongside the flat fields.
+    if exc.reason == 'route_mismatch':
+        data.update(getattr(exc, 'route_data', {}))
     for key, value in (getattr(exc, 'holder', None) or {}).items():
         data[f'holder_{key}'] = value
     return data
@@ -657,7 +659,7 @@ class AuthorityConnection:
         from gateway.session_skin import resolved_skin
         return {'instance_id': self.authority.instance_id, 'profile_id': self.authority.profile_id,
                 'authority_epoch': self.authority.epoch,
-                'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
+                'capabilities': ['route-guard-v1', 'durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1'],
                 'session_create': {'sources': sorted(SURFACES),
@@ -811,6 +813,11 @@ class AuthorityConnection:
             # (CFG-2); a snapshot poll on this attachment or a live same-epoch reconnect does not. Any open
             # still adopts a frozen Bot Chat whose earlier open found it busy (Desktop's warm
             # `session.activate` resumes on one connection).
+            # [CN-fork] P-209: reconcile before refresh can project over a legacy marker.
+            from gateway.route_guard.legacy import reconcile_legacy_bot_chat_pick
+            local = self.authority.sessions[ref.session_id]
+            async with local.mutation_lock:
+                await reconcile_legacy_bot_chat_pick(self.authority, ref, local)
             from gateway.session_policy_refresh import refresh_resumed_policy
             await refresh_resumed_policy(
                 self.authority, ref, attached=(ref.session_id in self.subscriptions or live_reconnect))
@@ -1008,7 +1015,7 @@ class AuthorityConnection:
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
                                    'display_kind', 'title_preview',
-                                   'turn_author', 'api_text', 'model_override', 'clarify_batch'}
+                                   'turn_author', 'api_text', 'model_override', 'clarify_batch', 'expected_route'}
         if forbidden:
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
@@ -1020,6 +1027,11 @@ class AuthorityConnection:
         from gateway.session_cli_turn import submit_cli_turn_fields
         payload = {'text': params.get('text'), **admit_finite(params, submitter=(self, ref)), **submit_surface_fields(params),
                    **submit_display_fields(params), **submit_cli_turn_fields(params)}
+        # [CN-fork] P-209: this also covers prompt.replace_queued.
+        if params.get('expected_route') is not None:
+            if not isinstance(params['expected_route'], str):
+                raise AuthorityRefusal('invalid_params', field='expected_route')
+            payload['expected_route'] = params['expected_route']
         if 'attachments' in params:
             payload['attachments'] = params['attachments']
         elif use_staged_images and not self.explicit_attachments_client():

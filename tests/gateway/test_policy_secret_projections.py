@@ -21,7 +21,7 @@ def test_terminal_and_config_secret_projections_recover_without_durable_values(t
                                profile_id='owned', instance_id='instance', epoch=1)
     policy = bind_launch_key(owner(), 'session', policy, None, config_secrets=private)
     assert secret not in json.dumps(asdict(policy))
-    assert policy.config(owner()) == cfg
+    assert policy.config(owner()) == {**cfg, "model": {"default": "frozen"}}  # [CN-fork] P-209: launch choice
     with policy_scope(policy, authority=owner()):
         assert json.loads(terminal_env('TERMINAL_DOCKER_ENV'))['UNCLASSIFIED'] == secret
         assert terminal_env('TERMINAL_SERVICE_TOKEN') == secret

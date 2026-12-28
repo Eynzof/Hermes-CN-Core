@@ -235,9 +235,12 @@ async def _commit_refresh(authority, ref, mcp_only, adopt_only=False):
     # Compare-and-swap against the receipt as stored (JSON lists), not its restored tuple form. The
     # publication is the commit's own shielded follow-up: a caller cancelled mid-commit cannot leave the
     # stored policy ahead of the live one (restore_local_session refuses that pair).
+    # [CN-fork] P-209: re-project the active route when a refresh changes the policy.
+    from gateway.route_guard.view import resolve_effective_session_route
+    selected = resolve_effective_session_route(ref.session_id, policy, policy.read_profile(authority))
     await tracked_write(authority, partial(authority_persistence(authority).runtime.commit_refreshed_policy,
                                            authority.epoch, session_id=ref.session_id, old=stored,
-                                           new=asdict(policy), generation=generation),
+                                           new=asdict(policy), generation=generation, selected_route=selected),
                         then=lambda _generation: _publish(authority, ref, moved))
     pending.discard(ref.session_id)
     return True

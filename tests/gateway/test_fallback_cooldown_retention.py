@@ -53,17 +53,18 @@ def test_session_route_stays_on_the_primary_after_a_fallback_turn(tmp_path):
         model, route = resume_route(record.model_config, model=record.model)
         return record.model, model, route.provider
 
-    # A route resolution fell back on: the column records what served, a fresh row resumes the intended primary.
+    # [CN-fork] P-209: even a fresh fallback keeps the primary column and its resumable route.
     pre_agent = _fallback_agent(_pre_agent_fallback=True, _fallback_activated=False, _provider_fallback_active=False,
                                 _pre_agent_primary_route={"provider": "anthropic", "model": "claude-opus-4-6"})
     try:
         for sid in ("s1", "s2"):
             seed_session(db, sid, "telegram", model="claude-opus-4-6")
-        assert sync("s1", _fallback_agent()) == ("fb-model", "claude-opus-4-6", "anthropic")
-        assert sync("s2", pre_agent) == ("fb-model", "claude-opus-4-6", "anthropic")
+        assert sync("s1", _fallback_agent()) == ("claude-opus-4-6", "claude-opus-4-6", "anthropic")
+        assert sync("s2", pre_agent) == ("claude-opus-4-6", "claude-opus-4-6", "anthropic")
+        assert db.sessions.get("s1").model_config["gateway_runtime"]["last_turn_fallback"]["model"] == "fb-model"
         # A row with its own route keeps it.
         pre_agent._pre_agent_primary_route = {"provider": "nous", "model": "other"}
-        assert sync("s1", pre_agent) == ("fb-model", "claude-opus-4-6", "anthropic")
+        assert sync("s1", pre_agent) == ("claude-opus-4-6", "claude-opus-4-6", "anthropic")
     finally:
         db.close()
 

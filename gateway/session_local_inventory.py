@@ -443,7 +443,8 @@ def publish_settled_info(turn, agent) -> None:
                     logger.debug("one-turn agent cache drop failed", exc_info=True)
         ref = SessionRef(authority.profile_id, session_id)
         info = {**agent_inventory(agent), **local_session_info(authority, ref)}
-        if one_turn and live is not None:
+        # [CN-fork] P-209: preserve the canonical provider even after --once.
+        if one_turn and live is not None and 'route' not in info:
             try:
                 runner = getattr(authority, "runner", None) or turn._runner
                 policy = policy_for_source(runner, live.source)

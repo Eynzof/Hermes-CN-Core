@@ -1297,7 +1297,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         except Exception:
             logger.debug("Failed to restore thread_id from binding after session split", exc_info=True)
 
-    def _sync_session_after_run(self, agent_history):
+    def _sync_session_after_run(self, agent_history, *, failed=False):
         """Sync session_id right after run_conversation(): compression can rotate before a follow-up
         model call fails, and the failure return must still point at the compressed child.
         Returns (compacted_in_place, effective_session_id, effective_history_offset)."""
@@ -1348,7 +1348,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     self._restore_telegram_thread_id_after_split(agent_session_id)
                 runner._sync_telegram_topic_binding(src, entry, reason="agent-run-compression")
         from gateway.session_cli_turn import cli_turn
-        if not cli_turn(ctx.inbound_message_id).get("model_override"):
+        if not failed and not cli_turn(ctx.inbound_message_id).get("model_override"):
             # A `/model --once` / `/moa` turn ran another route for this admission only: the row keeps
             # the session's model, or a /resume would come back on the one-turn model.
             runner._sync_session_model_from_agent(agent_session_id, agent)
@@ -1462,6 +1462,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     if cli_fields else result
                 )
             return result
+
+    def _refuse_route(self, refusal, stream_consumer):
+        if self._ctx.session_key:
+            self._runner._evict_cached_agent(self._ctx.session_key)
+        self._finish_stream_consumer(refusal, [], stream_consumer)
+        return refusal
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -1578,6 +1584,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         )
         agent._pre_agent_fallback = bool(pending_fallback_notice)
         agent._pre_agent_primary_route = primary_route
+        # [CN-fork] P-209: guard the acquired object, including a cache hit, before preparing user history.
+        from gateway.route_guard.execution import acquisition_failure, execution_for_claim
+        if refusal := acquisition_failure(agent, resolved_model, runtime_kwargs):
+            return self._refuse_route(refusal, stream_consumer)
         # The displaced agent already announced this very fallback in-run: say it once.
         shown = getattr(self, "_displaced_agent", None)
         shown = getattr(shown, "_provider_fallback_active", False) is True and (getattr(shown, "provider", None),
@@ -1648,12 +1658,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # what the in-process one-shot took straight from `run_conversation`.
             **{key: result.get(key) for key in _LEDGER_PASSTHROUGH_KEYS if key in result},
         }
-        compacted_in_place, effective_session_id, history_offset = self._sync_session_after_run(agent_history)
+        compacted_in_place, effective_session_id, history_offset = self._sync_session_after_run(
+            agent_history, failed=bool(result.get("failed") or result.get("error")))
         # failure_reason must survive the empty-response path too (TUI billing, transient-failure
         # persistence). compression_deferred (soft lock-contention defer) is distinct from
         # compression_exhausted so the gateway never auto-resets a session a concurrent compressor is
         # about to shrink.
         common = {
+            **execution_for_claim(agent),
             "messages": result.get("messages", []), "api_calls": result.get("api_calls", 0),
             "failed": result.get("failed", False), "failure_reason": result.get("failure_reason"),
             # Usage-window limit (agent/plan_limits.py): the gateway offers the plan's model as a button.

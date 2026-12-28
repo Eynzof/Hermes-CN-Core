@@ -250,8 +250,9 @@ class Rewind(_Command):
 
     target_message_id: int
     preserve_compaction_handoff: bool | None = None
+    expected_route: str | None = None  # [CN-fork] P-209: bind the destructive operation to the selection.
     operation: ClassVar[str] = "rewind"
-    _keys: ClassVar[tuple[str, ...]] = ("target_message_id", "preserve_compaction_handoff")
+    _keys: ClassVar[tuple[str, ...]] = ("target_message_id", "preserve_compaction_handoff", "expected_route")
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +353,11 @@ def _editor_fingerprint(value: Any) -> str | None:
 
 
 def _parse_model(operation: str, payload: dict[str, Any]) -> MutationCommand | None:
+    # [CN-fork] P-209: reject before deferral, including a busy session.
+    model = payload.get("model")
+    if isinstance(model, str) and ("--provider" in model or any(c.isspace() for c in model)):
+        raise AuthorityRefusal("invalid_params", field="payload.model",
+                               detail="model id must not contain flags or whitespace")
     if "model" in payload and not set(payload) - {"model", "provider", "confirm", "reasoning"} and all(isinstance(v, str) and v.strip() for v in payload.values()):
         if "reasoning" not in payload or _reasoning_level(payload["reasoning"]):
             return ModelPick(**payload)
@@ -400,8 +406,10 @@ def _parse_transcript(operation: str, payload: dict[str, Any]) -> MutationComman
     if operation == "import" and set(payload) == {"sessions"} and isinstance(payload["sessions"], list):
         return Import(tuple(payload["sessions"]))
     target = payload.get("target_message_id")
-    if operation == "rewind" and "target_message_id" in payload and not set(payload) - {"target_message_id", "preserve_compaction_handoff"} and type(target) is int and target > 0 and type(payload.get("preserve_compaction_handoff", False)) is bool:
-        return Rewind(target, payload.get("preserve_compaction_handoff"))
+    if (operation == "rewind" and not set(payload) - set(Rewind._keys) and type(target) is int and target > 0
+            and type(payload.get("preserve_compaction_handoff", False)) is bool
+            and (payload.get("expected_route") is None or isinstance(payload["expected_route"], str))):
+        return Rewind(**payload)
     return None
 
 
@@ -522,6 +530,7 @@ class DeferredPick:
     request_id: str
     payload: Mapping[str, Any]
     shown: str | None = None
+    route: Mapping[str, Any] | None = None  # [CN-fork] P-209: exact deferred receipt replay
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,7 +643,8 @@ class SessionRuntimeRepository(Protocol):
         """Bump the mount's revision and store ``result`` plus that revision as the receipt, re-checking the fences; an exact retry returns its receipt."""
         ...
 
-    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int) -> int:
+    def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int,
+                                selected_route: Mapping[str, str] | None = None) -> int:  # [CN-fork] P-209
         """The owner's config refresh of an idle session: epoch, the local snapshot, ``require_idle``; the stored policy must be ``old`` and ``runtime_generation`` ``generation`` (``revision_conflict``); ``new`` is written and the generation bumps; returns it."""
         ...
 

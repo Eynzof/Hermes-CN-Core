@@ -48,9 +48,8 @@ def test_lazy_session_info_uses_the_policy_route_provider(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_unresolved_route_provider_is_left_out_not_sent_empty(tmp_path, monkeypatch):
-    """An ``auto`` route's provider is unknown until its agent builds. Desktop stores any string it
-    gets, so an empty one cleared the session's provider on every idle frame of a lazy session."""
+async def test_auto_route_is_identified_without_an_empty_provider(tmp_path, monkeypatch):
+    """[CN-fork] P-209: the lazy frame names auto explicitly. An empty value would clear Desktop's provider."""
     from gateway.session_contract import SessionRef
     from gateway.session_local import local_session_info
     from tests.gateway.test_session_create_tier_cwd import _owner
@@ -66,7 +65,7 @@ async def test_an_unresolved_route_provider_is_left_out_not_sent_empty(tmp_path,
         ref = SessionRef(authority.profile_id, created['result']['session_id'])
         info = local_session_info(authority, ref)
         assert info['model'] == 'base-model' and info['lazy'] is True
-        assert 'provider' not in info
+        assert info['provider'] == info['route']['provider'] == 'auto'
     finally:
         await owner.close()
         store.close_all_db_handles()
@@ -217,7 +216,7 @@ async def test_idle_policy_mutation_publishes_stamped_session_info_with_provider
         ]
         assert events
         payload = events[-1]['payload']
-        assert payload['provider'] == 'claude-code'
+        assert payload['provider'] == payload['route']['provider'] == 'anthropic'  # canonical claude-code
         assert payload['execution_generation'] == receipt['execution_generation']
         assert payload['revision'] == receipt['revision']
         assert 'authority_epoch' not in payload

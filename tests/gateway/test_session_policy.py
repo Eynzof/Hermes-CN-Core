@@ -152,12 +152,13 @@ def test_provider_override_drops_the_previous_providers_route(tmp_path):
                      'base_url': 'https://api.deepseek.com/v1', 'api_mode': 'chat_completions',
                      'key_env': 'HERMES_CUSTOM_QWENAI_API_KEY'}}
     policy = build_policy(dict(cwd=str(tmp_path), model='mimo-v2.6-flash', provider='xiaomi'), cfg)
-    assert policy.config()['model'] == {'default': 'deepseek-chat', 'provider': 'xiaomi'}
+    # [CN-fork] P-209: the default must follow the launch model across provider changes.
+    assert policy.config()['model'] == {'default': 'mimo-v2.6-flash', 'provider': 'xiaomi'}
     # A provider change plus an explicit URL still drops the replaced provider's wire protocol
     # and credential pointer — only the pinned endpoint comes back.
     explicit = build_policy(dict(cwd=str(tmp_path), model='m', provider='xiaomi',
                                  base_url='https://proxy.example/v1'), cfg)
-    assert explicit.config()['model'] == {'default': 'deepseek-chat', 'provider': 'xiaomi',
+    assert explicit.config()['model'] == {'default': 'm', 'provider': 'xiaomi',
                                           'base_url': 'https://proxy.example/v1'}
     same = build_policy(dict(cwd=str(tmp_path), model='deepseek-r2', provider='deepseek'), cfg)
     assert same.config()['model']['base_url'] == 'https://api.deepseek.com/v1'

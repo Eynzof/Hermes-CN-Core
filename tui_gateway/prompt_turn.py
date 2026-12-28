@@ -150,6 +150,16 @@ def _admit_prompt_turn(
     """Ownership + liveness gate every turn source must cross; ``(images, agent)`` or None.
     Synthesized turns (auto-continue, wake-ups) call ``_run_prompt_submit`` directly — the
     bypass that once let a second backend run a duplicate turn."""
+    # [CN-fork] P-209: synthetic turns can bypass the submit dispatcher.
+    from tui_gateway.agent_factory import _canonical_policy_owned
+    if _canonical_policy_owned(session):
+        with session["history_lock"]:
+            session["running"] = False
+            session.pop("_submit_user_row", None)
+        if report_ownership_refusal:
+            from tui_gateway.server import _emit as emit_refusal
+            emit_refusal("error", sid, {"message": "runtime_coordination_required", "reason": "runtime_coordination_required"})
+        return None
     held_lease = session.get("active_session_lease")
     # When the session already holds its lease this is a cheap dict check. See #94778.
     if not session.get("_closing") and (ownership_refusal := _ensure_active_session_slot(sid, session)) is not None:
@@ -1211,6 +1221,11 @@ def _run_prompt_submit(
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
     turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    admitted = _admit_prompt_turn(
+        sid, session, text, image_paths, queued_prompt_generation, display_kind, display_metadata,
+        report_ownership_refusal=report_ownership_refusal)
+    if admitted is None:
+        return False
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1219,11 +1234,6 @@ def _run_prompt_submit(
         logger.warning(
             "prompt dispatch: session store unavailable for %s — this turn may not persist",
             session.get("session_key") or sid)
-    admitted = _admit_prompt_turn(
-        sid, session, text, image_paths, queued_prompt_generation, display_kind, display_metadata,
-        report_ownership_refusal=report_ownership_refusal)
-    if admitted is None:
-        return False
     images, agent = admitted
     from gateway.warning_notifications import diagnostic_turn_muted
     from agent.notification_presentation import notification_config_snapshot

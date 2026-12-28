@@ -29,6 +29,17 @@ MEDIA_PREFIX = "gateway.media.retired.v1."
 SPILLOVER_PREFIX = "gateway.spillover.retired.v1."
 
 
+def project_selection(row, route, *, clear_override=False):
+    """[CN-fork] P-209: mirror selection writes in the independent in-memory backend."""
+    data = dict(row.get("model_config") or {})
+    if not clear_override and data.get("composer_override_profile"):
+        return
+    primary = {k: route.get(k) or "" for k in ("model", "provider", "base_url", "api_mode")}
+    data.update(primary, gateway_runtime=dict(primary, fallback_active=False))
+    data.pop("composer_override_profile", None)
+    row.update(model=primary["model"] or None, model_config=data)
+
+
 def _identity_key(principal_id: str, session_id: str, request_id: str) -> tuple[str, str, str, str]:
     """Meta key of the terminal identity pointer (the retired-branch lookup); session retirement writes it."""
     return ("terminal_identity", principal_id, session_id, request_id)

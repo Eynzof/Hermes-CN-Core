@@ -65,22 +65,22 @@ def profile_config(authority):
 
 def _read_profile_config(authority):
     """The owning profile's current ``config.yaml`` (present sections), or None if missing/unreadable."""
-    from gateway.run import _load_gateway_config
     from gateway.session_persistence import authority_persistence
-    path = authority_persistence(authority).scope.profile_dir / 'config.yaml'
-    loaded = _load_gateway_config(path)
-    if loaded:
-        return present_sections(loaded)
-    from hermes_cli.config_backend import config_exists
+    return read_owned_profile(authority_persistence(authority).scope.profile_dir)
+
+
+def read_owned_profile(home):
+    from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
     from hermes_cli.config_effective import load_user_config_effective
+    path = home / 'config.yaml'
+    # [CN-fork] P-209: a route read is read-only, including via REST. Never read a second
+    # document to distinguish a valid empty profile from a missing one.
     try:
-        if not config_exists(path):
-            return None
-        load_user_config_effective(path, fail_closed=True, backup=False)
-    except Exception:
+        loaded = load_user_config_effective(path, fail_closed=True, backup=False)
+        return present_sections(loaded) if loaded or config_exists(path) else None
+    except (ConfigBackendUnavailable, Exception):
         logger.debug("Profile config %s unreadable; falling back to frozen policy", path, exc_info=True)
         return None
-    return {}
 
 
 def secret_skip(policy, live):
@@ -208,14 +208,15 @@ class LocalSessionPolicy:
     def config(self, authority=None, *, secrets=True):
         return self.effective(authority, secrets=secrets)[0]
 
-    def effective(self, authority=None, *, secrets=True):
+    def effective(self, authority=None, *, secrets=True, profile=...):
         """``(config, model)`` the next turn runs, both from ONE read of the owning profile when following
         (the turn's policy scope holds that read): a route never pairs one profile's model with another's
         endpoint. Explicit choices (create-time reasoning / tier / toolsets, a session ``/reasoning`` until
         reset, a pick that still holds) are applied over the followed defaults; frozen secrets of followed
         sections are never recovered."""
         config = present_sections(json.loads(self.config_json))
-        live = self.read_profile(authority)
+        # [CN-fork] P-209: REST and claim supply the owning profile snapshot explicitly.
+        live = self.read_profile(authority) if profile is ... else profile
         if self.config_secret_ref is not None and authority is not None and secrets:
             from gateway.session_policy_credentials import disable_dropped_secrets, recover_config_secrets
             recovered = recover_config_secrets(authority, self, skip=secret_skip(self, live))
@@ -233,7 +234,8 @@ class LocalSessionPolicy:
         if live is not None:
             frozen, request = config.get('model') or {}, json.loads(self.request_json)
             pick = frozen.get('selection_profile')
-            held = pick is not None and pick == list(profile_target(live)) and entry_serves(frozen, live)
+            from gateway.route_guard.view import target_matches
+            held = target_matches(pick, live) and entry_serves(frozen, live)
             pinned = {'platform_toolsets', 'disabled_toolsets'} if 'toolsets' in request else set()
             chosen = session_pinned(config, 'reasoning', 'reasoning' in request)
             pinned |= {'reasoning_effort', 'reasoning_overrides'} if chosen else set()
@@ -522,7 +524,8 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
         # Any explicit route pick (a model, a provider, an endpoint) records its provenance before the
         # launch route folds in: it holds while the profile still targets this, and a later profile edit
         # supersedes it. Without it the first turn's followed route replaces the pick.
-        config.setdefault('model', {})['selection_profile'] = list(profile_target(config))
+        from gateway.route_guard.view import canonical_profile_target
+        config.setdefault('model', {})['selection_profile'] = list(canonical_profile_target(config))
     _apply_launch_overrides(params, config)
     # The posture is opt-in (``session.create`` only) and needs a folder the client named: the daemon's own
     # directory (the fallback above) is no workspace, and ``tool`` is a third-party integration. An explicit
@@ -675,6 +678,9 @@ def _apply_launch_overrides(params, config):
     from hermes_constants import parse_reasoning_effort
     params = _with_entry_pick(_without_auto_pick(params), config)
     _drop_replaced_route_pins(params, config)
+    # [CN-fork] P-209: preserve the launch selection in both parts of the receipt.
+    if 'model' in params:
+        config.setdefault('model', {})['default'] = params['model']
     for key in ('provider', 'base_url'):
         if key in params:
             value = params[key]
@@ -1287,7 +1293,10 @@ def policy_for_source(runner, source):
     from gateway.config import Platform
     if source is None or source.platform != Platform.LOCAL:  # None: a history mount, which runs nothing
         return None
-    adapter = runner._adapter_for_source(source)
+    # [CN-fork] P-209: producer-only authorities (cron, hosted tasks) publish pending
+    # snapshots from the registered local adapter without a transport dispatcher.
+    lookup = getattr(runner, '_adapter_for_source', None)
+    adapter = lookup(source) if lookup else getattr(runner, 'adapters', {}).get(Platform.LOCAL)
     if isinstance(adapter, LocalSessionAdapter) and adapter.authorize_source(source):
         policy = adapter.policies.get(source.chat_id)
         if policy is None:

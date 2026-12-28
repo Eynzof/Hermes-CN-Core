@@ -453,6 +453,10 @@ async def stats(connection, ref, params):
     live = connection.authority.sessions.get(ref.session_id)
     result = usage_stats(agent) | await asyncio.to_thread(compacted_context, connection.authority, ref, live, agent)
     result["compression_count"] = carried_compression_count(live, agent)
+    # [CN-fork] P-209: the lazy session has the same selection as a warm session.
+    from gateway.route_guard.snapshot import snapshot
+    from gateway.route_guard.view import fields
+    result.update(fields(await asyncio.to_thread(snapshot, connection.authority, ref)))
     if agent is None:
         warm_until = await asyncio.to_thread(stored_warm_until, connection.authority, ref)
         if warm_until is not None:

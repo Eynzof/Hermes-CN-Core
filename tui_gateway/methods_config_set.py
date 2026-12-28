@@ -216,6 +216,10 @@ def _set_model(rid, params, key, value, session):
         return _err(rid, 4002, "model value required")
     confirmed = bool(params.get("confirm_expensive_model", False))
     if session:
+        # [CN-fork] P-209: before queueing a pick or starting the deferred agent build.
+        from tui_gateway.agent_factory import _coordination_error
+        if refusal := _coordination_error(rid, session):
+            return refusal
         from hermes_cli.model_switch import parse_model_switch_args
         sid = params.get("session_id", "")
         parsed_flags = parse_model_switch_args(value)

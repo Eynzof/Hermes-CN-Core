@@ -10739,6 +10739,18 @@
             "title": "Submission Id",
             "type": "string"
           },
+          "expected_route": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Route"
+          },
           "text": {
             "title": "Text",
             "type": "string"
@@ -11188,6 +11200,17 @@
         "additionalProperties": true,
         "description": "``gateway/session_local_inventory.py::snapshot_info``: ``local_session_info`` + the inventory.",
         "properties": {
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "provider": {
             "anyOf": [
               {
@@ -12111,6 +12134,17 @@
       "CanonicalSnapshotInfo": {
         "additionalProperties": false,
         "properties": {
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "provider": {
             "anyOf": [
               {
@@ -12690,6 +12724,18 @@
           "session_id": {
             "title": "Session Id",
             "type": "string"
+          },
+          "expected_route": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Route"
           },
           "text": {
             "title": "Text",
@@ -20535,11 +20581,99 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "type": "null"
               }
             ],
             "default": null,
             "title": "Code"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason Code"
+          },
+          "expected_route": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Route"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Route"
           },
           "error_surface": {
             "anyOf": [
@@ -20655,6 +20789,49 @@
         "title": "ErrorSurface",
         "type": "object"
       },
+      "ExecutedRoute": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "api_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Mode"
+          }
+        },
+        "required": [
+          "model",
+          "provider"
+        ],
+        "title": "ExecutedRoute",
+        "type": "object"
+      },
       "FailedDelegation": {
         "additionalProperties": false,
         "description": "``agent.subagents.background.failed_delegations_for_session`` row: one failed task of an async delegation.",
@@ -20719,6 +20896,25 @@
           "status"
         ],
         "title": "FailedDelegation",
+        "type": "object"
+      },
+      "FallbackFrom": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "provider"
+        ],
+        "title": "FallbackFrom",
         "type": "object"
       },
       "FileAttachParams": {
@@ -26787,6 +26983,28 @@
         "additionalProperties": false,
         "description": "``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` /\n``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text``, plus ``status`` for a completed child) /\n``compute_host_bridge`` (``text`` + ``status``).",
         "properties": {
+          "executed_route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutedRoute"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fallback_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FallbackFrom"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "text": {
             "anyOf": [
               {
@@ -27297,6 +27515,28 @@
         "additionalProperties": false,
         "description": "``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission;\n``gateway/session_authority._stamp_claim`` adds an automation admission's async-result card\n(``session_automation.admission_display``: a background-process completion) and its model\ntext, so a viewer that did not submit the turn paints the same header the submitter would.",
         "properties": {
+          "executed_route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutedRoute"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fallback_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FallbackFrom"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "display_kind": {
             "anyOf": [
               {
@@ -29329,6 +29569,39 @@
           }
         },
         "title": "PendingApproval",
+        "type": "object"
+      },
+      "PendingRouteView": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "awaiting_confirm"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "provider",
+          "token",
+          "state"
+        ],
+        "title": "PendingRouteView",
         "type": "object"
       },
       "PersistedTurn": {
@@ -40317,6 +40590,134 @@
         "title": "RoomTombstone",
         "type": "object"
       },
+      "RouteConflict": {
+        "additionalProperties": false,
+        "properties": {
+          "dropped_model": {
+            "title": "Dropped Model",
+            "type": "string"
+          },
+          "dropped_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dropped Provider"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dropped_model",
+          "reason"
+        ],
+        "title": "RouteConflict",
+        "type": "object"
+      },
+      "RouteView": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "provider_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider Label"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "api_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Mode"
+          },
+          "source": {
+            "enum": [
+              "session_pick",
+              "profile_default",
+              "frozen"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRouteView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "conflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "model",
+          "provider",
+          "source",
+          "revision",
+          "token"
+        ],
+        "title": "RouteView",
+        "type": "object"
+      },
       "RuleProposal": {
         "additionalProperties": false,
         "description": "The narrow rule an ``always`` answer would save (``approval/expired_rules.py::rule_proposal``):\nthis profile's ``command_allowlist`` entries for these detector keys. Present only when saving\none is safe, so a client offers \"save a rule for next time\" on an expired card only then.",
@@ -44285,6 +44686,17 @@
             "title": "Operation",
             "type": "string"
           },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "revision": {
             "anyOf": [
               {
@@ -45483,6 +45895,17 @@
           "provider": {
             "title": "Provider",
             "type": "string"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "fallback_model": {
             "anyOf": [

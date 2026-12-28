@@ -83,12 +83,15 @@ class _ReadStore(_ReadDB):
         hit = self._hit
         self.sessions = SimpleNamespace(
             count_sessions=lambda *_a: hit(3), count_by_source=lambda **_kw: hit({"cli": 3}),
-            get=lambda sid: hit(_record(session_id=sid, title="t", expiry_finalized=False, archived=False,
+            get=lambda sid: hit(_record(session_id=sid, title="t", model_config={}, expiry_finalized=False, archived=False,
                                         auto_archived=False, pinned=False, hidden=False)),
             summary=lambda sid: hit(None),
             search_by_id=lambda q, **_kw: hit((_entry(preview="hello", session_id="sess-1", started_at=1.0),)))
         self.messages = SimpleNamespace(count_all=lambda: hit(7))
         self.lineage = SimpleNamespace(tip=lambda sid: hit(sid))
+        # [CN-fork] P-209: record the owner-policy probes alongside the transcript reads.
+        self.bindings = SimpleNamespace(lineage_owner=lambda sid: hit(sid),
+                                        binding_marks=lambda sid: hit(SimpleNamespace(policy=False)))
         self.search = SimpleNamespace(search_messages=lambda *_a, **_kw: hit(()))
 
 

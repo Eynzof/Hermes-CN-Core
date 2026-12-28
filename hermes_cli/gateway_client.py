@@ -96,7 +96,7 @@ ERROR_DATA_TEXT, ERROR_DATA_ITEMS = 200, 16
 
 def _bounded_error_data(data):
     """At most 16 short keys whose values are bool/int/None, short strings or short lists of them;
-    anything else (nested objects, raw remote diagnostics) is dropped, never forwarded."""
+    the sole nested exception is a validated route_mismatch selection. Drop raw diagnostics."""
     def scalar(value):
         return value is None or isinstance(value, (bool, int)) or (
             isinstance(value, str) and len(value) <= ERROR_DATA_TEXT)
@@ -106,7 +106,18 @@ def _bounded_error_data(data):
     for key, value in data.items():
         if len(out) >= ERROR_DATA_ITEMS or not isinstance(key, str) or len(key) > 64:
             continue
-        if scalar(value):
+        # [CN-fork] P-209: one typed nested object. Keep the remote-diagnostic limits.
+        if key == "route" and isinstance(value, dict) and data.get("reason") == "route_mismatch":
+            from tui_gateway.contracts.canonical import RouteView
+            from pydantic import ValidationError
+            try:
+                route = RouteView.model_validate(value, strict=True).model_dump(exclude_unset=True)
+            except ValidationError:
+                continue
+            if all(scalar(item) for part in route.values()
+                   for item in (part.values() if isinstance(part, dict) else [part])):
+                out[key] = route
+        elif scalar(value):
             out[key] = value
         elif isinstance(value, list) and len(value) <= ERROR_DATA_ITEMS and all(scalar(item) for item in value):
             out[key] = list(value)

@@ -284,8 +284,9 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
-        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
+    def cancel(self, *, epoch: int, admission_id: str,
+               failure_result: Mapping[str, Any] | None = None) -> AdmissionRecord:  # [CN-fork] P-209
+        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled`` (or ``failed`` with its preclaim failure_result); a terminal row is returned unchanged."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:

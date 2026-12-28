@@ -35,6 +35,7 @@ from .._lease_fence import refuse_live_leases
 from .._real_text import real_as_text
 from ..backend import InMemoryBackend, register_repository
 from ..conversation.sessions import blank_session_row
+from .admissions_rows import project_selection
 from .bindings_api import ApiBindingVerbs
 from .bindings_lineage import (
     HISTORY_PREFIX,
@@ -221,6 +222,8 @@ def _reserved_row(handle: Any, binding: NewSessionBinding, receipt: dict[str, An
                profile_name=handle.owner_profile, origin=copy.deepcopy(entry["origin"]),
                started_at=datetime.fromtimestamp(datetime.fromisoformat(entry["created_at"]).timestamp(), UTC),
                project_id=_row_project_id(policy))
+    if binding.selected_route is not None:
+        project_selection(row, binding.selected_route)
     return row
 
 

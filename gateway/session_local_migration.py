@@ -217,11 +217,10 @@ def desktop_bot_chat(authority, session_id, policy):
 
 def composer_pick_holds(row, config):
     """Whether *row*'s composer pick still holds: the profile (*config*) targets what it diverged from."""
-    from gateway.session_policy import profile_target
+    # [CN-fork] P-209: provider aliases must compare in the owning profile.
+    from gateway.route_guard.view import target_matches
     composer = parse_model_config(row.model_config if row is not None else None).get('composer_override_profile')
-    return isinstance(composer, dict) and (
-        str(composer.get('model') or '').strip(), str(composer.get('provider') or '').strip(),
-    ) == profile_target(config)
+    return isinstance(composer, dict) and target_matches((composer.get('model'), composer.get('provider')), config)
 
 
 def legacy_bot_chat_launch(row, params, api_mode, config):

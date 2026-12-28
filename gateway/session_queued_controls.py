@@ -21,7 +21,7 @@ from persistence.core.errors import AuthorityRefusal
 
 # A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
 # native envelopes and automation rows are whole turns: neither verb may drop what they carry.
-_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1', 'expected_route'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
 # ``desktop`` is the label a Desktop chat migrated from main keeps (hermes_state_local_migration).
@@ -62,7 +62,8 @@ def queued_controls(authority, row):
             or (payload.get('display_v1') or {}).get('kind') == 'hidden'
             or not _interactive(authority, row['target_session_id'])):
         return []
-    return ['steer', 'replace']
+    # [CN-fork] P-209: transfer to another turn would bypass the guarded claim.
+    return ['replace'] if 'expected_route' in payload else ['steer', 'replace']
 
 
 def pending_rows(authority, ref):

@@ -95,6 +95,8 @@ class LiveSession:
     compacted_context: dict | None = None
     # A viewer attached while a guarded deferred pick awaits consent: the next boundary asks again.
     reask_pick: bool = False
+    route_claim: object = None
+    route_conflict: dict | None = None  # [CN-fork] P-209: a refused legacy import
     # (principal, effort) of a ``/reasoning`` command that arrived while a turn ran: applied in memory at
     # once, committed to the policy at the next boundary (gateway/session_setting_commands.py).
     pending_reasoning: tuple | None = None
@@ -554,7 +556,7 @@ class SessionAuthority:
                                 client=(payload.get('surface_v1') or {}).get('client'), automation=automation,
                                 display_kind=(payload.get('display_v1') or {}).get('kind'))
 
-    def _publish_pending(self, ref):
+    def _publish_pending(self, ref, *, selected_route=None):
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)  # input committed after its conversation retired
         live = self.sessions[ref.session_id]
@@ -570,6 +572,9 @@ class SessionAuthority:
             fence = events.durable_watermark()
             handle = self._handle(ref)
             pending = [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)]
+            # [CN-fork] P-209: pending updates also produce session.info frames.
+            from gateway.route_guard.snapshot import pending_fields
+            selected = pending_fields(self, ref, handle.execution_generation, selected_route)
             with events.lock:
                 if live.pending_published > ticket:
                     break  # a read that started later already published newer state
@@ -580,7 +585,7 @@ class SessionAuthority:
                 # this is the only place a viewer learns the CAS revision a later
                 # prepared mutation must present.
                 events.publish(ref.session_id, {
-                    'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
+                    **selected, 'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
                     'queue_held': queue_held(live, pending),
                     'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
                     'running': handle.execution_state == 'running',
@@ -1008,7 +1013,7 @@ class SessionAuthority:
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'voice_aside', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override',
-                'clarify_batch', 'client'}
+                'clarify_batch', 'client', 'expected_route'}
                 or not isinstance(request.payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
         from gateway.session_ingress_media import admit_attachments
@@ -1026,6 +1031,8 @@ class SessionAuthority:
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+        if request.payload.get('expected_route') is not None:
+            payload['expected_route'] = request.payload['expected_route']
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
@@ -1039,14 +1046,18 @@ class SessionAuthority:
                 'profile_id': self.profile_id, 'session_id': request.ref.session_id,
                 'principal_id': actor.subject}
         def admit():
+            from gateway.route_guard.gates import admission_gate, RouteMismatch, publish_selection
             try:
+                gate = admission_gate(self, request, self.gate_refusal(queue_only=queue_only))
                 row, created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
                     request_id=request.request_id, payload=payload, intent=request.intent,
-                    gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
+                    gate=gate, replaces=replaces, supersedes=supersedes,
                     api_target=api_target, hosted=hosted)
                 return admission_row(row), created
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, RouteMismatch):
+                    publish_selection(self, request.ref, exc.route_data['route'])
                 self._release_refused_capture(request, payload)
                 raise
 
@@ -1488,6 +1499,8 @@ class SessionAuthority:
                 await apply_pending_reasoning(self, ref, live)
                 from gateway.session_mutation_policy import apply_pending_workspace
                 await apply_pending_workspace(self, ref, live)
+                from gateway.route_guard.legacy import reconcile_legacy_bot_chat_pick
+                await reconcile_legacy_bot_chat_pick(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
@@ -1554,6 +1567,15 @@ class SessionAuthority:
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
             self._require_admission_open()
+            # [CN-fork] P-209: the FIFO head runs on the one owner snapshot checked here.
+            claim = None
+            if first is not None and live.source.platform == Platform.LOCAL:
+                from gateway.route_guard.gates import fail_queued, read_claim
+                claim = await asyncio.to_thread(read_claim, self, ref, live, first)
+                expected = first['payload'].get('expected_route')
+                if expected is not None and (claim is None or claim.route['token'] != expected):
+                    await fail_queued(self, ref, live, first, claim)
+                    return False, first
             from gateway.session_runtime_workers import tracked_write
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
@@ -1574,6 +1596,7 @@ class SessionAuthority:
                         # The Stop's hold may have published this row as started: show it queued (held).
                         self._publish_pending(ref)
                         return 'held'
+                live.route_claim = claim if claimed else None
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
@@ -1608,8 +1631,14 @@ class SessionAuthority:
                 live.event_stream.turn_segments = (row['generation'], segments)
                 start_payload = stamp_reply_frame(
                     segments, 'message.start', admission_display(row.get('payload') or {}))
+                if claim := getattr(live, 'route_claim', None):
+                    from gateway.route_guard.view import execution_fields
+                    start_payload = {**(start_payload or {}), **execution_fields(claim.route)}
                 live.event_stream.publish(ref.session_id, start_payload, event_type='message.start')
-            self._publish_pending(ref)  # reads storage: after the lock (persistence.core.io_guard)
+            if claim:
+                self._publish_pending(ref, selected_route=claim.route)
+            else:
+                self._publish_pending(ref)
         return row
 
     def _drain_stopping(self, ref, live):
@@ -1734,9 +1763,12 @@ class SessionAuthority:
                     from agent.background_review import cancel_background_review_for_live_turn
                     await asyncio.to_thread(cancel_background_review_for_live_turn, live.review)
                 await settled(ref)  # plugins see a session's open before its first turn
-                return await execute_finite_admission(self, ref, row), 'completed'
+                from gateway.route_guard.gates import claim_scope
+                with claim_scope(getattr(live, 'route_claim', None)):
+                    return await execute_finite_admission(self, ref, row), 'completed'
             finally:
                 with live.event_stream.lock:
+                    live.route_claim = None
                     self.executing.pop(ref.session_id, None)
         except ManagedExecutionUnknown:
             with live.event_stream.lock:

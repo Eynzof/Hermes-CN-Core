@@ -5327,8 +5327,32 @@ export interface SessionMutateParams {
 export interface SessionMutateResult {
   session_id: string
   operation: string
+  route?: RouteView | null
   revision?: number | null
   [key: string]: unknown
+}
+export interface RouteView {
+  model: string
+  provider: string
+  provider_label?: string | null
+  base_url?: string | null
+  api_mode?: string | null
+  source: 'session_pick' | 'profile_default' | 'frozen'
+  revision: number
+  token: string
+  pending?: PendingRouteView | null
+  conflict?: RouteConflict | null
+}
+export interface PendingRouteView {
+  model: string
+  provider: string
+  token: string
+  state: 'queued' | 'awaiting_confirm'
+}
+export interface RouteConflict {
+  dropped_model: string
+  dropped_provider?: string | null
+  reason: string
 }
 /** Exactly one of ``filters`` (``older_than_days``, ``source`` and ``PruneCriteria`` fields, as ``hermes sessions prune`` builds them), ``never_active_days`` (``--never-active``), ``ids`` (the dashboard's bulk delete: hand-picked rows, compression chains whole) or ``empty`` (the dashboard's delete-empty sweep). */
 export interface SessionPruneParams {
@@ -5357,6 +5381,7 @@ export interface CanonicalSessionInfoParams {
 }
 /** ``gateway/session_local_inventory.py::snapshot_info``: ``local_session_info`` + the inventory. */
 export interface CanonicalSessionInfo {
+  route?: RouteView | null
   provider?: string | null
   tools?: Record<string, string[]> | null
   skills?: Record<string, string[]> | null
@@ -5433,6 +5458,7 @@ export interface SessionStats {
   active_subagents: number
   model: string
   provider: string
+  route?: RouteView | null
   fallback_model?: string | null
   plan_gauge?: PlanGauge | null
   prompt_cache_warm_until?: number | null
@@ -5794,6 +5820,7 @@ export interface CanonicalPendingPrompt {
   rule_proposal?: RuleProposal | null
 }
 export interface CanonicalSnapshotInfo {
+  route?: RouteView | null
   provider?: string | null
   tools?: Record<string, string[]> | null
   skills?: Record<string, string[]> | null
@@ -5956,6 +5983,7 @@ export interface CanonicalReplayEvent {
 export interface CanonicalSubmitParams {
   profile?: string | null
   session_id: string
+  expected_route?: string | null
   text: string
   submission_id?: string | null
   input_id?: string | null
@@ -6011,6 +6039,7 @@ export interface CanonicalReplaceQueuedParams {
   session_id: string
   admission_id: string
   submission_id: string
+  expected_route?: string | null
   text: string
   attachments?: CanonicalAttachment[] | null
   display_kind?: 'hidden' | null
@@ -6613,7 +6642,14 @@ export interface SetupReadyPayload {
 /** Session-level error event (``tui_gateway/session_registry.py`` and pre-turn refusals). */
 export interface ErrorPayload {
   message: string
-  code?: string | null
+  code?: string | number | null
+  reason?: string | null
+  reason_code?: string | null
+  expected_route?: string | null
+  status?: string | null
+  submission_id?: string | null
+  admission_id?: string | null
+  route?: Record<string, unknown> | null
   error_surface?: ErrorSurface | null
 }
 /** ``agent/error_surface.py::_surface`` — advisory {layer, code, retryable} (+ identity, + auth hint, + ``resets_at`` epoch seconds when the provider named when its limit lifts, + ``usage_limit`` on a usage-window plan's limit, or ``org_id`` and an external ``billing_url`` on ``free_plan_limit``). */
@@ -6657,11 +6693,23 @@ export interface NoticePayload {
 }
 /** ``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission; ``gateway/session_authority._stamp_claim`` adds an automation admission's async-result card (``session_automation.admission_display``: a background-process completion) and its model text, so a viewer that did not submit the turn paints the same header the submitter would. */
 export interface MessageStartPayload {
+  executed_route?: ExecutedRoute | null
+  fallback_from?: FallbackFrom | null
   display_kind?: string | null
   display_text?: string | null
   notification_category?: string | null
   text?: string | null
   turn_id?: string | null
+}
+export interface ExecutedRoute {
+  model: string
+  provider: string
+  base_url?: string | null
+  api_mode?: string | null
+}
+export interface FallbackFrom {
+  model: string
+  provider: string
 }
 /** ``message.delta``. A session-authority local-viewer turn also publishes ``text: null``: the reply segment boundary (the agent's ``stream_delta_callback(None)``, before tool lines) that closes the classic CLI's reply box. Every other viewer ignores an empty chunk. A prompt turn stamps ``turn_id`` + ``segment`` (interim seals before it) + ``offset`` (UTF-16 code units of that segment already sent): a client drops a re-sent chunk it already applied. */
 export interface MessageDeltaPayload {
@@ -6687,6 +6735,8 @@ export interface MessageInterimPayload {
 }
 /** ``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` / ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text``, plus ``status`` for a completed child) / ``compute_host_bridge`` (``text`` + ``status``). */
 export interface MessageCompletePayload {
+  executed_route?: ExecutedRoute | null
+  fallback_from?: FallbackFrom | null
   text?: string | unknown
   usage?: Usage | null
   status?: TurnStatus | null

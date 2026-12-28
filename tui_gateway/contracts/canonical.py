@@ -98,6 +98,33 @@ class SessionMutateParams(Params):
     expected_generation: int | None = None
 
 
+# [CN-fork] P-209: additive canonical route-guard-v1 projections.
+class PendingRouteView(Result):
+    model: str
+    provider: str
+    token: str
+    state: Literal["queued", "awaiting_confirm"]
+
+
+class RouteConflict(Result):
+    dropped_model: str
+    dropped_provider: str | None = None
+    reason: str
+
+
+class RouteView(Result):
+    model: str
+    provider: str
+    provider_label: str | None = None
+    base_url: str | None = None
+    api_mode: str | None = None
+    source: Literal["session_pick", "profile_default", "frozen"]
+    revision: int
+    token: str
+    pending: PendingRouteView | None = None
+    conflict: RouteConflict | None = None
+
+
 class SessionMutateResult(OpenModel):
     """The committed mutation receipt plus the operation's projection (``title``, ``archived``,
     ``branched_session_id``, compress ``status``/``lines``, …). ``revision`` is absent only on a
@@ -105,6 +132,7 @@ class SessionMutateResult(OpenModel):
 
     session_id: str
     operation: str
+    route: RouteView | None = None
     revision: int | None = None
 
 
@@ -164,6 +192,7 @@ class SessionInventoryFields(Result):
     the shapes ``tui_gateway/server.py::_session_info`` sent, computed for the session's frozen policy.
     ``enabled_toolsets`` / ``tool_availability`` / ``context_length`` feed the classic CLI banner."""
 
+    route: RouteView | None = None
     provider: str | None = None
     tools: dict[str, list[str]] | None = None
     skills: dict[str, list[str]] | None = None
@@ -263,6 +292,7 @@ class SessionStats(Result):
     active_subagents: int
     model: str
     provider: str
+    route: RouteView | None = None
     fallback_model: str | None = None
     plan_gauge: PlanGauge | None = None
     # ``agent/prompt_cache_clock.py::prompt_cache_warm_until``: epoch seconds; absent = unknown.

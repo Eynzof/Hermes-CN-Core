@@ -49,7 +49,7 @@ async def upload_chat_file(
     finally:
         await file.close()
 
-    result = {"ok": True, "path": str(target), "size": total}
+    result = {"ok": True, "filename": target.name, "path": str(target), "size": total}
     if descriptor := await asyncio.to_thread(staged_upload_descriptor, target, profile_home):
         result["staged_upload"] = descriptor
     return result

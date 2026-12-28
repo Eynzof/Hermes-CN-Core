@@ -17,6 +17,10 @@ def set_foreground_output_sink(
     _sink = sink
 
 
+def get_foreground_output_sink() -> Callable[[str, str], None] | None:
+    return _sink
+
+
 def has_foreground_output_sink() -> bool:
     return _sink is not None
 

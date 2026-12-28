@@ -1081,6 +1081,12 @@ class GatewayTurnProgressMixin:
             from gateway import local_viewer_events
             local_viewer_events.note_tool_start(self, call_id, tool_name, args)
         self._publish_execution("tool.start", _tool_lifecycle_payload(call_id, tool_name, args))
+        if local_viewer_turn(self):
+            from gateway import local_desktop_ui
+            try:
+                local_desktop_ui.on_cli_delegation_start(self, call_id, tool_name, args)
+            except Exception:  # health: allow BLE001 -- CLI delegation telemetry must never fail a tool turn
+                logger.debug("CLI delegation start hook failed", exc_info=True)
         self._publish_api_tool("tool.start", call_id, tool_name, args)
         if self._ctx._voice_ack_guild[0] is not None:
             self.voice_ack_callback(call_id, tool_name, args)
@@ -1099,6 +1105,12 @@ class GatewayTurnProgressMixin:
             from gateway import local_viewer_events
             payload.update(local_viewer_events.complete_fields(self, call_id, tool_name, args, result, is_error=is_error))
         self._publish_execution("tool.complete", payload)
+        if local_viewer_turn(self):
+            from gateway import local_desktop_ui
+            try:
+                local_desktop_ui.on_cli_delegation_complete(self, call_id, tool_name, result)
+            except Exception:  # health: allow BLE001 -- CLI delegation telemetry must never fail a tool turn
+                logger.debug("CLI delegation complete hook failed", exc_info=True)
         if local_viewer_turn(self) and isinstance(payload.get("todos"), list):
             # Task state is application data, not tool chrome: the full snapshot, as the TUI gateway emits it.
             self._publish_execution("todo.updated", {"todos": payload["todos"], "revision": payload.get("revision", 0)})

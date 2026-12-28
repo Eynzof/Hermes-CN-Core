@@ -123,19 +123,193 @@ def _publish_process(session, event_type, payload) -> None:
     live.event_stream.publish(session_id, payload, event_type=event_type)
 
 
-def _install_process_sinks() -> None:
-    """main's ``_wire_desktop_sinks``: live output and tab close for background processes (once)."""
-    global _process_sinks_installed
-    if _process_sinks_installed:
+def _try_publish_process(session, event_type, payload) -> bool:
+    try:
+        _publish_process(session, event_type, payload)
+        return True
+    except RuntimeError:
+        return False
+
+
+def _mark_sink(fn: Any, **attrs: Any) -> Any:
+    for key, value in attrs.items():
+        setattr(fn, key, value)
+    return fn
+
+
+def _install_foreground_output_sink_locked() -> None:
+    """Wire foreground terminal chunks into ``cli_delegation.tracker`` under ``_lock``."""
+    from tools import terminal_output_stream
+    from tui_gateway import cli_delegation
+
+    previous = terminal_output_stream.get_foreground_output_sink()
+    target = cli_delegation.tracker.on_foreground_chunk
+    # Bound methods allocate a fresh object on every attribute read, so use ``==`` and mark our
+    # wrapper with ``_feeds_cli_delegation`` to guarantee idempotent single delivery.
+    if previous == target or getattr(previous, "_feeds_cli_delegation", False):
         return
+    if previous is None:
+        def _foreground_sink(tool_call_id: str, chunk: str) -> None:
+            target(tool_call_id, chunk)
+
+        terminal_output_stream.set_foreground_output_sink(
+            _mark_sink(_foreground_sink, _feeds_cli_delegation=True)
+        )
+        return
+
+    def _chained_foreground_sink(tool_call_id: str, chunk: str) -> None:
+        try:
+            previous(tool_call_id, chunk)
+        except Exception:  # health: allow BLE001 -- live observation sink must never fail terminal execution
+            logger.debug("Chained foreground output sink failed", exc_info=True)
+        target(tool_call_id, chunk)
+
+    terminal_output_stream.set_foreground_output_sink(
+        _mark_sink(_chained_foreground_sink, _feeds_cli_delegation=True)
+    )
+
+
+def _install_foreground_output_sink() -> None:
+    """Wire foreground terminal chunks into ``cli_delegation.tracker`` without clobbering existing sinks."""
+    with _lock:
+        _install_foreground_output_sink_locked()
+
+
+def _install_process_sinks() -> None:
+    """main's ``_wire_desktop_sinks``: live output, tab close, and P-212 CLI delegation sinks (chained)."""
+    global _process_sinks_installed
     from terminal_backends.process_registry import process_registry
-    if getattr(process_registry, "on_output", None) is None:
-        process_registry.on_output = lambda session, chunk: _publish_process(
-            session, "agent.terminal.output", {"process_id": session.id, "chunk": chunk})
-    if getattr(process_registry, "on_close", None) is None:
-        process_registry.on_close = lambda session, pid: _publish_process(
-            session, "terminal.close", {"process_id": pid})
-    _process_sinks_installed = True
+
+    with _lock:
+        _install_foreground_output_sink_locked()
+
+        previous_output = getattr(process_registry, "on_output", None)
+        if "local_desktop_ui" not in getattr(previous_output, "_wrapped_sinks", ()):
+            def _on_output(session, chunk):
+                handled = _try_publish_process(
+                    session, "agent.terminal.output", {"process_id": session.id, "chunk": chunk}
+                )
+                previous_ran = False
+                if previous_output is not None and (
+                    not handled or not getattr(previous_output, "_tui_gateway_sink", False)
+                ):
+                    previous_ran = True
+                    try:
+                        previous_output(session, chunk)
+                    except Exception:  # health: allow BLE001 -- reader thread sink must stay best-effort
+                        logger.debug("Chained process_registry.on_output failed", exc_info=True)
+                if not (previous_ran and getattr(previous_output, "_feeds_cli_delegation", False)):
+                    try:
+                        from tui_gateway import cli_delegation
+                        cli_delegation.tracker.on_chunk(session, chunk)
+                    except Exception:  # health: allow BLE001 -- delegation stream must not break terminal output
+                        logger.debug("CLI delegation background chunk sink failed", exc_info=True)
+
+            process_registry.on_output = _mark_sink(
+                _on_output,
+                _local_desktop_ui=True,
+                _feeds_cli_delegation=True,
+                _wrapped_sinks=getattr(previous_output, "_wrapped_sinks", frozenset()) | {"local_desktop_ui"},
+            )
+
+        previous_close = getattr(process_registry, "on_close", None)
+        if "local_desktop_ui" not in getattr(previous_close, "_wrapped_sinks", ()):
+            def _on_close(session, pid):
+                try:
+                    _publish_process(session, "terminal.close", {"process_id": pid})
+                except RuntimeError:
+                    if previous_close is not None:
+                        previous_close(session, pid)
+                        return
+                    raise
+                if previous_close is not None and not getattr(previous_close, "_tui_gateway_sink", False):
+                    try:
+                        previous_close(session, pid)
+                    except Exception:  # health: allow BLE001 -- chained close listener is best-effort
+                        logger.debug("Chained process_registry.on_close failed", exc_info=True)
+
+            process_registry.on_close = _mark_sink(
+                _on_close,
+                _local_desktop_ui=True,
+                _wrapped_sinks=getattr(previous_close, "_wrapped_sinks", frozenset()) | {"local_desktop_ui"},
+            )
+
+        _process_sinks_installed = True
+
+
+def _authority_session_live(authority, session_id: str) -> bool:
+    return (
+        not getattr(authority, "retiring", False)
+        and not getattr(authority, "retired", False)
+        and session_id in getattr(authority, "sessions", ())
+    )
+
+
+def _cli_delegation_scope(authority, session_id: str) -> str:
+    profile = str(getattr(authority, "profile_id", "") or "")
+    return f"canon:{id(authority)}:{profile}:{session_id}"
+
+
+def _cli_delegation_emit(authority, session_id: str) -> Callable[[str, str, dict], None]:
+    def _emit_delegation(event: str, _sid: str, payload: dict) -> None:
+        if not _authority_session_live(authority, session_id):
+            return
+        live = authority.sessions.get(session_id)
+        if live is None:
+            return
+        stream = getattr(live, "event_stream", None)
+        if stream is None:
+            return
+        # Background delegations outlive their spawning turn: publish with execution={} so frames
+        # pass after the turn ends without borrowing a later turn's execution identity.
+        stream.publish(session_id, payload, event_type=event, execution={})
+
+    return _emit_delegation
+
+
+def on_cli_delegation_start(turn, call_id, tool_name, args) -> None:
+    """[CN-fork P-212] Track CLI delegation start on canonical local-viewer turns."""
+    if tool_name != "terminal" or not call_id:
+        return
+    owner = getattr(turn, "_approval_owner", None)
+    if owner is None:
+        return
+    authority, session_id, _generation = owner
+    if not session_id or not _authority_session_live(authority, session_id):
+        return
+    _install_process_sinks()
+    from tui_gateway import cli_delegation
+
+    cli_delegation.tracker.handle_tool_start(
+        session_id,
+        str(call_id),
+        str(tool_name),
+        args if isinstance(args, dict) else {},
+        scope=_cli_delegation_scope(authority, session_id),
+        emit=_cli_delegation_emit(authority, session_id),
+        is_alive=lambda _sid, auth=authority, sid=session_id: _authority_session_live(auth, sid),
+    )
+
+
+def on_cli_delegation_complete(turn, call_id, tool_name, result) -> None:
+    """[CN-fork P-212] Bind background process or finalize foreground CLI delegation."""
+    if tool_name != "terminal" or not call_id:
+        return
+    owner = getattr(turn, "_approval_owner", None)
+    if owner is None:
+        return
+    authority, session_id, _generation = owner
+    if not session_id:
+        return
+    from tui_gateway import cli_delegation
+
+    cli_delegation.tracker.handle_tool_complete(
+        session_id,
+        str(call_id),
+        str(tool_name),
+        result,
+        scope=_cli_delegation_scope(authority, session_id),
+    )
 
 
 def _install_connection_hook() -> None:

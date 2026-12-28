@@ -1623,3 +1623,12 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, str]:
         return {}
     field = next((f for f in ("api_key", "key_env") if _clean(entry.get(f))), None)
     return {field: _clean(entry[field])} if field else {}
+
+
+def list_provider_models_offline(fn: Any, provider: str) -> list[str]:
+    """[CN-fork] P-211 / P-028: call ``list_provider_models`` offline while tolerating 1-arg test stubs."""
+    from agent.models_dev import list_provider_models as _real_list
+
+    if fn is _real_list:
+        return _real_list(provider, allow_network=False)
+    return fn(provider)

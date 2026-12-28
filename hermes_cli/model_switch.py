@@ -23,7 +23,7 @@ from utils import base_url_host_matches, base_url_hostname, base_url_origin
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
     _extra_headers_from_config, _saved_entry_on_other_origin, alias_credential_on_disk, alias_route_provider,
-    list_authenticated_providers, user_alias_table)
+    list_authenticated_providers, list_provider_models_offline, user_alias_table)
 from hermes_cli.route_identity import normalize_route_base_url
 
 
@@ -809,7 +809,7 @@ def resolve_alias(raw_input: str, current_provider: str, user_providers: Optiona
         return (current_provider, declared, key) if declared else None
 
     # models.dev catalog merged with static _PROVIDER_MODELS entries it may be missing.
-    catalog = list_provider_models(current_provider, allow_network=False)  # [CN-fork] P-211 / P-028
+    catalog = list_provider_models_offline(list_provider_models, current_provider)  # [CN-fork] P-211 / P-028
     try:
         from hermes_cli.models import static_catalog
         seen = {m.lower() for m in catalog}
@@ -1707,7 +1707,7 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
     # ids that coincidentally match native providers' static catalogs.
     resolved_in_current_catalog = False
     if is_aggregator(st.target_provider) and not st.resolved_alias:
-        catalog = list_provider_models(st.target_provider, allow_network=False)  # [CN-fork] P-211 / P-028
+        catalog = list_provider_models_offline(list_provider_models, st.target_provider)  # [CN-fork] P-211 / P-028
         if catalog:
             matched = _aggregator_catalog_match(st.new_model, catalog)
             if matched is not None:

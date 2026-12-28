@@ -361,6 +361,8 @@ async def test_recovery_never_crosses_session_or_profile(tmp_path):
     scope = set_hermes_home_override(tmp_path / "another-home")
     try:
         assert _recover_or_remember_model(runner, "same", "") == ""
+        assert _recover_or_remember_model(runner, "same", "second") == "second"
+        assert _recover_or_remember_model(runner, "same", "") == "second"
     finally:
         reset_hermes_home_override(scope)
     assert _recover_or_remember_model(runner, "same", "") == "first"
@@ -408,3 +410,17 @@ async def test_late_sync_without_a_claim_never_replaces_selection(bot):
     agent = SimpleNamespace(model="accidental", provider="other", base_url="", api_mode="chat_completions")
     GatewayTurnPrepareMixin._sync_session_model_from_agent(SimpleNamespace(persistence=bot.store), bot.sid, agent)
     assert bot.store.sessions.get(bot.sid) == before
+
+
+async def test_rest_pre_policy_heals_custom_with_owner_catalog_only(bot):
+    from hermes_cli.web_routers.sessions import get_session_detail
+    from tests.fixtures.storage_seed import seed_session
+    sid = seed_session(bot.store, "before-policy", "tui", model=PICK,
+                       model_config={"provider": "custom", "base_url": URL, "api_mode": "chat_completions"})
+    before = bot.store.sessions.get(sid)
+    detail = await get_session_detail(sid)
+    assert detail["route"]["revision"] == 0
+    assert detail["provider"] == detail["route"]["provider"] == PROVIDER
+    assert detail["route"]["token"] == token(sid, PICK)
+    assert bot.store.sessions.get(sid) == before
+    assert not bot.store.bindings.binding_marks(sid).policy

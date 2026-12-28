@@ -94,14 +94,10 @@ def _default_model_if_unset(model, runtime_kwargs: dict):
 def _recover_or_remember_model(runner, skey, model):
     """Last step of ``_resolve_session_agent_runtime``: remember a good model, recover an empty one."""
     # [CN-fork] P-209: the profile-qualified session key is the only recovery domain.
-    from hermes_constants import hermes_home_key
     if skey and skey != "*":
-        profile = hermes_home_key()
         if model:
-            conversation = runner._session_state(skey).conversation
-            conversation.last_resolved_profile = profile
-            conversation.last_resolved_model = model
-        elif (state := runner._peek_session_state(skey)) and state.conversation.last_resolved_profile == profile:
+            runner._session_state(skey).conversation.last_resolved_model = model
+        elif state := runner._peek_session_state(skey):
             model = state.conversation.last_resolved_model or model
     return model
 

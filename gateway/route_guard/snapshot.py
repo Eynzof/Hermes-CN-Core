@@ -99,7 +99,15 @@ def stored_fields(store, sid):
         row = store.sessions.get(sid)
         if row is None:
             return {}
-        values = route_values(row.model or row.model_config.get("model"), row.model_config, {})
+        # Pre-policy rows still use the endpoint catalog from their own home. There
+        # is no authority over their model yet, so they use revision zero.
+        block = row.model_config or {}
+        profile = {}
+        if block:
+            home = store.scope.profile_dir
+            with _profile_runtime_scope(home):
+                profile = read_owned_profile(home) or {}
+        values = route_values(row.model or block.get("model"), block, profile)
         return fields(dict(values, source="frozen", revision=0, token=route_token(sid, values)))
     policy = restore_policy(store.bindings.receipt(owner).policy)
     home = store.scope.profile_dir

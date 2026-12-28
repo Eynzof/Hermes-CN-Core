@@ -70,14 +70,24 @@ class ConversationState:
     one_turn_restore: Optional[dict[str, Any]] = None  # /model --once snapshot
     reasoning_override: Optional[dict[str, Any]] = None  # /reasoning override
     service_tier_override: Any = _UNSET_TIER  # /fast: "priority" or None; _UNSET_TIER = absent
-    last_resolved_profile: str = ""  # [CN-fork] P-209: same key in another home cannot recover this model.
-    last_resolved_model: str = ""  # last successfully-resolved non-empty model
+    # [CN-fork] P-209: a shared conversation key must retain each owner's own last good model.
+    last_resolved_by_profile: dict[str, str] = field(default_factory=dict)
     queued_events: list[Any] = field(default_factory=list)  # /queue overflow FIFO (head in adapter)
     sidecar_notes: list[str] = field(default_factory=list)  # one-shot must-deliver notes
     ephemeral_pin: Optional[tuple[Any, ...]] = None  # pinned session-context (change_key, text, redact_pii)
     # (channel_prompt, parent_chat_id) of the last non-internal turn; internal events reuse it
     channel_pin: Optional[tuple[Optional[str], Optional[str]]] = None
     vc_last: Optional[str] = None  # last voice-channel context delivered
+
+    @property
+    def last_resolved_model(self) -> str:
+        from hermes_constants import hermes_home_key
+        return self.last_resolved_by_profile.get(hermes_home_key(), "")
+
+    @last_resolved_model.setter
+    def last_resolved_model(self, value: str) -> None:
+        from hermes_constants import hermes_home_key
+        self.last_resolved_by_profile[hermes_home_key()] = value
 
     def clear(self) -> None:
         """Reset every field to its default, so new fields are cleared automatically."""

@@ -45,6 +45,8 @@ def run(monkeypatch):
     ("-m", "pip", "install", "x"),
     ("-m", "playwright", "install-deps", "chromium"),
     ("-I", "/somewhere/script.py"),
+    ("-I", "-S", "-B", "/somewhere/cron/script_reader.py", "/somewhere/job.sh", "1048576"),
+    ("-I", "-S", "-B", "-m", "cron.jobs"),
     ("/somewhere/gateway_bootstrap.py", "--start"),
     ("-I",),
 ])
@@ -62,8 +64,42 @@ def test_cli_command_lines_are_left_alone(run, args):
 
 def test_listed_modules_run_and_the_cli_module_is_the_cli(run):
     assert run("-m", "cron.scheduler", "--ack-file", "a") == (0, [("cron.scheduler", ["--ack-file", "a"])])
+    assert run("-I", "-S", "-B", "-m", "cron.script_reader", "job.sh", "1048576") == (
+        0,
+        [("cron.script_reader", ["job.sh", "1048576"])],
+    )
     assert run("-P", "-m", "hermes_cli.plugin_host_child") == (0, [("hermes_cli.plugin_host_child", [])])
     assert run("-P", "-m", "hermes_cli.main", "update", "--check") == (["update", "--check"], [])
+
+
+def test_frozen_main_dispatches_cron_script_reader_and_refuses_raw_script(tmp_path):
+    """[CN-fork] P-210: frozen entry runs `-m cron.script_reader` with exact framed output and refuses raw .py paths."""
+    from cron import script_reader
+
+    target = tmp_path / "sample.sh"
+    body = b"#!/bin/sh\necho frozen-reader-ok\n"
+    target.write_bytes(body)
+    probe = (
+        "import runpy, sys\n"
+        "sys.frozen = True\n"
+        "sys.argv = ['hermes', *sys.argv[1:]]\n"
+        "runpy.run_module('hermes_cli._frozen_main', run_name='__main__')\n"
+    )
+    env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(ROOT)}
+    allowed = subprocess.run(
+        [sys.executable, "-c", probe, "-I", "-S", "-B", "-m", "cron.script_reader", str(target), "1048576"],
+        cwd=ROOT, capture_output=True, timeout=60, env=env, check=False,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+    assert allowed.stdout == script_reader.TEXT + body + script_reader.END
+
+    refused = subprocess.run(
+        [sys.executable, "-c", probe, "-I", "-S", "-B", str(ROOT / "cron" / "script_reader.py"), str(target), "1048576"],
+        cwd=ROOT, capture_output=True, timeout=60, env=env, check=False,
+    )
+    assert refused.returncode == 2
+    assert refused.stdout == b""
+    assert b"no Python interpreter" in refused.stderr
 
 
 def test_tui_helpers_run_only_from_the_runtime(run, monkeypatch, tmp_path):
@@ -139,6 +175,10 @@ def test_frozen_helpers_are_started_in_a_form_the_entry_accepts(run, monkeypatch
     assert run(*runner_head()[1:], "--wait-reply", "x")[0] == 0
     assert run(*runtime_command(ROOT, ["a"], module="gateway.cgroup_cleanup")[1:])[0] == 0
     assert run(*runtime_command(ROOT, module="hermes_cli.default_plugins")[1:])[0] == 2
+    from cron import lifecycle_guard
+
+    reader_argv = lifecycle_guard._reader_argv(tmp_path / "job.sh", 1024)
+    assert run(*reader_argv[1:]) == (0, [("cron.script_reader", [str(tmp_path / "job.sh"), "1024"])])
 
 
 def test_frozen_file_tools_run_their_snippets_in_a_child(monkeypatch, tmp_path):

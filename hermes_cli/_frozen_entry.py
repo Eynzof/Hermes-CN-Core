@@ -20,6 +20,7 @@ WORKER_MODULES = frozenset({
     "agent.managed_worker",
     "bots.dm_delivery",
     "cron.scheduler",
+    "cron.script_reader",  # [CN-fork] P-210: lifecycle_guard isolated script reader
     "gateway.cgroup_cleanup",
     "gateway.systemd_stop_mark",
     "hermes_cli._frozen_snippet",

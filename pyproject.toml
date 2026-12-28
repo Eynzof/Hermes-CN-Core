@@ -575,6 +575,8 @@ cn-desktop = [
   "hermes-agent[parallel-web]",
   "hermes-agent[ddgs]",
   "hermes-agent[feishu]",
+  # [CN-fork] P-210: bundle python-telegram-bot[webhooks] so Telegram works out of the box in the frozen runtime.
+  "hermes-agent[telegram]",
   "dingtalk-stream==0.24.3",
   "alibabacloud-dingtalk==2.2.65",
   "websockets>=15.0.1,<16",

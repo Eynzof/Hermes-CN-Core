@@ -112,3 +112,4 @@ def read_script(path: str, byte_limit: int) -> bytes:
 
 if __name__ == "__main__":
     sys.stdout.buffer.write(read_script(sys.argv[1], int(sys.argv[2])) + END)
+    sys.stdout.buffer.flush()

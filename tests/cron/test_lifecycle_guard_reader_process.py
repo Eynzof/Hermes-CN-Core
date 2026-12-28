@@ -214,3 +214,92 @@ def test_a_large_script_mentioned_before_it_runs_is_allowed(tmp_path):
     notes.write_text(f"python3 - <<'PY'\nprint(open('{big}').read())\nPY\n", encoding="utf-8")
 
     assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {big}", cwd=str(tmp_path)) == (False, None)
+
+
+def _patch_frozen_module_reader(monkeypatch):
+    """Route ``_reader_argv`` through ``hermes_cli._frozen_main`` as a frozen binary would."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    real_argv = lifecycle_guard._reader_argv
+    shim = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(root)!r})\n"
+        "sys.frozen = True\n"
+        "sys.argv = ['hermes', *sys.argv[1:]]\n"
+        "runpy.run_module('hermes_cli._frozen_main', run_name='__main__')\n"
+    )
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+    def frozen_reader_argv(path, limit):
+        argv = real_argv(path, limit)
+        assert argv == [sys.executable, "-I", "-S", "-B", "-m", "cron.script_reader", str(path), str(limit)]
+        return [sys.executable, "-c", shim, *argv[1:]]
+
+    monkeypatch.setattr(lifecycle_guard, "_reader_argv", frozen_reader_argv)
+
+
+def test_reader_argv_switches_between_script_path_and_frozen_module(monkeypatch, tmp_path):
+    """[CN-fork] P-210: frozen runtimes invoke `-m cron.script_reader`; source runs keep script_reader.__file__."""
+    from cron import script_reader
+
+    target = tmp_path / "job.sh"
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert lifecycle_guard._reader_argv(target, 4096) == [
+        sys.executable, "-I", "-S", "-B", script_reader.__file__, str(target), "4096",
+    ]
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert lifecycle_guard._reader_argv(target, 4096) == [
+        sys.executable, "-I", "-S", "-B", script_reader.__file__, str(target), "4096",
+    ]
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert lifecycle_guard._reader_argv(target, 4096) == [
+        sys.executable, "-I", "-S", "-B", "-m", "cron.script_reader", str(target), "4096",
+    ]
+
+
+def test_lifecycle_guard_e2e_via_frozen_module_reader(tmp_path, monkeypatch):
+    """[CN-fork] P-210: end-to-end lifecycle_guard reads safe scripts and blocks dangerous/oversized/NUL-padded ones via `-m cron.script_reader`."""
+    _patch_frozen_module_reader(monkeypatch)
+
+    safe = tmp_path / "safe.sh"
+    safe.write_text("#!/bin/sh\necho healthy-cron\n", encoding="utf-8")
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {safe.name}", cwd=str(tmp_path)) == (False, None)
+    lifecycle_guard.check_gateway_lifecycle("run safe job", str(safe))
+
+    danger = tmp_path / "danger.sh"
+    danger.write_text("#!/bin/sh\n" + _LIFECYCLE_LINE, encoding="utf-8")
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {danger.name}", cwd=str(tmp_path)) == (True, None)
+    with pytest.raises(lifecycle_guard.GatewayLifecycleBlocked) as danger_exc:
+        lifecycle_guard.check_gateway_lifecycle("run danger job", str(danger))
+    assert "gateway lifecycle command" in str(danger_exc.value)
+    assert "could not scan" not in str(danger_exc.value)
+
+    oversized = tmp_path / "oversized.sh"
+    oversized.write_bytes(b"x" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 1))
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {oversized.name}", cwd=str(tmp_path))
+    assert unsafe is True
+    assert refusal and "is larger than the scan can read" in refusal
+    with pytest.raises(lifecycle_guard.GatewayLifecycleBlocked, match="larger than the scan can read"):
+        lifecycle_guard.check_gateway_lifecycle("run big job", str(oversized))
+
+    elf_binary = tmp_path / "compiled.bin"
+    elf_binary.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+    assert lifecycle_guard._read_referenced_script_checked(elf_binary) == (None, False, None)
+
+    nul_padded = tmp_path / "nul_danger.sh"
+    nul_padded.write_bytes(b"echo ok\x00\n" + _LIFECYCLE_LINE.encode("utf-8"))
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {nul_padded.name}", cwd=str(tmp_path)) == (True, None)
+
+
+@pytest.mark.platforms("posix")
+def test_lifecycle_guard_frozen_module_reader_rejects_special_file(tmp_path, monkeypatch):
+    """[CN-fork] P-210: special files (FIFO) fail closed via the frozen `-m cron.script_reader` path."""
+    _patch_frozen_module_reader(monkeypatch)
+    fifo = tmp_path / "pipe.sh"
+    os.mkfifo(fifo)
+
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {fifo.name}", cwd=str(tmp_path))
+
+    assert unsafe is True
+    assert refusal == f"`{fifo}` is not a regular file (a device, FIFO or socket)"

@@ -31,6 +31,267 @@ from urllib.parse import urlsplit
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 # Web Access's portal client: its id, the Portal it lives on and the callback last registered on it.
 _REGISTRATION_PATH = Path("webapp") / "sign-in-registration.json"
+AUTH_MODES = frozenset({"nous", "basic"})
+
+
+def _is_desktop_managed() -> bool:
+    return os.environ.get("HERMES_DESKTOP_MANAGED") == "1"
+
+
+def basic_auth_status() -> dict[str, Any]:
+    """Inspect whether username/password Basic Auth is configured for this home without exposing
+    any password or hash. Validates stored scrypt hashes so malformed values fail closed."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.dashboard_password import validate_basic_auth_hash
+
+    env_user = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "").strip()
+    env_hash = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "").strip()
+    env_plain = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "").strip()
+
+    cfg = load_config_readonly()
+    dashboard_cfg = cfg.get("dashboard")
+    section = dashboard_cfg.get("basic_auth") if isinstance(dashboard_cfg, dict) else {}
+    section = section if isinstance(section, dict) else {}
+
+    cfg_user = str(section.get("username") or "").strip()
+    cfg_hash = str(section.get("password_hash") or "").strip()
+    cfg_plain = str(section.get("password") or "").strip()
+
+    username = env_user or cfg_user
+    if env_user or env_hash or env_plain:
+        source = "env"
+    elif cfg_user or cfg_hash or cfg_plain:
+        source = "config"
+    else:
+        source = "none"
+
+    if not username:
+        return {"configured": False, "username": "", "source": "none"}
+    if env_plain:
+        return {"configured": True, "username": username, "source": "env"}
+    effective_hash = env_hash or cfg_hash
+    if effective_hash:
+        return {
+            "configured": bool(validate_basic_auth_hash(effective_hash)),
+            "username": username,
+            "source": source,
+        }
+    if cfg_plain:
+        return {"configured": True, "username": username, "source": "config"}
+    return {"configured": False, "username": username, "source": source}
+
+
+def basic_auth_configured() -> bool:
+    """Whether a usable Basic Auth credential is configured for the gateway home in scope."""
+    return bool(basic_auth_status().get("configured"))
+
+
+_BASIC_AUTH_SECRET_ENV = "HERMES_DASHBOARD_BASIC_AUTH_SECRET"
+
+
+def _check_basic_auth_override_refusals(
+    username: Optional[str],
+    *,
+    include_secret: bool = False,
+) -> None:
+    """Fail closed if environment, checkout ``.env``, Windows case-variant ``.env``,
+    or administrator-managed config pins would shadow ``dashboard.basic_auth`` on restart."""
+    from hermes_cli import managed_scope
+    from hermes_cli._startup_fast import project_root_str
+    from hermes_cli.config import get_env_path, require_env_writable
+    from hermes_cli.dashboard_password import (
+        SHADOWING_ENV,
+        _case_variant_refusal,
+        _checkout_refusal,
+        _inherited_shadows,
+        _managed_config_refusal,
+        _multiline_refusal,
+        _shadow_refusal,
+    )
+    from hermes_cli.env_loader import environ_before_dotenv
+
+    checked_names = SHADOWING_ENV + ((_BASIC_AUTH_SECRET_ENV,) if include_secret else ())
+    project_env = Path(project_root_str()) / ".env"
+    refusals = [
+        _case_variant_refusal([get_env_path(), project_env], names=checked_names),
+        _shadow_refusal(),
+        _multiline_refusal(names=checked_names),
+        _checkout_refusal(project_env, names=checked_names),
+    ]
+    if username is not None:
+        refusals.append(_managed_config_refusal(username))
+    else:
+        pinned = managed_scope.managed_config_keys()
+        managed_dir = managed_scope.get_managed_dir()
+        if pinned and managed_dir is not None:
+            for key in (
+                "dashboard.basic_auth.password_hash",
+                "dashboard.basic_auth.password",
+                "dashboard.basic_auth.secret",
+            ):
+                if any(key == item or key.startswith(item + ".") for item in pinned):
+                    refusals.append(
+                        f"{key} is managed by your administrator ({managed_dir / 'config.yaml'})"
+                    )
+                    break
+    if include_secret:
+        try:
+            require_env_writable(_BASIC_AUTH_SECRET_ENV, "remove")
+        except ValueError as exc:
+            refusals.append(f"{exc} It overrides config.yaml")
+    for refusal in refusals:
+        if refusal:
+            raise WebappAccessError(refusal)
+
+    inherited = list(_inherited_shadows())
+    if include_secret and (environ_before_dotenv(_BASIC_AUTH_SECRET_ENV) or "").strip():
+        inherited.append(_BASIC_AUTH_SECRET_ENV)
+    if inherited:
+        raise WebappAccessError(
+            f"{', '.join(inherited)} is set in the process environment and overrides config.yaml. "
+            "Unset it in the environment before changing or resetting the Webapp password."
+        )
+
+
+def validate_basic_auth_input(username: str, password: str) -> tuple[str, str]:
+    """Validate username and password before writing anything to disk."""
+    from hermes_cli.dashboard_password import MAX_PASSWORD_BYTES
+
+    cleaned_user = (username or "").strip()
+    if not cleaned_user:
+        raise WebappAccessError("Username cannot be empty.")
+    if any(ch.isspace() for ch in cleaned_user):
+        raise WebappAccessError("The username cannot contain spaces.")
+    if not password:
+        raise WebappAccessError("Password cannot be empty.")
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise WebappAccessError(f"The password is longer than {MAX_PASSWORD_BYTES} bytes.")
+    _check_basic_auth_override_refusals(cleaned_user, include_secret=False)
+    return cleaned_user, password
+
+
+def _clear_dotenv_basic_auth_shadows(*, include_secret: bool = False) -> list[str]:
+    """Remove shadowing ``HERMES_DASHBOARD_BASIC_AUTH_*`` keys from this home's ``.env``,
+    raising :class:`WebappAccessError` if any override could not be removed."""
+    from hermes_cli.config import get_env_path
+    from hermes_cli.dashboard_password import SHADOWING_ENV, _clear_dotenv_shadows
+
+    target_names = SHADOWING_ENV + ((_BASIC_AUTH_SECRET_ENV,) if include_secret else ())
+    removed, left = _clear_dotenv_shadows(names=target_names)
+    if left:
+        raise WebappAccessError(
+            f"{', '.join(left)} could not be removed from {get_env_path()} and still overrides config.yaml. "
+            "Remove it there by hand and try again."
+        )
+    for name in removed:
+        os.environ.pop(name, None)
+    return removed
+
+
+def set_basic_auth_password(username: str, password: str) -> dict[str, Any]:
+    """Store username + scrypt hash under ``dashboard.basic_auth`` (reusing ``store_basic_auth``),
+    clearing any ``.env`` shadowing variables in this home. Never logs or returns the password."""
+    from hermes_cli.dashboard_password import DashboardPasswordError, store_basic_auth
+
+    cleaned_user, validated_password = validate_basic_auth_input(username, password)
+    try:
+        store_basic_auth(cleaned_user, validated_password)
+    except DashboardPasswordError as exc:
+        raise WebappAccessError(str(exc)) from exc
+    _clear_dotenv_basic_auth_shadows(include_secret=False)
+    return basic_auth_status()
+
+
+def clear_basic_auth_password() -> dict[str, Any]:
+    """Clear stored Basic Auth password hash and rotate the HMAC signing secret so all previously
+    issued Basic Auth tokens and cookies are revoked. Fails closed if environment or unremovable
+    ``.env`` overrides would keep an old password or signing secret active."""
+    import secrets
+    from hermes_cli.config import load_config, save_config
+
+    _check_basic_auth_override_refusals(None, include_secret=True)
+    _clear_dotenv_basic_auth_shadows(include_secret=True)
+
+    cfg = load_config()
+    dashboard_cfg = cfg.get("dashboard")
+    rotated_secret = ""
+    if isinstance(dashboard_cfg, dict) and isinstance(dashboard_cfg.get("basic_auth"), dict):
+        basic = dict(dashboard_cfg["basic_auth"])
+        basic["password_hash"] = ""
+        basic["password"] = ""
+        rotated_secret = secrets.token_urlsafe(32)
+        basic["secret"] = rotated_secret
+        dashboard_cfg = dict(dashboard_cfg)
+        dashboard_cfg["basic_auth"] = basic
+        cfg["dashboard"] = dashboard_cfg
+        save_config(cfg)
+
+    # Verify effective secret & auth credentials after disk cleanup so no checkout/env
+    # override silently keeps an old signing key or password active on next start (#14).
+    from hermes_cli._startup_fast import project_root_str
+    from hermes_cli.dashboard_password import SHADOWING_ENV
+    from hermes_cli.env_loader import resolve_home_dotenv, resolve_project_dotenv
+    from hermes_constants import get_hermes_home
+
+    home_path = get_hermes_home()
+    all_keys = SHADOWING_ENV + (_BASIC_AUTH_SECRET_ENV,)
+    effective_env = {
+        **resolve_home_dotenv(home_path),
+        **resolve_project_dotenv(Path(project_root_str()) / ".env", home_path),
+    }
+    remaining = [
+        key for key in all_keys
+        if (os.environ.get(key) or "").strip() or (effective_env.get(key) or "").strip()
+    ]
+    if remaining:
+        raise WebappAccessError(
+            f"{', '.join(remaining)} still overrides dashboard.basic_auth after reset. "
+            "Remove it from the environment or checkout .env and retry."
+        )
+    return basic_auth_status()
+
+
+def sign_out_all() -> dict[str, Any]:
+    """Immediately revoke every browser session and close open browser WebSockets for the gateway
+    home in scope via the private control socket.
+
+    Only falls back to rotating the stored browser token on disk when the gateway is confirmed
+    ``absent``; if a running or starting gateway refuses or cannot be reached over the control
+    socket, raises :class:`WebappAccessError` instead of reporting a false sign-out.
+    """
+    import time
+    from gateway.webapp_listener import BrowserCredentialError, browser_session_token
+    from hermes_cli import webapp_launcher
+    from hermes_cli.webapp_launcher import GatewayUnreachable, _control
+
+    home = gateway_home()
+    max_attempts = 10
+    for attempt in range(max_attempts + 1):
+        try:
+            response = _control(home, "webapp-sign-out")
+        except GatewayUnreachable:
+            response = None
+        if response is not None and response.get("ok") and isinstance(response.get("result"), dict):
+            return dict(response["result"])
+        state = webapp_launcher._gateway_state(home)
+        if response is None and state == "absent":
+            try:
+                browser_session_token(home, rotate=True)
+            except BrowserCredentialError as exc:
+                raise WebappAccessError(f"Could not rotate stored Webapp credential: {exc}") from exc
+            return {"signed_out": True, "serving": False, "sign_in_gate": False, "connections_closed": 0}
+        if state != "starting":
+            reason = (
+                str(response.get("error") or "control socket refused webapp-sign-out")
+                if response is not None
+                else f"gateway control unreachable (state: {state})"
+            )
+            raise WebappAccessError(f"Could not sign out active browser sessions: {reason}")
+        if attempt < max_attempts:
+            time.sleep(0.2)
+    raise WebappAccessError(
+        "The gateway is still starting, so active browser sessions could not be signed out yet. Retry in a moment."
+    )
 
 
 class WebappAccessError(RuntimeError):
@@ -241,29 +502,42 @@ def _register_nous_sign_in(
     }
 
 
-def plan(mode: str, public_url: Optional[str] = None) -> tuple[str, Optional[int], str, str]:
+def plan(
+    mode: str,
+    public_url: Optional[str] = None,
+    *,
+    auth_mode: str = "nous",
+    preferred_port: Optional[int] = None,
+    pending_basic_auth: bool = False,
+) -> tuple[str, Optional[int], str, str]:
     """Check that *mode* can be served and signed in to; returns ``(host, port, public_url, callback)``:
     the bind host, the port to write (None to keep the config's, :func:`_port_to_serve`) and the URL to
     pin for :func:`serve`, and the sign-in callback for :func:`register`. Changes nothing but the port
-    claim of a standalone profile that has none (:func:`_port_to_serve`), so Start runs it, in the
-    config write scope, before any slow or lasting step. A refusal before that claim writes nothing."""
-    if not nous_signed_in():
-        raise WebappAccessError("Sign in to your Nous account under Providers first.")
+    claim of a standalone profile or Desktop-managed default home that has none (:func:`_port_to_serve`),
+    so Start runs it, in the config write scope, before any slow or lasting step. A refusal before that
+    claim writes nothing."""
+    if auth_mode not in AUTH_MODES:
+        raise WebappAccessError(f"Unknown auth mode {auth_mode!r}.")
+    if auth_mode == "nous":
+        if not nous_signed_in():
+            raise WebappAccessError("Sign in to your Nous account under Providers first.")
+    elif not (pending_basic_auth or basic_auth_configured()):
+        raise WebappAccessError("Set a username and password before enabling remote Web Access.")
     if mode == "lan":
         host = _lan_host(gateway_home())
         address = _shown_address(host)
         if address is None:
             raise WebappAccessError("This machine has no network address other devices can reach.")
         pinned = ""
-        serving, port = _port_to_serve(gateway_home(), host)
+        serving, port = _port_to_serve(gateway_home(), host, preferred_port=preferred_port)
         url = f"http://{address}:{serving}"
     elif mode == "public":
         host, url = "127.0.0.1", _public_url(public_url)
         pinned = url
-        port = _port_to_serve(gateway_home(), host)[1]
+        port = _port_to_serve(gateway_home(), host, preferred_port=preferred_port)[1]
     else:
         raise WebappAccessError(f"Unknown access mode {mode!r}.")
-    if not nous_signed_in():
+    if auth_mode == "nous" and not nous_signed_in():
         raise WebappAccessError("Sign in to your Nous account under Providers first.")
     return host, port, pinned, f"{url}/auth/callback"
 
@@ -296,35 +570,69 @@ _PORT_CLAIM_HOLDER = threading.local()
 _PORT_CLAIM_TIMEOUT_SECONDS = 10.0
 
 
-def _port_to_serve(home: Path, host: str) -> tuple[int, Optional[int]]:
+def _currently_serving_port(home: Path) -> Optional[int]:
+    """Port *home*'s live gateway already serves its Webapp on, or None."""
+    gw = _gateway_state(home)
+    if gw.get("state") != "serving" or not gw.get("url"):
+        return None
+    try:
+        return urlsplit(gw["url"]).port
+    except ValueError:
+        return None
+
+
+def _port_to_serve(
+    home: Path,
+    host: str,
+    *,
+    preferred_port: Optional[int] = None,
+) -> tuple[int, Optional[int]]:
     """``(port, port to write)`` for the Webapp of *home*'s gateway, bound on *host*.
 
     A ``webapp.port`` in *home*'s config is the user's, and so is the default profile's gateway, which
     serves the documented address (9120 unless set): both keep it, and Start writes no port. A standalone
-    profile's gateway with no ``webapp.port`` would find the default port taken by the default gateway's
-    Webapp, so it gets the first port above it that no other Hermes home on this machine claims and
-    nothing listens on now (for a specific address, on loopback too), and Start writes it to that profile's ``webapp.port``: the profile keeps that
-    address across restarts, and the gateway, the launcher and the sign-in callback all use it.
+    profile's gateway (or a Desktop-managed default home under ``HERMES_DESKTOP_MANAGED=1`` so it never
+    collides with global CLI's default 9120) with no ``webapp.port`` gets the first port above 9120 that
+    no other Hermes home on this machine claims and nothing listens on now (for a specific address, on
+    loopback too), and Start writes it to ``webapp.port``.
 
-    Each standalone profile's gateway has its own change lock, so the port is chosen and saved under a
-    lock every gateway on this machine shares, before the slow steps of Start: a Start that fails after
-    this keeps the port, which is that profile's from then on, as one a finished Start writes. *home* is
-    the home in scope, whose config :func:`save_config` writes (Start runs in its gateway's scope)."""
-    from gateway.webapp_listener import DEFAULT_PORT, loopback_companion, webapp_settings
+    When *preferred_port* is explicitly requested by the caller, it is validated and checked for bind
+    conflicts (allowing re-use when this gateway itself already serves that exact port).
+    """
+    from gateway.webapp_listener import DEFAULT_PORT, configured_port, loopback_companion, webapp_settings
     from hermes_cli.auth import _file_lock
     from hermes_constants import named_profile_home
 
+    hosts = [host, *filter(None, [loopback_companion(host)])]
+    # On macOS/BSD, binding wildcard 0.0.0.0/:: with SO_REUSEADDR succeeds even when
+    # another listener already owns 127.0.0.1/::1 on the same port. Probe loopback too
+    # so Web Access never collides with an existing loopback service.
+    if host == "0.0.0.0" and "127.0.0.1" not in hosts:
+        hosts.append("127.0.0.1")
+    elif host == "::" and "::1" not in hosts:
+        hosts.append("::1")
+    if preferred_port is not None:
+        validated = configured_port(preferred_port)
+        if validated is None:
+            raise WebappAccessError("Port must be a number between 1 and 65535.")
+        own_serving = _currently_serving_port(home)
+        if validated != own_serving and not all(_port_free(each, validated) for each in hosts):
+            raise WebappAccessError(
+                f"Port {validated} is already in use on this machine. Choose another port and try again."
+            )
+        return validated, validated
+
     profile = named_profile_home(home)
-    if _own_port(home) is not None or profile is None:
+    own_port = _own_port(home)
+    desktop_managed_auto = own_port is None and profile is None and _is_desktop_managed()
+    if own_port is not None or (profile is None and not desktop_managed_auto):
         return webapp_settings(home).port, None
-    lock = profile.parent.parent / _PORT_CLAIM_LOCK
+    lock = (profile.parent.parent if profile is not None else Path(home)) / _PORT_CLAIM_LOCK
     _create_user_only(lock)
     try:
         with _file_lock(lock, _PORT_CLAIM_HOLDER, _PORT_CLAIM_TIMEOUT_SECONDS,
                         "Timed out waiting for another Hermes profile to choose its Webapp port"):
             claimed = _claimed_ports(home)
-            # A specific address also takes the port on loopback (its loopback socket).
-            hosts = [host, *filter(None, [loopback_companion(host)])]
             for port in range(DEFAULT_PORT + 1, DEFAULT_PORT + 1 + _PORT_SEARCH):
                 if port not in claimed and all(_port_free(each, port) for each in hosts):
                     _save_port(port)
@@ -440,10 +748,13 @@ def build_bundle() -> None:
             f"{str(exc).rstrip('.')}. Run hermes webapp --build-only to see the full output, then start again.") from exc
 
 
-def register(callback_url: str) -> None:
+def register(callback_url: str, *, auth_mode: str = "nous") -> None:
     """Register Nous sign-in for *callback_url* on Web Access's own portal client, unless it already
     carries that callback on this Portal, so the callback follows a changed LAN address or URL.
-    Writes no config: it waits on the portal, so callers do it before taking the config lock."""
+    In ``basic`` auth mode no Portal call is made. Writes no config: it waits on the portal, so
+    callers do it before taking the config lock."""
+    if auth_mode == "basic":
+        return
     _register_nous_sign_in(callback_url)
 
 
@@ -479,19 +790,47 @@ def _write_config(*, enabled: bool, host: str = "", public_url: str = "", port: 
 
 def _gateway_state(home: Path) -> dict:
     """What *home*'s gateway serves now (``serving``, ``starting``, ``off``, ``unavailable`` with a
-    ``reason``, or ``stopped`` when none answers). It reads the config at start, so it can lag until a
+    ``reason``, ``stopped`` only when confirmed absent, or ``unknown`` when control is unreachable
+    while a gateway may still be live). It reads the config at start, so it can lag until a
     restart; a gateway older than the Webapp serves none (``off``, with the restart as the reason)."""
+    from hermes_cli import webapp_launcher
     from hermes_cli.webapp_launcher import OLDER_GATEWAY, GatewayUnreachable, _control, older_gateway
 
     try:
         response = _control(home, "webapp-status")
     except GatewayUnreachable:
-        return {"state": "stopped", "url": None, "reason": None}
+        endpoint_state = webapp_launcher._gateway_state(home)
+        if endpoint_state == "absent":
+            return {"state": "stopped", "url": None, "reason": None}
+        return {
+            "state": "unknown",
+            "url": None,
+            "reason": f"gateway control unreachable (state: {endpoint_state})",
+        }
     if older_gateway(response):
         return {"state": "off", "url": None, "reason": OLDER_GATEWAY}
     if not response.get("ok"):
         return {"state": "unavailable", "url": None, "reason": str(response.get("error") or "")}
-    return dict(response["result"])
+    result = dict(response["result"])
+    if result.get("state") == "serving" and "auth_required" not in result:
+        try:
+            auth_response = _control(home, "webapp-auth-status")
+        except GatewayUnreachable:
+            auth_response = {}
+        auth_payload = auth_response.get("result") if isinstance(auth_response, dict) and auth_response.get("ok") else None
+        if (
+            isinstance(auth_payload, dict)
+            and isinstance(auth_payload.get("auth_required"), bool)
+            and isinstance(auth_payload.get("auth_providers"), list)
+        ):
+            result["auth_required"] = auth_payload["auth_required"]
+            result["auth_providers"] = list(auth_payload["auth_providers"])
+            if isinstance(auth_payload.get("public_url"), str):
+                result["public_url"] = auth_payload["public_url"]
+            result["auth_verified"] = True
+        else:
+            result["auth_verified"] = False
+    return result
 
 
 def _mode(settings) -> Optional[str]:
@@ -515,6 +854,7 @@ def access_status() -> dict:
 
     home = gateway_home()
     settings = webapp_settings(home)
+    basic = basic_auth_status()
     return {
         "enabled": settings.enabled,
         "mode": _mode(settings),
@@ -523,6 +863,9 @@ def access_status() -> dict:
         "lan_address": _shown_address(settings.host),
         "public_url": settings.public_url,
         "nous_signed_in": nous_signed_in(),
+        "basic_auth_configured": basic["configured"],
+        "basic_auth_username": basic["username"],
+        "managed_by_desktop": _is_desktop_managed(),
     }
 
 
@@ -540,16 +883,49 @@ def gateway_instance() -> Optional[tuple]:
     return (result.get("pid"), result.get("start_time")) if isinstance(result, dict) else None
 
 
-def serves_config(status: dict) -> bool:
+def serves_config(status: dict, *, expected_auth_mode: Optional[str] = None) -> bool:
     """Whether the gateway in *status* (:func:`access_status`) serves the Webapp its config turns
-    on, on the configured port, so it has restarted onto that config. The pane decides the same way."""
+    on, on the configured port, matching the configured mode/bind_host/public_url, and enforcing
+    sign-in + expected provider (failing closed whenever live auth verification failed or omitted
+    required auth metadata)."""
     gateway = status["gateway"]
     if not status["enabled"] or gateway.get("state") != "serving" or not gateway.get("url"):
         return False
     try:
-        return urlsplit(gateway["url"]).port == status["port"]
+        parts = urlsplit(gateway["url"])
+        live_port = parts.port or (443 if parts.scheme == "https" else 80 if parts.scheme == "http" else None)
+        if live_port != status["port"]:
+            return False
     except ValueError:  # an address with no readable port is not one this config names
         return False
+    mode = status.get("mode")
+    if mode in ("lan", "public"):
+        bind_host = gateway.get("bind_host")
+        if isinstance(bind_host, str) and bind_host.strip():
+            is_loopback = _is_loopback_host(bind_host)
+            if mode == "lan" and is_loopback:
+                return False
+            if mode == "public" and not is_loopback:
+                return False
+        live_public = gateway.get("public_url")
+        if isinstance(live_public, str):
+            desired_public = (status.get("public_url") or "").rstrip("/")
+            if mode == "public" and live_public.rstrip("/") != desired_public:
+                return False
+            if mode == "lan" and live_public.strip():
+                return False
+        if gateway.get("auth_verified") is False:
+            return False
+        if expected_auth_mode is not None:
+            if gateway.get("auth_required") is not True:
+                return False
+            providers = gateway.get("auth_providers")
+            if not isinstance(providers, list) or expected_auth_mode not in providers:
+                return False
+        elif "auth_verified" in gateway or "auth_required" in gateway:
+            if gateway.get("auth_required") is not True:
+                return False
+    return True
 
 
 def _is_loopback_host(host: str) -> bool:

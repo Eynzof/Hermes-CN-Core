@@ -306,7 +306,8 @@ async def probe(spec):
         return report
     origin = api.api_origin
     try:
-        async with httpx.AsyncClient(base_url=origin, timeout=20) as client:
+        # [CN-fork] P-209: local test listeners must not be contacted through a host proxy.
+        async with httpx.AsyncClient(base_url=origin, timeout=20, trust_env=False) as client:
             loopback = await client.get("/api/status")  # mounts the dashboard on the private listener
             report["loopback_status_code"] = loopback.status_code
             index = await client.get("/")
@@ -318,7 +319,7 @@ async def probe(spec):
             if spec.get("probe_bind_host"):
                 bound = spec["webapp"]["host"]
                 own = f"http://[{bound}]:{port}" if ":" in bound else f"http://{bound}:{port}"
-                async with httpx.AsyncClient(base_url=own, timeout=20) as direct:
+                async with httpx.AsyncClient(base_url=own, timeout=20, trust_env=False) as direct:
                     at_address = await direct.get("/api/status")
                     report["bind_host_status_code"] = at_address.status_code
                     report["bind_host_sessions_code"] = (await direct.get("/api/sessions")).status_code

@@ -57,7 +57,8 @@ async def test_owner_serves_existing_routes_and_ws_without_signal_ownership(monk
         assert web.app.state.gateway_runner is runner
         assert before == {sig: signal.getsignal(sig) for sig in before}
         auth = {"Authorization": f"Bearer {web._SESSION_TOKEN}"}
-        async with httpx.AsyncClient(base_url=handle.api_origin) as client:
+        # [CN-fork] P-209: probe the local listener directly on both sides of stop.
+        async with httpx.AsyncClient(base_url=handle.api_origin, trust_env=False) as client:
             assert (await client.get("/api/config/raw")).status_code == 401
             assert (await client.get("/api/config/raw", headers=auth)).status_code == 200
             assert (await client.post("/api/ws-ticket")).status_code in (401, 403)
@@ -88,5 +89,5 @@ async def test_owner_serves_existing_routes_and_ws_without_signal_ownership(monk
     assert web.app.state.session_authority is None
     assert before == {sig: signal.getsignal(sig) for sig in before}
     with pytest.raises(httpx.ConnectError):
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             await client.get(handle.api_origin + "/api/config/raw")

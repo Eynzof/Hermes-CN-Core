@@ -74,6 +74,18 @@ def daemon(tmp_path):
                     process.wait(timeout=5)
 
 
+async def _reachable_interface(addresses, port):
+    for address in sorted(addresses):
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout=3)
+        except OSError:
+            continue
+        writer.close()
+        await writer.wait_closed()
+        return address
+    pytest.fail("no non-loopback interface reached the test gateway")
+
+
 def ticket(home, descriptor, purpose='native-http', **overrides):
     return control(home, 'session-ticket', {
         'profile_id': str(home.resolve()), 'instance_id': descriptor['instance_id'],
@@ -237,7 +249,9 @@ async def test_native_http_preserves_gated_auth_and_actual_socket_boundary(tmp_p
                          for info in entries if info.family == socket.AF_INET
                          and not ipaddress.ip_address(info.address).is_loopback}
             assert addresses, 'real non-loopback interface required for this invariant'
-            address = min(addresses)
+            # [CN-fork] P-209: a bridge can sort first on a Mac with several VM networks.
+            # Require a real non-loopback connection to this fixture's own listener.
+            address = await _reachable_interface(addresses, port)
             async with httpx.AsyncClient(base_url=f'http://{address}:{port}', trust_env=False) as remote:
                 assert (await remote.get('/api/config', headers={**headers(mint()),
                     'X-Forwarded-For': '127.0.0.1', 'Host': f'127.0.0.1:{port}'})).status_code == 401

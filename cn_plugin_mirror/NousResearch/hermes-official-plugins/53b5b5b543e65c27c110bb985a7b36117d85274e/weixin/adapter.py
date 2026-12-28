@@ -139,6 +139,22 @@ def _safe_id(value: Optional[str], keep: int = 8) -> str:
     return raw[:keep] if raw else "?"
 
 
+_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
+_KV_TOKEN_RE = re.compile(r"\b(access_token|token)\s*[:=]\s*[^\s&;,\"']+", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
+
+
+def _sanitize_error_detail(detail: str, *, token: str = "") -> str:
+    """Return a concise single-line poll error reason with tokens and proxy credentials redacted."""
+    text = re.sub(r"\s+", " ", str(detail or "")).strip()
+    if token:
+        text = text.replace(token, "[redacted]")
+    text = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+    text = _BEARER_TOKEN_RE.sub("Bearer [redacted]", text)
+    text = _KV_TOKEN_RE.sub(r"\1=[redacted]", text)
+    return text[:200] or "poll error"
+
+
 def _pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
     pad_len = block_size - (len(data) % block_size)
     return data + bytes([pad_len] * pad_len)
@@ -811,6 +827,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = 2000
     SUPPORTS_MESSAGE_EDITING = False  # WeChat cannot edit; streaming must send-final-only so the cursor (▉) is never left visible
     _SPLIT_THRESHOLD = 1800  # iLink chunks at ~2048 chars
+    _DEFAULT_DEGRADED_MESSAGE = "Weixin receive loop is connecting; waiting for first poll response"
+    DEGRADED_STATUS_CODE: Optional[str] = None
+    DEGRADED_STATUS_MESSAGE = _DEFAULT_DEGRADED_MESSAGE
+    _poll_confirmed: bool = False
+    _poll_degraded: bool = False
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
@@ -821,6 +842,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._poll_session: Optional[aiohttp.ClientSession] = None
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._poll_confirmed = False
+        self._poll_degraded = False
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
         self._seen_message_ids: dict[str, float] = {}
         self._seen_message_order: list[str] = []
@@ -862,6 +885,30 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         items = value.split(",") if isinstance(value, str) else value if isinstance(value, (list, tuple, set)) else [value]
         return [str(item).strip() for item in items if str(item).strip()]
 
+    @property
+    def send_path_degraded(self) -> bool:
+        return not getattr(self, "_poll_confirmed", False) or bool(getattr(self, "_poll_degraded", False))
+
+    def _mark_poll_connected(self) -> None:
+        if not self._running or getattr(self, "_fatal_error_message", None) is not None:
+            return
+        if getattr(self, "_poll_confirmed", False) and not getattr(self, "_poll_degraded", False):
+            return
+        self._poll_confirmed = True
+        self._poll_degraded = False
+        self.DEGRADED_STATUS_CODE = None
+        self.DEGRADED_STATUS_MESSAGE = self._DEFAULT_DEGRADED_MESSAGE
+        self._mark_connected()
+
+    def _mark_poll_retrying(self, reason: str) -> None:
+        if not self._running or getattr(self, "_fatal_error_message", None) is not None:
+            return
+        sanitized = _sanitize_error_detail(reason, token=getattr(self, "_token", ""))
+        self._poll_degraded = True
+        self.DEGRADED_STATUS_CODE = "weixin_poll_error"
+        self.DEGRADED_STATUS_MESSAGE = f"Weixin receive loop failing, retrying: {sanitized}"
+        self._mark_degraded()
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         preflight = (
             (check_weixin_requirements(), "weixin_missing_dependency", "aiohttp and cryptography are required"),
@@ -882,10 +929,19 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # _api_post/_api_get enforce timeouts with asyncio.wait_for() instead.
         self._send_session = _new_session(timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None))
         self._token_store.restore(self._account_id)
+        # [CN-fork] P-213 (A06): stay connecting until the first valid getUpdates response proves the
+        # receive path is active, so consecutive poll failures cannot falsely display "connected".
+        self._running = True
+        self._fatal_error_code = self._fatal_error_message = None
+        self._fatal_error_retryable = True
+        self._poll_confirmed = False
+        self._poll_degraded = False
+        self.DEGRADED_STATUS_CODE = None
+        self.DEGRADED_STATUS_MESSAGE = self._DEFAULT_DEGRADED_MESSAGE
+        self._write_runtime_status_safe("connecting", platform_state="connecting", error_code=None, error_message=None)
         self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
-        self._mark_connected()
         _LIVE_ADAPTERS[self._token] = self
-        logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
+        logger.info("[%s] Connecting account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
         if self._group_policy != "disabled":
             logger.warning(
                 "[%s] WEIXIN_GROUP_POLICY=%s is set, but QR-login connects an iLink bot identity (e.g. ...@im.bot) "
@@ -899,6 +955,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         _LIVE_ADAPTERS.pop(self._token, None)
         self._running = False
+        self._poll_confirmed = False
+        self._poll_degraded = False
         for task in self._pending_text_batch_tasks.values():
             if not task.done():
                 task.cancel()
@@ -937,6 +995,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if ret not in {0, None} or errcode not in {0, None}:
                     if _is_session_expired(response, ret, errcode):
                         logger.error("[%s] Session expired; marking adapter fatal and stopping poll loop", self.name)
+                        self._poll_degraded = False
                         self._set_fatal_error(
                             "weixin_session_expired",
                             "Weixin session expired; re-authenticate with QR login",
@@ -944,12 +1003,28 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         )
                         await self._notify_fatal_error()
                         break
+                    if not self._running:
+                        break
                     consecutive_failures += 1
+                    errmsg = str(response.get("errmsg") or response.get("msg") or "").strip()
+                    safe_errmsg = _sanitize_error_detail(errmsg, token=self._token) if errmsg else ""
                     logger.warning("[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)", self.name, ret, errcode,
-                                   response.get("errmsg", ""), consecutive_failures, MAX_CONSECUTIVE_FAILURES)
+                                   safe_errmsg, consecutive_failures, MAX_CONSECUTIVE_FAILURES)
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        parts = [
+                            p for p in (
+                                f"ret={ret}" if ret not in {0, None} else "",
+                                f"errcode={errcode}" if errcode not in {0, None} else "",
+                                safe_errmsg,
+                            ) if p
+                        ]
+                        self._mark_poll_retrying(f"getUpdates failed ({', '.join(parts)})" if parts else "getUpdates failed")
                     consecutive_failures = await backoff()
                     continue
                 consecutive_failures = 0
+                if not self._running:
+                    break
+                self._mark_poll_connected()
                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
                 for message in response.get("msgs") or []:
@@ -962,8 +1037,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                if not self._running:
+                    break
                 consecutive_failures += 1
-                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, trust_env=gateway_trust_env()))
+                safe_exc = _sanitize_error_detail(shown or str(exc) or type(exc).__name__, token=self._token)
+                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, safe_exc)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    self._mark_poll_retrying(safe_exc)
                 consecutive_failures = await backoff()
                 if consecutive_failures == 0:
                     # Full failure streak: recycle the session. Failed connects through a local proxy (e.g.

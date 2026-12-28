@@ -166,8 +166,20 @@ def _static_workdir(value: Any) -> Optional[str]:
     return text
 
 
+_WINDOWS_EXECUTABLE_SUFFIXES = (".cmd", ".exe")
+
+
 def _basename(token: str) -> str:
     return re.split(r"[\\/]", token.strip())[-1]
+
+
+def _normalize_command_name(token: str) -> str:
+    """Return lowercased basename with at most one trailing Windows ``.cmd`` / ``.exe`` suffix stripped."""
+    name = _basename(token).lower()
+    for suffix in _WINDOWS_EXECUTABLE_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
 def _tokenize(command: str) -> list[str]:
@@ -604,7 +616,7 @@ def _classify_segment(
     words = _strip_wrappers(words)
     if not words:
         return None
-    base = _basename(words[0])
+    base = _normalize_command_name(words[0])
     if base in _EXCLUDED_LEADERS:
         return None
     if base in _SHELLS:
@@ -660,11 +672,12 @@ def classify_cli_delegation(command: str, args: dict | None = None) -> Optional[
     """
     if not command:
         return None
+    lowered = str(command).lower()
     if (
-        "claude" not in command
-        and "codex" not in command
-        and "dsh" not in command
-        and "gemini" not in command
+        "claude" not in lowered
+        and "codex" not in lowered
+        and "dsh" not in lowered
+        and "gemini" not in lowered
     ):
         return None
     return _classify_command(str(command), dict(args or {}))

@@ -681,7 +681,8 @@ def _pending_switch_selection_warning(model: str, provider: str, agent: Any = No
         from hermes_cli.model_selection_guards import (
             combined_selection_warning, selection_context_for_agent)
         warning = combined_selection_warning(
-            model, provider=provider or None, selection_context=selection_context_for_agent(agent))
+            model, provider=provider or None, selection_context=selection_context_for_agent(agent),
+            allow_network=False)  # [CN-fork] P-028 / P-213: never block busy model switch on live pricing HTTP
     except Exception:
         return None
     return warning.message if warning is not None else None

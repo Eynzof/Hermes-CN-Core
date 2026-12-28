@@ -273,3 +273,50 @@ class TestDroppedQueuedPickIsNotATurnError:
 
         assert "error" not in kinds
         assert "notification.show" in kinds
+
+
+def test_busy_switch_selection_guard_never_fetches_pricing_on_cold_cache(
+    running_session, tmp_path, monkeypatch
+):
+    """[CN-fork] P-213 (A08): busy config.set model enforces P-028 allow_network=False on cold caches."""
+    from agent import model_metadata, model_metadata_http, models_dev
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(model_metadata, "_model_metadata_cache", {})
+    monkeypatch.setattr(model_metadata, "_model_metadata_cache_time", 0.0)
+    monkeypatch.setattr(models_dev, "_models_dev_cache", {})
+    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 0.0)
+    monkeypatch.setattr(models_dev, "_models_dev_retry_after", 0.0)
+
+    http_calls: list[tuple[str, tuple, dict]] = []
+
+    def _forbid_metadata_http(*args, **kwargs):
+        http_calls.append(("model_metadata_http.get", args, kwargs))
+        raise RuntimeError("offline: model_metadata_http.get blocked by P-028")
+
+    def _forbid_models_dev_http(*args, **kwargs):
+        http_calls.append(("models_dev.requests.get", args, kwargs))
+        raise RuntimeError("offline: models_dev.requests.get blocked by P-028")
+
+    monkeypatch.setattr(model_metadata_http, "get", _forbid_metadata_http)
+    monkeypatch.setattr(models_dev.requests, "get", _forbid_models_dev_http)
+
+    # Cold-cache unpriced model on OpenRouter must defer without any synchronous HTTP pricing lookup.
+    resp = _config_set_model("unpriced/cold-cache-probe-p213 --provider openrouter")["result"]
+    assert resp["deferred"] is True
+    assert resp["confirm_required"] is False
+    assert http_calls == []
+    running_session.pop("pending_model_switch", None)
+
+    # Known expensive model still prompts offline with 0 HTTP calls.
+    expensive = _config_set_model("openai/gpt-5.5-pro --provider openrouter")["result"]
+    assert expensive["confirm_required"] is True
+    assert expensive["deferred"] is False
+    assert "EXPENSIVE MODEL WARNING" in expensive["confirm_message"]
+    assert http_calls == []
+
+    # Data-policy tier still prompts offline with 0 HTTP calls.
+    policy = _config_set_model(GUARDED_MODEL)["result"]
+    assert policy["confirm_required"] is True
+    assert policy["deferred"] is False
+    assert http_calls == []

@@ -1050,13 +1050,11 @@ def _confirm_startup_expensive_model_override(args) -> None:
         return
     provider = (explicit_provider or model_cfg.get("provider") or "").strip()
     try:
-        # Unified registry: cost guard + id-keyed guards (e.g. the
-        # data-training-tier warning) all fire at startup too.
+        # Unified registry: cost guard + id-keyed guards (e.g. data-training-tier).
+        # [CN-fork] P-028 / P-213: allow_network=False keeps startup off live pricing HTTP.
         warnings = selection_warnings(
-            model,
-            provider=provider,
-            base_url=(model_cfg.get("base_url") or ""),
-            api_key=(model_cfg.get("api_key") or ""),
+            model, provider=provider, base_url=(model_cfg.get("base_url") or ""),
+            api_key=(model_cfg.get("api_key") or ""), allow_network=False,
         )
     except Exception as exc:
         logger.warning("startup model cost guard failed for %s/%s: %s", provider, model, exc)

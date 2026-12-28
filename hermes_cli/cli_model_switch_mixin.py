@@ -708,7 +708,8 @@ class CLIModelSwitchMixin:
                 base_url=result.base_url or self.base_url or "",
                 api_key=switch_probe_key(result, self.api_key, self.base_url), model_info=result.model_info,
                 selection_context=primed if primed is not None else selection_context_for_agent(
-                    getattr(self, "agent", None)))
+                    getattr(self, "agent", None)),
+                allow_network=False)  # [CN-fork] P-028 / P-213: cache/snapshot only, never block CLI switch
         except Exception:
             warning = None
         if warning is None:

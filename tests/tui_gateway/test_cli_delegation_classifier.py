@@ -1035,3 +1035,69 @@ def test_parse_gemini_stream_json_and_whole_json_result():
         "total_tokens": 60,
     }
     assert extract_gemini_result("plain output") is None
+
+
+def test_windows_cmd_exe_suffixes_and_mixed_case_match_unsuffixed_counterparts():
+    """[CN-fork] P-213 (A10): Windows .cmd/.exe suffixes and mixed case classify identically to bare names."""
+    pairs = [
+        ("claude -p 'fix bug' --output-format json", [
+            "claude.exe -p 'fix bug' --output-format json",
+            "CLAUDE.EXE -p 'fix bug' --output-format json",
+            "Claude.Cmd -p 'fix bug' --output-format json",
+            "C:/Users/dev/AppData/Roaming/npm/claude.cmd -p 'fix bug' --output-format json",
+            r"'C:\Program Files\Claude\CLAUDE.EXE' -p 'fix bug' --output-format json",
+        ]),
+        ("codex exec --json 'run tests'", [
+            "codex.cmd exec --json 'run tests'",
+            "CODEX.CMD exec --json 'run tests'",
+            "Codex.Exe exec --json 'run tests'",
+            "C:/Users/dev/AppData/Roaming/npm/codex.cmd exec --json 'run tests'",
+            "bash.exe -lc \"codex.cmd exec --json 'run tests'\"",
+        ]),
+        ("dsh headless --json 'inspect repo'", [
+            "dsh.exe headless --json 'inspect repo'",
+            "DSH.EXE headless --json 'inspect repo'",
+            "Dsh.Cmd headless --json 'inspect repo'",
+            "C:/tools/dsh.exe headless --json 'inspect repo'",
+        ]),
+        ("gemini -p 'review diff' -o stream-json", [
+            "gemini.cmd -p 'review diff' -o stream-json",
+            "GEMINI.CMD -p 'review diff' -o stream-json",
+            "Gemini.Exe -p 'review diff' -o stream-json",
+            "C:/Users/dev/AppData/Roaming/npm/gemini.cmd -p 'review diff' -o stream-json",
+        ]),
+    ]
+    for baseline_cmd, variants in pairs:
+        baseline = classify_cli_delegation(baseline_cmd, {"workdir": "/proj"})
+        assert baseline is not None, baseline_cmd
+        for variant in variants:
+            actual = classify_cli_delegation(variant, {"workdir": "/proj"})
+            assert actual == baseline, f"{variant!r} != {baseline_cmd!r} ({actual!r} vs {baseline!r})"
+
+
+def test_windows_cmd_exe_still_excludes_utility_subcommands_and_remote_leaders():
+    """[CN-fork] P-213 (A10): maintenance subcommands, excluded leaders, and unrelated suffixes stay excluded."""
+    excluded = [
+        "codex.cmd login",
+        "CODEX.EXE auth",
+        "codex.cmd --version",
+        "CLAUDE.EXE doctor",
+        "claude.cmd mcp list",
+        "claude.exe --help",
+        "dsh.exe plugin list",
+        "DSH.CMD auth login",
+        "dsh.exe --version",
+        "gemini.cmd mcp list",
+        "GEMINI.EXE --help",
+        "gemini.cmd --list-sessions",
+        "ssh.exe host \"codex.cmd exec 'test'\"",
+        "SSH.EXE host \"CLAUDE.EXE -p 'test'\"",
+        "tmux.exe send-keys -t work \"claude.exe -p 'test'\" Enter",
+        "codex.cmd.bak exec 'test'",
+        "codex.exe.cmd exec 'test'",
+        "my-codex.cmd exec 'test'",
+        "claude.sh -p 'test'",
+    ]
+    for cmd in excluded:
+        assert classify_cli_delegation(cmd) is None, f"expected None for {cmd!r}"
+

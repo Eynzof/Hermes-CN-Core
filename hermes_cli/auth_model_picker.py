@@ -30,6 +30,7 @@ def _confirm_selection_guards(
         from hermes_cli.model_selection_guards import combined_message, selection_warnings
         warnings = selection_warnings(
             model_id, provider=provider, base_url=base_url, api_key=api_key, include_kinds=include_kinds,
+            allow_network=False,  # [CN-fork] P-028 / P-213: keep picker confirm off the network
         )
     except Exception:
         warnings = []

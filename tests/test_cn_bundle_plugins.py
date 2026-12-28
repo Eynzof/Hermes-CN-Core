@@ -147,7 +147,7 @@ def test_cn_im_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
 
     vendor = _script("cn_vendor_plugins")
     entries = {e["name"]: e for e in vendor._entries()}
-    for name in ("dingtalk", "wecom", "qqbot"):
+    for name in ("dingtalk", "wecom", "qqbot", "weixin"):
         patches = sorted((ROOT / "cn_plugin_mirror" / "patches" / name).glob("*.patch"))
         assert patches, f"missing patches for {name}"
         scratch = tmp_path / f"patch-check-{name}"

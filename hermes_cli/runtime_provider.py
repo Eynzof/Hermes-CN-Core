@@ -194,7 +194,7 @@ def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
     detected = _detect_api_mode_for_url(base_url)
     if detected:
         return detected
-    declared = determine_api_mode(provider, base_url, model)
+    declared = determine_api_mode(provider, base_url, model, allow_network=False)  # [CN-fork] P-211 / P-028
     if declared == "anthropic_messages" and not _on_declared_anthropic_endpoint(provider, base_url):
         # The declared Anthropic transport describes the provider's own endpoint. A base_url
         # override at a foreign host (OpenAI-compatible relay, LiteLLM, egress proxy) or at the

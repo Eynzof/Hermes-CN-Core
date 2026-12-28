@@ -530,11 +530,16 @@ def _validate_anthropic(req: _Request) -> Optional[dict[str, Any]]:
     )
 
 
-def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
+def _validate_anthropic_messages(req: _Request) -> Optional[dict[str, Any]]:
     """Anthropic Messages transport: probe /v1/models and soft-accept either way, but say which
     happened — a proxy that never implemented the listing is a different situation from a reachable
     listing that simply doesn't name the slug (vendors alias ids: ``kimi-k3`` is served as ``k3``)."""
     from hermes_cli import models as _m
+
+    # [CN-fork] P-211: honor ProviderProfile.supports_model_listing=False before probing /v1/models
+    # (e.g. Claude on Bedrock with api_mode="anthropic_messages" falls through to _validate_bedrock).
+    if (profile := _no_listing_profile(req)) is not None:
+        return _validate_no_listing_profile(req, profile)
 
     models = _m.fetch_api_models(req.api_key, req.base_url, api_mode=req.api_mode)
     if models is None:
@@ -622,8 +627,11 @@ def _is_custom_relay_base_url(profile: Any, normalized: str, base_url: Optional[
     if not raw:
         return False
     profile_base = (getattr(profile, "base_url", "") or "").strip().rstrip("/")
-    if raw == profile_base:
-        return False
+    if profile_base:
+        from hermes_cli.route_identity import normalize_route_base_url
+
+        if normalize_route_base_url(raw) == normalize_route_base_url(profile_base):
+            return False
     if normalized == "vertex":
         from agent.anthropic_endpoints import _is_vertex_ai_endpoint
 
@@ -635,6 +643,20 @@ def _is_custom_relay_base_url(profile: Any, normalized: str, base_url: Optional[
         if _is_bedrock_runtime_endpoint(raw):
             return False
     return True
+
+
+def _no_listing_profile(req: _Request) -> Any:
+    """Return *req*'s profile when it disables /models listing and targets its own endpoint, else None."""
+    from providers import get_provider_profile
+
+    profile = get_provider_profile(req.normalized)
+    if (
+        profile is not None
+        and not profile.supports_model_listing
+        and not _is_custom_relay_base_url(profile, req.normalized, req.base_url)
+    ):
+        return profile
+    return None
 
 
 def _validate_no_listing_profile(req: _Request, profile: Any) -> Optional[dict[str, Any]]:
@@ -671,7 +693,6 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     tries Bedrock discovery / the curated catalog). A profile that owns its catalog is validated
     against that catalog (``provider_model_ids`` — the picker's list) before the generic listing."""
     from hermes_cli import models as _m
-    from providers import get_provider_profile
 
     catalog, authoritative = _profile_catalog(req.normalized, req.base_url)
     if catalog:
@@ -686,12 +707,7 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
                 f"Model `{req.requested}` was not found in this provider's catalog.{match.suggestion_text}")
     # [CN-fork] P-211: honor ProviderProfile.supports_model_listing=False unless the user
     # explicitly configured a non-default custom relay base_url.
-    profile = get_provider_profile(req.normalized)
-    if (
-        profile is not None
-        and not profile.supports_model_listing
-        and not _is_custom_relay_base_url(profile, req.normalized, req.base_url)
-    ):
+    if (profile := _no_listing_profile(req)) is not None:
         return _validate_no_listing_profile(req, profile)
     api_models = _m.fetch_api_models(req.api_key, req.base_url)
     if api_models is None:

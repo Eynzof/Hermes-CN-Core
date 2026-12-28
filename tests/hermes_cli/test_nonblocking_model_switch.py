@@ -155,9 +155,26 @@ def _forbid_http_listing_probes(monkeypatch):
     monkeypatch.setattr("hermes_cli.models._urlopen_model_catalog_request", _boom)
 
 
-def test_google_ai_ultra_validate_and_switch_zero_network_probes(google_ultra_registered, monkeypatch):
-    """Real google-ai-ultra validation and switch_model complete with 0 HTTP probes."""
+def _reset_cold_models_dev(monkeypatch) -> list[tuple[tuple, dict]]:
+    """Reset in-memory models.dev cache + retry backoff and record/forbid outbound requests.get."""
     from agent import models_dev
+
+    monkeypatch.setattr(models_dev, "_models_dev_cache", {})
+    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 0.0)
+    monkeypatch.setattr(models_dev, "_models_dev_retry_after", 0.0)
+
+    network_calls: list[tuple[tuple, dict]] = []
+
+    def _forbid_network(*args, **kwargs):
+        network_calls.append((args, kwargs))
+        raise AssertionError("models.dev synchronous network fetch must not run during switch_model")
+
+    monkeypatch.setattr("agent.models_dev.requests.get", _forbid_network)
+    return network_calls
+
+
+def test_google_ai_ultra_validate_and_switch_zero_network_probes(google_ultra_registered, monkeypatch):
+    """Real google-ai-ultra validation and cold-cache switch_model complete with 0 HTTP probes."""
     from hermes_cli.model_switch import switch_model
 
     profile = google_ultra_registered["profile"]
@@ -165,11 +182,7 @@ def test_google_ai_ultra_validate_and_switch_zero_network_probes(google_ultra_re
     assert "gemini-4-neon" in google_ultra_registered["release_models"]
 
     _forbid_http_listing_probes(monkeypatch)
-    monkeypatch.setattr(models_dev, "_models_dev_cache", None)
-    monkeypatch.setattr(
-        "agent.models_dev.requests.get",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("models.dev network fetch must not run")),
-    )
+    network_calls = _reset_cold_models_dev(monkeypatch)
 
     for base_url in (profile.base_url, profile.base_url + "/", None):
         verdict = validate_requested_model(
@@ -193,6 +206,113 @@ def test_google_ai_ultra_validate_and_switch_zero_network_probes(google_ultra_re
     assert result.target_provider == "google-ai-ultra"
     assert result.new_model == "gemini-4-neon"
     assert result.warning_message == ""
+    assert network_calls == []
+
+
+def test_no_listing_profile_base_url_normalization_handles_case_and_default_port(
+    google_ultra_registered, monkeypatch
+):
+    """P2-1: case variants and explicit default port (:443) match profile.base_url without probing."""
+    from providers import get_provider_profile
+
+    _forbid_http_listing_probes(monkeypatch)
+
+    for url in (
+        "HTTPS://GENERATIVELANGUAGE.GOOGLEAPIS.COM/v1beta",
+        "https://generativelanguage.googleapis.com:443/v1beta",
+        "HTTPS://GENERATIVELANGUAGE.GOOGLEAPIS.COM:443/v1beta/",
+        " https://generativelanguage.googleapis.com/v1beta/ ",
+    ):
+        verdict = validate_requested_model(
+            "gemini-4-neon",
+            "google-ai-ultra",
+            api_key="ya29.test-access-token",
+            base_url=url,
+        )
+        assert verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}, url
+
+    vertex_profile = get_provider_profile("vertex")
+    assert vertex_profile is not None
+    verdict = validate_requested_model(
+        "google/gemini-4-neon",
+        "vertex",
+        api_key="tok",
+        base_url="HTTPS://AIPLATFORM.GOOGLEAPIS.COM:443/",
+    )
+    assert verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}
+
+    # Non-default port is a distinct custom relay endpoint and still probes /models.
+    probed: list[str | None] = []
+    monkeypatch.setattr(
+        "hermes_cli.models.fetch_api_models",
+        lambda _key, base_url, **_kw: (probed.append(base_url), ["relay-model"])[1],
+    )
+    custom_port_url = "https://generativelanguage.googleapis.com:8443/v1beta"
+    relay_verdict = validate_requested_model(
+        "relay-model",
+        "google-ai-ultra",
+        api_key="k",
+        base_url=custom_port_url,
+    )
+    assert relay_verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}
+    assert probed == [custom_port_url]
+
+
+def test_anthropic_messages_mode_honors_supports_model_listing_false(google_ultra_registered, monkeypatch):
+    """P2-2: api_mode='anthropic_messages' must not probe /models for supports_model_listing=False providers."""
+    from providers import get_provider_profile
+
+    _forbid_http_listing_probes(monkeypatch)
+
+    discovered_regions: list[str] = []
+
+    def _fake_discover(region: str, provider_filter=None):
+        discovered_regions.append(region)
+        return [{"id": "us.anthropic.claude-sonnet-5"}]
+
+    monkeypatch.setattr("agent.bedrock_adapter.resolve_bedrock_runtime_region", lambda *_a, **_k: "us-east-1")
+    monkeypatch.setattr("agent.bedrock_adapter.discover_bedrock_models", _fake_discover)
+
+    bedrock_profile = get_provider_profile("bedrock")
+    assert bedrock_profile is not None
+    bedrock_verdict = validate_requested_model(
+        "us.anthropic.claude-sonnet-5",
+        "bedrock",
+        api_key="aws-sdk",
+        base_url=bedrock_profile.base_url,
+        api_mode="anthropic_messages",
+    )
+    assert bedrock_verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}
+    assert discovered_regions == ["us-east-1"]
+
+    ultra_profile = google_ultra_registered["profile"]
+    ultra_verdict = validate_requested_model(
+        "gemini-4-neon",
+        "google-ai-ultra",
+        api_key="ya29.test-access-token",
+        base_url=ultra_profile.base_url,
+        api_mode="anthropic_messages",
+    )
+    assert ultra_verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}
+
+    # Explicit custom relay with api_mode="anthropic_messages" keeps probing /models.
+    probed: list[tuple[str | None, str | None]] = []
+
+    def _fake_fetch(_key, base_url, **kwargs):
+        probed.append((base_url, kwargs.get("api_mode")))
+        return ["relay-claude"]
+
+    monkeypatch.setattr("hermes_cli.models.fetch_api_models", _fake_fetch)
+    relay_url = "https://relay.example.invalid/anthropic"
+    relay_verdict = validate_requested_model(
+        "relay-claude",
+        "bedrock",
+        api_key="k",
+        base_url=relay_url,
+        api_mode="anthropic_messages",
+    )
+    assert relay_verdict == {"accepted": True, "persist": True, "recognized": True, "message": None}
+    assert probed == [(relay_url, "anthropic_messages")]
 
 
 def test_google_ai_ultra_retired_alias_and_unlisted_model_zero_network_probes(
@@ -334,24 +454,14 @@ def test_no_listing_profile_custom_relay_base_url_still_probes_relay(google_ultr
 
 
 def test_build_switch_result_never_fetches_models_dev_over_network_on_cold_cache(tmp_path, monkeypatch):
-    """_build_switch_result / switch_model use allow_network=False on cold models.dev cache."""
+    """switch_model never fetches models.dev over HTTP on a completely cold cache (standalone safe)."""
     from agent import models_dev
     from hermes_cli import model_switch
 
     home = tmp_path / "cold-home"
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(models_dev, "_models_dev_cache", None)
-    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 0.0)
-    monkeypatch.setattr(models_dev, "_models_dev_cache_home", None, raising=False)
-
-    network_calls: list[tuple[tuple, dict]] = []
-
-    def _forbid_network(*args, **kwargs):
-        network_calls.append((args, kwargs))
-        raise AssertionError("models.dev synchronous network fetch must not run during switch_model")
-
-    monkeypatch.setattr("agent.models_dev.requests.get", _forbid_network)
+    network_calls = _reset_cold_models_dev(monkeypatch)
 
     cap_allow_network: list[bool] = []
     info_allow_network: list[bool] = []
@@ -397,3 +507,47 @@ def test_build_switch_result_never_fetches_models_dev_over_network_on_cold_cache
     # Bundled models_dev snapshot still supplies metadata offline.
     assert result.capabilities is not None
     assert result.model_info is not None
+
+
+def test_switch_model_aggregator_and_provider_helpers_zero_models_dev_http_on_cold_cache(tmp_path, monkeypatch):
+    """Aggregator switch_model (list_provider_models + determine_api_mode + resolve_provider_full) stays offline."""
+    from agent.models_dev import list_provider_models
+    from hermes_cli import model_switch
+    from hermes_cli.providers import determine_api_mode, resolve_provider_full
+
+    home = tmp_path / "cold-agg-home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    network_calls = _reset_cold_models_dev(monkeypatch)
+
+    assert resolve_provider_full("anthropic", allow_network=False) is not None
+    assert determine_api_mode("anthropic", allow_network=False) == "anthropic_messages"
+    listed_or_model = list_provider_models("openrouter", allow_network=False)[0]
+    # Re-zero in-memory cache so switch_model itself enters completely cold.
+    network_calls = _reset_cold_models_dev(monkeypatch)
+
+    with (
+        patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={
+                "api_key": "sk-or-test",
+                "base_url": "https://openrouter.ai/api/v1",
+                "api_mode": "chat_completions",
+            },
+        ),
+        patch(
+            "hermes_cli.models_validate.validate_requested_model",
+            return_value={"accepted": True, "persist": True, "recognized": True, "message": None},
+        ),
+    ):
+        result = model_switch.switch_model(
+            listed_or_model,
+            current_provider="openrouter",
+            current_model="openai/gpt-5.4",
+            current_base_url="https://openrouter.ai/api/v1",
+            current_api_key="sk-or-test",
+        )
+
+    assert result.success is True
+    assert result.new_model == listed_or_model
+    assert network_calls == []

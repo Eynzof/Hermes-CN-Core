@@ -755,7 +755,7 @@ def _provider_identity(name: str, user_providers: Optional[dict] = None,
                        custom_providers: Optional[list] = None) -> str:
     """Id a provider name routes to, e.g. ``custom:<name>`` for a legacy ``custom_providers``
     entry, so an alias naming it by its bare name compares equal to the resolved provider."""
-    pdef = resolve_provider_full(name, user_providers, custom_providers) if name else None
+    pdef = resolve_provider_full(name, user_providers, custom_providers, allow_network=False) if name else None  # [CN-fork] P-211 / P-028
     return pdef.id if pdef is not None else normalize_provider(name or "")
 
 
@@ -809,7 +809,7 @@ def resolve_alias(raw_input: str, current_provider: str, user_providers: Optiona
         return (current_provider, declared, key) if declared else None
 
     # models.dev catalog merged with static _PROVIDER_MODELS entries it may be missing.
-    catalog = list_provider_models(current_provider)
+    catalog = list_provider_models(current_provider, allow_network=False)  # [CN-fork] P-211 / P-028
     try:
         from hermes_cli.models import static_catalog
         seen = {m.lower() for m in catalog}
@@ -1111,7 +1111,7 @@ def _aggregator_alias_error(
     hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
     return (
         f"Provider '{explicit_norm}' is an alias that routes "
-        f"through {get_label(target_provider)}, which "
+        f"through {get_label(target_provider, allow_network=False)}, which "  # [CN-fork] P-211 / P-028
         f"has no credentials configured.{hint}")
 
 
@@ -1252,7 +1252,7 @@ class _Switch:
 def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
     """PATH A (``--provider`` given): resolve the provider, auto-detect a model from a local
     endpoint when none was typed, then resolve the alias on the TARGET provider."""
-    pdef = resolve_provider_full(st.explicit_provider, st.user_providers, st.custom_providers)
+    pdef = resolve_provider_full(st.explicit_provider, st.user_providers, st.custom_providers, allow_network=False)  # [CN-fork] P-211 / P-028
     if pdef is None and st.explicit_provider.strip().lower() == "custom":
         pdef = _bare_custom_provider_def(st.current_base_url)
     if pdef is None:
@@ -1342,7 +1342,7 @@ def _convert_vendor_colon_slug(st: _Switch) -> None:
 def _names_known_provider(name: str, st: _Switch) -> bool:
     """Whether ``name`` is a built-in provider id/alias or a provider the user configured."""
     from hermes_cli.providers import get_provider
-    if resolve_provider_full(name, st.user_providers, st.custom_providers) is not None:
+    if resolve_provider_full(name, st.user_providers, st.custom_providers, allow_network=False) is not None:  # [CN-fork] P-211 / P-028
         return True
     try:
         return get_provider(name, allow_network=False) is not None
@@ -1707,7 +1707,7 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
     # ids that coincidentally match native providers' static catalogs.
     resolved_in_current_catalog = False
     if is_aggregator(st.target_provider) and not st.resolved_alias:
-        catalog = list_provider_models(st.target_provider)
+        catalog = list_provider_models(st.target_provider, allow_network=False)  # [CN-fork] P-211 / P-028
         if catalog:
             matched = _aggregator_catalog_match(st.new_model, catalog)
             if matched is not None:
@@ -1738,11 +1738,11 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
 
 
 def _switch_provider_label(st: _Switch) -> str:
-    label = get_label(st.target_provider)
+    label = get_label(st.target_provider, allow_network=False)  # [CN-fork] P-211 / P-028
     if st.target_provider == "custom" and st.current_base_url:
         label = "Custom endpoint"
     if st.target_provider.startswith("custom:"):
-        custom_pdef = resolve_provider_full(st.target_provider, st.user_providers, st.custom_providers)
+        custom_pdef = resolve_provider_full(st.target_provider, st.user_providers, st.custom_providers, allow_network=False)  # [CN-fork] P-211 / P-028
         if custom_pdef is not None:
             label = custom_pdef.name
     return label
@@ -1791,7 +1791,7 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
             if st.base_url and not _fell_back_to_openrouter_default(st):
                 key, url = st.api_key, st.base_url
         st.api_key, st.base_url = key, url
-        st.api_mode = determine_api_mode(st.target_provider, st.base_url)
+        st.api_mode = determine_api_mode(st.target_provider, st.base_url, allow_network=False)  # [CN-fork] P-211 / P-028
     else:
         # A URL-bearing LOCAL direct alias (ollama, vllm — labels that resolve to `custom`)
         # supplies its endpoint HERE as well as in _apply_direct_alias_endpoint: the resolver
@@ -1840,7 +1840,7 @@ def _creds_for_current_provider(st: _Switch) -> None:
     if keep_current_ollama_endpoint:
         st.api_key = st.current_api_key or "no-key-required"
         st.base_url = st.current_base_url
-        st.api_mode = determine_api_mode(st.current_provider, st.base_url)
+        st.api_mode = determine_api_mode(st.current_provider, st.base_url, allow_network=False)  # [CN-fork] P-211 / P-028
         st.validation_headers = ollama_headers
     else:
         try:
@@ -1857,7 +1857,7 @@ def _creds_for_current_provider(st: _Switch) -> None:
             and (not st.base_url or _fell_back_to_openrouter_default(st))
         ):
             st.base_url, st.api_key = st.current_base_url, st.current_api_key
-            st.api_mode = determine_api_mode(st.current_provider, st.base_url)
+            st.api_mode = determine_api_mode(st.current_provider, st.base_url, allow_network=False)  # [CN-fork] P-211 / P-028
         elif not st.api_key or not st.base_url:
             # Nothing re-resolved for the provider the session already runs on (#44490): keep its key on its origin.
             same_origin = not st.base_url or base_url_origin(st.base_url) == base_url_origin(st.current_base_url)
@@ -1937,7 +1937,7 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
     mandated_mode = "chat_completions" if is_actual_route(st.target_provider, st.base_url) else host_mandated_api_mode(st.base_url)
     if mandated_mode is not None and st.api_mode != "codex_app_server":
         st.api_mode = mandated_mode
-    st.api_mode = st.api_mode or determine_api_mode(st.target_provider, st.base_url)
+    st.api_mode = st.api_mode or determine_api_mode(st.target_provider, st.base_url, allow_network=False)  # [CN-fork] P-211 / P-028
     return None
 
 
@@ -1970,7 +1970,7 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     # branch and hard-rejected the very model the user selected.
     validate_as = st.target_provider
     if not validate_as.lower().startswith("custom"):
-        pdef = resolve_provider_full(validate_as, st.user_providers, st.custom_providers)
+        pdef = resolve_provider_full(validate_as, st.user_providers, st.custom_providers, allow_network=False)  # [CN-fork] P-211 / P-028
         # A settings-only ``providers.<slug>`` block (no endpoint of its own) is not a
         # user-defined endpoint: only a block declaring a base_url takes the custom
         # validation branch (#120020; mirrors ``_lap_lmstudio_row``'s endpoint test).
@@ -2060,7 +2060,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     if derived is not None:
         st.api_mode = derived
     if not st.api_mode:
-        st.api_mode = determine_api_mode(st.target_provider, st.base_url, model=st.new_model)
+        st.api_mode = determine_api_mode(st.target_provider, st.base_url, model=st.new_model, allow_network=False)  # [CN-fork] P-211 / P-028
 
     # OpenCode base URLs end with /v1 for OpenAI-compatible models but the Anthropic SDK prepends
     # its own /v1/messages: strip for anthropic_messages, re-append for

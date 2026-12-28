@@ -493,7 +493,7 @@ def _nous_anthropic_wire() -> str:
     return value if value in ("native", "auto") else "chat"
 
 
-def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> str:
+def determine_api_mode(provider: str, base_url: str = "", model: str = "", *, allow_network: bool = True) -> str:
     """API mode (wire protocol) for a provider/endpoint: host-mandated mode, then Nous dual-wire
     (model-derived — the overlay alone says openai_chat and would pin Claude on the wrong wire),
     then the known provider's transport, then bedrock, else ``chat_completions``."""
@@ -504,7 +504,7 @@ def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> st
         return mandated
     if (provider or "").strip().lower() in {"nous", "nous-portal", "nousresearch"}:
         return nous_api_mode(model)
-    pdef = get_provider(provider)
+    pdef = get_provider(provider) if allow_network else get_provider(provider, allow_network=False)  # [CN-fork] P-211 / P-028
     if pdef is not None:
         if pdef.transport in TRANSPORT_TO_API_MODE:
             return TRANSPORT_TO_API_MODE[pdef.transport]
@@ -668,7 +668,8 @@ def _llamacpp_pdef() -> Optional[ProviderDef]:
 
 
 def resolve_provider_full(name: str, user_providers: Optional[dict[str, Any]] = None,
-                          custom_providers: Optional[list[dict[str, Any]]] = None) -> Optional[ProviderDef]:
+                          custom_providers: Optional[list[dict[str, Any]]] = None, *,
+                          allow_network: bool = True) -> Optional[ProviderDef]:
     """Full resolution chain: user ``providers.<raw name>`` -> lossy-alias registry id -> built-in
     (models.dev + overlays) -> user providers (canonical, then raw) -> ``custom_providers`` ->
     managed llamacpp -> models.dev directly. User-defined ``providers.<name>`` is tried FIRST on
@@ -684,7 +685,7 @@ def resolve_provider_full(name: str, user_providers: Optional[dict[str, Any]] = 
         pdef = _lossy_alias_registry_pdef(raw, canonical)
         if pdef is not None:
             return pdef
-    pdef = get_provider(canonical)
+    pdef = get_provider(canonical) if allow_network else get_provider(canonical, allow_network=False)  # [CN-fork] P-211 / P-028
     if pdef is not None:
         if pdef.source == "plugin-profile" and user_providers:
             user_pdef = resolve_user_provider(pdef.id, user_providers)
@@ -704,7 +705,7 @@ def resolve_provider_full(name: str, user_providers: Optional[dict[str, Any]] = 
         if pdef is not None:
             return pdef
     try:
-        mdev_info = _models_dev_info(canonical)
+        mdev_info = _models_dev_info(canonical) if allow_network else _models_dev_info(canonical, allow_network=False)  # [CN-fork] P-211 / P-028
         if mdev_info is not None:
             return ProviderDef(id=canonical, name=mdev_info.name, transport="openai_chat", api_key_env_vars=mdev_info.env,
                                base_url=mdev_info.api, source="models.dev")

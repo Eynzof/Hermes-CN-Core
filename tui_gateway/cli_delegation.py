@@ -183,20 +183,43 @@ def _normalize_command_name(token: str) -> str:
 
 
 _SHELL_DELIMITERS = frozenset("|&;()<>")
+_WINDOWS_PATH_START_EXTRA = frozenset("._-@+")
+_POSIX_ESCAPED_METACHARS = _SHELL_DELIMITERS | frozenset("\"'*?")
+
+
+def _is_valid_windows_path_start_char(ch: str) -> bool:
+    return ch.isalnum() or ch in _WINDOWS_PATH_START_EXTRA
 
 
 def _is_unquoted_windows_path_start(command: str, idx: int) -> bool:
     """True when *command[idx:]* begins an unquoted Windows path (``X:\\...``, ``\\\\...``, ``.\\...``, ``..\\...``)."""
     n = len(command)
-    if idx + 2 < n and command[idx].isalpha() and command[idx + 1] == ":" and command[idx + 2] == "\\":
+    if (
+        idx + 3 < n
+        and command[idx].isalpha()
+        and command[idx + 1] == ":"
+        and command[idx + 2] == "\\"
+        and _is_valid_windows_path_start_char(command[idx + 3])
+    ):
         return True
     for prefix in ("\\\\", ".\\", "..\\"):
         end = idx + len(prefix)
-        if command.startswith(prefix, idx) and end < n:
-            nxt = command[end]
-            if not nxt.isspace() and nxt not in _SHELL_DELIMITERS and nxt not in ("'", '"'):
-                return True
+        if command.startswith(prefix, idx) and end < n and _is_valid_windows_path_start_char(command[end]):
+            return True
     return False
+
+
+def _append_windows_path_token(command: str, start: int, out: list[str]) -> int:
+    """Emit an unquoted Windows path token into *out*, keeping POSIX escaped metacharacters intact."""
+    i, n = start, len(command)
+    while i < n and not command[i].isspace() and command[i] not in _SHELL_DELIMITERS and command[i] not in ("'", '"'):
+        if command[i] == "\\" and i + 1 < n and command[i + 1] in _POSIX_ESCAPED_METACHARS:
+            out.append(command[i : i + 2])
+            i += 2
+            continue
+        out.append("\\\\" if command[i] == "\\" else command[i])
+        i += 1
+    return i
 
 
 def _preserve_unquoted_windows_paths(command: str) -> str:
@@ -232,9 +255,7 @@ def _preserve_unquoted_windows_paths(command: str) -> str:
             at_token_start = True
             i += 1
         elif at_token_start and _is_unquoted_windows_path_start(command, i):
-            while i < n and not command[i].isspace() and command[i] not in _SHELL_DELIMITERS and command[i] not in ("'", '"'):
-                out.append("\\\\" if command[i] == "\\" else command[i])
-                i += 1
+            i = _append_windows_path_token(command, i, out)
             at_token_start = False
         elif ch == "\\" and i + 1 < n:
             out.append(command[i : i + 2])

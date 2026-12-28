@@ -494,3 +494,206 @@ def test_502_truncated_token_socks5_and_string_errcode_never_leak_to_status_or_l
     ):
         assert forbidden not in combined, f"leaked {forbidden!r} in status/logs: {combined!r}"
 
+
+# --- [CN-fork] P-213 R3 (P1-1 / P1-2 / P2-1): short poll timeout connect stall, 200 error envelope, bounded int codes
+
+
+def test_short_longpolling_timeout_stalled_connect_stays_retrying_and_idle_read_succeeds(monkeypatch):
+    """P-213 R3 (P1-1): when longpolling_timeout_ms < connect timeout, a connect stall before request send must fail
+    (never clearing retrying), whereas a post-send idle read timeout still returns empty ret=0."""
+    import aiohttp
+    import pytest
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+
+    async def _run_real_transport_checks():
+        # 1) Stalled TCP connect under a short timeout_ms (80ms < 10s POLL_CONNECT_TIMEOUT_SECONDS) must fail.
+        stall_forever = asyncio.Event()
+
+        class _StallingConnector(aiohttp.TCPConnector):
+            async def _create_connection(self, req, traces, timeout):
+                await stall_forever.wait()
+                return await super()._create_connection(req, traces, timeout)
+
+        monkeypatch.setattr(weixin, "_make_ssl_connector", lambda: _StallingConnector())
+        stalled_session = weixin._new_poll_session()
+        try:
+            with pytest.raises(aiohttp.ConnectionTimeoutError):
+                await weixin._get_updates(
+                    stalled_session,
+                    base_url="http://127.0.0.1:9",
+                    token="tok",
+                    sync_buf="buf-stall",
+                    timeout_ms=80,
+                )
+        finally:
+            await stalled_session.close()
+
+        # 2) Established connection that receives request headers and holds response open (idle long-poll) -> ret=0.
+        hold_open = asyncio.Event()
+
+        async def _hold_handler(reader, writer):
+            await reader.read(4096)
+            await hold_open.wait()
+            writer.close()
+
+        srv = await asyncio.start_server(_hold_handler, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        monkeypatch.setattr(weixin, "_make_ssl_connector", lambda: None)
+        idle_session = weixin._new_poll_session()
+        try:
+            idle_resp = await weixin._get_updates(
+                idle_session,
+                base_url=f"http://127.0.0.1:{port}",
+                token="tok",
+                sync_buf="buf-idle",
+                timeout_ms=120,
+            )
+            assert idle_resp == {"ret": 0, "msgs": [], "get_updates_buf": "buf-idle"}
+        finally:
+            hold_open.set()
+            await idle_session.close()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run_real_transport_checks())
+
+    # 3) End-to-end _poll_loop: server lowers longpolling_timeout_ms to 5000ms, 3 failures enter retrying,
+    #    then connect stalls before request headers are sent -> must stay retrying (never flip back to connected).
+    async def _run_poll_loop_5000ms_scenario():
+        stall_forever = asyncio.Event()
+
+        class _StallingConnector(aiohttp.TCPConnector):
+            async def _create_connection(self, req, traces, timeout):
+                await stall_forever.wait()
+                return await super()._create_connection(req, traces, timeout)
+
+        monkeypatch.setattr(weixin, "_make_ssl_connector", lambda: _StallingConnector())
+        adapter = _adapter(weixin)
+        adapter._poll_session = weixin._new_poll_session()
+        events: list[dict] = []
+        sleeps: list[float] = []
+        seen_timeouts: list[float] = []
+        real_api_post = weixin._api_post
+        real_wait_for = asyncio.wait_for
+        step = 0
+
+        async def _scripted_api_post(session, **kwargs):
+            nonlocal step
+            step += 1
+            if step == 1:
+                return {"ret": 0, "msgs": [], "longpolling_timeout_ms": 5000}
+            if step <= 4:
+                raise ConnectionRefusedError("down")
+            if step <= 7:
+                # Hit real _api_post -> StallingConnector with timeout_ms=5000; fast-timeout wait_for while recording 5.0s.
+                return await real_api_post(session, **kwargs)
+            adapter._running = False
+            raise asyncio.CancelledError()
+
+        async def _fast_wait_for(coro, timeout):
+            seen_timeouts.append(timeout)
+            return await real_wait_for(coro, timeout=0.05)
+
+        async def _fake_sleep(delay):
+            sleeps.append(delay)
+
+        async def _fake_recycle():
+            return None
+
+        monkeypatch.setattr(weixin, "_api_post", _scripted_api_post)
+        monkeypatch.setattr(weixin.asyncio, "wait_for", _fast_wait_for)
+        monkeypatch.setattr(weixin, "_load_sync_buf", lambda *a, **k: "")
+        monkeypatch.setattr(weixin, "_save_sync_buf", lambda *a, **k: None)
+        monkeypatch.setattr(weixin.asyncio, "sleep", _fake_sleep)
+        monkeypatch.setattr(type(adapter), "name", property(lambda self: "Weixin"), raising=False)
+        monkeypatch.setattr(adapter, "_recycle_poll_session", _fake_recycle, raising=False)
+        monkeypatch.setattr(
+            adapter, "_write_runtime_status_safe", lambda ctx, **kw: events.append({"context": ctx, **kw}), raising=False
+        )
+        try:
+            await adapter._poll_loop()
+        finally:
+            await adapter._poll_session.close()
+
+        assert seen_timeouts == [5.0, 5.0, 5.0]
+        assert [e["platform_state"] for e in events] == ["connected", "retrying", "retrying"]
+        assert adapter.send_path_degraded is True
+        assert sleeps == [
+            weixin.RETRY_DELAY_SECONDS,
+            weixin.RETRY_DELAY_SECONDS,
+            weixin.BACKOFF_DELAY_SECONDS,
+            weixin.RETRY_DELAY_SECONDS,
+            weixin.RETRY_DELAY_SECONDS,
+            weixin.BACKOFF_DELAY_SECONDS,
+        ]
+
+    asyncio.run(_run_poll_loop_5000ms_scenario())
+
+
+def test_http_200_generic_error_json_never_marks_connected_or_clears_retrying(monkeypatch):
+    """P-213 R3 (P1-2): HTTP 200 generic error JSON lacking iLink success envelope must count as poll failure."""
+    weixin = load_mirror_plugin("weixin", "adapter")
+    outcomes = [
+        {"error": "upstream unavailable"},
+        {"error": "upstream unavailable"},
+        {"error": "upstream unavailable"},
+        {},
+        {"error": "bad gateway", "msgs": []},
+        {"error": "still down"},
+    ]
+    adapter, events, sleeps, notified, _recycled = _run_poll_with_status(monkeypatch, weixin, outcomes)
+
+    assert notified == []
+    state_events = [e for e in events if e["context"] != "_sleep"]
+    assert [e["platform_state"] for e in state_events] == ["retrying", "retrying"]
+    assert all(e["platform_state"] != "connected" for e in state_events)
+    assert adapter.send_path_degraded is True
+    assert sleeps == [
+        weixin.RETRY_DELAY_SECONDS,
+        weixin.RETRY_DELAY_SECONDS,
+        weixin.BACKOFF_DELAY_SECONDS,
+        weixin.RETRY_DELAY_SECONDS,
+        weixin.RETRY_DELAY_SECONDS,
+        weixin.BACKOFF_DELAY_SECONDS,
+    ]
+
+
+def test_huge_numeric_ret_or_errcode_is_bounded_and_never_echoes_numeric_token(monkeypatch, caplog):
+    """P-213 R3 (P2-1): out-of-range integer ret/errcode (e.g. 24-digit numeric token) maps to invalid_error_code."""
+    import logging
+
+    weixin = load_mirror_plugin("weixin", "adapter")
+    numeric_token = "987654321098765432109876"
+    short_numeric_token = "424242"
+    outcomes = [
+        {"ret": 0, "errcode": int(numeric_token)},
+        {"ret": int(numeric_token), "errcode": 0},
+        {"ret": 0, "errcode": int(numeric_token)},
+    ]
+    with caplog.at_level(logging.WARNING):
+        _adapter_inst, events, _sleeps, _notified, _recycled = _run_poll_with_status(
+            monkeypatch, weixin, outcomes, token=numeric_token
+        )
+
+    retrying = [e for e in events if e.get("platform_state") == "retrying"]
+    assert len(retrying) == 1
+    assert "invalid_error_code" in retrying[0]["error_message"]
+    combined = retrying[0]["error_message"] + "\n" + caplog.text
+    assert numeric_token not in combined
+
+    # Even an in-range integer matching a purely numeric token must be sanitized before logging/status.
+    caplog.clear()
+    outcomes_short = [
+        {"ret": 0, "errcode": int(short_numeric_token)},
+        {"ret": 0, "errcode": int(short_numeric_token)},
+        {"ret": 0, "errcode": int(short_numeric_token)},
+    ]
+    with caplog.at_level(logging.WARNING):
+        _adapter_inst2, events2, _s2, _n2, _r2 = _run_poll_with_status(
+            monkeypatch, weixin, outcomes_short, token=short_numeric_token
+        )
+    retrying2 = [e for e in events2 if e.get("platform_state") == "retrying"]
+    assert len(retrying2) == 1
+    assert short_numeric_token not in (retrying2[0]["error_message"] + "\n" + caplog.text)
+

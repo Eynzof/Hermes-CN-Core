@@ -1128,6 +1128,13 @@ def test_unquoted_windows_drive_and_unc_paths_classify_and_preserve_posix_escapi
         r"C:\Tools\dsh.exe plugin list",
         r"C:\Users\foo\gemini.cmd mcp list",
         r"C:\Windows\System32\OpenSSH\ssh.exe host C:\Users\foo\codex.cmd exec test",
+        # [CN-fork] P-213 R3 (P2-2): POSIX backslash-escaped metacharacters must stay escaped and never split segments.
+        r"echo .\*\; codex exec test",
+        r"echo .\foo\; codex exec test",
+        r"echo ..\*\; claude -p test",
+        r"echo \\*\; dsh headless --json test",
+        r"echo C:\foo\; gemini -p test",
+        r"echo .\foo\| codex exec test",
     ]
     for cmd in excluded_win_paths:
         assert classify_cli_delegation(cmd) is None, f"expected None for {cmd!r}"

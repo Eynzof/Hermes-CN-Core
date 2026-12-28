@@ -60,6 +60,8 @@ EP_GET_CONFIG, EP_GET_UPLOAD_URL = "ilink/bot/getconfig", "ilink/bot/getuploadur
 EP_GET_BOT_QR, EP_GET_QR_STATUS = "ilink/bot/get_bot_qrcode", "ilink/bot/get_qrcode_status"
 LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000, 15_000, 10_000, 35_000
 POLL_CONNECT_TIMEOUT_SECONDS = 10.0
+MAX_SAFE_ERROR_CODE = 1_000_000
+_GET_UPDATES_ENVELOPE_KEYS = frozenset({"ret", "errcode", "msgs", "get_updates_buf", "longpolling_timeout_ms"})
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
@@ -131,20 +133,41 @@ def _new_session(**kwargs: Any) -> aiohttp.ClientSession:
     return aiohttp.ClientSession(trust_env=gateway_trust_env(), connector=_make_ssl_connector(), **kwargs)
 
 
-def _new_poll_session() -> Any:
-    """Create a poll session with a bounded TCP/proxy connect timeout and unbounded read timeout.
+def _make_poll_trace_config() -> Any:
+    """Build a frozen aiohttp TraceConfig marking ``trace_request_ctx['request_sent']`` once headers go out."""
+    if aiohttp is None:
+        return None
+    trace = aiohttp.TraceConfig()
 
-    Connection-phase stalls raise ``aiohttp.ConnectionTimeoutError`` (an ``aiohttp.ClientError``)
-    instead of stalling until ``asyncio.wait_for`` and looking like a normal idle long-poll timeout.
+    async def _on_request_headers_sent(_session: Any, ctx: Any, _params: Any) -> None:
+        req_ctx = getattr(ctx, "trace_request_ctx", None)
+        if isinstance(req_ctx, dict):
+            req_ctx["request_sent"] = True
+
+    trace.on_request_headers_sent.append(_on_request_headers_sent)
+    trace.freeze()
+    return trace
+
+
+_POLL_TRACE_CONFIG = _make_poll_trace_config()
+
+
+def _new_poll_session() -> Any:
+    """Create a poll session with a bounded TCP/proxy connect timeout, unbounded read timeout, and send tracing.
+
+    Connection-phase stalls raise ``aiohttp.ConnectionTimeoutError`` (or trip ``request_sent=False`` when
+    ``longpolling_timeout_ms`` is shorter than the connect timeout) instead of looking like an idle long poll.
     """
     assert aiohttp is not None
+    trace_configs = [_POLL_TRACE_CONFIG] if _POLL_TRACE_CONFIG is not None else []
     return _new_session(
         timeout=aiohttp.ClientTimeout(
             total=None,
             connect=POLL_CONNECT_TIMEOUT_SECONDS,
             sock_connect=POLL_CONNECT_TIMEOUT_SECONDS,
             sock_read=None,
-        )
+        ),
+        trace_configs=trace_configs,
     )
 
 
@@ -201,11 +224,41 @@ def _sanitize_error_detail(detail: str, *, token: str = "", max_len: int = 200) 
 
 
 def _safe_int_code(value: Any) -> Optional[int]:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    if isinstance(value, int) and not isinstance(value, bool) and -MAX_SAFE_ERROR_CODE <= value <= MAX_SAFE_ERROR_CODE:
+        return value
+    return None
+
+
+def _is_explicit_zero(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
 
 
 def _is_zero_or_none(value: Any) -> bool:
-    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0)
+    return value is None or _is_explicit_zero(value)
+
+
+def _validate_get_updates_success_envelope(response: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate that a ret=0/omitted getUpdates dict carries a real iLink envelope, returning ``msgs``."""
+    has_ret_zero = _is_explicit_zero(response.get("ret"))
+    if "error" in response and not has_ret_zero:
+        raise _PollPayloadError("unexpected_error_envelope")
+    msgs = response.get("msgs")
+    if msgs is not None and (not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs)):
+        raise _PollPayloadError("invalid_msgs_field")
+    has_known_field = (
+        has_ret_zero
+        or _is_explicit_zero(response.get("errcode"))
+        or isinstance(msgs, list)
+        or isinstance(response.get("get_updates_buf"), str)
+        or (
+            isinstance(response.get("longpolling_timeout_ms"), int)
+            and not isinstance(response.get("longpolling_timeout_ms"), bool)
+            and response["longpolling_timeout_ms"] > 0
+        )
+    )
+    if not has_known_field or not (_GET_UPDATES_ENVELOPE_KEYS & response.keys()):
+        raise _PollPayloadError("unexpected_response_envelope")
+    return msgs or []
 
 
 class _ILinkHTTPError(RuntimeError):
@@ -374,10 +427,14 @@ def _guess_chat_type(message: dict[str, Any], account_id: str) -> tuple[str, str
 # "Timeout context manager should be used inside a task" under run_coroutine_threadsafe() from cron.
 async def _api_request(
     session: aiohttp.ClientSession, method: str, *, base_url: str, endpoint: str, headers: dict[str, str], timeout_ms: int, body: Optional[str] = None,
-    token: Optional[str] = None,
+    token: Optional[str] = None, trace_request_ctx: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     async def _do() -> dict[str, Any]:
-        kwargs = {"data": body} if body is not None else {}
+        kwargs: dict[str, Any] = {}
+        if body is not None:
+            kwargs["data"] = body
+        if trace_request_ctx is not None:
+            kwargs["trace_request_ctx"] = trace_request_ctx
         async with getattr(session, method.lower())(f"{base_url.rstrip('/')}/{endpoint}", headers=headers, **kwargs) as response:
             raw = await response.text()
             if not response.ok:
@@ -389,11 +446,12 @@ async def _api_request(
 
 async def _api_post(
     session: aiohttp.ClientSession, *, base_url: str, endpoint: str, payload: dict[str, Any], token: Optional[str], timeout_ms: int,
+    trace_request_ctx: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     body = json.dumps({**payload, "base_info": {"channel_version": CHANNEL_VERSION}}, ensure_ascii=False, separators=(",", ":"))
     return await _api_request(
         session, "POST", base_url=base_url, endpoint=endpoint, headers=_headers(token, body),
-        timeout_ms=timeout_ms, body=body, token=token,
+        timeout_ms=timeout_ms, body=body, token=token, trace_request_ctx=trace_request_ctx,
     )
 
 
@@ -403,12 +461,27 @@ async def _api_get(session: aiohttp.ClientSession, *, base_url: str, endpoint: s
 
 
 async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: str, sync_buf: str, timeout_ms: int) -> dict[str, Any]:
+    trace_ctx: Optional[dict[str, Any]] = None
+    post_kwargs: dict[str, Any] = {}
+    if aiohttp is not None and isinstance(session, aiohttp.ClientSession):
+        existing_traces = getattr(session, "_trace_configs", None)
+        if _POLL_TRACE_CONFIG is not None and isinstance(existing_traces, list) and _POLL_TRACE_CONFIG not in existing_traces:
+            existing_traces.append(_POLL_TRACE_CONFIG)
+        trace_ctx = {"request_sent": False}
+        post_kwargs["trace_request_ctx"] = trace_ctx
     try:
-        return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPDATES, payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms)
+        return await _api_post(
+            session, base_url=base_url, endpoint=EP_GET_UPDATES,
+            payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms, **post_kwargs,
+        )
     except TimeoutError as exc:
-        # Connection-phase / aiohttp client timeouts (e.g. aiohttp.ConnectionTimeoutError,
-        # ServerTimeoutError) are transport failures, NOT normal idle long-poll expiry.
+        # Connection-phase / aiohttp client timeouts or any wait_for timeout that fired before HTTP request
+        # headers were actually transmitted are transport failures, NOT normal idle long-poll expiry.
         if aiohttp is not None and isinstance(exc, aiohttp.ClientError):
+            raise
+        if trace_ctx is not None and not trace_ctx.get("request_sent"):
+            if aiohttp is not None:
+                raise aiohttp.ConnectionTimeoutError("connect timed out before request was sent") from exc
             raise
         return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
@@ -1111,9 +1184,6 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms)
                 if not isinstance(response, dict):
                     raise _PollPayloadError("invalid_response_type")
-                suggested_timeout = response.get("longpolling_timeout_ms")
-                if isinstance(suggested_timeout, int) and not isinstance(suggested_timeout, bool) and suggested_timeout > 0:
-                    timeout_ms = suggested_timeout
                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
                 if not _is_zero_or_none(ret) or not _is_zero_or_none(errcode):
                     if _is_session_expired(response, ret, errcode):
@@ -1136,23 +1206,25 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                             f"errcode={err_code}" if err_code not in {0, None} else "",
                         ) if p
                     ]
-                    summary = ", ".join(parts) if parts else "invalid_error_code"
+                    raw_summary = ", ".join(parts) if parts else "invalid_error_code"
+                    summary = _sanitize_error_detail(raw_summary, token=getattr(self, "_token", ""))
                     logger.warning("[%s] getUpdates failed (%s) (%d/%d)", self.name, summary,
                                    consecutive_failures, MAX_CONSECUTIVE_FAILURES)
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                         self._mark_poll_retrying(f"getUpdates failed ({summary})")
                     consecutive_failures = await backoff()
                     continue
-                msgs = response.get("msgs")
-                if msgs is not None and (not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs)):
-                    raise _PollPayloadError("invalid_msgs_field")
+                msgs = _validate_get_updates_success_envelope(response)
+                suggested_timeout = response.get("longpolling_timeout_ms")
+                if isinstance(suggested_timeout, int) and not isinstance(suggested_timeout, bool) and suggested_timeout > 0:
+                    timeout_ms = suggested_timeout
                 consecutive_failures = 0
                 if not self._running:
                     break
                 self._mark_poll_connected()
                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
-                for message in msgs or []:
+                for message in msgs:
                     asyncio.create_task(self._process_message_safe(message))
                 # atomic_json_write fsyncs + renames: persist off the loop, and only when the cursor
                 # moved (an empty long-poll echoes the same buffer back every cycle).

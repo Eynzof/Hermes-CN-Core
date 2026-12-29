@@ -53,21 +53,23 @@ def bind_turn_swarm(runner, ctx, agent, owner):
     if owner is not None and ctx.source.platform == Platform.LOCAL:
         authority, sid, _generation = owner
         live = authority.sessions.get(sid)
-    with live.event_stream.lock if live is not None else nullcontext():
+    # Local execution can have an owner without an attached event stream.
+    stream = getattr(live, 'event_stream', None)
+    with stream.lock if stream is not None else nullcontext():
         mode = _mode(state) or SwarmMode(SwarmLevel(default_swarm_level(ctx.user_config or {})))
         agent.swarm_mode = mode
-        if live is None or not mode.should_auto_exit:
+        if stream is None or not mode.should_auto_exit:
             return
         route = ctx.session_key
 
         def settled():
-            with live.event_stream.lock:
+            with stream.lock:
                 if agent._swarm_mode_changed is not settled:
                     return
                 agent._swarm_mode_changed = None
-                if (authority.sessions.get(sid) is live and live.route == route and peek(route) is state
-                        and state.conversation.swarm_mode is mode and not mode.is_active):
-                    live.event_stream.publish(sid, {'swarm_mode': 'off'}, event_type='session.info')
+                if (authority.sessions.get(sid) is live and live.event_stream is stream and live.route == route
+                        and peek(route) is state and state.conversation.swarm_mode is mode and not mode.is_active):
+                    stream.publish(sid, {'swarm_mode': 'off'}, event_type='session.info')
 
         agent._swarm_mode_changed = settled
 

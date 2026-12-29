@@ -50,6 +50,29 @@ def _default_optional_skills_dir() -> Path:
     return Path(project_root_str()) / "optional-skills"
 
 
+def _is_path_redirect(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _is_safe_catalog_skill_md(skill_md: Path, optional_root: Path, scan_root: Path) -> bool:
+    """True only when *skill_md* and every parent under *scan_root* are non-symlinks resolving inside *optional_root*."""
+    if _is_path_redirect(skill_md) or not skill_md.is_file():
+        return False
+    try:
+        rel = skill_md.relative_to(scan_root)
+    except ValueError:
+        return False
+    cur = scan_root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_path_redirect(cur):
+            return False
+    try:
+        return skill_md.resolve().is_relative_to(optional_root)
+    except OSError:
+        return False
+
+
 class OptionalSkillSource(SkillSource):
     """Skills from the repo's ``optional-skills/`` directory: official (Nous-maintained) but not
     activated by default — absent from the system prompt and not copied to ~/.hermes/skills/ at
@@ -175,15 +198,27 @@ class OptionalSkillSource(SkillSource):
             raise OfflineOfficialSkillError("invalid_identifier", f"Invalid official skill identifier: '{ident}'.")
 
         optional_root = self._optional_dir.resolve()
+        cur = self._optional_dir
+        for seg in segments:
+            cur = cur / seg
+            if _is_path_redirect(cur):
+                raise OfflineOfficialSkillError(
+                    "invalid_identifier", f"Official skill path uses disallowed symlink/junction: '{ident}'."
+                )
         try:
-            resolved = self._optional_dir.joinpath(*segments).resolve()
+            resolved = cur.resolve()
         except (OSError, ValueError) as exc:
             raise OfflineOfficialSkillError("invalid_identifier", f"Invalid official skill identifier: '{ident}'.") from exc
         if resolved == optional_root or not resolved.is_relative_to(optional_root):
             raise OfflineOfficialSkillError(
                 "invalid_identifier", f"Official skill identifier escapes optional-skills root: '{ident}'."
             )
-        if (resolved / "SKILL.md").is_file() and not is_excluded_skill_path(
+        skill_md_path = cur / "SKILL.md"
+        if _is_path_redirect(skill_md_path):
+            raise OfflineOfficialSkillError(
+                "invalid_identifier", f"Official skill SKILL.md uses disallowed symlink/junction: '{ident}'."
+            )
+        if _is_safe_catalog_skill_md(skill_md_path, optional_root, self._optional_dir) and not is_excluded_skill_path(
             resolved.relative_to(optional_root) / "SKILL.md", root=optional_root
         ):
             return optional_root, resolved
@@ -205,8 +240,13 @@ class OptionalSkillSource(SkillSource):
         """
         optional_root, skill_dir = self._resolve_local_skill_dir(identifier)
         rel_id = skill_dir.relative_to(optional_root).as_posix()
+        skill_md_path = skill_dir / "SKILL.md"
+        if not _is_safe_catalog_skill_md(skill_md_path, optional_root, optional_root):
+            raise OfflineOfficialSkillError(
+                "invalid_identifier", f"Official skill SKILL.md is not a regular file inside catalog: '{identifier}'."
+            )
         try:
-            skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig")
+            skill_md = skill_md_path.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as exc:
             raise OfflineOfficialSkillError(
                 "not_found", f"Could not read SKILL.md for official skill '{identifier}': {exc}"
@@ -367,8 +407,14 @@ class OptionalSkillSource(SkillSource):
 
     def _local_skill_mds(self):
         root = self._optional_dir
-        return (md for md in (sorted(root.rglob("SKILL.md")) if root.is_dir() else [])
-                if not is_excluded_skill_path(md.relative_to(root), root=root))
+        if not root.is_dir():
+            return iter(())
+        optional_root = root.resolve()
+        return (
+            md for md in sorted(root.rglob("SKILL.md"))
+            if not is_excluded_skill_path(md.relative_to(root), root=root)
+            and _is_safe_catalog_skill_md(md, optional_root, root)
+        )
 
     def _find_skill_dir(self, name: str) -> Optional[Path]:
         """Find a skill directory by name anywhere in optional-skills/."""

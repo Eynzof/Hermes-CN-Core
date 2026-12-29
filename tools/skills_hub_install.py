@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from agent.skill_utils import is_excluded_skill_path
+from tools import skills_hub as _skills_hub
 from tools.skills_guard import ScanResult, content_hash
 from tools.skills_hub_github import GitHubAuth
 from tools.skills_hub_models import (
@@ -49,6 +50,8 @@ def _resolve_lock_install_path(install_path: str, skill_name: str) -> Path:
     from tools.skills_hub import _skills_dir
     normalized = _normalize_lock_install_path(install_path, skill_name)
     target = skills_dir = _skills_dir()
+    if _is_path_redirect(skills_dir):
+        raise ValueError(f"Unsafe skills directory: {skills_dir}")
     skills_root = skills_dir.resolve()
     for part in normalized.split("/"):
         target = target / part
@@ -62,12 +65,14 @@ def _resolve_lock_install_path(install_path: str, skill_name: str) -> Path:
 
 def quarantine_bundle(bundle: SkillBundle) -> Path:
     """Write a skill bundle to the quarantine directory for scanning."""
-    from tools.skills_hub import _quarantine_dir, ensure_hub_dirs
-    ensure_hub_dirs()
+    for state_dir in (_skills_hub._skills_dir(), _skills_hub._hub_dir(), _skills_hub._quarantine_dir()):
+        if _is_path_redirect(state_dir):
+            raise ValueError(f"Unsafe quarantine directory: {state_dir}")
+    _skills_hub.ensure_hub_dirs()
     skill_name = _validate_skill_name(bundle.name)
     # Validate every path before touching disk so a bad member aborts cleanly.
     validated_files = [(_validate_bundle_rel_path(rel_path), content) for rel_path, content in bundle.files.items()]
-    quarantine_dir = _quarantine_dir()
+    quarantine_dir = _skills_hub._quarantine_dir()
     if _is_path_redirect(quarantine_dir):
         raise ValueError(f"Unsafe quarantine directory: {quarantine_dir}")
     # Per-request staging dir so concurrent installs/scans of one name never share a tree; the
@@ -110,10 +115,13 @@ def hub_install_lock():
     dashboard install cannot interleave their target rmtree/move. Waits behind the running and queued
     installs; raises ``TimeoutError`` once this waiter has waited ``_INSTALL_LOCK_TIMEOUT_S`` in total."""
     from hermes_cli.auth import _file_lock
-    from tools.skills_hub import _hub_dir, ensure_hub_dirs
 
-    ensure_hub_dirs()
-    return _file_lock(_hub_dir() / "install.lock", _INSTALL_LOCK_HOLDER, _INSTALL_LOCK_TIMEOUT_S,
+    lock_path = _skills_hub._hub_dir() / "install.lock"
+    for state_path in (_skills_hub._skills_dir(), _skills_hub._hub_dir(), lock_path):
+        if _is_path_redirect(state_path):
+            raise ValueError(f"Unsafe skills hub lock path: {state_path}")
+    _skills_hub.ensure_hub_dirs()
+    return _file_lock(lock_path, _INSTALL_LOCK_HOLDER, _INSTALL_LOCK_TIMEOUT_S,
                       f"Waited over {int(_INSTALL_LOCK_TIMEOUT_S // 60)} minutes for other Skills Hub installs in this "
                       f"profile (one may be waiting at its install prompt); try again once they finish")
 

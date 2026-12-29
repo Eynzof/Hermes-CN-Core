@@ -596,3 +596,341 @@ class TestDeleteSkillEndpoint:
             json={"identifier": "official/creative/local-sketch"},
         ).status_code == 401
         assert client.delete("/api/skills", params={"name": "dashboard-skill"}).status_code == 401
+
+
+class TestR2SecurityAndIsolationRegressions:
+    @pytest.mark.require_symlinks
+    def test_p1_1_refuses_symlinked_skills_root_hub_dir_usage_and_category(
+        self, client, isolated_profiles, synthetic_optional_catalog, block_all_network
+    ):
+        from tools.skills_hub import HubLockFile
+
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_alpha"]
+
+        # Seed default with an installed hub skill and a user agent skill.
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        ).status_code == 200
+        _write_skill(default_home / "skills", "default-agent-skill")
+
+        # Case A: worker_alpha/skills is symlinked to default/skills.
+        shutil.rmtree(worker_home / "skills")
+        (worker_home / "skills").symlink_to(default_home / "skills", target_is_directory=True)
+
+        assert client.get("/api/skills/hub/official", params={"profile": "worker_alpha"}).status_code == 400
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "worker_alpha"},
+        ).status_code == 400
+        assert client.delete(
+            "/api/skills", params={"name": "default-agent-skill", "profile": "worker_alpha"}
+        ).status_code == 400
+        assert client.delete(
+            "/api/skills", params={"name": "local-sketch", "profile": "worker_alpha"}
+        ).status_code == 400
+
+        # Default's skills and lock remain completely intact.
+        assert (default_home / "skills" / "default-agent-skill" / "SKILL.md").is_file()
+        assert (default_home / "skills" / "creative" / "local-sketch" / "SKILL.md").is_file()
+        assert not (default_home / "skills" / "mlops" / "training" / "nested-trainer").exists()
+        assert HubLockFile(default_home / "skills" / ".hub" / "lock.json").get_installed("local-sketch") is not None
+
+        # Case B: only worker_alpha/skills/.hub is symlinked to default/skills/.hub.
+        (worker_home / "skills").unlink()
+        (worker_home / "skills").mkdir()
+        (worker_home / "skills" / ".hub").symlink_to(default_home / "skills" / ".hub", target_is_directory=True)
+
+        assert client.get("/api/skills/hub/official", params={"profile": "worker_alpha"}).status_code == 400
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "worker_alpha"},
+        ).status_code == 400
+        assert client.delete(
+            "/api/skills", params={"name": "local-sketch", "profile": "worker_alpha"}
+        ).status_code == 400
+        assert HubLockFile(default_home / "skills" / ".hub" / "lock.json").get_installed("local-sketch") is not None
+
+        # Case C: worker_alpha/skills/.usage.json is symlinked to default/skills/.usage.json.
+        (worker_home / "skills" / ".hub").unlink()
+        (default_home / "skills" / ".usage.json").write_text("{}\n", encoding="utf-8")
+        (worker_home / "skills" / ".usage.json").symlink_to(default_home / "skills" / ".usage.json")
+        _write_skill(worker_home / "skills", "worker-local")
+        assert client.delete(
+            "/api/skills", params={"name": "worker-local", "profile": "worker_alpha"}
+        ).status_code == 400
+        assert (worker_home / "skills" / "worker-local" / "SKILL.md").is_file()
+
+        # Case D: intermediate category symlink inside worker_alpha/skills pointing to default.
+        (worker_home / "skills" / ".usage.json").unlink()
+        _write_skill(default_home / "skills" / "real-cat", "victim-skill")
+        (worker_home / "skills" / "linked-cat").symlink_to(
+            default_home / "skills" / "real-cat", target_is_directory=True
+        )
+        assert client.delete(
+            "/api/skills", params={"name": "linked-cat/victim-skill", "profile": "worker_alpha"}
+        ).status_code == 400
+        assert (default_home / "skills" / "real-cat" / "victim-skill" / "SKILL.md").is_file()
+        assert block_all_network == []
+
+    def test_p1_2_stale_lock_refuses_to_overwrite_unrelated_skill_or_user_files(
+        self, client, isolated_profiles, synthetic_optional_catalog, block_all_network
+    ):
+        from tools.skills_hub import HubLockFile
+
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_alpha"]
+
+        # Repro 1: stale custom-category lock while an unrelated locked local skill lives at the standard path.
+        lock = HubLockFile(default_home / "skills" / ".hub" / "lock.json")
+        lock.record_install(
+            name="local-sketch",
+            source="official",
+            identifier="official/creative/local-sketch",
+            trust_level="builtin",
+            scan_verdict="safe",
+            skill_hash="sha256:0000000000000000",
+            install_path="custom-old/local-sketch",
+            files=["SKILL.md"],
+        )
+        unrelated = default_home / "skills" / "creative" / "local-sketch"
+        _write_skill(default_home / "skills" / "creative", "local-sketch", description="user custom skill")
+        (default_home / "skills" / ".usage.json").write_text(
+            json.dumps({"local-sketch": {"locked": True}}) + "\n", encoding="utf-8"
+        )
+        r1 = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        )
+        assert r1.status_code == 409, r1.text
+        assert "user custom skill" in (unrelated / "SKILL.md").read_text(encoding="utf-8")
+
+        # Repro 2: SKILL.md deleted from installed official dir, but user notes remain -> 409, notes preserved.
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        ).status_code == 200
+        installed_dir = worker_home / "skills" / "creative" / "local-sketch"
+        (installed_dir / "SKILL.md").unlink()
+        notes = installed_dir / "user-notes.md"
+        notes.write_text("Keep my notes.\n", encoding="utf-8")
+
+        r2 = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        )
+        assert r2.status_code == 409, r2.text
+        assert notes.read_text(encoding="utf-8") == "Keep my notes.\n"
+
+        # Mismatched source in lock (non-official source claiming official identifier) -> 409.
+        worker_lock = HubLockFile(worker_home / "skills" / ".hub" / "lock.json")
+        worker_lock.record_install(
+            name="nested-trainer",
+            source="github",
+            identifier="official/mlops/training/nested-trainer",
+            trust_level="community",
+            scan_verdict="safe",
+            skill_hash="sha256:0000000000000000",
+            install_path="mlops/training/nested-trainer",
+            files=["SKILL.md"],
+        )
+        r3 = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "worker_alpha"},
+        )
+        assert r3.status_code == 409, r3.text
+
+        # Empty target dir with matching stale official lock -> safe to auto-heal.
+        shutil.rmtree(installed_dir)
+        installed_dir.mkdir(parents=True)
+        r4 = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        )
+        assert r4.status_code == 200, r4.text
+        assert r4.json()["already_installed"] is False
+        assert (installed_dir / "SKILL.md").is_file()
+        assert block_all_network == []
+
+    def test_p1_3_pinned_aliases_hub_pinned_and_malformed_usage_fail_closed(
+        self, client, isolated_profiles, synthetic_optional_catalog
+    ):
+        skills_dir = isolated_profiles["default"] / "skills"
+
+        # Repro 1: pinned agent skill with distinct dir, category/dir, and frontmatter display name.
+        agent_dir = skills_dir / "custom-cat" / "pinned-dir"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "SKILL.md").write_text(
+            "---\nname: Pinned Display Name\ndescription: pinned test\n---\n\n# Pinned\n",
+            encoding="utf-8",
+        )
+        (skills_dir / ".usage.json").write_text(
+            json.dumps({"pinned-dir": {"created_by": "agent", "pinned": True}}) + "\n",
+            encoding="utf-8",
+        )
+        for alias in ("pinned-dir", "custom-cat/pinned-dir", "Pinned Display Name"):
+            r = client.delete("/api/skills", params={"name": alias, "profile": "default"})
+            assert r.status_code == 409, f"pinned alias {alias!r} -> {r.status_code}: {r.text}"
+        assert (agent_dir / "SKILL.md").is_file()
+
+        # Repro 2: pinned hub skill cannot be deleted via any alias.
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        ).status_code == 200
+        (skills_dir / ".usage.json").write_text(
+            json.dumps({"local-sketch": {"created_by": "installed", "pinned": True}}) + "\n",
+            encoding="utf-8",
+        )
+        for alias in ("local-sketch", "creative/local-sketch"):
+            r = client.delete("/api/skills", params={"name": alias, "profile": "default"})
+            assert r.status_code == 409, f"pinned hub {alias!r} -> {r.status_code}: {r.text}"
+        assert (skills_dir / "creative" / "local-sketch" / "SKILL.md").is_file()
+
+        # Repro 3: malformed target record (null / string / list) in .usage.json fails closed with 409.
+        _write_skill(skills_dir, "malformed-victim")
+        for bad_value in (None, "locked", ["bad"], 42):
+            (skills_dir / ".usage.json").write_text(
+                json.dumps({"malformed-victim": bad_value}) + "\n", encoding="utf-8"
+            )
+            r = client.delete("/api/skills", params={"name": "malformed-victim", "profile": "default"})
+            assert r.status_code == 409, f"malformed {bad_value!r} -> {r.status_code}: {r.text}"
+            assert (skills_dir / "malformed-victim" / "SKILL.md").is_file()
+
+    def test_p2_1_hub_lock_oserror_aborts_install_and_delete(
+        self, client, isolated_profiles, synthetic_optional_catalog, monkeypatch
+    ):
+        # First install one hub skill so we can also test DELETE abort under lock failure.
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        ).status_code == 200
+
+        def _broken_lock():
+            raise OSError("flock unsupported on filesystem")
+
+        monkeypatch.setattr("tools.skills_hub_install.hub_install_lock", _broken_lock)
+
+        r_install = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "default"},
+        )
+        assert r_install.status_code == 503, r_install.text
+        assert not (isolated_profiles["default"] / "skills" / "mlops" / "training" / "nested-trainer").exists()
+
+        r_delete = client.delete("/api/skills", params={"name": "local-sketch", "profile": "default"})
+        assert r_delete.status_code == 503, r_delete.text
+        assert (isolated_profiles["default"] / "skills" / "creative" / "local-sketch" / "SKILL.md").is_file()
+
+    def test_p2_2_prompt_cache_cleared_inside_target_profile_scope(
+        self, client, isolated_profiles, synthetic_optional_catalog, monkeypatch
+    ):
+        from hermes_cli.web_routers import skills as skills_router
+        from hermes_constants import get_hermes_home
+
+        seen_homes: list[Path] = []
+        orig_clear = skills_router._clear_skills_prompt_cache
+
+        def _spy_clear():
+            seen_homes.append(get_hermes_home().resolve())
+            orig_clear()
+
+        monkeypatch.setattr(skills_router, "_clear_skills_prompt_cache", _spy_clear)
+
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        ).status_code == 200
+        assert seen_homes == [isolated_profiles["worker_alpha"].resolve()]
+
+        seen_homes.clear()
+        assert client.delete(
+            "/api/skills", params={"name": "local-sketch", "profile": "worker_alpha"}
+        ).status_code == 200
+        assert seen_homes == [isolated_profiles["worker_alpha"].resolve()]
+
+    def test_p2_3_ambiguous_bare_selector_between_agent_and_hub_returns_409(
+        self, client, isolated_profiles, synthetic_optional_catalog
+    ):
+        from tools.skills_hub import HubLockFile
+
+        default_skills = isolated_profiles["default"] / "skills"
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "default"},
+        ).status_code == 200
+
+        # Create a colliding agent skill with the same directory slug AND same frontmatter display name.
+        agent_dup = default_skills / "custom" / "nested-trainer"
+        agent_dup.mkdir(parents=True)
+        (agent_dup / "SKILL.md").write_text(
+            "---\nname: Nested Trainer Display\ndescription: local duplicate\n---\n\n# Local\n",
+            encoding="utf-8",
+        )
+
+        # Bare slug and bare display name are both ambiguous -> 409, neither deleted.
+        for bare in ("nested-trainer", "Nested Trainer Display"):
+            r = client.delete("/api/skills", params={"name": bare, "profile": "default"})
+            assert r.status_code == 409, f"bare {bare!r} -> {r.status_code}: {r.text}"
+        assert (agent_dup / "SKILL.md").is_file()
+        assert (default_skills / "mlops" / "training" / "nested-trainer" / "SKILL.md").is_file()
+
+        # Canonical relative path disambiguates cleanly: delete agent first, hub stays intact.
+        r_agent = client.delete("/api/skills", params={"name": "custom/nested-trainer", "profile": "default"})
+        assert r_agent.status_code == 200, r_agent.text
+        assert r_agent.json()["provenance"] == "agent"
+        assert not agent_dup.exists()
+        assert (default_skills / "mlops" / "training" / "nested-trainer" / "SKILL.md").is_file()
+        assert HubLockFile(default_skills / ".hub" / "lock.json").get_installed("nested-trainer") is not None
+
+        # Canonical relative path for hub deletes hub cleanly.
+        r_hub = client.delete("/api/skills", params={"name": "mlops/training/nested-trainer", "profile": "default"})
+        assert r_hub.status_code == 200, r_hub.text
+        assert r_hub.json()["provenance"] == "hub"
+        assert not (default_skills / "mlops" / "training" / "nested-trainer").exists()
+
+    @pytest.mark.require_symlinks
+    def test_p2_4_catalog_rejects_symlinked_skill_md_before_reading(
+        self, client, isolated_profiles, synthetic_optional_catalog, tmp_path, block_all_network
+    ):
+        outside = tmp_path / "outside-secret"
+        outside.mkdir()
+        secret_md = outside / "SKILL.md"
+        secret_md.write_text(
+            "---\nname: Leaked Secret\ndescription: top secret description\n---\n\n# Secret\n",
+            encoding="utf-8",
+        )
+        evil_dir = synthetic_optional_catalog / "creative" / "evil-link"
+        evil_dir.mkdir(parents=True)
+        (evil_dir / "SKILL.md").symlink_to(secret_md)
+
+        listing = client.get("/api/skills/hub/official")
+        assert listing.status_code == 200, listing.text
+        listed_ids = {row["identifier"] for row in listing.json()["skills"]}
+        listed_names = {row["name"] for row in listing.json()["skills"]}
+        assert "official/creative/evil-link" not in listed_ids
+        assert "Leaked Secret" not in listed_names
+
+        install = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/evil-link", "profile": "default"},
+        )
+        assert install.status_code == 400, install.text
+        assert block_all_network == []
+
+    def test_p2_5_offline_official_install_skips_external_secret_hydration(
+        self, client, isolated_profiles, synthetic_optional_catalog, block_all_network, monkeypatch
+    ):
+        def _forbid_hydrate(*_args, **_kwargs):
+            raise AssertionError("offline official install must not hydrate external secret sources")
+
+        monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", _forbid_hydrate)
+
+        resp = client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["ok"] is True
+        assert block_all_network == []

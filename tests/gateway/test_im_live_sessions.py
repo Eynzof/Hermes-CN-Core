@@ -136,6 +136,79 @@ async def test_watch_tracks_prompt_settlement_and_route_detach_without_subscribi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('final_state', ['idle', 'detached'])
+async def test_watch_preserves_active_turn_across_lane_changes(im, final_state):
+    from gateway.session_detached import detach
+    from gateway.session_runtime_workers import mutation_tasks
+    from gateway.session_settlement_recovery import settle_and_deliver
+
+    await ok(im.conn, 'sessions.watch')
+    route, source = im.live.route, im.live.source
+    row = claim(im)
+    detach(im.authority, im.live, im.sid)
+    im.authority.name_lane(route, im.sid, source)
+    controls = im.live.controls
+    controls.remote_responders['approval'] = lambda *args: None
+    controls.register(im.sid, route, row.generation, {'request_id': 'approval', 'command': 'private'})
+    im.authority.name_lane(route, 'replacement', source)
+    if final_state == 'idle':
+        im.authority.name_lane(route, im.sid, source)
+    assert im.live.detached == (final_state == 'detached')
+    await asyncio.sleep(0)
+    assert [f['payload']['items'][0]['state'] for f in im.desktop.activity()] == ['running', 'needs_human']
+
+    controls.respond(im.sid, row.generation, 'approval', {'choice': 'deny'})
+    im.authority.executing.pop(im.sid)
+    assert await settle_and_deliver(im.authority, im.live, im.ref, admission_row(row), 'done', 'completed')
+    await asyncio.gather(*mutation_tasks(im.authority))
+    await asyncio.sleep(0)
+    assert im.live.event_stream.activity is None
+    assert [f['payload']['items'][0]['state'] for f in im.desktop.activity()] == [
+        'running', 'needs_human', 'running', final_state]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recovery', ['unknown', 'refused', 'discarded'])
+async def test_watch_clears_activity_when_settlement_skips_completion(im, monkeypatch, recovery):
+    from gateway import session_settlement_recovery as settlement
+    from gateway.session_runtime_workers import mutation_tasks
+    from persistence.core.errors import AuthorityRefusal
+
+    if recovery == 'discarded':
+        im.authority.name_lane(im.live.route, 'replacement', im.live.source)
+    await ok(im.conn, 'sessions.watch')
+    frames = []
+    im.live.event_stream.observers.add(frames.append)
+    row = claim(im)
+    im.authority.executing.pop(im.sid)
+    mark_unknown = settlement._mark_unknown
+
+    async def fail_settlement(*args):
+        raise OSError('settlement unavailable')
+
+    def recover(owner, claim_row):
+        if recovery == 'refused':
+            raise AuthorityRefusal('stale_epoch')
+        status = mark_unknown(owner, claim_row)
+        if recovery == 'discarded':
+            # The operator resolves uncertainty while the drain awaits its recovery write.
+            im.db.admissions.resolve_unknown(epoch=owner.epoch, admission_id=row.admission_id,
+                                             generation=row.generation)
+        return status
+
+    monkeypatch.setattr(settlement, 'settle_with_retry', fail_settlement)
+    monkeypatch.setattr(settlement, '_mark_unknown', recover)
+    advance = await settlement.settle_and_deliver(im.authority, im.live, im.ref, admission_row(row), 'lost', 'completed')
+    await asyncio.gather(*mutation_tasks(im.authority))
+    await asyncio.sleep(0)
+    assert advance is (recovery == 'discarded')
+    assert not any(f['params']['type'] == 'message.complete' for f in frames)
+    assert im.live.event_stream.activity is None
+    assert [f['payload']['items'][0]['state'] for f in im.desktop.activity()] == [
+        'running', 'detached' if recovery == 'discarded' else 'idle']
+
+
+@pytest.mark.asyncio
 async def test_watch_rechecks_each_sibling_row_and_closes_with_the_socket(im):
     from gateway.session_authorities import SessionAuthorities
     from gateway.session_authority import SessionAuthority

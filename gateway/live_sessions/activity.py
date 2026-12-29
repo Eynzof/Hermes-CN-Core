@@ -130,6 +130,9 @@ def transition(authority, sid, live, state):
 
 def route_changed(authority, sid, live):
     with live.event_stream.lock:
+        # A chat can move while this turn still runs or waits for an answer.
+        if live.event_stream.activity is not None:
+            return
         transition(authority, sid, live, 'detached' if live.detached else 'idle')
 
 

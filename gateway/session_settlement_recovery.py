@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from gateway.live_sessions.activity import route_changed
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
@@ -401,6 +402,8 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             with live.event_stream.lock:
                 live.event_stream.execution = {}
                 live.event_stream.turn_segments = None
+                live.event_stream.activity = None  # Recovery can exit without message.complete.
+            route_changed(authority, ref.session_id, live)
             authority.pending_stops.pop(ref.session_id, None)
             authority.pending_stop_causes.pop(ref.session_id, None)
             authority.pending_steers.pop(ref.session_id, None)

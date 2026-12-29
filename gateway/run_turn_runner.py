@@ -29,6 +29,7 @@ from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import (
     approval_kind_of, approval_kind_scope, card_reason_with_why, ea_default_reason_text,
 )
+from gateway.session_usage import capture_turn_usage
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -1268,8 +1269,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             from agent.notification_presentation import notification_turn
             from gateway.session_results import execution_result
             captured = execution_result.get()
-            before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
-                      getattr(agent, 'session_completion_tokens', 0) or 0)
             with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                 from gateway.response_filters import silence_allowed
                 # Where a bare marker would become the "needed a reply" warning, the agent ends a
@@ -1277,14 +1276,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 agent._silence_marker_needs_reply = not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
                 try:
-                    result = agent.run_conversation(api_message, **kwargs)
+                    with capture_turn_usage(agent, captured):
+                        result = agent.run_conversation(api_message, **kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False
             if captured is not None:
-                incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
-                outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
-                captured['usage'] = {'input_tokens': incoming, 'output_tokens': outgoing,
-                                     'total_tokens': incoming + outgoing}
                 _settle_api_runtime_lock(agent, result, captured)
             return result
         finally:

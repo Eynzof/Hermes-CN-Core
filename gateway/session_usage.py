@@ -101,6 +101,73 @@ def account_plan_gauge() -> dict | None:
     return None
 
 
+def _counter_snapshot(agent) -> dict[str, int]:
+    """Only observed counters. In particular, a missing uncached count is not a zero."""
+    from agent.prompt_cache_lifecycle import session_totals_lock
+    with session_totals_lock(agent):
+        return {key: value for key, attr in _COUNTERS
+                if type(value := getattr(agent, attr, None)) is int and value >= 0}
+
+
+def _turn_delta(agent, before: dict[str, int], totals) -> dict[str, int]:
+    # A cache keep-alive also advances the session counters. Prefer the main calls'
+    # actual reports, including across retries that never reach the turn finalizer.
+    if totals.calls:
+        usage = totals.usage
+        if usage is None:
+            return {"api_calls": totals.calls}
+        return {"api_calls": totals.calls, "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens, "total_tokens": usage.total_tokens,
+                "cache_read_tokens": usage.cache_read_tokens, "cache_write_tokens": usage.cache_write_tokens,
+                "reasoning_tokens": usage.reasoning_tokens, "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.output_tokens}
+    # Alternate runners can expose just the frozen session counters.
+    now = _counter_snapshot(agent)
+    shared = now.keys() & before.keys()
+    if any(now[key] < before[key] for key in shared):
+        return now
+    return {key: now[key] - before[key] for key in shared}
+
+
+@contextlib.contextmanager
+def capture_turn_usage(agent, captured):
+    """Preserve the prompt-inclusive receipt alongside this turn's uncached counters."""
+    if captured is None:
+        yield
+        return
+    from agent.turn_usage import collect_response_usage
+    before = _counter_snapshot(agent)
+    with collect_response_usage(agent) as totals:
+        try:
+            yield
+        finally:
+            delta = _turn_delta(agent, before, totals)
+            prompt = delta.pop("prompt_tokens", 0)
+            output = delta.pop("completion_tokens", 0)
+            captured["usage"] = {"input_tokens": prompt, "output_tokens": output, "total_tokens": prompt + output}
+            if calls := delta.pop("api_calls", 0):
+                turn = {key.removesuffix("_tokens"): value for key, value in delta.items()}
+                serving = {key: getattr(agent, key, None) for key in ("provider", "model")}
+                captured["turn_usage"] = {**turn, "calls": calls, **_serving_route(serving)}
+
+
+def _serving_route(source: dict) -> dict:
+    return {key: name.strip() for key in ("provider", "model")
+            if isinstance(name := source.get(key), str) and name.strip()}
+
+
+def turn_usage_fields(captured: dict | None) -> dict:
+    """Project the same admission on the live completion and the persisted receipt."""
+    if not captured:
+        return {}
+    fields = {"turn_id": captured["turn_id"]} if captured.get("turn_id") else {}
+    if turn := captured.get("turn_usage"):
+        result = captured.get("result") or {}
+        route = _serving_route(result.get("executed_route") or {})
+        fields["turn_usage"] = {**_serving_route(result), **turn, **route}
+    return fields
+
+
 def usage_stats(agent) -> dict:
     """The frozen ``session.usage`` / ``session.stats`` dict; zeros before the first turn built an agent."""
     stats: dict = {key: int(getattr(agent, attr, 0) or 0) for key, attr in _COUNTERS}
@@ -223,15 +290,24 @@ def seed_compression_count(live, agent) -> None:
             compressor.compression_count = carried_compression_count(live, agent)
 
 
+def _counter(stats: dict, key: str, fallback: str) -> int:
+    value = stats.get(key)
+    return value if value is not None else stats.get(fallback) or 0
+
+
 def tui_usage(stats: dict) -> dict:
     """``stats`` in main's TUI ``Usage`` shape (``tui_gateway/server.py::_get_usage``): the fields its
     status bar (context used/max/bar, ``◷`` latency, ``t/s``, ``cmp`` badge, cache hit) and ``/usage``
     read off ``message.complete.usage``. Absent figures are omitted, never fabricated as zeros."""
-    usage = {"model": stats.get("model") or "", "input": stats.get("input_tokens") or stats.get("prompt_tokens") or 0,
-             "output": stats.get("output_tokens") or stats.get("completion_tokens") or 0,
+    usage = {"model": stats.get("model") or "",
+             "input": _counter(stats, "input_tokens", "prompt_tokens"),
+             "output": _counter(stats, "output_tokens", "completion_tokens"),
              "reasoning": stats.get("reasoning_tokens") or 0, "prompt": stats.get("prompt_tokens") or 0,
              "completion": stats.get("completion_tokens") or 0, "total": stats.get("total_tokens") or 0,
              "calls": stats.get("api_calls") or 0}
+    for key in ("cache_read", "cache_write"):
+        if (value := stats.get(key + "_tokens")) is not None:
+            usage[key] = value
     used, maximum = stats.get("last_prompt_tokens") or 0, stats.get("context_length") or 0
     if used and maximum:
         # ``agent/context_breakdown.py::context_usage_fields``: current occupancy, clamped.

@@ -23,6 +23,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.stream_diag import buffer_connect_exhausted_notice
+from agent.turn_usage import note_response_usage
 from agent.usage_anchor import set_usage_anchor
 from persistence.workers.vocabulary import CODEX_THREAD_ID_MODEL_CONFIG_KEY
 
@@ -164,6 +165,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     def billing(**extra):
         return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1, **extra)
     if not isinstance(usage, dict) or not usage:
+        note_response_usage(agent, None)
         if compressor is not None and getattr(compressor, "awaiting_real_usage_after_compression", False):
             # No usage cannot adjudicate the pending compaction; unlatch preflight deferral.
             compressor.update_from_response({})
@@ -186,6 +188,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
         cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens,
         reasoning_tokens=_coerce_usage_int(usage.get("reasoningOutputTokens")), raw_usage=usage,
     )
+    note_response_usage(agent, canonical_usage)
     prompt_tokens = canonical_usage.prompt_tokens
     total_tokens = _coerce_usage_int(usage.get("totalTokens")) or canonical_usage.total_tokens
     token_counts = {f: getattr(canonical_usage, f) for f in

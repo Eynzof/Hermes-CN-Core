@@ -1,7 +1,7 @@
 """Post-call response verification for the conversation turn's retry loop: stop the thinking
-spinner, validate the response shape (retry / eager fallback / terminal invalid-response
-result), derive ``finish_reason`` per api_mode, route content-policy refusals and
-``length`` truncation, fold usage into the compressor, and mark the logical relay call
+spinner, validate the response shape, account for the attempt before recovery, derive
+``finish_reason`` per api_mode, route content-policy refusals and ``length`` truncation,
+and mark the logical relay call
 complete. Nothing here imports ``agent.conversation_loop`` at module level (cycle) —
 loop-internal helpers resolve lazily so ``patch("agent.conversation_loop.X")`` keeps intercepting.
 """
@@ -131,6 +131,18 @@ def check_api_response(
         logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
 
     response_invalid, error_details = validate_response_shape(agent, response)
+    # One fold per provider response, before a retry, refusal or continuation can
+    # switch routes or leave this attempt. Malformed replies count only with usage.
+    if not response_invalid or getattr(response, "usage", None):
+        _usage_outcome = record_response_usage(
+            agent, response, messages=messages, api_call_count=api_call_count,
+            api_duration=api_duration, compression_attempts=compression_attempts,
+            max_compression_attempts=max_compression_attempts,
+        )
+        compression_attempts = _usage_outcome.compression_attempts
+        if _usage_outcome.rearmed:
+            _preflight_compression_blocked = False
+            _last_preflight_pressure = None
     if response_invalid:
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
@@ -158,9 +170,7 @@ def check_api_response(
     # voice turn's same-runtime review fork resends it (voice_turn_route.end_voice_turn_route).
     agent._accepted_wire_reasoning = getattr(agent, "_wire_reasoning_config", None)
     end_auth_episodes(agent)
-    # Every row this response becomes (truncation fragments and Codex incomplete interims are built
-    # before record_response_usage runs) is stamped with THIS response's reasoning count, never a
-    # previous response's.
+    # Stamp every fragment with this response's own reasoning, excluding MoA advisors.
     from agent.turn_usage import note_response_reasoning_tokens
     note_response_reasoning_tokens(agent, response)
     finish_reason = _derive_finish_reason(agent, response, messages)
@@ -205,17 +215,6 @@ def check_api_response(
         if _tv.action in ("return", "break", "continue"):
             return _verdict(_tv.action, _tv.result)
 
-    # Fold provider usage into compressor / anchors / session counters / state.db
-    # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
-    _usage_outcome = record_response_usage(
-        agent, response, messages=messages, api_call_count=api_call_count,
-        api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts,
-    )
-    compression_attempts = _usage_outcome.compression_attempts
-    if _usage_outcome.rearmed:
-        _preflight_compression_blocked = False
-        _last_preflight_pressure = None
     # Arm a bounded replay (smallest output cap) of THIS request before the clock's guaranteed window
     # ends, so a tool round longer than the TTL does not turn the next request into a full-price cache write.
     start_prompt_cache_warming(agent, api_kwargs, response)

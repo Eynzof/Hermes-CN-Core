@@ -11,15 +11,47 @@ model/provider. Logger name stays ``agent.conversation_loop`` for caplog parity.
 from __future__ import annotations
 
 import logging
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, normalize_usage, with_served_service_tier
 
 logger = logging.getLogger("agent.conversation_loop")
+
+
+@dataclass
+class ResponseTotals:
+    """Main-model attempts within one admission. No report and a reported zero are distinct."""
+
+    agent_id: int
+    calls: int = 0
+    usage: CanonicalUsage | None = None
+
+
+_response_totals: ContextVar[ResponseTotals | None] = ContextVar("response_totals", default=None)
+
+
+@contextmanager
+def collect_response_usage(agent: Any):
+    totals = ResponseTotals(id(agent))
+    token = _response_totals.set(totals)
+    try:
+        yield totals
+    finally:
+        _response_totals.reset(token)
+
+
+def note_response_usage(agent: Any, usage: CanonicalUsage | None) -> None:
+    """Exclude cache-warming replays and child agents sharing the parent's context."""
+    totals = _response_totals.get()
+    if totals is not None and totals.agent_id == id(agent):
+        totals.calls += 1
+        if usage is not None:
+            totals.usage = usage if totals.usage is None else totals.usage + usage
 
 
 def add_session_usage(agent: Any, usage: Any, *, prompt_tokens: int, completion_tokens: int,
@@ -154,6 +186,7 @@ def record_response_usage(
     # must remain observable.
     agent.session_api_calls += 1
     if not (hasattr(response, 'usage') and response.usage):
+        note_response_usage(agent, None)
         if getattr(compressor, "awaiting_real_usage_after_compression", False):
             # No usage -> cannot adjudicate the prior compaction; consume the
             # pending verdict so later readings aren't charged to it and
@@ -174,6 +207,7 @@ def record_response_usage(
     # OWN model rate and added as dollars below.
     aggregator_usage = canonical_usage
     _moa_client, canonical_usage, _moa_ref_cost = _fold_moa_usage(agent, canonical_usage)
+    note_response_usage(agent, canonical_usage)
     prompt_tokens = canonical_usage.prompt_tokens
     completion_tokens = canonical_usage.output_tokens
     total_tokens = canonical_usage.total_tokens

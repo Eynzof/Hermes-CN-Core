@@ -15,6 +15,7 @@ from gateway.session_contract import (
 )
 from gateway.session_llm_oneshot import DeferredReply
 from gateway.session_persistence import authority_persistence
+from gateway.session_usage import turn_usage_fields
 from hermes_constants import profile_name_for_home
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, PersistenceError
 
@@ -1106,6 +1107,7 @@ class AuthorityConnection:
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}
+                out.update(turn_usage_fields(saved))
         return out
 
     async def cancel(self, ref, params):

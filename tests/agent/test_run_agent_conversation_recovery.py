@@ -237,10 +237,12 @@ class TestRunConversationRecovery:
 
 
     def test_length_finish_reason_requests_continuation(self, agent):
-        """Normal truncation (partial real content) triggers continuation."""
+        """Each billed response counts once, including the fragment before the continuation."""
         self._setup_agent(agent)
-        first = _mock_response(content="Part 1 ", finish_reason="length")
-        second = _mock_response(content="Part 2", finish_reason="stop")
+        first = _mock_response(content="Part 1 ", finish_reason="length",
+                               usage={"prompt_tokens": 100, "completion_tokens": 20})
+        second = _mock_response(content="Part 2", finish_reason="stop",
+                                usage={"prompt_tokens": 70, "completion_tokens": 10})
         agent.client.chat.completions.create.side_effect = [first, second]
 
         with (
@@ -253,6 +255,8 @@ class TestRunConversationRecovery:
         assert result["completed"] is True
         assert result["api_calls"] == 2
         assert result["final_response"] == "Part 1 Part 2"
+        assert (agent.session_api_calls, agent.session_prompt_tokens,
+                agent.session_completion_tokens, agent.session_total_tokens) == (2, 170, 30, 200)
 
         second_call_messages = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
         assert second_call_messages[-1]["role"] == "user"
@@ -476,6 +480,7 @@ class TestRunConversationRecovery:
         )
         truncated_resp = _mock_response(
             content="", finish_reason="length", tool_calls=[bad_tc],
+            usage={"prompt_tokens": 30, "completion_tokens": 4},
         )
         good_tc = _mock_tool_call(
             name="write_file",
@@ -484,6 +489,7 @@ class TestRunConversationRecovery:
         )
         good_resp = _mock_response(
             content="", finish_reason="stop", tool_calls=[good_tc],
+            usage={"prompt_tokens": 30, "completion_tokens": 6},
         )
         with (
             patch("tools.calls.handle_function_call", return_value='{"success":true}') as mock_hfc,
@@ -493,15 +499,17 @@ class TestRunConversationRecovery:
         ):
             # First call: truncated → retry. Second: valid → execute tool.
             # Third: final text response.
-            final_resp = _mock_response(content="Done!", finish_reason="stop")
+            final_resp = _mock_response(content="Done!", finish_reason="stop",
+                                        usage={"prompt_tokens": 40, "completion_tokens": 2})
             agent.client.chat.completions.create.side_effect = [
                 truncated_resp, good_resp, final_resp,
             ]
             result = agent.run_conversation("write the report")
 
-        # Tool was executed on the retry (good_resp)
+        # The tool runs once. The retry shares a logical request but has its own bill.
         mock_hfc.assert_called_once()
         assert result["final_response"] == "Done!"
+        assert (agent.session_api_calls, agent.session_total_tokens) == (3, 112)
 
     def test_stub_stall_mid_tool_call_recovers_within_3_retries(self, agent):
         """A network stream stall mid tool-call (PARTIAL_STREAM_STUB_ID) must
@@ -1212,7 +1220,7 @@ class TestRetryExhaustion:
                 finish_reason="stop",
             )],
             model="test/model",
-            usage=None,
+            usage=SimpleNamespace(prompt_tokens=40, completion_tokens=0),
             id="resp_1",
         )
         agent.client.chat.completions.create.return_value = refusal_resp
@@ -1230,6 +1238,8 @@ class TestRetryExhaustion:
         # Crucial regression guard: a deterministic refusal is NOT retried —
         # exactly one API call, no empty-response retry loop.
         assert agent.client.chat.completions.create.call_count == 1
+        assert (agent.session_api_calls, agent.session_input_tokens,
+                agent.session_output_tokens, agent.session_total_tokens) == (1, 40, 0, 40)
 
 
     def test_build_api_kwargs_error_no_unbound_local(self, agent):

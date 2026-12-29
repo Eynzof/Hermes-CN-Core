@@ -330,8 +330,7 @@ class PersistedTurn(Payload):
 
 
 class TurnUsage(Payload):
-    """[CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now
-    minus at turn start), plus the agent's provider and model."""
+    """This turn's uncached input, full total, call deltas and serving route (P-109, P-220)."""
 
     input: int = 0
     output: int = 0
@@ -351,6 +350,11 @@ class MessageCompletePayload(Payload):
 
     executed_route: ExecutedRoute | None = None
     fallback_from: FallbackFrom | None = None
+    # Canonical admissions also supply the stream identity and the original gateway outcome.
+    admission_id: str | None = None
+    turn_id: str | None = None
+    content: JsonValue | None = None
+    outcome: str | None = None
     text: str | JsonValue = ""
     usage: Usage | None = None
     status: TurnStatus | None = None

@@ -106,7 +106,9 @@ def test_finished_worker_keeps_its_result_on_slow_or_nonzero_exit(tmp_path, monk
     assert complete['billing']['message'] == 'Add credits' and complete['failure_reason'] == 'billing'
     if rotate:
         assert complete['usage'] == {'model': 'm', 'input': 300, 'output': 60, 'reasoning': 0, 'prompt': 1100,
-                                     'completion': 60, 'total': 1160, 'calls': 4, 'cache_hit_pct': 73}
+                                     'completion': 60, 'total': 1160, 'calls': 4, 'cache_hit_pct': 73,
+                                     'cache_read': 800, 'cache_write': 0}
     else:
         assert complete['usage'] == {'model': 'm', 'input': 200, 'output': 50, 'reasoning': 0, 'prompt': 1000,
-                                     'completion': 50, 'total': 1050, 'calls': 3, 'cache_hit_pct': 80}
+                                     'completion': 50, 'total': 1050, 'calls': 3, 'cache_hit_pct': 80,
+                                     'cache_read': 800, 'cache_write': 0}

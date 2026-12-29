@@ -1470,7 +1470,9 @@ _TURN_USAGE_COUNTERS = (
 def _usage_counters(agent) -> dict:
     counters: dict = {}
     for key, attr, fallback in _TURN_USAGE_COUNTERS:
-        value = getattr(agent, attr, 0) or (getattr(agent, fallback, 0) if fallback else 0)
+        value = getattr(agent, attr, None)
+        if value is None and fallback:
+            value = getattr(agent, fallback, 0)
         try:
             counters[key] = max(0, int(value or 0))
         except (TypeError, ValueError):
@@ -1515,14 +1517,11 @@ def _turn_usage(session: dict, agent) -> dict | None:
 
 
 def _get_usage(agent) -> dict:
-    g = lambda k, fb=None: getattr(agent, k, 0) or (getattr(agent, fb, 0) if fb else 0)
     usage = {
+        **_usage_counters(agent),
         "model": getattr(agent, "model", "") or "",
-        "input": g("session_input_tokens", "session_prompt_tokens"),
-        "output": g("session_output_tokens", "session_completion_tokens"),
-        "reasoning": g("session_reasoning_tokens"), "prompt": g("session_prompt_tokens"),
-        "completion": g("session_completion_tokens"), "total": g("session_total_tokens"),
-        "calls": g("session_api_calls"),
+        "prompt": getattr(agent, "session_prompt_tokens", 0) or 0,
+        "completion": getattr(agent, "session_completion_tokens", 0) or 0,
     }
     comp = getattr(agent, "context_compressor", None)
     if comp:

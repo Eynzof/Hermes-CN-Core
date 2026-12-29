@@ -311,6 +311,11 @@ def row_turn_author(policy, row):
     return forward_author(policy)
 
 
+def _captured_result(result, captured):
+    return {'result': result, 'usage': captured.get('usage', {}),
+            **{key: captured[key] for key in ('session_usage', 'turn_usage') if key in captured}}
+
+
 async def execute_admission(authority, ref, row):
     busy_turn_started(row['admission_id'])
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
@@ -408,9 +413,7 @@ async def execute_admission(authority, ref, row):
                               'error': response or 'The admitted turn failed.'}
             # The drain commits this under the stream lock so no viewer reads `terminal`
             # before the completion event exists in the replay ring.
-            authority.pending_results[row['admission_id']] = {
-                'result': result, 'usage': captured.get('usage', {}),
-                **({'session_usage': captured['session_usage']} if 'session_usage' in captured else {})}
+            authority.pending_results[row['admission_id']] = _captured_result(result, captured)
             if not is_api and response:
                 adapter = authority.runner._adapter_for_source(event.source)
                 if adapter is not None:
@@ -426,6 +429,13 @@ async def execute_admission(authority, ref, row):
             handed = True
             await _hand_over_turn_marker(authority, row['admission_id'], event)
             return response
+    except Exception:
+        # _execute_claimed settles an exception as failed. Preserve already-billed calls
+        # without publishing the exception or changing a cancelled drain's semantics.
+        if captured.get('turn_usage'):
+            failed = {'failed': True, 'completed': False, 'final_response': '', 'messages': []}
+            authority.pending_results.setdefault(row['admission_id'], _captured_result(failed, captured))
+        raise
     finally:
         if not native:
             # No adapter task awaits this turn to run its post-delivery callbacks: the drain runs them

@@ -142,3 +142,23 @@ def test_terminal_error_complete_carries_turn_usage(monkeypatch):
     assert payloads[-1]["turn_usage"]["total"] == 30
     assert payloads[-1]["turn_usage"]["calls"] == 1
     assert payloads[-1]["turn_usage"]["provider"] == "openrouter"
+
+
+def test_cache_hit_does_not_reset_the_embedded_turn_baseline():
+    agent = _Agent([])
+    agent.session_prompt_tokens = agent.session_cache_read_tokens = 100
+    agent.session_completion_tokens = agent.session_output_tokens = 10
+    agent.session_total_tokens = 110
+    agent.session_api_calls = 1
+    session = _session(agent)
+    server._mark_turn_usage_baseline(session, agent)
+    usage = server._get_usage(agent)
+    assert (usage["input"], usage["cache_read"], usage["cache_write"]) == (0, 100, 0)
+
+    agent.session_input_tokens = 20
+    agent.session_prompt_tokens = 120
+    agent.session_completion_tokens = agent.session_output_tokens = 15
+    agent.session_total_tokens = 135
+    agent.session_api_calls = 2
+    turn = server._turn_usage(session, agent)
+    assert (turn["input"], turn["output"], turn["cache_read"], turn["total"]) == (20, 5, 0, 25)

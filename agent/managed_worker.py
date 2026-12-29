@@ -33,7 +33,7 @@ RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partia
                  'api_calls', 'model', 'provider', 'prompt_tokens', 'completion_tokens', 'total_tokens',
                  'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens',
                  'estimated_cost_usd', 'cost_status', 'cost_source', 'service_tier', 'failure_reason',
-                 'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens',
+                 'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens', 'turn_usage',
                  'failure_retryable', 'failure_resets_at', 'auth_kind', 'billing_block', 'free_tier', 'free_plan_limit', 'usage_window_message',
                  'refused_turn_boundary_row_id', 'pending_steer',
                  'reason_code', 'executed_route', 'fallback_from')  # [CN-fork] P-209: bounded route fields.
@@ -44,7 +44,8 @@ _WHOLE_TEXT = ('final_response', 'pending_steer')
 # ``failure_reason``, ``failure_retryable`` and ``failure_resets_at`` they are what
 # ``agent.error_surface.build_error_surface_from_result`` reads for the owner's error card.
 BILLING_FIELDS = ('provider', 'provider_label', 'model', 'billing_url', 'is_nous', 'message', 'unverified')
-STRUCTURED_FIELDS = {'executed_route': ('model', 'provider', 'base_url', 'api_mode'),
+STRUCTURED_FIELDS = {'turn_usage': ('input', 'output', 'total', 'cache_read', 'cache_write', 'reasoning', 'calls'),
+                     'executed_route': ('model', 'provider', 'base_url', 'api_mode'),
                      'fallback_from': ('model', 'provider'), 'billing_block': BILLING_FIELDS, 'free_tier': ('kind', 'message'),
                      'free_plan_limit': ('org_id', 'billing_url')}
 
@@ -54,7 +55,11 @@ def _scalar(value):
 
 
 def _structured(key, value):
-    return isinstance(value, dict) and not set(value) - set(STRUCTURED_FIELDS[key]) and all(map(_scalar, value.values()))
+    if not isinstance(value, dict) or set(value) - set(STRUCTURED_FIELDS[key]):
+        return False
+    if key == 'turn_usage':
+        return all(type(n) is int and n >= 0 for n in value.values()) and value.get('calls', 0) > 0
+    return all(map(_scalar, value.values()))
 
 
 def result_frame(result):
@@ -89,11 +94,14 @@ def accept_result(result):
         raise ValueError('invalid_worker_result')
     incoming, outgoing = accepted.pop('prompt_tokens', None), accepted.pop('completion_tokens', None)
     if incoming is None and outgoing is None:
-        return accepted, {}
+        # An early failure can omit the session ledger even after a billed call.
+        if not accepted.get('turn_usage'):
+            return accepted, {}
+    else:
+        accepted.update(input_tokens=incoming or 0, output_tokens=outgoing or 0)
     usage = {'input_tokens': incoming or 0 if turn_in is None else turn_in,
              'output_tokens': outgoing or 0 if turn_out is None else turn_out}
     usage['total_tokens'] = usage['input_tokens'] + usage['output_tokens']
-    accepted.update(input_tokens=incoming or 0, output_tokens=outgoing or 0)
     return accepted, usage
 
 
@@ -491,14 +499,17 @@ def execute(frame, channel, controls_in=None):
                 if skipped:
                     raise ValueError('managed_attachment_unavailable')
                 frame = {**frame, 'text': content}
-            before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
-                      getattr(agent, 'session_completion_tokens', 0) or 0)
-            # Most failed results name no provider or model; the owner's error card needs the agent's.
-            result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None),
-                      **run_worker_turns(agent, frame, history)}
+            from gateway.session_usage import capture_turn_usage
+            captured = {}
+            with capture_turn_usage(agent, captured):
+                result = run_worker_turns(agent, frame, history)
             turn_done.set()
-            result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
-            result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
+            # Failed turns may lack even the session ledger. Capture before retiring the serving agent.
+            result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None), **result}
+            result['_turn_input_tokens'] = captured['usage']['input_tokens']
+            result['_turn_output_tokens'] = captured['usage']['output_tokens']
+            if 'turn_usage' in captured:
+                result['turn_usage'] = captured['turn_usage']
             retire_agent(agent)
             agent = None
             # The auto-title thread bills through this store from a daemon thread; a title landing

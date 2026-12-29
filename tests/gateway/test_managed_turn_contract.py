@@ -52,7 +52,10 @@ def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monk
             cache_ttls.append(self._cache_ttl)
             adaptive.append(self._cache_ttl_adaptive)
             self.session_prompt_tokens = 100
-            self.session_completion_tokens = 20
+            self.session_completion_tokens = self.session_output_tokens = 20
+            self.session_cache_read_tokens, self.session_cache_write_tokens = 80, 5
+            self.session_input_tokens, self.session_total_tokens = 15, 120
+            self.session_reasoning_tokens, self.session_api_calls = 8, 3
         def run_conversation(self, text, **kwargs):
             observed.append((finite_turn_required(), unattended_turn(), _yolo_active()))
             scopes.append(current_scope())
@@ -61,6 +64,12 @@ def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monk
                                                  '{"error":"file missing"}')
             self.session_prompt_tokens += 7
             self.session_completion_tokens += 3
+            self.session_cache_read_tokens += 5
+            self.session_cache_write_tokens += 2
+            self.session_output_tokens += 3
+            self.session_total_tokens += 10
+            self.session_reasoning_tokens += 1
+            self.session_api_calls += 1
             return {'final_response': 'budget summary', 'completed': False, 'partial': True,
                     'turn_exit_reason': 'max_iterations_reached(1/1)', 'prompt_tokens': 107,
                     'completion_tokens': 23, 'estimated_cost_usd': .02, 'model': 'fixture', 'provider': 'custom',
@@ -103,8 +112,14 @@ def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monk
     assert receipt['result']['provider'] == 'custom'
     assert receipt['result']['turn_exit_reason'] == 'max_iterations_reached(1/1)'
     assert 'messages' not in receipt['result']
-    _, usage = worker.accept_result(receipt['result'])
-    assert usage == {'input_tokens': 7, 'output_tokens': 3, 'total_tokens': 10}
+    from gateway.session_managed_worker import _accepted_turn
+    from gateway.session_settlement_recovery import completion_payload
+    captured = _accepted_turn(receipt['result'])
+    assert captured['usage'] == {'input_tokens': 7, 'output_tokens': 3, 'total_tokens': 10}
+    complete = completion_payload({'admission_id': 'a'}, {'outcome': 'completed'}, 'budget summary', captured)
+    assert complete['turn_usage'] == {'input': 0, 'output': 3, 'total': 10, 'cache_read': 5,
+                                     'cache_write': 2, 'reasoning': 1, 'calls': 1,
+                                     'provider': 'custom', 'model': 'fixture'}
     events = [f for f in frames if f['type'].startswith('tool.')]
     assert events[0]['tool_call_id'] == 'call-1' and events[0]['args']['path'] == 'report.txt'
     assert events[1]['is_error'] is True

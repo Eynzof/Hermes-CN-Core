@@ -5861,7 +5861,7 @@
      "role": "user"
     }
    ],
-   "model": "deepseek-v4-pro",
+   "model": "deepseek-flash",
    "reasoning_effort": "high",
    "timeout": 1800.0,
    "tools": [
@@ -5885,7 +5885,7 @@
     }
    ]
   },
-  "model": "deepseek-v4-pro",
+  "model": "deepseek-flash",
   "off": {
    "extra_body": {
     "thinking": {
@@ -5926,7 +5926,7 @@
      "role": "user"
     }
    ],
-   "model": "deepseek-v4-pro",
+   "model": "deepseek-flash",
    "timeout": 1800.0,
    "tools": [
     {
@@ -5989,7 +5989,7 @@
      "role": "user"
     }
    ],
-   "model": "deepseek-v4-pro",
+   "model": "deepseek-flash",
    "timeout": 1800.0,
    "tools": [
     {

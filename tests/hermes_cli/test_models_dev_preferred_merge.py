@@ -4,7 +4,7 @@ and list_authenticated_providers.
 These guard the contract:
 
   * For providers in ``_MODELS_DEV_PREFERRED`` (opencode-go, opencode-zen,
-    xiaomi, deepseek, smaller inference providers), both the CLI model
+    kilocode, smaller inference providers), both the CLI model
     picker path (``provider_model_ids``) and the gateway ``/model`` picker
     path (``list_authenticated_providers``) merge fresh models.dev entries
     on top of the curated static list.
@@ -24,6 +24,7 @@ from hermes_cli.models import (
     _MODELS_DEV_PREFERRED,
     _PROVIDER_MODELS,
     _merge_with_models_dev,
+    get_default_model_for_provider,
     provider_model_ids,
 )
 
@@ -41,6 +42,31 @@ class TestMergeHelper:
 
         assert out == list(_PROVIDER_MODELS["deepseek"])
         assert "deepseek-v4-flash" not in out and "deepseek-v4-flash-vision-exp" not in out
+
+    def test_deepseek_failed_probe_agrees_with_setup_and_aux_default(self):
+        from providers import get_provider_profile
+
+        profile = get_provider_profile("deepseek")
+        default = get_default_model_for_provider("deepseek")
+        assert default == profile.default_aux_model
+        for key in ("", "sk-test"):
+            with (
+                patch("hermes_cli.models._api_key_credentials", return_value=(key, profile.base_url)),
+                patch("providers.base.ProviderProfile.fetch_models", side_effect=TimeoutError),
+            ):
+                rows = provider_model_ids("deepseek")
+            assert rows == _PROVIDER_MODELS["deepseek"]
+            assert rows[0] == default
+
+    def test_deepseek_setup_does_not_relist_retired_aliases(self):
+        from hermes_cli.model_setup_flows_common import _models_dev_merged
+
+        retired = {"deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"}
+        models = {mid: {"tool_call": True} for mid in retired | {"deepseek-flash"}}
+        with patch("agent.models_dev.fetch_models_dev", return_value={"deepseek": {"models": models}}):
+            rows = _models_dev_merged("deepseek", _PROVIDER_MODELS["deepseek"])
+        assert rows[0] == get_default_model_for_provider("deepseek")
+        assert retired.isdisjoint(rows)
 
     def test_merge_empty_mdev_returns_curated(self):
         """When models.dev returns nothing, curated list is preserved verbatim."""
@@ -63,13 +89,13 @@ class TestProviderModelIdsPreferred:
 
 
 
-    def test_kimi_coding_offline_catalog_includes_k3(self):
+    def test_kimi_offline_catalog_uses_public_moonshot_ids(self):
         """Native Kimi users must see the newest models without live catalog help."""
         assert "kimi-coding" not in _MODELS_DEV_PREFERRED
         with patch("agent.models_dev.list_agentic_models", return_value=[]):
             out = provider_model_ids("kimi-coding")
-        assert "kimi-k3" in out
-        assert "kimi-k2.7-code" in out
+        assert out == _PROVIDER_MODELS["kimi-coding"]
+        assert not any(mid.startswith("k3") for mid in out)
 
     def test_kimi_coding_live_catalog_does_not_hide_curated_k3(self):
         """Kimi /models can lag inference; live results must not replace curated."""
@@ -82,7 +108,9 @@ class TestProviderModelIdsPreferred:
         ):
             out = provider_model_ids("kimi-coding")
         # Curated-first order; the newest curated models stay ahead of live.
-        assert out[:3] == ["kimi-k3", "kimi-k2.7-code", "kimi-k2.6"]
+        curated = _PROVIDER_MODELS["kimi-coding"]
+        assert out[:len(curated)] == curated
+        assert out.count("kimi-k2.6") == 1
 
 
     def test_k3_live_discovery_is_scoped_to_kimi_coding_endpoint(self):
@@ -138,14 +166,10 @@ class TestProviderModelIdsPreferred:
             ):
                 custom_models = provider_model_ids("kimi-coding")
 
-        # The live bare wire id ``k3`` folds into the curated public slug
-        # ``kimi-k3`` (picker alias dedup) — one row, curated slug leads.
-        assert coding_models[0] == "kimi-k3"
-        assert all(model.lower() != "k3" for model in coding_models)
-        assert all(model.lower() != "k3" for model in legacy_models)
-        assert all(model.lower() != "k3" for model in custom_models)
-        # Legacy / custom endpoints never advertise the k3 family at all
-        # via live discovery (their curated floor may still carry kimi-k3).
+        # Code accepts the bare wire id. Moonshot accepts the prefixed id only.
+        assert "k3" in coding_models and "kimi-k3" not in coding_models
+        assert all(model.lower() != "k3" for model in legacy_models + custom_models)
+        assert "kimi-k3" in legacy_models
 
     def test_kimi_setup_flow_uses_same_coding_plan_catalog(self):
         """The setup wizard must not carry a stale duplicate Kimi model list."""
@@ -164,7 +188,13 @@ class TestProviderModelIdsPreferred:
         ):
             _model_flow_kimi({}, current_model="")
 
-        assert captured["models"] == _PROVIDER_MODELS["kimi-coding"]
+        with (
+            patch("hermes_cli.models._api_key_credentials", return_value=("sk-kimi-test", "https://api.kimi.com/coding")),
+            patch("providers.base.ProviderProfile.fetch_models", side_effect=TimeoutError),
+        ):
+            offline = provider_model_ids("kimi-coding")
+        assert captured["models"] == offline
+        assert "k3.2-flash" in offline and "kimi-k3.2-flash" not in offline
 
 
 def test_setup_menu_merge_leads_with_curated_in_full():

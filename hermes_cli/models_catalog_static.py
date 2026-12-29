@@ -7,6 +7,7 @@ maps. Split out of ``hermes_cli.models``.
 from __future__ import annotations
 
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 
 class CuratedFallbackModels(list[str]):
@@ -18,8 +19,9 @@ class CuratedFallbackModels(list[str]):
 # ``(model_id, description shown in menus)``. ``:free`` SKUs are described "free".
 _OPENROUTER_DESCRIPTIONS = {
     "deepseek/deepseek-v4-pro-0813": "dated snapshot of v4-pro",
+    "deepseek/deepseek-v4.1-flash-1214": "dated snapshot of v4.1-flash",
     "deepseek/deepseek-v4.1-flash-1017": "dated snapshot of v4.1-flash",
-    "moonshotai/kimi-k3": "recommended",
+    "moonshotai/kimi-k3.2-flash": "recommended",
     "z-ai/glm-5.3": "default",
     "z-ai/glm-5.3-flashx": "high-speed tier of glm-5.3-flash",
     "openrouter/pareto-code": "auto-routes to cheapest coder meeting openrouter.min_coding_score",
@@ -27,39 +29,44 @@ _OPENROUTER_DESCRIPTIONS = {
 OPENROUTER_MODELS: list[tuple[str, str]] = [
     (mid, _OPENROUTER_DESCRIPTIONS.get(mid, "free" if mid.endswith(":free") else ""))
     for mid in (
-        "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6",
+        "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5",
         "anthropic/claude-haiku-5.5", "openai/gpt-6.3-astra", "openai/gpt-6.2-astra", "openai/gpt-6.2-astra-pro",
         "openai/gpt-6.2-sol",
         "openai/gpt-6.2-sol-pro", "openai/gpt-6.1-terra", "openai/gpt-6-luna", "openai/gpt-6-luna-pro",
         "openai/gpt-5.5", "openai/gpt-5.5-pro", "openai/gpt-5.4-mini", "google/gemini-4-neon",
         "google/gemini-4-hydrogen", "google/gemini-4-carbon", "google/gemini-4-argon",
-        "google/gemini-3.8-flash", "x-ai/grok-4.7",
-        "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-pro-0813", "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-v4.1-flash-1017", "qwen/qwen3.8-max-0902", "qwen/qwen3.8-flash",
-        "moonshotai/kimi-k3", "minimax/minimax-m3", "z-ai/glm-5.3", "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.3-flashx", "xiaomi/mimo-v2.6-pro", "xiaomi/mimo-v2.6-flash",
-        "xiaomi/mimo-v2.6-pro-ultraspeed", "tencent/hy4-preview", "stepfun/step-3.7-flash",
-        "nvidia/nemotron-3-super-120b-a12b", "meta/muse-spark-1.3", "meta/muse-spark-1.3-contributor",
+        "google/gemini-helium", "google/gemini-3.8-flash", "x-ai/grok-4.7",
+        "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-pro-0813",
+        "qwen/qwen4-max", "qwen/qwen4-35b-a3b", "qwen/qwen3.8-max-0902", "qwen/qwen3.8-flash",
+        "moonshotai/kimi-k3.2-flash", "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3",
+        "minimax/minimax-m4", "minimax/minimax-m3.1-flash", "minimax/minimax-m3",
+        "z-ai/glm-5.4", "z-ai/glm-5.3", "z-ai/glm-5.3-flash", "z-ai/glm-5.3-flashx",
+        "xiaomi/mimo-v2.6-pro", "xiaomi/mimo-v2.6-flash", "xiaomi/mimo-v2.6-pro-ultraspeed",
+        "xiaomi/mimo-v2.6-flash-mopd", "tencent/hy4.1-flash", "tencent/hy4", "tencent/hy4-flash",
+        "stepfun/step-5", "stepfun/step-3.7-flash", "nvidia/nemotron-3.5-super-vl",
+        "nvidia/nemotron-3-super-120b-a12b", "meta/muse-glimmer-1.5", "meta/muse-ember-1.1", "meta/muse-spark-1.3",
         "sakana/fugu-ultra", "upstage/solar-pro4", "amazon/ergo-1.0", "openrouter/pareto-code",
-        "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free",
+        "nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free",
     )
 ]
 
-# OpenRouter entries the Nous Portal does not carry (routing/fast variants; ``:free`` SKUs are
-# dropped separately below).
-_OPENROUTER_ONLY = {
-    "meta/muse-spark-1.3-contributor", "openrouter/pareto-code",
-}
+# Nous Portal omits OpenRouter routing aliases and :free SKUs.
+_OPENROUTER_ONLY = {"openrouter/pareto-code"}
 
 
-# Fallback Vercel AI Gateway snapshot (open-weight first, then closed-source by family). Slugs
-# match Vercel's /v1/models catalog (``alibaba/`` for Qwen, ``zai/`` and ``xai/`` without hyphens).
-VERCEL_AI_GATEWAY_MODELS: list[tuple[str, str]] = [("moonshotai/kimi-k2.6", "recommended")] + [
+# Vercel's /v1/models uses different publisher names for Qwen, GLM and Grok.
+VERCEL_AI_GATEWAY_MODELS: list[tuple[str, str]] = [("moonshotai/kimi-k3.2-flash", "recommended")] + [
     (mid, "") for mid in (
-        "alibaba/qwen3.6-plus", "zai/glm-5.1", "minimax/minimax-m2.7", "anthropic/claude-sonnet-4.6",
-        "anthropic/claude-opus-4.7", "anthropic/claude-opus-4.6", "anthropic/claude-haiku-4.5",
-        "openai/gpt-5.4", "openai/gpt-5.4-mini", "openai/gpt-5.3-codex", "google/gemini-3.1-pro-preview",
-        "google/gemini-3-flash", "google/gemini-3.1-flash-lite-preview", "xai/grok-4.20-reasoning",
+        "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro-highspeed", "moonshotai/kimi-k3",
+        "alibaba/qwen4-max", "alibaba/qwen4-35b-a3b", "zai/glm-5.4", "minimax/minimax-m4",
+        "minimax/minimax-m3.1-flash", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro",
+        "stepfun/step-5", "xiaomi/mimo-v2.6-pro", "xiaomi/mimo-v2.6-flash", "xiaomi/mimo-v2.6-pro-ultraspeed",
+        "anthropic/claude-sonnet-5.6", "anthropic/claude-opus-5.6", "anthropic/claude-haiku-5.5",
+        "openai/gpt-6.3-astra", "openai/gpt-6.2-sol", "openai/gpt-5.4-mini", "google/gemini-helium",
+        "google/gemini-4-neon", "google/gemini-4-hydrogen", "google/gemini-4-carbon", "google/gemini-4-argon",
+        "spacexai/grok-4.7",
     )
 ]
 
@@ -76,15 +83,13 @@ def _codex_curated_models() -> list[str]:
 # next refresh. Models xAI retired on 2026-05-15 (grok-4*, grok-4-fast*, grok-4-1-fast*,
 # grok-code-fast-1) are excluded — see docs.x.ai/developers/migration/may-15-retirement.
 _XAI_STATIC_FALLBACK: list[str] = [
-    "grok-4.6", "grok-build-0.1", "grok-4.5", "grok-4.3", "grok-4.20-0309-reasoning",
+    "grok-4.7", "grok-4.6", "grok-build-0.1", "grok-4.5", "grok-4.3", "grok-4.20-0309-reasoning",
     "grok-4.20-0309-non-reasoning", "grok-4.20-multi-agent-0309",
 ]
 
-# Callable via xAI OAuth but omitted from models.dev and /v1/models listings. grok-4.6 / grok-4.5
-# stay here until the models.dev disk cache refreshes.
-_XAI_CURATED_EXTRAS: list[str] = ["grok-4.6", "grok-4.5", "grok-composer-2.5-fast"]
-
-_XAI_TOP_MODEL = "grok-4.6"
+# Keep the headline models available with an older disk cache, plus OAuth-only Composer.
+_XAI_TOP_MODEL = "grok-4.7"
+_XAI_CURATED_EXTRAS: list[str] = [_XAI_TOP_MODEL, "grok-4.6", "grok-4.5", "grok-composer-2.5-fast"]
 
 
 def _xai_promote_top(ids: list[str]) -> list[str]:
@@ -177,44 +182,56 @@ class _CuratedCatalog(dict):
 
 # Native OpenAI Chat Completions (api.openai.com).
 _OPENAI_CHAT_MODELS = [
-    "gpt-5.4", "gpt-5.4-mini", "gpt-5-mini", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-4.1", "gpt-4o", "gpt-4o-mini",
+    "gpt-5.4", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-5.4-mini",
+    "gpt-5.3-codex", "gpt-4.1", "gpt-4o", "gpt-4o-mini",
 ]
-_MINIMAX_MODELS = ["MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.5", "MiniMax-M2.1", "MiniMax-M2"]
-_TENCENT_MODELS = ["hy4-preview", "hy3", "hy3-preview"]
-# Alibaba DashScope Coding platform (coding-intl): Qwen + third-party (GLM, Kimi, MiniMax, DeepSeek).
-# Classic DashScope keys should override DASHSCOPE_BASE_URL to
-# https://dashscope-intl.aliyuncs.com/compatible-mode/v1 (OpenAI-compat) or /apps/anthropic.
+_MINIMAX_MODELS = ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3"]
+_TENCENT_MODELS = ["hy4", "hy4-flash", "hy3", "glm-5.4", "kimi-k3.1-pro", "kimi-k3", "step-5",
+                   "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash", "mimo-v2.6-flash"]
+# DashScope's classic API, Coding Plan and Token Plan have different entitlements.
 _ALIBABA_MODELS = [
-    "qwen3.8-max", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.6-flash", "kimi-k2.5",
-    "qwen3.5-plus", "qwen3-coder-plus", "qwen3-coder-next", "glm-5.2", "glm-5", "glm-4.7",
-    "deepseek-v4-pro", "deepseek-v4-flash-0731", "MiniMax-M2.5",
+    "qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.7-plus",
+    "qwen3.6-plus", "qwen3.6-flash", "kimi-k3.1-pro", "kimi-k3", "glm-5.4", "glm-5.2",
+    "deepseek-v4.1-flash-1214", "deepseek-v4-flash-0731",
 ]
-_ALIBABA_CODING_PLAN_MODELS = [
-    "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus", "qwen3-max-2026-01-23", "qwen3-coder-plus",
-    "qwen3-coder-next", "kimi-k2.5", "glm-5", "glm-4.7", "MiniMax-M2.5",
-]
-# Verified against a live Token Plan subscription (key tier ``sk-sp-...``).
+_ALIBABA_CODING_PLAN_MODELS = ["qwen3.7-plus", "qwen3.6-plus"]
 _ALIBABA_TOKEN_PLAN_MODELS = [
-    "qwen3.8-max-0902", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.6-flash", "deepseek-v4-pro",
-    "deepseek-v4-flash", "deepseek-v3.2", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "glm-5.2", "glm-5.1", "glm-5",
+    "qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.7-plus",
+    "qwen3.6-plus", "qwen3.6-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-pro",
+    "kimi-k3.1-pro", "kimi-k2.7-code", "kimi-k2.6", "glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1",
 ]
-# Curated per-provider lists. ``-cn`` twins share the international catalog on a domestic endpoint.
+# The same profile serves Moonshot and Kimi Code. Only Code accepts the short wire IDs.
+_MOONSHOT_MODELS = ["kimi-k3.2-flash", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"]
+KIMI_CODE_MODELS = ["k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k",
+                    "kimi-for-coding", "kimi-for-coding-highspeed"]
+
+
+
+def kimi_code_endpoint(base_url: str | None) -> bool:
+    """The public Moonshot and Code catalogs share a profile but require different wire IDs."""
+    try:
+        url = urlsplit(base_url or "")
+    except ValueError:
+        return False
+    return (url.scheme == "https" and url.netloc.lower() in {"api.kimi.com", "api.kimi.com:443", "api.kimi.ai", "api.kimi.ai:443"}
+            and url.path.rstrip("/") in {"/coding", "/coding/v1"} and not url.query and not url.fragment)
+
+
 _PROVIDER_MODELS: dict[str, list[str]] = _CuratedCatalog({
     "moa": ["default"],
     "nous": [mid for mid, _ in OPENROUTER_MODELS if mid not in _OPENROUTER_ONLY and not mid.endswith(":free")],
     # Used by /model counts and provider_model_ids fallback when /v1/models is unavailable.
     "openai": list(_OPENAI_CHAT_MODELS),
     "openai-api": [
-        "gpt-6.2-sol", "gpt-6.2-astra",
-        "gpt-6.1-sol", "gpt-6.1-sol-pro", "gpt-6-sol", "gpt-6-sol-pro", "gpt-6-luna", "gpt-6-luna-pro",
-        "gpt-5.6-sol", "gpt-5.6-sol-pro", "gpt-5.6-terra", "gpt-5.6-terra-pro", "gpt-5.6-luna",
-        "gpt-5.6-luna-pro", "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano",
-        "gpt-5-mini", "gpt-5.3-codex", "gpt-4.1", "gpt-4o", "gpt-4o-mini",
+        "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra",
+        "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+        "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano",
+        "gpt-5.3-codex", "gpt-4.1", "gpt-4o", "gpt-4o-mini",
     ],
     "openai-codex": _codex_curated_models(),
     "xai-oauth": _xai_finalize_catalog(list(_XAI_STATIC_FALLBACK)),
     "zai": [
-        "glm-5.4",  # CN fork P-086
+        "glm-5.4", "glm-5.3-flashx-legal",
         # [CN-fork] P-136 (#193): the offline floor lists every GLM the endpoints serve (glm-5.3-flashx was missing).
         "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1", "glm-5", "glm-5v-turbo", "glm-5-turbo",
         "glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-4.6", "glm-4.6v", "glm-4.6v-flash",
@@ -223,95 +240,96 @@ _PROVIDER_MODELS: dict[str, list[str]] = _CuratedCatalog({
     "xai": _xai_finalize_catalog(list(_XAI_STATIC_FALLBACK)),
     # Nemotron flagships, then third-party agentic models hosted on build.nvidia.com.
     "nvidia": [
-        "nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3-super-120b-a12b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-bolt-e4b",
         "nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-        "z-ai/glm-5.3", "z-ai/glm-5.2", "moonshotai/kimi-k2.6", "minimaxai/minimax-m3",
+        "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro", "minimaxai/minimax-m3.1-flash", "qwen/qwen4-35b-a3b",
+        # The same catalog repairs bare IDs for older self-hosted NIM deployments.
+        "nvidia/nemotron-3-super-120b-a12b", "z-ai/glm-5.2", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "minimaxai/minimax-m3",
     ],
-    "kimi-coding": [
-        "kimi-k3", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "kimi-for-coding", "kimi-for-coding-highspeed",
-        "kimi-k2-thinking", "kimi-k2-thinking-turbo", "kimi-k2-turbo-preview", "kimi-k2-0905-preview",
-    ],
-    "kimi-coding-cn": [
-        "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed", "kimi-k2.6", "kimi-k2.5",
-        "kimi-k2-thinking", "kimi-k2-turbo-preview", "kimi-k2-0905-preview",
-    ],
-    "stepfun": ["step-3.7-flash", "step-3.5-flash", "step-3.5-flash-2603"],
-    "moonshot": [
-        "kimi-k3", "kimi-k2.6", "kimi-k2.5", "kimi-k2-thinking", "kimi-k2-turbo-preview", "kimi-k2-0905-preview",
-    ],
+    "kimi-coding": list(_MOONSHOT_MODELS),
+    "kimi-coding-cn": list(_MOONSHOT_MODELS),
+    "stepfun": ["step-5", "step-3.7-flash", "step-3.5-flash", "step-3.5-flash-2603", "deepseek-v4.1-flash"],
+    "moonshot": list(_MOONSHOT_MODELS),
     "minimax": list(_MINIMAX_MODELS),
-    "minimax-oauth": ["MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+    "minimax-oauth": ["MiniMax-M4", "MiniMax-M3.1-Flash"],
     "minimax-cn": list(_MINIMAX_MODELS),
     "anthropic": [
-        "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+        "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-6", "claude-sonnet-5-6",
+        "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
         "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-        "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929",
-        "claude-opus-4-20250514", "claude-sonnet-4-20250514", "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-haiku-4-5-20251001",
     ],
     "deepseek": ["deepseek-flash", "deepseek-v4-pro"],
-    "xiaomi": [
-        "mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed",
-        "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "mimo-v2-flash",
+    "xiaomi": ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"],
+    "tencent-tokenhub": [*_TENCENT_MODELS, "kimi-k3.1-pro-highspeed", "mimo-v2.6-pro", "deepseek-v4.1-flash", "deepseek-v4-pro"],
+    "tencent-tokenplan": [*_TENCENT_MODELS, "deepseek-v4.1-flash-1214", "deepseek-v4-pro-0813"],
+    "arcee": [
+        "trinity-large-thinking", "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3",
+        "zai-org/glm-5.3", "zai-org/glm-5.3-flash", "deepseek/deepseek-v4.1-flash",
     ],
-    "tencent-tokenhub": list(_TENCENT_MODELS),
-    "tencent-tokenplan": list(_TENCENT_MODELS),
-    "arcee": ["trinity-large-thinking", "trinity-large-preview", "trinity-mini"],
     "gmi": [
-        "zai-org/GLM-5.1-FP8", "deepseek-ai/DeepSeek-V3.2", "moonshotai/Kimi-K2.5",
-        "google/gemini-3.1-flash-lite-preview", "anthropic/claude-sonnet-5",
-        "anthropic/claude-sonnet-4.6", "openai/gpt-5.4",
+        "zai-org/GLM-5.2-FP8", "zai-org/GLM-5.1-FP8", "deepseek-ai/DeepSeek-V4-Pro",
+        "deepseek-ai/DeepSeek-V4-Flash", "moonshotai/Kimi-K2.6", "Qwen/Qwen3.8-Max", "MiniMaxAI/MiniMax-M3",
+        "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-4.6", "openai/gpt-5.5",
     ],
-    # Synced against opencode.ai/docs/zen + live GET /zen/v1/models. Zen/Go are
-    # _LIVE_FIRST_PICKER_PROVIDERS, so this is a discovery floor: live entries lead in the picker
-    # and stale curated names never pollute the top. "x-preview-f-free" = "Ox Alpha" stealth model.
+    # Live-first /zen/v1/models and /zen/go/v1/models have different agentic subsets.
+    # Keep delisted preview IDs out of the offline fallback too.
     "opencode-zen": [
-        "x-preview-f-free", "kimi-k3", "kimi-k2.5", "kimi-k2.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-        "gpt-5.5", "gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex",
-        "gpt-5.3-codex-spark", "gpt-5.2", "gpt-5.2-codex", "gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-max",
-        "gpt-5.1-codex-mini", "gpt-5", "gpt-5-codex", "gpt-5-nano", "claude-fable-5", "claude-opus-5",
-        "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
-        "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4", "claude-haiku-4-5", "gemini-3.8-flash",
-        "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro", "gemini-3-flash",
-        "grok-4.6", "grok-4.5", "grok-build-0.1", "muse-spark-1.2", "minimax-m3", "minimax-m2.7", "minimax-m2.5",
-        "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5", "kimi-k2.7-code", "deepseek-v4-pro",
-        "deepseek-v4-flash", "qwen3.6-plus", "qwen3.5-plus", "big-pickle", "mimo-v2.5-free",
-        "nemotron-3-ultra-free", "nemotron-3.5-lightning-free",
-        "muse-spark-1.2-contributor-free", "muse-spark-1.3-contributor-free",
+        "deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "hy4-flash-free", "nemotron-3.5-super-vl-free",
+        "nemotron-3.5-lightning-free", "kimi-k3.1-pro", "kimi-k3.1-pro-fast", "kimi-k3",
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol",
+        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.5-pro", "gpt-5.4-pro",
+        "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex", "gpt-5.3-codex-spark",
+        "gpt-5.2", "gpt-5.2-codex", "gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini",
+        "gpt-5", "gpt-5-codex", "claude-fable-5-2", "claude-fable-5", "claude-opus-5-6", "claude-sonnet-5-6",
+        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5",
+        "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-4-6",
+        "claude-haiku-4-5", "gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon",
+        "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+        "gemini-3.5-flash-lite", "grok-4.7", "grok-4.6", "grok-4.5", "grok-build-0.1", "muse-ember-1.1",
+        "muse-spark-1.3", "minimax-m3.1-flash", "minimax-m3", "minimax-m2.7", "minimax-m2.5",
+        "glm-5.3", "glm-5.3-fast", "glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-fast",
+        "deepseek-v4.1-flash-ultra-fast", "deepseek-v4-pro", "qwen3.8-max", "qwen3.8-flash", "qwen3.6-plus",
+        "qwen3.5-plus", "hy4", "big-pickle",
     ],
-    # Synced against opencode.ai/docs/go + live GET /zen/go/v1/models. Known-delisted models are
-    # REMOVED (the live-first merge would otherwise keep offering a model that 401s): "ox-alpha-free"
-    # — the Go-subscription twin of Zen's Ox Alpha — was delisted 2026-09-09.
     "opencode-go": [
-        "kimi-k3", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "gpt-5.6-luna", "grok-4.5", "glm-5.3",
-        "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5", "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro",
-        "mimo-v2-omni", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "deepseek-v4-pro",
-        "deepseek-v4-flash", "qwen3.8-max", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus",
-        "qwen3.5-plus", "hy3", "hy3-preview", "muse-spark-1.2-contributor", "muse-spark-1.3-contributor",
+        "kimi-k3.2-flash", "kimi-k3.1-pro", "kimi-k3.1-pro-fast", "kimi-k3", "gpt-6-luna", "gpt-5.6-luna",
+        "grok-4.7", "claude-haiku-5-5", "gemini-4-argon", "glm-5.4", "glm-5.3", "glm-5.3-fast", "glm-5.3-flash",
+        "mimo-v2.6-pro", "mimo-v2.6-flash", "minimax-m4", "minimax-m3.1-flash", "minimax-m3",
+        "deepseek-v4.1-flash", "deepseek-v4.1-flash-fast", "deepseek-v4-pro", "qwen4-max", "qwen3.8-max",
+        "qwen3.8-flash", "qwen3.7-plus", "step-5", "hy4", "hy4-flash", "muse-ember-1.1",
     ],
     "kilocode": [
-        "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6", "openai/gpt-5.4",
-        "google/gemini-3-pro-preview", "google/gemini-3-flash-preview",
+        "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6", "openai/gpt-6.3-astra",
+        "google/gemini-4-neon", "google/gemini-helium", "x-ai/grok-4.7", "deepseek/deepseek-v4.1-flash",
+        "moonshotai/kimi-k3.2-flash", "moonshotai/kimi-k3.1-pro", "minimax/minimax-m4", "z-ai/glm-5.4",
+        "qwen/qwen4-max", "stepfun/step-5", "xiaomi/mimo-v2.6-pro",
     ],
     "alibaba": list(_ALIBABA_MODELS),
-    "alibaba-cn": list(_ALIBABA_MODELS),
+    "alibaba-cn": [*_ALIBABA_MODELS, "deepseek-v4-pro", "deepseek-v4.1-flash", "glm-5.3",
+                   "MiniMax/MiniMax-M4", "MiniMax/MiniMax-M3.1-Flash", "stepfun/step-5"],
     "alibaba-coding-plan": list(_ALIBABA_CODING_PLAN_MODELS),
     "alibaba-coding-plan-cn": list(_ALIBABA_CODING_PLAN_MODELS),
     "alibaba-token-plan": list(_ALIBABA_TOKEN_PLAN_MODELS),
     "alibaba-token-plan-cn": list(_ALIBABA_TOKEN_PLAN_MODELS),
     # Only agentic HF models that map to OpenRouter defaults.
     "huggingface": [
+        "moonshotai/Kimi-K3.1-Pro", "moonshotai/Kimi-K3", "Qwen/Qwen4-35B-A3B", "zai-org/GLM-5.4",
+        "deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4-Pro", "MiniMaxAI/MiniMax-M3.1-Flash",
         "moonshotai/Kimi-K2.5", "Qwen/Qwen3.5-397B-A17B", "Qwen/Qwen3.5-35B-A3B",
         "deepseek-ai/DeepSeek-V3.2", "MiniMaxAI/MiniMax-M2.5", "zai-org/GLM-5",
-        "XiaomiMiMo/MiMo-V2-Flash", "moonshotai/Kimi-K2-Thinking", "moonshotai/Kimi-K2.6",
+        "moonshotai/Kimi-K2.6",
     ],
     # Static fallback when live discovery (ListFoundationModels + ListInferenceProfiles) is
     # unavailable. Inference-profile IDs (us.*) because most models require them.
     "bedrock": [
         # [0] is the provider default (get_default_model_for_provider) — keep the cheaper Sonnet there.
+        # Offer Claude offline only when agent.usage_pricing has an official Bedrock price.
         "us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-5-5", "us.anthropic.claude-sonnet-4-6",
         "us.anthropic.claude-opus-4-6-v1",
         "us.anthropic.claude-haiku-4-5-20251001-v1:0", "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "openai.gpt-6-astra", "openai.gpt-6.1-sol", "openai.gpt-6.1-terra", "openai.gpt-6-sol", "openai.gpt-6-luna",
+        "openai.gpt-6.3-astra", "openai.gpt-6.2-astra", "openai.gpt-6.2-sol", "us.xai.grok-4.7",
+        "us.zai.glm-5.4", "us.moonshotai.kimi-k3.1", "openai.gpt-6-astra", "openai.gpt-6.1-sol", "openai.gpt-6.1-terra", "openai.gpt-6-sol", "openai.gpt-6-luna",
         "openai.gpt-5.5", "openai.gpt-5.6-sol", "openai.gpt-5.6-terra", "openai.gpt-5.6-luna", "openai.gpt-5.4",
         "us.amazon.nova-pro-v1:0", "us.amazon.nova-lite-v1:0", "us.amazon.nova-micro-v1:0", "deepseek.v3.2",
         "us.meta.llama4-maverick-17b-instruct-v1:0", "us.meta.llama4-scout-17b-instruct-v1:0",
@@ -324,14 +342,15 @@ _PROVIDER_MODELS: dict[str, list[str]] = _CuratedCatalog({
     "vertex": [
         "google/gemini-3.8-flash",  # [0] = silent default; Gemini 4 after it, in the direct gemini list's order
         "google/gemini-4-neon", "google/gemini-4-hydrogen", "google/gemini-4-carbon", "google/gemini-4-argon",
-        "google/gemini-3.7-flash",
-        "google/gemini-3.1-pro-preview", "google/gemini-3-pro-preview", "google/gemini-3.6-flash",
+        "google/gemini-helium", "google/gemini-3.7-flash",
+        "google/gemini-3.1-pro-preview", "google/gemini-3.6-flash",
         "google/gemini-3.5-flash", "google/gemini-3.5-flash-lite", "google/gemini-3-flash-preview",
-        "google/gemini-3.1-flash-lite-preview", "google/gemini-3.1-flash-lite",
+        "google/gemini-3.1-flash-lite",
     ],
     "novita": [
-        "moonshotai/kimi-k2.5", "minimax/minimax-m2.7", "zai-org/glm-5", "deepseek/deepseek-v3-0324",
-        "deepseek/deepseek-r1-0528", "qwen/qwen3-235b-a22b-fp8",
+        "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro-highspeed", "moonshotai/kimi-k3",
+        "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro", "qwen/qwen4-max", "qwen/qwen4-35b-a3b",
+        "zai-org/glm-5.4", "stepfun/step-5", "xiaomimimo/mimo-v2.6-pro", "xiaomimimo/mimo-v2.6-flash",
     ],
     # Bare ids derived from the picker snapshot so both stay in sync.
     "ai-gateway": [mid for mid, _ in VERCEL_AI_GATEWAY_MODELS],
@@ -369,7 +388,7 @@ CANONICAL_PROVIDERS: list[ProviderEntry] = [ProviderEntry(*row) for row in (
     ("nvidia", "NVIDIA NIM", "NVIDIA NIM (Nemotron models via build.nvidia.com or local NIM)"),
     ("huggingface", "Hugging Face", "Hugging Face Inference Providers"),
     ("vertex", "Google Vertex AI", "Google Vertex AI (Gemini via GCP; OAuth2 service account or ADC, GCP billing/quotas)"),
-    ("deepseek", "DeepSeek", "DeepSeek (V3, R1, coder, direct API)"), ("xai", "xAI", "xAI Grok (Direct API)"),
+    ("deepseek", "DeepSeek", "DeepSeek (Flash and V4 Pro, direct API)"), ("xai", "xAI", "xAI Grok (Direct API)"),
     ("zai", "Z.AI / GLM", "Z.AI / GLM (Zhipu direct API)"),
     ("kimi-coding", "Kimi / Kimi Coding Plan", "Kimi Coding Plan (api.kimi.com & Moonshot API)"),
     ("kimi-coding-cn", "Kimi / Moonshot (China)", "Kimi / Moonshot China (Domestic direct API)"),
@@ -646,10 +665,11 @@ PREFERRED_SILENT_DEFAULT_MODEL = "z-ai/glm-5.3"
 _SILENT_DEFAULT_PROVIDERS: frozenset[str] = frozenset({"nous", "openrouter"})
 
 
-# Retired model IDs kept for /model auto-detect only — not shown in pickers. DeepSeek cut these
-# off; model_normalize remaps them on the wire.
+# Keep old IDs routable for saved configurations without offering them to new users.
+# DeepSeek's retired names are also remapped by model_normalize on the wire.
 _PROVIDER_RETIRED_ALIASES: dict[str, tuple[str, ...]] = {
     "deepseek": ("deepseek-chat", "deepseek-reasoner"),
+    "xiaomi": ("mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "mimo-v2-flash"),
 }
 
 

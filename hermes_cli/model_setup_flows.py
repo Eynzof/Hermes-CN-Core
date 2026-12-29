@@ -485,7 +485,7 @@ def _model_flow_kimi(config, current_model=""):
     from hermes_cli.auth import PROVIDER_REGISTRY
     from hermes_cli.auth_declared_providers import resolve_provider_base_url
     from hermes_cli.config import get_env_value, save_env_value
-    from hermes_cli.models import _PROVIDER_MODELS
+    from hermes_cli.models_catalog_static import KIMI_CODE_MODELS, _PROVIDER_MODELS, kimi_code_endpoint
     provider_id = "kimi-coding"
     pconfig = PROVIDER_REGISTRY[provider_id]
     base_url_env = pconfig.base_url_env_var or ""
@@ -506,7 +506,7 @@ def _model_flow_kimi(config, current_model=""):
         save_env_value(base_url_env, "")
     print()
 
-    model_list = _PROVIDER_MODELS.get("kimi-coding" if is_coding_plan else "moonshot", [])
+    model_list = list(KIMI_CODE_MODELS) if kimi_code_endpoint(effective_base) else _PROVIDER_MODELS["moonshot"]
     selected = _pick_model_or_prompt(
         model_list, "Enter model name: ", current_model=current_model, confirm_provider=provider_id,
         confirm_base_url=effective_base, confirm_api_key=existing_key)

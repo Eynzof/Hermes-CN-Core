@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-13T09:46:22Z",
+  "updated_at": "2026-12-29T08:16:08Z",
   "metadata": {
     "source": "Hermes-CN-Core repo",
     "docs": "https://github.com/Eynzof/Hermes-CN-Core/blob/main/website/docs/reference/model-catalog.md"
@@ -14,6 +14,14 @@
       "models": [
         {
           "id": "anthropic/claude-fable-5.2",
+          "description": ""
+        },
+        {
+          "id": "anthropic/claude-opus-5.6",
+          "description": ""
+        },
+        {
+          "id": "anthropic/claude-sonnet-5.6",
           "description": ""
         },
         {
@@ -89,12 +97,28 @@
           "description": ""
         },
         {
+          "id": "google/gemini-helium",
+          "description": ""
+        },
+        {
           "id": "google/gemini-3.8-flash",
           "description": ""
         },
         {
           "id": "x-ai/grok-4.7",
           "description": ""
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash",
+          "description": ""
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1214",
+          "description": "dated snapshot of v4.1-flash"
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "description": "dated snapshot of v4.1-flash"
         },
         {
           "id": "deepseek/deepseek-v4-pro",
@@ -105,12 +129,12 @@
           "description": "dated snapshot of v4-pro"
         },
         {
-          "id": "deepseek/deepseek-v4.1-flash",
+          "id": "qwen/qwen4-max",
           "description": ""
         },
         {
-          "id": "deepseek/deepseek-v4.1-flash-1017",
-          "description": "dated snapshot of v4.1-flash"
+          "id": "qwen/qwen4-35b-a3b",
+          "description": ""
         },
         {
           "id": "qwen/qwen3.8-max-0902",
@@ -121,11 +145,31 @@
           "description": ""
         },
         {
-          "id": "moonshotai/kimi-k3",
+          "id": "moonshotai/kimi-k3.2-flash",
           "description": "recommended"
         },
         {
+          "id": "moonshotai/kimi-k3.1-pro",
+          "description": ""
+        },
+        {
+          "id": "moonshotai/kimi-k3",
+          "description": ""
+        },
+        {
+          "id": "minimax/minimax-m4",
+          "description": ""
+        },
+        {
+          "id": "minimax/minimax-m3.1-flash",
+          "description": ""
+        },
+        {
           "id": "minimax/minimax-m3",
+          "description": ""
+        },
+        {
+          "id": "z-ai/glm-5.4",
           "description": ""
         },
         {
@@ -154,7 +198,23 @@
           "description": ""
         },
         {
-          "id": "tencent/hy4-preview",
+          "id": "xiaomi/mimo-v2.6-flash-mopd",
+          "description": ""
+        },
+        {
+          "id": "tencent/hy4.1-flash",
+          "description": ""
+        },
+        {
+          "id": "tencent/hy4",
+          "description": ""
+        },
+        {
+          "id": "tencent/hy4-flash",
+          "description": ""
+        },
+        {
+          "id": "stepfun/step-5",
           "description": ""
         },
         {
@@ -162,15 +222,23 @@
           "description": ""
         },
         {
+          "id": "nvidia/nemotron-3.5-super-vl",
+          "description": ""
+        },
+        {
           "id": "nvidia/nemotron-3-super-120b-a12b",
           "description": ""
         },
         {
-          "id": "meta/muse-spark-1.3",
+          "id": "meta/muse-glimmer-1.5",
           "description": ""
         },
         {
-          "id": "meta/muse-spark-1.3-contributor",
+          "id": "meta/muse-ember-1.1",
+          "description": ""
+        },
+        {
+          "id": "meta/muse-spark-1.3",
           "description": ""
         },
         {
@@ -190,6 +258,10 @@
           "description": "auto-routes to cheapest coder meeting openrouter.min_coding_score"
         },
         {
+          "id": "nvidia/nemotron-3.5-super-vl:free",
+          "description": "free"
+        },
+        {
           "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
           "description": "free"
         },
@@ -207,6 +279,12 @@
       "models": [
         {
           "id": "anthropic/claude-fable-5.2"
+        },
+        {
+          "id": "anthropic/claude-opus-5.6"
+        },
+        {
+          "id": "anthropic/claude-sonnet-5.6"
         },
         {
           "id": "anthropic/claude-opus-5.5"
@@ -263,10 +341,22 @@
           "id": "google/gemini-4-argon"
         },
         {
+          "id": "google/gemini-helium"
+        },
+        {
           "id": "google/gemini-3.8-flash"
         },
         {
           "id": "x-ai/grok-4.7"
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash"
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1214"
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1017"
         },
         {
           "id": "deepseek/deepseek-v4-pro"
@@ -275,10 +365,10 @@
           "id": "deepseek/deepseek-v4-pro-0813"
         },
         {
-          "id": "deepseek/deepseek-v4.1-flash"
+          "id": "qwen/qwen4-max"
         },
         {
-          "id": "deepseek/deepseek-v4.1-flash-1017"
+          "id": "qwen/qwen4-35b-a3b"
         },
         {
           "id": "qwen/qwen3.8-max-0902"
@@ -287,10 +377,25 @@
           "id": "qwen/qwen3.8-flash"
         },
         {
+          "id": "moonshotai/kimi-k3.2-flash"
+        },
+        {
+          "id": "moonshotai/kimi-k3.1-pro"
+        },
+        {
           "id": "moonshotai/kimi-k3"
         },
         {
+          "id": "minimax/minimax-m4"
+        },
+        {
+          "id": "minimax/minimax-m3.1-flash"
+        },
+        {
           "id": "minimax/minimax-m3"
+        },
+        {
+          "id": "z-ai/glm-5.4"
         },
         {
           "id": "z-ai/glm-5.3",
@@ -312,13 +417,34 @@
           "id": "xiaomi/mimo-v2.6-pro-ultraspeed"
         },
         {
-          "id": "tencent/hy4-preview"
+          "id": "xiaomi/mimo-v2.6-flash-mopd"
+        },
+        {
+          "id": "tencent/hy4.1-flash"
+        },
+        {
+          "id": "tencent/hy4"
+        },
+        {
+          "id": "tencent/hy4-flash"
+        },
+        {
+          "id": "stepfun/step-5"
         },
         {
           "id": "stepfun/step-3.7-flash"
         },
         {
+          "id": "nvidia/nemotron-3.5-super-vl"
+        },
+        {
           "id": "nvidia/nemotron-3-super-120b-a12b"
+        },
+        {
+          "id": "meta/muse-glimmer-1.5"
+        },
+        {
+          "id": "meta/muse-ember-1.1"
         },
         {
           "id": "meta/muse-spark-1.3"

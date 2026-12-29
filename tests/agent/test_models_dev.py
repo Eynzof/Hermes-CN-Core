@@ -907,6 +907,78 @@ CAPS_REGISTRY = {
 class TestGetModelCapabilities:
     """Tests for get_model_capabilities vision detection."""
 
+    def test_bundled_snapshot_supplies_provider_specific_limits(self, monkeypatch):
+        """A new profile can render picker metadata before the first registry refresh."""
+        monkeypatch.setattr(_md, "_models_dev_cache", {})
+        monkeypatch.setattr(_md, "_load_disk_cache", lambda: None)
+        snapshot = fetch_models_dev(allow_network=False)
+        assert snapshot is _md._load_bundled_snapshot()
+        for provider, mid in [
+            ("deepseek", "deepseek-flash"), ("deepseek", "deepseek-v4-pro"),
+            ("kimi-coding", "kimi-k3.2-flash"), ("kimi-coding-cn", "kimi-k3.1-pro"),
+            ("minimax", "MiniMax-M4"), ("alibaba-token-plan-cn", "qwen4-max"),
+            ("zai", "glm-5.4"), ("stepfun", "step-5"), ("gemini", "gemini-helium"),
+            ("openrouter", "moonshotai/kimi-k3.2-flash"), ("openrouter", "stepfun/step-5"),
+        ]:
+            entry = snapshot[get_model_info(provider, mid).provider_id]["models"][mid]
+            caps = get_model_capabilities(provider, mid)
+            assert caps.context_window == lookup_models_dev_context(provider, mid) == entry["limit"]["context"]
+            assert caps.max_output_tokens == entry["limit"]["output"]
+            assert caps.supports_vision == ("image" in entry["modalities"]["input"])
+
+    def test_code_and_moonshot_metadata_follow_the_wire_id(self):
+        from agent.model_metadata import get_model_context_length
+        from hermes_cli.models_catalog_static import KIMI_CODE_MODELS
+
+        for provider in ("kimi-coding", "kimi-coding-cn"):
+            for mid in KIMI_CODE_MODELS:
+                info = get_model_info(provider, mid)
+                assert info and info.provider_id.startswith("kimi-code-plan-")
+                assert get_model_context_length(mid, "https://api.kimi.com/coding", provider=provider) == info.context_window
+                assert get_model_capabilities(provider, mid).supports_vision
+            public = get_model_info(provider, "kimi-k3.2-flash")
+            assert public.provider_id.startswith("moonshotai")
+            assert get_model_info(provider, "k3-256k").context_window < public.context_window
+
+    def test_code_registry_does_not_grant_moonshot_a_bare_k3_context(self):
+        from agent.model_metadata import get_model_context_length
+
+        # The bundled Code snapshot is available even when the selected endpoint is Moonshot.
+        with patch("agent.model_metadata.get_cached_context_length", return_value=None):
+            for mid in ("k3", "k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed"):
+                assert get_model_context_length(mid, "https://api.moonshot.ai/v1", provider="kimi-coding") != 1_048_576
+                assert get_model_context_length(mid, "https://api.kimi.ai/coding/v1", provider="kimi-coding") == 1_048_576
+
+    def test_native_deepseek_limits_and_modalities_on_a_fresh_install(self):
+        from agent.model_metadata import get_model_context_length
+
+        for mid, vision in (("deepseek-flash", True), ("deepseek-v4-pro", False)):
+            caps = get_model_capabilities("deepseek", mid)
+            assert caps.supports_vision is vision
+            assert caps.supports_tools and caps.supports_reasoning
+            assert caps.context_window == get_model_context_length(mid, provider="deepseek") == 1_048_576
+            assert caps.max_output_tokens == 393_216
+
+    @pytest.mark.parametrize("provider,mid,window", [
+        ("kimi-coding", "k3.2-flash", 1_048_576),
+        ("kimi-coding-cn", "kimi-k3.1-pro-highspeed", 1_048_576),
+        ("moonshot", "kimi-k3.2-flash", 1_048_576),
+        ("openrouter", "moonshotai/kimi-k3.1-pro", 1_048_576),
+        ("nous", "moonshotai/kimi-k3.2-flash", 1_048_576),
+        ("zai", "glm-5.4", 1_000_000),
+        ("minimax-cn", "MiniMax-M4-Highspeed", 1_000_000),
+        ("alibaba", "qwen4-max", 1_000_000),
+        ("stepfun", "step-5", 1_000_000),
+        ("openrouter", "stepfun/step-5", 1_048_576),
+    ])
+    def test_picker_capabilities_on_registry_miss(self, provider, mid, window):
+        with patch("agent.models_dev.fetch_models_dev", return_value={}):
+            caps = get_model_capabilities(provider, mid)
+            info = get_model_info(provider, mid)
+        assert caps and caps.supports_vision and caps.supports_tools and caps.supports_reasoning
+        assert info and info.context_window == caps.context_window == window
+        assert info.max_output == caps.max_output_tokens > 0
+
     def test_vision_from_attachment_flag(self):
         """Models with attachment=True and no modalities should report supports_vision=True."""
         with patch("agent.models_dev.fetch_models_dev", return_value=CAPS_REGISTRY):

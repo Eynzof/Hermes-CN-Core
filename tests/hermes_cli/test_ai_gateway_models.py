@@ -104,7 +104,8 @@ def test_fetch_ai_gateway_models_filters_against_live_catalog():
 def test_fetch_ai_gateway_models_tags_free_models():
     _reset_caches()
     first_id = VERCEL_AI_GATEWAY_MODELS[0][0]
-    second_id = VERCEL_AI_GATEWAY_MODELS[1][0]
+    # Free Moonshot rows get a special promotion, covered by the next test.
+    second_id = next(mid for mid, _ in VERCEL_AI_GATEWAY_MODELS[1:] if not mid.startswith("moonshotai/"))
     payload = {
         "data": [
             {"id": first_id, "pricing": {"input": "0.001", "output": "0.002"}},

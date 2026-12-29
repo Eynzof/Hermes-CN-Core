@@ -9,6 +9,7 @@ seam so ``monkeypatch.setattr(<owning module>, ...)`` keeps working.
 
 import asyncio
 import json
+import os
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Optional
@@ -155,17 +156,28 @@ _OFFLINE_OFFICIAL_ERROR_STATUS = {
 }
 
 _PROFILE_SKILLS_STATE_PATHS: tuple[tuple[str, ...], ...] = (
+    (".skills_prompt_snapshot.json",),
     ("skills",),
     ("skills", ".hub"),
     ("skills", ".hub", "lock.json"),
     ("skills", ".hub", "lock.json.lock"),
+    ("skills", ".hub", "taps.json"),
+    ("skills", ".hub", "taps.json.lock"),
     ("skills", ".hub", "install.lock"),
     ("skills", ".hub", "quarantine"),
+    ("skills", ".hub", "index-cache"),
     ("skills", ".hub", "audit.log"),
+    ("skills", ".hub", ".ignore"),
     ("skills", ".usage.json"),
     ("skills", ".usage.json.lock"),
     ("skills", ".bundled_manifest"),
     ("skills", ".curator_suppressed"),
+    ("skills", ".archive"),
+    ("skills", ".curator_backups"),
+    ("skills", ".locks"),
+)
+_PROFILE_INTERNAL_STATE_DIRS: tuple[tuple[str, ...], ...] = (
+    ("skills", ".hub"),
     ("skills", ".locks"),
 )
 
@@ -197,6 +209,27 @@ def _offline_profile_home_scope(profile: Optional[str]):
         yield effective_home
 
 
+def _assert_no_redirected_children(state_dir: Path, label: str) -> None:
+    """Refuse any symlink/junction child (existing or dangling) inside an internal state directory."""
+    from tools.skills_hub_install import _is_path_redirect
+
+    if not state_dir.is_dir() or _is_path_redirect(state_dir):
+        return
+    try:
+        with os.scandir(state_dir) as scan:
+            for entry in scan:
+                if _is_path_redirect(Path(entry.path)):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Refusing redirected skills state entry '{label}/{entry.name}': "
+                               "symlink/junction is not allowed.",
+                    )
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Could not inspect skills state directory '{label}': {exc}"
+        ) from exc
+
+
 def _assert_safe_profile_skills_tree(
     profile_home: Path, paths: tuple[tuple[str, ...], ...] = _PROFILE_SKILLS_STATE_PATHS
 ) -> None:
@@ -225,6 +258,8 @@ def _assert_safe_profile_skills_tree(
                 raise HTTPException(
                     status_code=400, detail=f"Could not verify skills path '{'/'.join(parts)}': {exc}"
                 ) from exc
+    for rel_parts in _PROFILE_INTERNAL_STATE_DIRS:
+        _assert_no_redirected_children(profile_home.joinpath(*rel_parts), "/".join(rel_parts))
 
 
 def _assert_safe_official_catalog_targets(profile_home: Path, catalog_rels: list[str]) -> None:

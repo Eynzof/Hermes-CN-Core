@@ -1143,3 +1143,113 @@ class TestR3ReviewRegressions:
         assert r_clean.json()["provenance"] == "hub"
         assert not installed_dir.exists()
         assert HubLockFile(default_skills / ".hub" / "lock.json").get_installed("local-sketch") is None
+
+
+class TestR4HubStateRedirectRegressions:
+    """Red-first regression suite for R4 hub-state redirect finding (taps.json / index-cache / .ignore / locks)."""
+
+    @pytest.mark.require_symlinks
+    def test_r4_p1_rejects_existing_and_dangling_hub_state_symlinks_without_touching_other_profile(
+        self, client, isolated_profiles, synthetic_optional_catalog, block_all_network
+    ):
+        from tools.skill_manager_tool import _skill_lock_path
+        from tools.skills_hub import HubLockFile
+
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_alpha"]
+
+        # Seed one installed hub skill in worker_alpha so hub DELETE exercises ensure_hub_dirs() / hub_install_lock().
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "worker_alpha"},
+        ).status_code == 200
+
+        # Prepare default profile .hub dir with existing targets for the existing-symlink cases,
+        # while leaving dangling targets absent so any unintended write/mkdir in default is detected.
+        default_hub = default_home / "skills" / ".hub"
+        default_hub.mkdir(parents=True, exist_ok=True)
+        existing_taps = default_hub / "existing-taps.json"
+        existing_taps.write_text('{"taps": [{"repo": "default/private"}]}\n', encoding="utf-8")
+        existing_cache = default_hub / "existing-index-cache"
+        existing_cache.mkdir()
+
+        dangling_taps = default_hub / "dangling-taps.json"
+        dangling_taps_lock = default_hub / "dangling-taps.json.lock"
+        dangling_cache = default_hub / "dangling-index-cache"
+        dangling_ignore = default_hub / "dangling-ignore"
+        assert not dangling_taps.exists()
+        assert not dangling_taps_lock.exists()
+        assert not dangling_cache.exists()
+        assert not dangling_ignore.exists()
+
+        worker_hub = worker_home / "skills" / ".hub"
+        cases = [
+            ("taps.json-existing", worker_hub / "taps.json", existing_taps, False),
+            ("taps.json-dangling", worker_hub / "taps.json", dangling_taps, False),
+            ("taps.json.lock-dangling", worker_hub / "taps.json.lock", dangling_taps_lock, False),
+            ("index-cache-existing", worker_hub / "index-cache", existing_cache, True),
+            ("index-cache-dangling", worker_hub / "index-cache", dangling_cache, True),
+            (".ignore-dangling", worker_hub / ".ignore", dangling_ignore, False),
+        ]
+
+        for label, link_path, target_path, is_dir in cases:
+            if link_path.is_symlink() or link_path.is_file():
+                link_path.unlink()
+            elif link_path.is_dir():
+                shutil.rmtree(link_path)
+            link_path.symlink_to(target_path, target_is_directory=is_dir)
+            try:
+                # Both GET /api/skills/hub/official variants must return 400.
+                r_get = client.get("/api/skills/hub/official", params={"profile": "worker_alpha"})
+                assert r_get.status_code == 400, f"{label} GET -> {r_get.status_code}: {r_get.text}"
+                r_get_offline = client.get(
+                    "/api/skills/hub/official",
+                    params={"profile": "worker_alpha", "offline_only": "true"},
+                )
+                assert r_get_offline.status_code == 400, (
+                    f"{label} GET offline_only -> {r_get_offline.status_code}: {r_get_offline.text}"
+                )
+
+                # Offline POST install must return 400 and never initialize targets in default profile.
+                r_post = client.post(
+                    "/api/skills/hub/official/install",
+                    json={"identifier": "official/mlops/training/nested-trainer", "profile": "worker_alpha"},
+                )
+                assert r_post.status_code == 400, f"{label} POST -> {r_post.status_code}: {r_post.text}"
+
+                # Hub DELETE must return 400 and never initialize targets in default profile or delete worker skill.
+                r_del = client.delete(
+                    "/api/skills", params={"name": "local-sketch", "profile": "worker_alpha"}
+                )
+                assert r_del.status_code == 400, f"{label} DELETE -> {r_del.status_code}: {r_del.text}"
+            finally:
+                link_path.unlink()
+
+        # Verify zero files/dirs created or modified in default profile and worker_alpha hub skill remained intact.
+        assert existing_taps.read_text(encoding="utf-8") == '{"taps": [{"repo": "default/private"}]}\n'
+        assert list(existing_cache.iterdir()) == []
+        assert not dangling_taps.exists()
+        assert not dangling_taps_lock.exists()
+        assert not dangling_cache.exists()
+        assert not dangling_ignore.exists()
+        assert (worker_home / "skills" / "creative" / "local-sketch" / "SKILL.md").is_file()
+        assert HubLockFile(worker_hub / "lock.json").get_installed("local-sketch") is not None
+        assert not (worker_home / "skills" / "mlops" / "training" / "nested-trainer").exists()
+
+        # Also guard against a dangling symlink pre-planted inside skills/.locks/.
+        _write_skill(worker_home / "skills", "worker-note")
+        worker_locks = worker_home / "skills" / ".locks"
+        worker_locks.mkdir(parents=True, exist_ok=True)
+        dangling_skill_lock = default_home / "skills" / "dangling-mutation.lock"
+        lock_name = _skill_lock_path("worker-note").name
+        (worker_locks / lock_name).symlink_to(dangling_skill_lock)
+        try:
+            r_agent_del = client.delete(
+                "/api/skills", params={"name": "worker-note", "profile": "worker_alpha"}
+            )
+            assert r_agent_del.status_code == 400, r_agent_del.text
+        finally:
+            (worker_locks / lock_name).unlink()
+        assert not dangling_skill_lock.exists()
+        assert (worker_home / "skills" / "worker-note" / "SKILL.md").is_file()
+        assert block_all_network == []

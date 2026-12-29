@@ -1,10 +1,12 @@
 """Skills Hub official sources: repo-shipped optional skills and the centralized Hermes index."""
 
 import logging
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple, Union
 
 from agent.skill_utils import is_excluded_skill_path
+from hermes_cli._startup_fast import project_root_str
 from tools.skills_hub_github import GitHubAuth, GitHubSource, _skip_bundle_file, _tree_members
 from tools.skills_hub_models import (
     SkillBundle, SkillMeta, SkillSource, _hermes_tags, _matches_query, _memo_json, _parse_frontmatter, hub,
@@ -31,6 +33,23 @@ def _entry_provider(entry: dict) -> str:
     return str((entry.get("extra") or {}).get("provider", "")).lower()
 
 
+class OfflineOfficialSkillError(ValueError):
+    """Raised when an official optional skill cannot be loaded strictly offline."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _default_optional_skills_dir() -> Path:
+    """Default repo/bundle ``optional-skills/`` path, honoring PyInstaller ``_MEIPASS``."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            return Path(meipass) / "optional-skills"
+    return Path(project_root_str()) / "optional-skills"
+
+
 class OptionalSkillSource(SkillSource):
     """Skills from the repo's ``optional-skills/`` directory: official (Nous-maintained) but not
     activated by default — absent from the system prompt and not copied to ~/.hermes/skills/ at
@@ -44,8 +63,7 @@ class OptionalSkillSource(SkillSource):
     def __init__(self, auth: Optional[GitHubAuth] = None):
         from hermes_constants import get_optional_skills_dir
 
-        from hermes_cli._startup_fast import project_root_str
-        self._optional_dir = get_optional_skills_dir(Path(project_root_str()) / "optional-skills")
+        self._optional_dir = get_optional_skills_dir(_default_optional_skills_dir())
         self._auth = auth
         # GitHubSource for the live-repo fallback, created only when a skill is missing locally.
         self._github: Optional[GitHubSource] = None
@@ -133,6 +151,93 @@ class OptionalSkillSource(SkillSource):
                 except OSError:
                     continue
         return self._bundle(rel_id, files) if files else None
+
+    def _resolve_local_skill_dir(self, identifier: str) -> tuple[Path, Path]:
+        """Validate ``official/...`` and resolve ``(optional_root, skill_dir)`` strictly on disk."""
+        ident = (identifier or "").strip()
+        if not ident.startswith("official/"):
+            raise OfflineOfficialSkillError(
+                "invalid_identifier",
+                f"Identifier '{ident}' must start with 'official/' for offline official skill install.",
+            )
+        raw_rel = ident[len("official/"):]
+        if (
+            not raw_rel
+            or "\x00" in raw_rel
+            or "\\" in raw_rel
+            or ":" in raw_rel
+            or raw_rel.startswith("/")
+            or raw_rel.endswith("/")
+        ):
+            raise OfflineOfficialSkillError("invalid_identifier", f"Invalid official skill identifier: '{ident}'.")
+        segments = raw_rel.split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            raise OfflineOfficialSkillError("invalid_identifier", f"Invalid official skill identifier: '{ident}'.")
+
+        optional_root = self._optional_dir.resolve()
+        try:
+            resolved = self._optional_dir.joinpath(*segments).resolve()
+        except (OSError, ValueError) as exc:
+            raise OfflineOfficialSkillError("invalid_identifier", f"Invalid official skill identifier: '{ident}'.") from exc
+        if resolved == optional_root or not resolved.is_relative_to(optional_root):
+            raise OfflineOfficialSkillError(
+                "invalid_identifier", f"Official skill identifier escapes optional-skills root: '{ident}'."
+            )
+        if (resolved / "SKILL.md").is_file() and not is_excluded_skill_path(
+            resolved.relative_to(optional_root) / "SKILL.md", root=optional_root
+        ):
+            return optional_root, resolved
+        if len(segments) == 1:
+            matches = [md.parent for md in self._local_skill_mds() if md.parent.name == segments[0]]
+            if len(matches) == 1:
+                return optional_root, matches[0].resolve()
+            if len(matches) > 1:
+                raise OfflineOfficialSkillError(
+                    "ambiguous",
+                    f"Official skill name '{segments[0]}' matches multiple categories; use the full identifier.",
+                )
+        raise OfflineOfficialSkillError("not_found", f"Offline official skill not found: '{ident}'.")
+
+    def fetch_local(self, identifier: str) -> SkillBundle:
+        """Strictly offline bundle loader for ``official/<category>/<skill>`` (zero network calls).
+
+        Never falls back to ``_fetch_from_live_repo`` or ``_fetch_from_upstream``.
+        """
+        optional_root, skill_dir = self._resolve_local_skill_dir(identifier)
+        rel_id = skill_dir.relative_to(optional_root).as_posix()
+        try:
+            skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OfflineOfficialSkillError(
+                "not_found", f"Could not read SKILL.md for official skill '{identifier}': {exc}"
+            ) from exc
+
+        upstream = self._upstream_pointer_from_content(skill_md)
+        if upstream is not None:
+            raise OfflineOfficialSkillError(
+                "upstream_stub",
+                f"Official skill 'official/{rel_id}' is an upstream GitHub stub ({upstream['repo']}) "
+                "and cannot be installed offline.",
+            )
+
+        files: dict[str, str | bytes] = {}
+        for f in skill_dir.rglob("*"):
+            if f.is_symlink() or not f.is_file():
+                continue
+            rel_file = f.relative_to(skill_dir).as_posix()
+            if _skip_bundle_file(rel_file):
+                continue
+            try:
+                if not f.resolve().is_relative_to(skill_dir):
+                    continue
+                files[rel_file] = f.read_bytes()
+            except OSError:
+                continue
+        if "SKILL.md" not in files:
+            raise OfflineOfficialSkillError(
+                "not_found", f"Offline official skill has no readable SKILL.md: '{identifier}'."
+            )
+        return self._bundle(rel_id, files)
 
     def inspect(self, identifier: str) -> Optional[SkillMeta]:
         skill_name = self._rel(identifier).rsplit("/", 1)[-1]

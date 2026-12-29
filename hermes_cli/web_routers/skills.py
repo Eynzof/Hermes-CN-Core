@@ -8,6 +8,8 @@ seam so ``monkeypatch.setattr(<owning module>, ...)`` keeps working.
 """
 
 import asyncio
+from contextlib import ExitStack, suppress
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -21,7 +23,7 @@ from hermes_cli.web_models import (
     BundledSkillsSwitch, SkillContentUpdate, SkillCreate, SkillInstallRequest, SkillLock, SkillToggle,
     SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
-    _profile_scope, config_write_scope, http_failure, log as _log,
+    _profile_scope, config_write_scope, destructive_profile, http_failure, log as _log,
     require, scoped_to_thread, spawn_profile_action)
 
 hub_router = APIRouter()
@@ -144,8 +146,125 @@ async def list_skill_hub_updates(profile: Optional[str] = None):
         return await _check_hub_updates(profile)
 
 
+_OFFLINE_OFFICIAL_ERROR_STATUS = {
+    "invalid_identifier": 400,
+    "ambiguous": 400,
+    "not_found": 404,
+    "upstream_stub": 422,
+}
+
+
+def _acquire_hub_lock(stack: ExitStack, label: str) -> None:
+    """Acquire the target profile's ``hub_install_lock()`` into *stack* (409 on timeout)."""
+    from tools.skills_hub_install import hub_install_lock
+
+    try:
+        stack.enter_context(hub_install_lock())
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError:
+        _log.warning("Proceeding on %s without hub install lock", label, exc_info=True)
+
+
+def _check_existing_official_install(bundle, install_rel_path: str) -> Optional[dict]:
+    """Return an idempotent payload if *bundle* is already installed on disk, raise 409/400 on conflict, else None."""
+    from tools.skills_hub import HubLockFile
+    from tools.skills_hub_install import _resolve_lock_install_path
+
+    existing = HubLockFile().get_installed(bundle.name)
+    if existing is not None:
+        existing_id = existing.get("identifier", "")
+        if existing_id != bundle.identifier:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Skill '{bundle.name}' is already installed from '{existing_id}'.",
+            )
+        existing_rel = existing.get("install_path") or install_rel_path
+        try:
+            existing_dir = _resolve_lock_install_path(existing_rel, bundle.name)
+        except ValueError:
+            existing_dir = None
+        if existing_dir is not None and (existing_dir / "SKILL.md").is_file():
+            return {
+                "ok": True,
+                "name": bundle.name,
+                "identifier": bundle.identifier,
+                "install_path": existing_rel,
+                "already_installed": True,
+                "message": f"Official skill '{bundle.name}' is already installed at {existing_rel}.",
+            }
+        return None
+    try:
+        target_dir = _resolve_lock_install_path(install_rel_path, bundle.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if target_dir.exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Target directory '{install_rel_path}' already exists and is not managed by "
+                   f"'{bundle.identifier}'.",
+        )
+    return None
+
+
+def _install_official_skill_offline_sync(identifier: str, target_profile: Optional[str]) -> dict:
+    """Strictly offline synchronous install of one local official optional skill."""
+    from tools.skills_guard import scan_skill, should_allow_install
+    from tools.skills_hub import _skills_dir, append_audit_log, ensure_hub_dirs
+    from tools.skills_hub_install import discard_quarantine, install_from_quarantine, quarantine_bundle
+    from tools.skills_hub_official import OfflineOfficialSkillError, OptionalSkillSource
+
+    try:
+        bundle = OptionalSkillSource().fetch_local(identifier)
+    except OfflineOfficialSkillError as exc:
+        raise HTTPException(status_code=_OFFLINE_OFFICIAL_ERROR_STATUS.get(exc.code, 400), detail=str(exc)) from exc
+
+    category = "/".join(bundle.identifier.split("/")[1:-1])
+    install_rel_path = f"{category}/{bundle.name}" if category else bundle.name
+
+    with _config_profile_scope(target_profile):
+        ensure_hub_dirs()
+        with ExitStack() as stack:
+            _acquire_hub_lock(stack, bundle.identifier)
+            if (already := _check_existing_official_install(bundle, install_rel_path)) is not None:
+                return already
+            try:
+                q_path = quarantine_bundle(bundle)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                result = scan_skill(q_path, source="official", trust_level="builtin")
+                allowed, reason = should_allow_install(result, force=False)
+                if allowed is not True:
+                    append_audit_log(
+                        "BLOCKED", bundle.name, bundle.source, bundle.trust_level,
+                        result.verdict, f"{len(result.findings)}_findings",
+                    )
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Security scan blocked '{bundle.identifier}': {reason}",
+                    )
+                try:
+                    install_dir = install_from_quarantine(q_path, bundle.name, category, bundle, result)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+            finally:
+                discard_quarantine(q_path)
+            rel_installed = install_dir.resolve().relative_to(_skills_dir().resolve()).as_posix()
+
+    _clear_skills_prompt_cache()
+    return {
+        "ok": True,
+        "name": bundle.name,
+        "identifier": bundle.identifier,
+        "install_path": rel_installed,
+        "already_installed": False,
+        "message": f"Installed official skill '{bundle.name}' to {rel_installed}.",
+    }
+
+
 @hub_router.get("/api/skills/hub/official")
-async def list_official_skills(profile: Optional[str] = None):
+async def list_official_skills(profile: Optional[str] = None, offline_only: bool = False):
     """The ENTIRE optional-skills catalog (local scan), marked installed for ``profile``."""
 
     def _run():
@@ -154,6 +273,9 @@ async def list_official_skills(profile: Optional[str] = None):
         installed = _installed_hub_identifiers(profile)
         out = []
         for m in OptionalSkillSource().list_local():
+            offline_available = m.trust_level == "builtin"
+            if offline_only and not offline_available:
+                continue
             payload = _skill_meta_to_payload(m)
             ident = payload.get("identifier") or ""
             # identifier format: official/<category>/<skill> — surface the
@@ -161,11 +283,21 @@ async def list_official_skills(profile: Optional[str] = None):
             rel = ident.split("/", 1)[-1] if "/" in ident else ident
             payload["category"] = rel.split("/", 1)[0] if "/" in rel else "general"
             payload["installed"] = ident in installed
+            payload["offline_available"] = offline_available
             out.append(payload)
         return {"skills": out}
 
     with http_failure("official skills catalog listing failed", 502, "Official catalog failed"):
         return await asyncio.to_thread(_run)
+
+
+@hub_router.post("/api/skills/hub/official/install")
+async def install_official_skill_offline(body: SkillInstallRequest, profile: Optional[str] = None):
+    """[CN-fork] P-215: strictly offline synchronous install of a local official optional skill."""
+    identifier = require(body.identifier, "identifier is required")
+    target_profile = body.profile or profile
+    with http_failure("offline official skill install failed", 500, "Failed to install official skill"):
+        return await asyncio.to_thread(_install_official_skill_offline_sync, identifier, target_profile)
 
 
 @hub_router.get("/api/skills/hub/sources")
@@ -540,3 +672,177 @@ async def update_skill_content(body: SkillContentUpdate, profile: Optional[str] 
         raise HTTPException(status_code=status, detail=err)
     _clear_skills_prompt_cache()
     return result
+
+
+def _validate_delete_skill_name(raw_name: str) -> str:
+    """Validate ``DELETE /api/skills?name=...`` against empty and traversal inputs."""
+    from utils.path_safety import has_traversal_component
+
+    skill_name = require(raw_name, "name is required")
+    if (
+        "\x00" in skill_name
+        or "\\" in skill_name
+        or ":" in skill_name
+        or skill_name.startswith("/")
+        or has_traversal_component(skill_name)
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid skill name: '{skill_name}'.")
+    return skill_name
+
+
+def _resolve_hub_lock_entry(lock, skill_name: str, existing: Optional[dict]) -> tuple[Optional[str], Optional[dict]]:
+    """Return ``(lock_key, lock_entry)`` for *skill_name* in ``HubLockFile`` (direct key or path match)."""
+    from tools.skills_hub_install import _resolve_lock_install_path
+
+    if (direct := lock.get_installed(skill_name)) is not None:
+        return skill_name, direct
+    target_resolved = None
+    if existing is not None:
+        with suppress(OSError):
+            target_resolved = existing["path"].resolve()
+    for entry in lock.list_installed():
+        entry_name = entry.get("name") or ""
+        if not entry_name:
+            continue
+        if entry.get("install_path") == skill_name:
+            return entry_name, entry
+        if target_resolved is not None:
+            try:
+                entry_path = _resolve_lock_install_path(entry.get("install_path", ""), entry_name)
+            except ValueError:
+                continue
+            if entry_path == target_resolved:
+                return entry_name, entry
+    return None, None
+
+
+def _skill_policy_candidates(skill_name: str, existing: Optional[dict], lock_key: Optional[str]) -> set[str]:
+    """Every name under which a skill may be recorded in required, bundled, or lock sidecars."""
+    from tools.skill_usage import read_skill_name
+
+    candidates = {skill_name, Path(skill_name).name}
+    if lock_key:
+        candidates.add(lock_key)
+    if existing is not None:
+        skill_dir = existing["path"]
+        candidates.add(skill_dir.name)
+        skill_md = skill_dir / "SKILL.md"
+        if skill_md.is_file():
+            candidates.add(read_skill_name(skill_md, fallback=skill_dir.name))
+    return {c for c in candidates if c}
+
+
+def _assert_skill_deletable(skill_name: str, existing: Optional[dict], lock_key: Optional[str]) -> None:
+    """Refuse required, missing, bundled, external, and locked skills (fail closed)."""
+    from agent.skill_utils import is_external_skill_path, is_required_skill
+    from tools import skill_usage
+
+    candidates = _skill_policy_candidates(skill_name, existing, lock_key)
+    if any(is_required_skill(c) for c in candidates):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Skill '{skill_name}' is a required system skill and cannot be deleted.",
+        )
+    if lock_key is None and existing is None:
+        raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
+    bundled_names = skill_usage._read_bundled_names()
+    if any(c in bundled_names for c in candidates):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Bundled skill '{skill_name}' cannot be deleted; disable it instead.",
+        )
+    if lock_key is None and existing is not None and is_external_skill_path(existing["path"]):
+        raise HTTPException(
+            status_code=403,
+            detail=f"External skill '{skill_name}' lives in an external directory and cannot be deleted.",
+        )
+    try:
+        locked_key = next((c for c in sorted(candidates) if skill_usage.is_locked(c)), None)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete skill '{skill_name}': lock state in skills/.usage.json is unreadable ({exc}).",
+        ) from exc
+    if locked_key is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Skill '{skill_name}' is locked and cannot be deleted. Unlock it first.",
+        )
+
+
+def _delete_hub_skill_locked(skill_name: str, lock_key: str) -> str:
+    """Uninstall a hub-registered skill under ``hub_install_lock()`` after re-checking guards."""
+    from tools.skill_manager_tool import _find_skill
+    from tools.skills_hub import HubLockFile
+    from tools.skills_hub_install import uninstall_skill
+
+    with ExitStack() as stack:
+        _acquire_hub_lock(stack, lock_key)
+        existing = _find_skill(skill_name)
+        live_key, live_entry = _resolve_hub_lock_entry(HubLockFile(), skill_name, existing)
+        if live_entry is None or live_key is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
+        _assert_skill_deletable(skill_name, existing, live_key)
+        ok, msg = uninstall_skill(live_key)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return msg
+
+
+def _delete_agent_skill_locked(skill_name: str) -> str:
+    """Synchronously delete a local user/agent skill under its mutation lock (foreground hard delete)."""
+    from tools import skill_usage
+    from tools.skill_manager_tool import _delete_skill, _find_skill, _skill_mutation_lock
+    from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
+
+    with _skill_mutation_lock(skill_name):
+        existing = _find_skill(skill_name)
+        _assert_skill_deletable(skill_name, existing, None)
+        candidates_to_forget = _skill_policy_candidates(skill_name, existing, None)
+        origin_token = set_current_write_origin("foreground")
+        try:
+            result = _delete_skill(skill_name)
+        finally:
+            reset_current_write_origin(origin_token)
+        if not result.get("success"):
+            err = str(result.get("error") or f"Failed to delete skill '{skill_name}'.")
+            low = err.lower()
+            status = (
+                403 if "essential" in low
+                else 409 if ("pinned" in low or "locked" in low)
+                else 404 if "not found" in low
+                else 400
+            )
+            raise HTTPException(status_code=status, detail=err)
+        for key in candidates_to_forget:
+            with suppress(Exception):
+                skill_usage.forget(key)
+        return str(result.get("message") or f"Skill '{skill_name}' deleted.")
+
+
+def _delete_skill_sync(skill_name: str, target_profile: Optional[str]) -> dict:
+    from tools.skill_manager_tool import _find_skill
+    from tools.skills_hub import HubLockFile
+
+    with _config_profile_scope(target_profile):
+        existing = _find_skill(skill_name)
+        lock_key, lock_entry = _resolve_hub_lock_entry(HubLockFile(), skill_name, existing)
+        _assert_skill_deletable(skill_name, existing, lock_key)
+        if lock_entry is not None and lock_key is not None:
+            msg = _delete_hub_skill_locked(skill_name, lock_key)
+            provenance = "hub"
+        else:
+            msg = _delete_agent_skill_locked(skill_name)
+            provenance = "agent"
+
+    _clear_skills_prompt_cache()
+    return {"ok": True, "name": skill_name, "provenance": provenance, "message": msg}
+
+
+@router.delete("/api/skills")
+async def delete_skill(name: str = "", profile: Optional[str] = None):
+    """[CN-fork] P-215: synchronously delete a user-created or hub-installed skill in ``profile``."""
+    skill_name = _validate_delete_skill_name(name)
+    target_profile = destructive_profile(profile, "DELETE /api/skills")
+    with http_failure("skill delete failed", 500, "Failed to delete skill"):
+        return await asyncio.to_thread(_delete_skill_sync, skill_name, target_profile)

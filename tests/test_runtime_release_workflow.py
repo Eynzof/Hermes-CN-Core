@@ -892,3 +892,11 @@ def test_runtime_workflow_freezes_telegram_sdk_and_webhooks():
         assert pkg in verified, f"frozen-output verify list does not assert {pkg} dist-info"
     assert "__run-script scripts/smoke_runtime_core.py" in workflow
     assert "__run-script scripts/smoke_runtime_bundled_plugins.py" in workflow
+
+
+def test_runtime_workflow_stages_optional_skills_into_frozen_payload():
+    """[CN-fork] P-215: frozen desktop runtime must stage optional-skills/ into _internal/optional-skills."""
+    stage_script = _workflow_step_script("build", "Stage bundled plugin/tool resources into payload")
+    assert '"optional-skills"' in stage_script
+    verify_script = _workflow_step_script("build", "Verify frozen runtime resources")
+    assert "$internal/optional-skills" in verify_script

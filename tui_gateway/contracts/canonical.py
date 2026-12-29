@@ -15,7 +15,7 @@ from pydantic import Field
 
 from .base import JsonValue, Params, Result
 from .common import McpServerStatus, OpenModel, PlanGauge, ProfileParams, ProjectRef, Usage
-from .events import SkinPayload
+from .events import SkinPayload, TurnUsage
 from .groups_bot_relay import (
     GroupsPeerInviteResult, GroupsPeerRegisterResult, GroupsPeerRevokeResult, RoomParams, RoomTaskReceipt,
 )
@@ -54,6 +54,8 @@ class PromptReceiptResult(AdmissionStatus):
 
     result: JsonValue | None = None
     usage: dict[str, JsonValue] | None = None
+    turn_usage: TurnUsage | None = None
+    turn_id: str | None = None
 
 
 canonical_method("prompt.receipt", params=PromptReceiptParams, result=PromptReceiptResult,

@@ -5293,10 +5293,24 @@ export interface PromptReceiptResult {
   execution_generation: number | null
   result?: unknown | null
   usage?: Record<string, unknown> | null
+  turn_usage?: TurnUsage | null
+  turn_id?: string | null
 }
 export interface CanonicalSessionRef {
   profile_id: string
   session_id: string
+}
+/** This turn's uncached input, full total, call deltas and serving route (P-109, P-220). */
+export interface TurnUsage {
+  input?: number
+  output?: number
+  total?: number
+  cache_read?: number
+  cache_write?: number
+  reasoning?: number
+  calls?: number
+  provider?: string | null
+  model?: string | null
 }
 export interface PromptCancelParams {
   session_id: string
@@ -6783,6 +6797,10 @@ export interface MessageInterimPayload {
 export interface MessageCompletePayload {
   executed_route?: ExecutedRoute | null
   fallback_from?: FallbackFrom | null
+  admission_id?: string | null
+  turn_id?: string | null
+  content?: unknown | null
+  outcome?: string | null
   text?: string | unknown
   usage?: Usage | null
   status?: TurnStatus | null
@@ -6822,18 +6840,6 @@ export interface PersistedTurn {
   final_assistant_row_id?: number | null
   user_row_ids?: number[] | null
   submission_id?: string | null
-}
-/** [CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now minus at turn start), plus the agent's provider and model. */
-export interface TurnUsage {
-  input?: number
-  output?: number
-  total?: number
-  cache_read?: number
-  cache_write?: number
-  reasoning?: number
-  calls?: number
-  provider?: string | null
-  model?: string | null
 }
 /** ``server._status_update`` and the direct emitters (goal / loop / heartbeat / process). */
 export interface StatusUpdatePayload {

@@ -45,6 +45,10 @@ def _agent(home: Path, main_url: str):
 
 @pytest.mark.parametrize("voice_window_ok", [True, False])
 def test_voice_turn_routes_then_restores(tmp_path, monkeypatch, voice_window_ok):
+    from gateway.route_guard.execution import execution
+    from gateway.session_ingress import _captured_result
+    from gateway.session_usage import capture_turn_usage, turn_usage_fields
+
     with FakeLLMServer([Text("main one"), Text("main two")]) as main, \
             FakeLLMServer([Text("voice reply")]) as voice:
         context = "128000" if voice_window_ok else "1000"
@@ -63,7 +67,14 @@ def test_voice_turn_routes_then_restores(tmp_path, monkeypatch, voice_window_ok)
         agent._stream_options_unsupported = True
         agent._codex_reasoning_replay_enabled, agent._codex_reasoning_replay_rejected = False, True
         agent._voice_turn_pending = True
-        spoken = agent.run_conversation("spoken question", conversation_history=first["messages"])
+        captured = {}
+        with capture_turn_usage(agent, captured):
+            spoken = agent.run_conversation("spoken question", conversation_history=first["messages"])
+        # The owner describes the session runtime after the voice route's finally restored it.
+        result = _captured_result({**spoken, **execution(agent, {}, {})}, captured)
+        bill = turn_usage_fields(result)["turn_usage"]
+        assert bill["model"] == ("voice-model" if voice_window_ok else "fake-model")
+        assert bill["provider"] == "custom"
         agent.run_conversation("typed again", conversation_history=spoken["messages"])
         assert agent._stream_options_unsupported is True
         assert (agent._codex_reasoning_replay_enabled, agent._codex_reasoning_replay_rejected) == (False, True)

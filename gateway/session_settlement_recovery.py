@@ -5,6 +5,7 @@ import logging
 from gateway.live_sessions.activity import route_changed
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
+from gateway.session_usage import tui_usage, turn_usage_fields
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
 from storage_errors import is_disk_full_error
 
@@ -99,8 +100,8 @@ def completion_payload(row, settled, response, captured):
     # A local viewer's turn end recorded the session-cumulative stats (``session_usage.publish_usage``):
     # main's TUI read ``message.complete.usage`` for its status bar and ``/usage`` totals.
     if isinstance((captured or {}).get('session_usage'), dict):
-        from gateway.session_usage import tui_usage
         complete['usage'] = tui_usage(captured['session_usage'])
+    complete.update(turn_usage_fields(captured))
     if isinstance(captured_result.get('persisted_turn'), dict):
         complete['persisted_turn'] = {**captured_result['persisted_turn'],
                                       'submission_id': row['request_id']}
@@ -338,6 +339,11 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # not stall every other session. Publication takes the stream lock only after
             # the write commits; this owner also outlives a cancelled drain.
             captured = authority.pending_results.get(admission_id)
+            # Persist the same cursor as message.start for receipt/replay, including worker turns.
+            with live.event_stream.lock:
+                segments = live.event_stream.turn_segments
+                if captured is not None and segments is not None and segments[0] == row['generation']:
+                    captured['turn_id'] = segments[1].turn_id
             try:
                 await settle_with_retry(authority, live, ref, row, response, outcome, captured, settlement)
             finally:

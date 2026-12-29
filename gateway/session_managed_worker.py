@@ -707,7 +707,11 @@ def _accepted_turn(result):
         if claim is None:
             raise ValueError('unexpected managed route refusal')
         accepted = mismatch_result(claim.route, claim.expected)
-    return accepted, usage
+    captured = {'result': accepted, 'usage': usage}
+    for key in ('turn_usage', 'voice_usage_route'):
+        if key in accepted:
+            captured[key] = accepted.pop(key)
+    return captured
 
 
 async def execute_managed(authority, ref, row, policy):
@@ -734,7 +738,7 @@ async def execute_managed(authority, ref, row, policy):
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
     authority.adopt_agent(ref.session_id, row['generation'], worker)
-    accepted = usage = None
+    captured = None
     scope = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
@@ -772,24 +776,24 @@ async def execute_managed(authority, ref, row, policy):
                 continue
             if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
                 continue
-            if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
+            if kind == 'result' and set(frame) == {'type', 'result'} and captured is None:
                 try:
-                    accepted, usage = _accepted_turn(frame['result'])
+                    captured = _accepted_turn(frame['result'])
                 except ValueError as exc:
                     raise AuthorityRefusal('invalid_worker_result') from exc
                 authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
                 await asyncio.to_thread(worker.send, {'type': 'finish'})
                 continue
-            if frame == {'type': 'finished'} and accepted is not None:
+            if frame == {'type': 'finished'} and captured is not None:
                 # 'finished' follows the worker's durable execution.finish: the turn is complete.
                 # A slow or non-zero interpreter exit after it is close()'s cleanup, not a loss.
                 with suppress(subprocess.TimeoutExpired):
                     await asyncio.to_thread(process.wait, 10)
-                accepted = _with_stop_cause(accepted, worker)
+                accepted = _with_stop_cause(captured['result'], worker)
                 await _finalize_managed_refusal(authority, scope['session_id'], accepted)
                 # Like in-process execution, settlement belongs to the drain's stream lock.
                 authority.pending_results[row['admission_id']] = {
-                    'result': {**accepted, 'local_viewer': True}, 'usage': usage,
+                    **captured, 'result': {**accepted, 'local_viewer': True},
                     **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
                 return accepted['final_response']
             raise AuthorityRefusal('invalid_worker_frame')

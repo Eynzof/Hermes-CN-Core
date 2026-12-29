@@ -27295,6 +27295,52 @@
             ],
             "default": null
           },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
+          "content": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome"
+          },
           "text": {
             "anyOf": [
               {
@@ -37635,6 +37681,29 @@
             ],
             "default": null,
             "title": "Usage"
+          },
+          "turn_usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           }
         },
         "required": [
@@ -53816,7 +53885,7 @@
       },
       "TurnUsage": {
         "additionalProperties": false,
-        "description": "[CN-fork] P-109 ``server._turn_usage``: this turn's token / call deltas (cumulative counters now\nminus at turn start), plus the agent's provider and model.",
+        "description": "This turn's uncached input, full total, call deltas and serving route (P-109, P-220).",
         "properties": {
           "input": {
             "default": 0,

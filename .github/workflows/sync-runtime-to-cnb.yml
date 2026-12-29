@@ -1,0 +1,92 @@
+# Mirror a published Hermes-CN-Core runtime release (`runtime-v*`) to the
+# isolated public CNB Release repository so domestic clients accelerate via
+# 302 from `hot-update-download.hermesagent.org.cn`.
+#
+# Non-intrusive & draft-safe:
+#   - Only runs automatically on `release: published` for `runtime-v*` tags
+#     (draft releases created by `release-runtime.yml` are never mirrored).
+#   - Gracefully skips with a warning if `CNB_RELEASE_TOKEN` or `CNB_CORE_REPO`
+#     is not yet configured on this repository, so it never breaks release flow.
+#   - Supports `workflow_dispatch` for manual backfill or failure compensation.
+
+name: sync-runtime-to-cnb
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published runtime release tag to mirror (e.g. runtime-v1.0.3-cn.16)"
+        required: true
+        type: string
+      ttl_days:
+        description: "CNB asset retention in days (0 = permanent)"
+        required: false
+        default: "0"
+        type: string
+      overwrite:
+        description: "Overwrite existing CNB assets with the same filename"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-runtime-cnb-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Mirror ${{ inputs.tag || github.event.release.tag_name }} to CNB public Release
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'runtime-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Mirror published runtime assets to CNB
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+          CNB_CORE_REPO: ${{ vars.CNB_CORE_REPO }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event_name == 'release' && github.event.release.prerelease || false }}
+          TTL_DAYS: ${{ inputs.ttl_days || '0' }}
+          OVERWRITE: ${{ inputs.overwrite || false }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CNB_RELEASE_TOKEN" || -z "$CNB_CORE_REPO" ]]; then
+            echo "::warning::CNB_RELEASE_TOKEN or CNB_CORE_REPO is not configured on $GITHUB_REPOSITORY; skipping CNB mirror for $TAG."
+            {
+              echo "### CNB Runtime Mirror Skipped"
+              echo "- Tag: \`$TAG\`"
+              echo "- Configure repo secret \`CNB_RELEASE_TOKEN\` (scoped to \`hermesagent-cn/Hermes-CN-Core\` \`repo-release:rw\`) and variable \`CNB_CORE_REPO=hermesagent-cn/Hermes-CN-Core\`, then backfill with:"
+              echo "  \`gh workflow run sync-runtime-to-cnb.yml -R $GITHUB_REPOSITORY -f tag=$TAG\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          extra_args=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            extra_args+=(--prerelease)
+          fi
+          if [[ "$OVERWRITE" == "true" ]]; then
+            extra_args+=(--overwrite)
+          fi
+          python3 scripts/sync_runtime_to_cnb.py \
+            --cnb-repo "$CNB_CORE_REPO" \
+            --github-repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --ttl "$TTL_DAYS" \
+            "${extra_args[@]}"

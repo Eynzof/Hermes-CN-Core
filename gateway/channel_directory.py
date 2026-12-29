@@ -9,9 +9,10 @@ import contextlib
 import json
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple
 
 from hermes_cli.config import get_hermes_home
 from utils import atomic_json_write
@@ -412,6 +413,110 @@ def _build_from_sessions_json(platform_name: str) -> list[dict[str, str]]:
             if origin.get("platform") == platform_name:
                 yield origin, session.get("chat_type", "dm")
     return _entries_from_origins(platform_name, "failed to read sessions", _origins)
+
+
+@dataclass(frozen=True)
+class SessionChannel:
+    """A concrete destination. Keep ids separate: chat ids themselves may contain colons."""
+    platform: str
+    chat_id: str
+    thread_id: Optional[str]
+    name: str
+    chat_type: str
+    session_id: Optional[str]
+    transport_profile: Optional[str]
+    user_id: Optional[str] = None
+    scope_id: Optional[str] = None
+
+
+def _channel_from_origin(origin, session_id, transport, profile: str) -> Optional[SessionChannel]:
+    if not isinstance(origin, dict) or origin.get("profile") not in (None, "", profile):
+        return None
+    platform, chat = origin.get("platform"), origin.get("chat_id")
+    if not isinstance(platform, str) or not chat:
+        return None
+    thread = origin.get("thread_id")
+    if platform == "slack" and thread == origin.get("message_id"):
+        thread = None  # synthetic thread-per-message key, as in /sethome
+    return SessionChannel(
+        platform, str(chat), str(thread) if thread else None,
+        str(origin.get("chat_name") or origin.get("user_name") or chat),
+        str(origin.get("chat_type") or "dm"), session_id, transport,
+        origin.get("user_id"), origin.get("scope_id") or origin.get("guild_id"),
+    )
+
+
+def _routing_channels(
+    root: Path, profile: str, platforms: Collection[str], *, shared: bool, limit: int,
+) -> Iterable[SessionChannel]:
+    """The multiplexer keeps ONE routing index for every profile. Filter by namespace
+    before interpreting any origins. A legacy mirror must not resurrect retired DB rows."""
+    from gateway.session import _session_key_namespace
+    from persistence.core.keys import session_key_profile
+    from persistence_assembly import open_persistence_reader
+
+    sessions = root / "sessions"
+    if (root / "state.db").is_file():
+        rows = {}
+        prefix = _session_key_namespace(profile)
+        scope = str(sessions.resolve())
+        with open_persistence_reader(root) as reader:
+            for platform in platforms:
+                rows.update(reader.routing.channel_entries(
+                    routing_scope=scope, key_prefix=f"{prefix}:{platform}:", limit=limit,
+                ))
+    else:
+        rows = _load_json_dict(sessions / "sessions.json")
+    for key, entry in rows.items():
+        if key.startswith("_"):
+            continue
+        owner = session_key_profile(key)
+        if owner != profile and (shared or owner is not None):
+            continue
+        if isinstance(entry, str):
+            try:
+                entry = json.loads(entry)
+            except ValueError:
+                continue
+        if not isinstance(entry, dict) or entry.get("session_key", key) != key:
+            continue
+        channel = _channel_from_origin(
+            entry.get("origin"), entry.get("session_id"), entry.get("transport_profile"), profile)
+        if channel is not None and channel.platform in platforms:
+            yield channel
+
+
+def profile_session_channels(
+    home: Path, profile: str, primary: Path, platforms: Collection[str], *, limit: int,
+    chat_id: Optional[str] = None, thread_id: Optional[str] = None,
+) -> Iterable[SessionChannel]:
+    """Read the profile's own conversation rows and only its routes from the shared index.
+    Never open another profile's conversation history or create a store during a browse."""
+    from persistence_assembly import open_persistence_reader
+    from persistence.core.keys import session_key_profile
+
+    if (home / "state.db").is_file():
+        with open_persistence_reader(home) as reader:
+            for platform in platforms:
+                # Slack's synthetic top-level thread is normalized from the stored origin below.
+                thread = None if platform == "slack" and thread_id == "" else thread_id
+                entries = reader.routing.list_channel_sessions(
+                    platform=platform, chat_id=chat_id, thread_id=thread, limit=limit,
+                )
+                for row in entries:
+                    if row.profile_name not in (None, "", profile):
+                        continue
+                    if session_key_profile(row.session_key) not in (None, profile):
+                        continue
+                    origin = {"platform": row.source, "chat_id": row.chat_id, "chat_type": row.chat_type,
+                              "chat_name": row.display_name, "thread_id": row.thread_id, "user_id": row.user_id,
+                              **(row.origin or {})}
+                    channel = _channel_from_origin(origin, row.session_id, row.transport_profile, profile)
+                    if channel is not None and channel.platform == row.source:
+                        yield channel
+    yield from _routing_channels(home, profile, platforms, shared=False, limit=limit)
+    if primary != home:
+        yield from _routing_channels(primary, profile, platforms, shared=True, limit=limit)
 
 
 # --- Read / resolve --------------------------------------------------------

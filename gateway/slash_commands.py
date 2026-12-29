@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Optional, Union
 from agent.i18n import t
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
 from gateway.config import (
-    HOME_CHANNEL_LOCK, HomeChannel, Platform, PlatformConfig, home_env_targets, persist_home_channel,
+    HOME_CHANNEL_LOCK, HomeChannel, Platform, PlatformConfig, home_display_name, home_env_targets, persist_home_channel,
 )
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
@@ -195,7 +195,7 @@ def _home_thread_from_source(source) -> Optional[str]:
     return None if synthetic else str(thread_id)
 
 
-def _home_from_source(runner, source) -> HomeChannel:
+def _home_from_source(runner, source, *, automatic: bool) -> HomeChannel:
     if getattr(source, "delivered_via_upstream_relay", False) is True:
         adapter = runner._intake_adapter_for(source)
         fronts = getattr(adapter, "fronts_platform", None)
@@ -203,8 +203,10 @@ def _home_from_source(runner, source) -> HomeChannel:
                 or not callable(fronts) or not fronts(source.platform)):
             raise ValueError(t("gateway.set_home.err_relay_unauthenticated"))
     return HomeChannel(
-        platform=source.platform, chat_id=str(source.chat_id), name=source.chat_name or source.chat_id,
+        platform=source.platform, chat_id=str(source.chat_id),
+        name=home_display_name(source.chat_name, str(source.chat_id)),
         thread_id=_home_thread_from_source(source),
+        source="auto_first_dm" if automatic else "explicit",
         user_id=str(source.user_id) if source.user_id else None,
         scope_id=str(source.scope_id) if getattr(source, "scope_id", None) else None)
 
@@ -255,12 +257,12 @@ def claim_home_channel(runner, source, *, automatic: bool) -> bool:
                 return True
             if source.chat_type != "dm" or not source.chat_id or not source.user_id:
                 return False
-        home = _home_from_source(runner, source)
+        home = _home_from_source(runner, source, automatic=automatic)
         identity = identity_of(source)
         shared = (identity.transport_profile != identity.runtime_profile if identity is not None else
                   secondary is not None and runner._is_shared_bot_satellite(secondary, source.platform))
         enable = not shared and not getattr(source, "delivered_via_upstream_relay", False)
-        persist_home_channel(home, enabled_if_new=enable)
+        persist_home_channel(home, enabled_if_new=False)
         settings.platforms.setdefault(source.platform, PlatformConfig(enabled=enable)).home_channel = home
         if secondary is not None:
             from gateway.run_platform_reconcile import publish_adapter_settings

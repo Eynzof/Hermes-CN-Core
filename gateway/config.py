@@ -442,6 +442,7 @@ class HomeChannel:
     # Authenticated logical-target provenance (relay egress re-attaches; connector stays the authz boundary).
     user_id: Optional[str] = None
     scope_id: Optional[str] = None
+    source: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Copy Link is next to Copy Channel ID in Discord. Normalize at the
@@ -450,12 +451,15 @@ class HomeChannel:
             self.chat_id = discord_channel_id_from_link(self.chat_id.strip()) or self.chat_id
 
     def to_dict(self) -> dict[str, Any]:
-        optional = {k: v for k in ("thread_id", "user_id", "scope_id") if (v := getattr(self, k))}
+        optional = {k: v for k in ("thread_id", "user_id", "scope_id", "source") if (v := getattr(self, k))}
         return {"platform": self.platform.value, "chat_id": self.chat_id, "name": self.name, **optional}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "HomeChannel":
         optional = {k: str(data[k]) if data.get(k) else None for k in ("thread_id", "user_id", "scope_id")}
+        source = data.get("source")
+        if source in ("auto_first_dm", "explicit"):
+            optional["source"] = source
         return cls(platform=Platform(data["platform"]), chat_id=str(data["chat_id"]), name=data.get("name", "Home"), **optional)
 
 
@@ -473,15 +477,33 @@ def home_env_targets(platform_name: str, declared: str = "") -> set[str]:
     return targets
 
 
+def home_display_name(name: Optional[str], chat_id: str) -> str:
+    """An IM label is untrusted data. Never turn it into a config environment reference."""
+    return chat_id if not name or "${" in name else name
+
+
 def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> None:
-    """Write the scoped raw YAML document, then retire obsolete dotenv assignments."""
+    write_home_target(home.platform.value, home.to_dict(), enabled_if_new=enabled_if_new)
+
+
+def write_home_target(name: str, target: Optional[dict], *, enabled_if_new: bool = False) -> None:
+    """Caller holds HOME_CHANNEL_LOCK in the runtime profile. A satellite need not have the
+    transport's plugin installed, so the persisted platform id need not be a local enum member.
+    An explicit null masks old gateway.json and env values retained by a running process."""
+    from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
+    with CONFIG_MUTATION_LOCK:
+        _write_home_target(name, target, enabled_if_new)
+
+
+def _write_home_target(name: str, target: Optional[dict], enabled_if_new: bool) -> None:
     from gateway.run import _home_target_env_var
     from hermes_cli.config import (
         atomic_config_replace, get_config_path, get_env_path, remove_env_value, require_env_writable,
         require_writable_config,
     )
     from hermes_cli.profile_env import load_env_file
-    name = home.platform.value
+    if target and any("${" in str(value) for value in target.values()):
+        raise ValueError("Home identifiers must be literal")
     targets = home_env_targets(name, _home_target_env_var(name))
     prefixes = tuple(key + "_" for key in targets)
     aliases = {key for key in load_env_file(get_env_path(), for_overwrite_check=True)
@@ -490,15 +512,20 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
         require_env_writable(key, "remove")
     path = get_config_path()
     config = require_writable_config(path)
-    platform_config = _dict_slot(_dict_slot(config, "platforms"), name)
+    platforms = _dict_slot(config, "platforms")
+    # The last spelling wins in the loader. Preserve credentials and enablement under
+    # an existing mixed-case or manifest key instead of creating a second block.
+    slot = next((key for key in reversed(platforms) if platform_value(key) == name), name)
+    platform_config = _dict_slot(platforms, slot)
     if enabled_if_new:
         platform_config.setdefault("enabled", True)
-    platform_config["home_channel"] = home.to_dict()
+    platform_config["home_channel"] = target
     # gateway.<platform> is merged last, so an old shorthand entry could shadow the new target.
     gateway = _coerce_dict(config.get("gateway"))
-    for block in (gateway.get(name), _coerce_dict(gateway.get("platforms")).get(name)):
-        if isinstance(block, dict):
-            block.pop("home_channel", None)
+    for section in (platforms, gateway, _coerce_dict(gateway.get("platforms"))):
+        for key, block in section.items():
+            if block is not platform_config and isinstance(block, dict) and platform_value(key) == name:
+                block.pop("home_channel", None)
     atomic_config_replace(path, config)
     for key in sorted(aliases):
         remove_env_value(key)

@@ -24,6 +24,8 @@ from persistence import JsonValue, PermanentStoreError, SessionArtifacts, Sessio
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.conversation.sessions import RECOVERABLE_END_REASONS, SessionLineageKind, SessionRecord
 from persistence.gateway.routing import (
+    CHANNEL_PAGE_LIMIT,
+    ChannelSession,
     END_REASON_SUPERSEDED_BY_REPAIR,
     ORPHAN_ADOPTION_MAX_GAP_S,
     PEER_RESET_END_REASONS,
@@ -203,6 +205,32 @@ class InMemoryRoutingRepository:
 
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         return {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
+
+    def list_channel_sessions(
+        self, *, platform: str | None = None, chat_id: str | None = None,
+        thread_id: str | None = None, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> tuple[ChannelSession, ...]:
+        rows = sorted(self._sessions().values(), key=lambda row: row["started_at"])
+        latest = {row["session_key"]: row for row in rows if row["session_key"]}
+        results = []
+        for row in reversed(self._sessions().values()):
+            if latest.get(row["session_key"]) is not row or (platform is not None and row["source"] != platform):
+                continue
+            origin = row.get("origin") or {}
+            if chat_id is not None and str(row["chat_id"] or origin.get("chat_id", "")) != chat_id:
+                continue
+            if thread_id is not None and str(row["thread_id"] or origin.get("thread_id") or "") != thread_id:
+                continue
+            record = self._record(row)
+            results.append(ChannelSession(**{f.name: getattr(record, f.name) for f in dataclasses.fields(ChannelSession)}))
+        return tuple(results[:max(0, min(limit, CHANNEL_PAGE_LIMIT))])
+
+    def channel_entries(
+        self, *, routing_scope: str, key_prefix: str, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> dict[str, str]:
+        routes = self._index().get(routing_scope, {})
+        keys = sorted(key for key in routes if key.startswith(key_prefix))
+        return {key: _entry_text(key, routes[key]) for key in keys[:max(0, min(limit, CHANNEL_PAGE_LIMIT))]}
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         for entries in self._index().values():

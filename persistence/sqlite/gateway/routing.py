@@ -16,6 +16,7 @@ from persistence.sqlite._state.errors import StateDbReplacedError
 from persistence import JsonValue, SessionId, SessionRowMissing
 from persistence.core.artifacts import SessionArtifacts
 from persistence.gateway.routing import (
+    CHANNEL_PAGE_LIMIT, ChannelSession,
     ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport, RecoveredPeerSession,
     TopicAlreadyLinked, TopicBinding, normalize_topic_profile_name,
 )
@@ -24,7 +25,7 @@ from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
 from ..conversation._store.sessions import _own_profile_name
-from ..conversation.sessions import session_record
+from ..conversation.sessions import _json_value, session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
@@ -457,6 +458,54 @@ class SQLiteRoutingRepository:
             rows = holder._read_all(
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
+
+    def list_channel_sessions(
+        self, *, platform: str | None = None, chat_id: str | None = None,
+        thread_id: str | None = None, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> tuple[ChannelSession, ...]:
+        # (source, rowid) can be walked backwards. The existing session_key/started_at
+        # index checks a reset without ranking the entire history or reading any prompt.
+        query = """
+            SELECT s.id AS session_id, s.session_key, s.source, s.profile_name, s.transport_profile,
+                   s.chat_id, s.thread_id, s.chat_type, s.user_id, s.display_name, s.origin_json
+              FROM sessions s WHERE s.session_key IS NOT NULL"""
+        params: list[Any] = []
+        if platform is not None:
+            query += " AND s.source = ?"
+            params.append(platform)
+        if chat_id is not None:
+            query += """ AND COALESCE(s.chat_id, CASE WHEN json_valid(s.origin_json)
+                       THEN CAST(json_extract(s.origin_json, '$.chat_id') AS TEXT) END) = ?"""
+            params.append(chat_id)
+        if thread_id is not None:
+            query += """ AND COALESCE(s.thread_id, CASE WHEN json_valid(s.origin_json)
+                       THEN CAST(json_extract(s.origin_json, '$.thread_id') AS TEXT) END, '') = ?"""
+            params.append(thread_id)
+        query += """
+               AND NOT EXISTS (SELECT 1 FROM sessions newer WHERE newer.session_key = s.session_key
+                               AND (newer.started_at, newer.rowid) > (s.started_at, s.rowid))
+             ORDER BY s.rowid DESC LIMIT ?"""
+        params.append(max(0, min(limit, CHANNEL_PAGE_LIMIT)))
+        with translated():
+            rows = self._store.holder()._read_all(query, params)
+        result = []
+        for row in rows:
+            fields = dict(row)
+            origin = _json_value(fields.pop("origin_json"))
+            result.append(ChannelSession(**fields, origin=origin if isinstance(origin, dict) else None))
+        return tuple(result)
+
+    def channel_entries(
+        self, *, routing_scope: str, key_prefix: str, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> dict[str, str]:
+        # Seek the (scope, session_key) primary key. Treat underscores in IDs literally.
+        with translated():
+            rows = self._store.holder()._read_all(
+                """SELECT session_key, entry_json FROM gateway_routing
+                    WHERE scope = ? AND session_key >= ? AND session_key < ?
+                    ORDER BY session_key LIMIT ?""",
+                (routing_scope, key_prefix, key_prefix + "\U0010ffff", max(0, min(limit, CHANNEL_PAGE_LIMIT))))
+        return {row["session_key"]: row["entry_json"] for row in rows}
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         with translated():

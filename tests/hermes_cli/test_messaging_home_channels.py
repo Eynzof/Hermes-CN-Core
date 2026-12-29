@@ -450,3 +450,153 @@ def test_history_on_a_named_bot_does_not_authorize_a_chat_since_routed_elsewhere
     assert response.json()["detail"]["reasons"]["cron"] == "different_profile"
     assert "home_channel" not in _config(work)["platforms"]["telegram"]
     assert _row(client)["candidates"][0]["reachability"] == UNREACHABLE
+
+
+def test_channel_page_caps_each_platform_and_can_select_an_older_chat(client, homes):
+    root, work = homes
+    _save(work, platforms={"telegram": TELEGRAM})
+    with open_persistence(profile_scope(home=work)) as store:
+        for index in range(250):
+            store.sessions.create(NewSession(
+                f"tg-{index}", "telegram", session_key=f"agent:research:telegram:dm:{index}",
+                chat_id=str(index), display_name=f"DM {index}", system_prompt="large" * 2000,
+            ))
+    _session(work, "research", "discord", "other")
+    _route(root, "research", "route-only")
+    response = client.get(CHANNELS + WORK)
+    assert response.status_code == 200, response.text
+    rows = {r["platform"]: r for r in response.json()["platforms"]}
+    assert len(rows["telegram"]["candidates"]) == 100
+    assert rows["discord"]["candidates"][0]["chat_id"] == "other"
+    assert "0" not in {c["chat_id"] for c in rows["telegram"]["candidates"]}
+    limited = client.get(CHANNELS + WORK + "&platform=telegram&limit=3").json()["platforms"]
+    assert len(limited) == 1 and limited[0]["platform"] == "telegram"
+    assert len(limited[0]["candidates"]) == 3
+    for query in ("&limit=0", "&limit=101", "&platform=../bad"):
+        assert client.get(CHANNELS + WORK + query).status_code == 422
+    assert client.get(CHANNELS + WORK + "&platform=local").status_code == 400
+    response = client.put(HOME + WORK, json={"platform": "telegram", "chat_id": "0"})
+    assert response.status_code == 200, response.text
+    assert response.json()["home_channel"]["name"] == "DM 0"
+    assert _row(client)["home_channel"]["chat_id"] == "0"
+
+
+@pytest.mark.parametrize("thread", [None, "42"])
+def test_active_shared_route_supersedes_a_retired_bot_but_keeps_the_label(client, homes, thread):
+    root, work = homes
+    _primary_routes(root)
+    _session(work, "research", "telegram", "500", thread, transport="oldbot")
+    candidate, = [c for c in _row(client)["candidates"] if (c["chat_id"], c["thread_id"]) == ("500", thread)]
+    assert candidate["name"] == "Group 500" and candidate["reachability"] == SHARED
+    response = client.put(HOME + WORK, json={"platform": "telegram", "chat_id": "500", "thread_id": thread})
+    assert response.status_code == 200, response.text
+    assert response.json()["reachability"] == SHARED
+    assert response.json()["home_channel"]["name"] == "Group 500"
+    _save(root, platforms={"telegram": TELEGRAM}, gateway={"multiplex_profiles": True})
+    assert _row(client)["reachability"] == UNREACHABLE
+
+
+@pytest.mark.parametrize("cohosted", [True, False])
+def test_sessions_only_keeps_profile_preflight_without_live_notices(client, homes, monkeypatch, cohosted):
+    from gateway import run_sessions_only
+    from gateway.run import GatewayRunner
+    from hermes_cli.web_routers import home_channels
+    from hermes_cli.web_server import app
+
+    root, work = homes
+    _primary_routes(root)
+    _session(root, "main", "telegram", "900")
+    if cohosted:
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner.__dict__.update(vars(app.state.gateway_runner))
+        runner._sessions_only = True
+        runner.config = load_gateway_config()
+        runner._primary_profile_name = "default"
+        runner._profile_bot_platforms = {"research": set()}
+        runner.adapters = {}
+        runner._profile_adapters = {"research": {}}
+        monkeypatch.setattr(app.state, "gateway_runner", runner)
+    else:
+        monkeypatch.setattr(run_sessions_only, "owner_is_sessions_only", lambda home: home == root)
+        monkeypatch.setattr(home_channels, "_connected", lambda home: (set(), True))
+        monkeypatch.setattr("hermes_cli.gateway_multiplex_served.recorded_served_profiles", lambda home: ["default"])
+    result = client.put(HOME + WORK, json={"platform": "telegram", "chat_id": "500"})
+    assert result.status_code == 200, result.text
+    assert result.json()["reachability"] == _row(client)["reachability"] == SHARED
+    assert set(_config(work)["platforms"]["telegram"]) == {"home_channel"}
+    direct = client.put(HOME + "?profile=default", json={"platform": "telegram", "chat_id": "900"})
+    assert direct.status_code == 200, direct.text
+    assert direct.json()["reachability"] == {"cron": True, "send_message": True, "notices": False}
+
+
+@pytest.mark.parametrize("rule,field", [("guild_id", "scope_id"), ("user_id", "user_id")])
+def test_home_outside_candidates_keeps_private_routing_identity(client, homes, rule, field):
+    root, _ = homes
+    target = {"platform": "discord", "chat_id": "123", "name": "saved", field: "private-identity"}
+    _save(root, platforms={"discord": {"enabled": True, "token": "owned", "home_channel": target}},
+          gateway={"multiplex_profiles": True, "profile_routes": [
+              {"platform": "discord", "profile": "research", rule: "private-identity", "chat_id": "123"}]})
+    row = _row(client, "discord", query="?profile=default")
+    assert row["candidates"] == []
+    assert row["reachability"] == UNREACHABLE
+    assert row["reasons"]["cron"] == "different_profile"
+    assert "private-identity" not in json.dumps(row)
+    assert set(row["home_channel"]) == {"chat_id", "name", "source", "thread_id"}
+
+
+def test_emoji_label_round_trips_without_allowing_controls_or_invisible_ids(client, homes):
+    from pydantic import ValidationError
+    from hermes_cli.web_routers.home_channels import HomeSelection
+
+    _, work = homes
+    _save(work, platforms={"telegram": TELEGRAM})
+    _session(work, "research", "telegram", "42")
+    body = {"platform": "telegram", "chat_id": "42", "name": "研发团队🧑‍💻"}
+    response = client.put(HOME + WORK, json=body)
+    assert response.status_code == 200, response.text
+    assert _row(client)["home_channel"]["name"] == body["name"]
+    for key, bad in (("name", "bad\u202eabc"), ("name", "a\u2067b"), ("name", "a\x00b"),
+                     ("chat_id", "1\u200d2"), ("thread_id", "1\u200d2")):
+        assert client.put(HOME + WORK, json={**body, key: bad}).status_code == 422
+    with pytest.raises(ValidationError):
+        HomeSelection(**{**body, "name": "broken\ud800"})
+
+
+def test_legacy_read_and_clear_use_the_same_transport_home_alias(client, homes, monkeypatch):
+    from gateway import run
+
+    _, work = homes
+    key = "MOVED_BOT_DESTINATION"
+    monkeypatch.setattr(run, "_home_target_env_var", lambda name: key if name == "feishu" else name.upper() + "_HOME_CHANNEL")
+    (work / ".env").write_text(f"{key}=route-id\n{key}_NAME=Team\n{key}_THREAD_ID=t\nKEEP=1\n", encoding="utf-8")
+    assert _row(client, "feishu")["home_channel"] == {
+        "chat_id": "route-id", "name": "Team", "thread_id": "t", "source": "explicit"}
+    assert client.delete(HOME + WORK + "&platform=feishu").status_code == 200
+    assert (work / ".env").read_text(encoding="utf-8") == "KEEP=1\n"
+
+
+def test_offline_multiplex_opt_out_disallows_borrowing_even_with_exact_route(client, homes):
+    root, work = homes
+    _primary_routes(root)
+    config = _config(root)
+    config["gateway"]["multiplex_profiles"] = False
+    _save(root, **config)
+    _session(work, "research", "telegram", "500", transport="default")
+    selected = next(c for c in _row(client)["candidates"] if c["chat_id"] == "500")
+    assert selected["reachability"] == UNREACHABLE
+    assert client.put(HOME + WORK, json={"platform": "telegram", "chat_id": "500"}).status_code == 409
+    assert _config(work) == {}
+
+
+def test_put_checks_the_exact_topic_even_past_the_browse_limit(client, homes):
+    _, work = homes
+    _save(work, platforms={"telegram": TELEGRAM})
+    with open_persistence(profile_scope(home=work)) as store:
+        for index in range(101):
+            store.sessions.create(NewSession(
+                f"topic-{index}", "telegram", session_key=f"agent:research:telegram:group:-1:{index}",
+                chat_id="-1", thread_id=str(index), display_name=f"Topic {index}",
+            ))
+    response = client.put(HOME + WORK, json={"platform": "telegram", "chat_id": "-1", "thread_id": "0"})
+    assert response.status_code == 200, response.text
+    assert response.json()["home_channel"]["name"] == "Topic 0"

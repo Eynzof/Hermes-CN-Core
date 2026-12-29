@@ -354,7 +354,7 @@ def _messaging_platform_payload(
     return payload
 
 
-def _platform_payloads(scoped_dir: Optional[Path], entries, *, include_live: bool = False) -> list[dict[str, Any]]:
+def _platform_payloads(scoped_dir: Optional[Path], entries, *, include_live: bool = True) -> list[dict[str, Any]]:
     """Payloads for ``entries``; call inside ``_profile_scope`` (load_env honors the
     HERMES_HOME contextvar; the gateway status readers do not, hence the explicit path)."""
     env_on_disk = load_env()
@@ -1072,7 +1072,7 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                 "signature": signature,
                 "env_path": str(get_env_path()),
                 "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
-                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog(), include_live=True),
+                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
             }
         # Catalog platforms this profile can add: picking one installs it (POST below). [CN-fork] P-121: this may
         # download the catalog, so it runs after the process-wide lock is released. P-125: never when frozen.
@@ -1413,7 +1413,7 @@ async def test_messaging_platform(platform_id: str, profile: Optional[str] = Non
         with _profile_scope(profile) as scoped_dir:
             entry = _require_platform(platform_id)
             authz_env = _platform_authz_env_names(platform_id)
-            payload = _platform_payloads(scoped_dir, [entry])[0]
+            payload = _platform_payloads(scoped_dir, [entry], include_live=False)[0]
             posture = None
             if payload["state"] == "connected":
                 # Still inside the profile scope: load_env()/load_config()/PairingStore

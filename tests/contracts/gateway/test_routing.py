@@ -827,3 +827,22 @@ def test_resume_route_falls_back_to_the_column_and_reads_a_json_config():
     assert resume_route(None, model="m1", billing_provider="nous") == ("m1", GatewayRuntime(provider="nous"))
     assert resume_route('{"model": "m2"}', model="m1") == ("m2", GatewayRuntime())
     assert resume_route("not json", model="m1") == ("m1", GatewayRuntime())
+
+
+def test_channel_browse_limits_each_source_and_scopes_the_routing_index(backend, scope_a):
+    store = backend.open(scope_a)
+    for sid, platform in (("1", "telegram"), ("2", "telegram"), ("3", "discord")):
+        key = f"agent:main:{platform}:dm:{sid}"
+        store.sessions.create(_new(sid, platform, chat_id=sid, session_key=key, display_name="Room " + sid))
+        store.routing.upsert_routing_entry(key, _entry(key, sid))
+    assert [r.session_id for r in store.routing.list_channel_sessions(limit=1)] == ["3"]
+    assert [r.session_id for r in store.routing.list_channel_sessions(platform="telegram", limit=1)] == ["2"]
+    row, = store.routing.list_channel_sessions(platform="telegram", chat_id="1", limit=1)
+    assert row.session_id == "1" and row.display_name == "Room 1"
+    assert not store.routing.list_channel_sessions(platform="discord", chat_id="1")
+    assert not store.routing.list_channel_sessions(limit=0)
+    prefix = "agent:main:telegram:"
+    store.routing.upsert_routing_entry("agent:main~:telegram:dm:0", "{}")
+    keys = list(store.routing.channel_entries(routing_scope="", key_prefix=prefix, limit=1))
+    assert len(keys) == 1 and keys[0].startswith(prefix)
+    assert not store.routing.channel_entries(routing_scope="another", key_prefix=prefix)

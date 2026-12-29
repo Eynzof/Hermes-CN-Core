@@ -23,10 +23,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BARE_BILLING_PROVIDERS",
+    "CHANNEL_PAGE_LIMIT",
     "END_REASON_SUPERSEDED_BY_REPAIR",
     "ORPHAN_ADOPTION_MAX_GAP_S",
     "PEER_RESET_END_REASONS",
     "TOPIC_SCHEMA_META_KEY",
+    "ChannelSession",
     "GatewayRuntime",
     "NeverActivePrune",
     "NeverActiveSession",
@@ -92,6 +94,26 @@ class TopicBinding:
     managed_mode: str
     linked_at: float
     updated_at: float
+
+
+CHANNEL_PAGE_LIMIT = 100
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelSession:
+    """The routing identity of a conversation, without its transcript, model or prompt."""
+
+    session_id: SessionId
+    session_key: str
+    source: str
+    profile_name: Optional[str]
+    transport_profile: Optional[str]
+    chat_id: Optional[str]
+    thread_id: Optional[str]
+    chat_type: Optional[str]
+    user_id: Optional[str]
+    display_name: Optional[str]
+    origin: Mapping[str, JsonValue] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +352,20 @@ class RoutingRepository(Protocol):
 
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         """``routing_scope``'s index as ``{session_key: entry_json}``, the text as stored."""
+        ...
+
+    def list_channel_sessions(
+        self, *, platform: str | None = None, chat_id: str | None = None,
+        thread_id: str | None = None, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> tuple[ChannelSession, ...]:
+        """Newest inserted keyed sessions first, one per key. Apply filters before the limit
+        (clamped to 0..CHANNEL_PAGE_LIMIT). An empty thread id selects unthreaded sessions."""
+        ...
+
+    def channel_entries(
+        self, *, routing_scope: str, key_prefix: str, limit: int = CHANNEL_PAGE_LIMIT,
+    ) -> dict[str, str]:
+        """A bounded slice of the routing index under one profile/platform prefix, in key order."""
         ...
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:

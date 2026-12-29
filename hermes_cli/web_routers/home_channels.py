@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Annotated, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from gateway.channel_directory import SessionChannel, profile_session_channels
 from gateway.config import (
@@ -24,6 +24,7 @@ from hermes_cli.web_routers.messaging import _apply_platform_live, _current_plat
 from hermes_cli.web_server_messaging import _messaging_platform_catalog
 from hermes_cli.web_server_profiles import _is_current_profile, _profile_scope, _resolve_profile_dir
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
+from persistence.gateway.routing import CHANNEL_PAGE_LIMIT
 
 if TYPE_CHECKING:
     from cron.scheduler_preflight import SharedRouteAdapters
@@ -43,8 +44,12 @@ class HomeSelection(BaseModel):
 
     @field_validator("chat_id", "thread_id", "name")
     @classmethod
-    def literal(cls, value: Optional[str]) -> Optional[str]:
-        if value is not None and (value.strip() != value or not value.isprintable() or "${" in value):
+    def literal(cls, value: Optional[str], info: ValidationInfo) -> Optional[str]:
+        if value is None:
+            return None
+        # ZWJ joins emoji in display names. IDs must remain printable byte-for-byte.
+        visible = value.replace("\u200d", "") if info.field_name == "name" else value
+        if not visible or visible.strip() != visible or not visible.isprintable() or "${" in value:
             raise ValueError("Expected a literal channel identifier or label")
         return value
 
@@ -69,8 +74,10 @@ def _labels() -> dict[str, str]:
 
 
 def _legacy_home(name: str, env: dict) -> dict:
-    from gateway.platform_registry import platform_registry
-    declared = getattr(platform_registry.get(name), "cron_deliver_env_var", "")
+    if not env:
+        return {}
+    from gateway.run import _home_target_env_var
+    declared = _home_target_env_var(name)
     keys = home_env_targets(name, declared)
     for key in sorted(keys, key=lambda k: (k != declared, k != name.upper() + "_HOME_CHANNEL", k)):
         if env.get(key):
@@ -97,7 +104,7 @@ def _homes(home: Path, labels: dict, config: GatewayConfig) -> dict:
             target = block["home_channel"]
         else:
             target = effective.get(platform) or _legacy_home(platform, env)
-        homes[platform] = _public_home(target)
+        homes[platform] = target
     return homes
 
 
@@ -123,23 +130,27 @@ def _connected(home: Path) -> tuple[set[str], bool]:
     return online, live.running
 
 
-def _primary_bots(primary: Path, profile: str) -> set[str]:
+def _primary_bots(primary: Path, profile: str, *, sessions_only: bool) -> set[str]:
     from agent.runtime_scope import bind_state, scope_for_profile
     from hermes_cli.gateway_multiplex_served import recorded_served_profiles
     from hermes_cli.profiles import profile_is_standalone
 
     if profile_is_standalone(get_hermes_home()):
         return set()
-    served = recorded_served_profiles(primary)
-    if served is not None and profile not in served:
-        return set()
-    connected, running = _connected(primary)
-    if running:
-        return connected
+    if not sessions_only:
+        served = recorded_served_profiles(primary)
+        if served is not None and profile not in served:
+            return set()
+        connected, running = _connected(primary)
+        if running:
+            return connected
     # Offline configuration preview only. Do not install/hydrate the primary's plugins
     # or expose its credentials, platform list or any foreign route to the caller.
     with bind_state(scope_for_profile(primary), hydrate_secrets=False, terminal=False):
-        return {p.value for p in load_gateway_config(strict=True).get_connected_platforms()}
+        config = load_gateway_config(strict=True)
+        if config.multiplex_profiles is False:
+            return set()
+        return {p.value for p in config.get_connected_platforms()}
 
 
 @dataclass
@@ -158,6 +169,7 @@ class _Delivery:
     @classmethod
     def read(cls, home: Path, primary: Path, profile: str, runner):
         from cron.scheduler_preflight import SharedRouteAdapters, _primary_route_tables_for_current_home, _primary_routes
+        from gateway.run_sessions_only import owner_is_sessions_only, runner_sessions_only
         from hermes_cli.profiles import profile_is_standalone
 
         config = load_gateway_config(strict=True)
@@ -166,7 +178,9 @@ class _Delivery:
         own_routes, dispatch = _primary_route_tables_for_current_home()
         routes = [r for r in own_routes if r.bot_profile is None and r.profile == profile]
         shared = SharedRouteAdapters({}, routes, dispatch_routes=dispatch)
-        if hasattr(runner, "_shared_bot_target_allowed"):
+        hosted = hasattr(runner, "_shared_bot_target_allowed")
+        sessions_only = runner_sessions_only(runner) or (not hosted and owner_is_sessions_only(primary if routes else home))
+        if hosted and not sessions_only:
             primary_name = runner._primary_profile_name or "default"
             own = runner.adapters if profile == primary_name else runner._profile_adapters.get(profile, {})
             online = {p.value for p in own.copy() if p != Platform.LOCAL}
@@ -174,8 +188,8 @@ class _Delivery:
             bots = {p.value for p in runner.adapters.copy()} if primary_name == "default" and routes else set()
         else:
             runner = None
-            online, _ = _connected(home)
-            bots = _primary_bots(primary, profile) if routes else set()
+            online = set() if sessions_only else _connected(home)[0]
+            bots = _primary_bots(primary, profile, sessions_only=sessions_only) if routes else set()
         owned.update(online)
         owner_routes = config.profile_routes or []
         if owned and home != primary and not profile_is_standalone(home):
@@ -184,19 +198,27 @@ class _Delivery:
             owner_routes = _primary_routes(primary, strict_managed=True)
         return cls(profile, config, configured, owned, online, bots, routes, owner_routes, shared, runner)
 
-    def routed_channels(self):
+    def routed_channels(self, platforms):
         for route in self.routes:
+            if route.platform not in platforms or route.platform in self.owned:
+                continue
             chat = route.chat_id or (route.user_id if route.platform == "telegram" else None)
-            if chat and route.platform not in self.owned:
-                channel = SessionChannel(route.platform, chat, route.thread_id, chat, "route", None, "default")
-                if self._matches(channel):
-                    yield channel
+            if chat:
+                yield SessionChannel(route.platform, chat, route.thread_id, chat, "route", None, "default")
 
-    def _matches(self, channel: SessionChannel) -> bool:
+    def current_transport(self, channel: SessionChannel) -> SessionChannel:
+        # A retired bot may own the history. Let a winning route take over delivery,
+        # including topics covered by a chat-scoped rule. A dropped owned bot stays fenced.
+        if (channel.platform not in self.owned and channel.transport_profile not in (None, "default")
+                and self.route_serves(channel)):
+            return replace(channel, transport_profile="default")
+        return channel
+
+    def route_serves(self, channel: SessionChannel) -> bool:
         return self.shared.serves(channel.platform, {"chat_id": channel.chat_id, "thread_id": channel.thread_id})
 
     def _shared_access(self, channel: SessionChannel) -> dict:
-        if channel.transport_profile not in (None, "default") or not self._matches(channel):
+        if channel.transport_profile not in (None, "default") or not self.route_serves(channel):
             return _unavailable("no_matching_route")
         if channel.platform not in self.primary_bots:
             return _unavailable("primary_bot_unavailable")
@@ -236,25 +258,44 @@ class _Delivery:
         return _access(**blocked)
 
 
-def _candidates(home: Path, primary: Path, delivery: _Delivery, labels: dict) -> dict:
+def _candidates(
+    home: Path, primary: Path, delivery: _Delivery, labels: dict, *,
+    limit: int = CHANNEL_PAGE_LIMIT, selection: HomeSelection | None = None,
+) -> dict:
     result = {platform: {} for platform in labels}
-    for channel in profile_session_channels(home, delivery.profile, primary):
-        if channel.platform in labels:
-            result[channel.platform].setdefault((channel.chat_id, channel.thread_id), channel)
-    for channel in delivery.routed_channels():
-        if channel.platform in labels:
-            result[channel.platform].setdefault((channel.chat_id, channel.thread_id), channel)
+    wanted = (selection.chat_id, selection.thread_id) if selection else None
+    history = profile_session_channels(
+        home, delivery.profile, primary, labels.keys(), limit=limit,
+        chat_id=selection.chat_id if selection else None,
+        thread_id=(selection.thread_id or "") if selection else None,
+    )
+    for channel in history:
+        key = channel.chat_id, channel.thread_id
+        bucket = result[channel.platform]
+        if (wanted is None or key == wanted) and len(bucket) < limit:
+            bucket.setdefault(key, delivery.current_transport(channel))
+    for route in delivery.routed_channels(labels):
+        key = route.chat_id, route.thread_id
+        bucket = result[route.platform]
+        if (wanted is not None and key != wanted) or key in bucket or len(bucket) >= limit:
+            continue
+        if delivery.route_serves(route):
+            bucket[key] = route
     return result
 
 
 def _row(platform: str, label: str, current: dict | None, channels: dict, delivery: _Delivery) -> dict:
     selected = None
-    if current:
-        key = current["chat_id"], current["thread_id"]
-        selected = channels.get(key) or SessionChannel(platform, *key, current["name"], "home", None, None)
+    public = _public_home(current)
+    if public and current:
+        key = public["chat_id"], public["thread_id"]
+        selected = channels.get(key) or SessionChannel(
+            platform, *key, public["name"], "home", None, None,
+            user_id=str(current.get("user_id") or "") or None, scope_id=str(current.get("scope_id") or "") or None,
+        )
     candidates = [{"chat_id": c.chat_id, "thread_id": c.thread_id, "name": c.name, "chat_type": c.chat_type,
                    "session_id": c.session_id, **delivery.access(c)} for c in channels.values()]
-    return {"platform": platform, "name": label, "home_channel": current, "candidates": candidates,
+    return {"platform": platform, "name": label, "home_channel": public, "candidates": candidates,
             **delivery.access(selected)}
 
 
@@ -265,14 +306,18 @@ def _prepare(profile: str | None) -> None:
     _load_platforms_unlocked(profile)
 
 
-def _list_channels(profile: str | None, runner) -> dict:
+def _list_channels(profile: str | None, runner, platform: str | None, limit: int) -> dict:
     _prepare(profile)
     with _profile_scope(profile):
         home, primary = get_hermes_home(), get_default_hermes_root()
         name = profile_name_for_home(home) or "default"
         labels = _labels()
+        if platform is not None:
+            if platform not in labels:
+                raise HTTPException(400, detail={"code": "invalid_platform"})
+            labels = {platform: labels[platform]}
         delivery = _Delivery.read(home, primary, name, runner)
-        channels = _candidates(home, primary, delivery, labels)
+        channels = _candidates(home, primary, delivery, labels, limit=limit)
         current = _homes(home, labels, delivery.config)
         return {"profile": name, "platforms": [
             _row(pid, label, current[pid], channels[pid], delivery) for pid, label in labels.items()
@@ -280,7 +325,7 @@ def _list_channels(profile: str | None, runner) -> dict:
 
 
 def _selection(body: HomeSelection, home: Path, primary: Path, delivery: _Delivery) -> tuple[dict, dict]:
-    channels = _candidates(home, primary, delivery, {body.platform: {}})
+    channels = _candidates(home, primary, delivery, {body.platform: {}}, selection=body)
     channel = channels[body.platform].get((body.chat_id, body.thread_id))
     if channel is None:
         raise HTTPException(403, detail={"code": "unknown_channel"})
@@ -319,9 +364,15 @@ def _save_channel(profile: str | None, platform: str, body: HomeSelection | None
 
 
 @router.get("/api/messaging/channels")
-async def get_messaging_channels(request: Request, profile: str | None = None):
+async def get_messaging_channels(
+    request: Request, profile: str | None = None,
+    platform: Annotated[str | None, Query(pattern=_PLATFORM)] = None,
+    limit: Annotated[int, Query(ge=1, le=CHANNEL_PAGE_LIMIT)] = CHANNEL_PAGE_LIMIT,
+):
     with http_failure("Home channel lookup failed", 503, detail="Channel lookup unavailable"):
-        return await asyncio.to_thread(_list_channels, profile, getattr(request.app.state, "gateway_runner", None))
+        return await asyncio.to_thread(
+            _list_channels, profile, getattr(request.app.state, "gateway_runner", None), platform, limit,
+        )
 
 
 @router.put("/api/messaging/home-channel")

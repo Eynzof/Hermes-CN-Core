@@ -8633,6 +8633,65 @@
         "title": "BrowserProgressPayload",
         "type": "object"
       },
+      "CanonicalActiveTurn": {
+        "additionalProperties": false,
+        "properties": {
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Id"
+          },
+          "segment": {
+            "title": "Segment",
+            "type": "integer"
+          },
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/CanonicalRunningTool"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "turn_id",
+          "admission_id",
+          "segment",
+          "attempt",
+          "offset",
+          "text",
+          "truncated",
+          "tools"
+        ],
+        "title": "CanonicalActiveTurn",
+        "type": "object"
+      },
       "CanonicalApprovalParams": {
         "additionalProperties": false,
         "properties": {
@@ -9883,6 +9942,78 @@
         "title": "CanonicalEventsResult",
         "type": "object"
       },
+      "CanonicalForkLocalParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "request_id"
+        ],
+        "title": "CanonicalForkLocalParams",
+        "type": "object"
+      },
+      "CanonicalForkLocalResult": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "parent_session_id": {
+            "title": "Parent Session Id",
+            "type": "string"
+          },
+          "source": {
+            "const": "gui",
+            "title": "Source",
+            "type": "string"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "session_surface_mode": {
+            "const": "local",
+            "title": "Session Surface Mode",
+            "type": "string"
+          },
+          "copied_messages": {
+            "title": "Copied Messages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "parent_session_id",
+          "source",
+          "profile",
+          "session_surface_mode",
+          "copied_messages"
+        ],
+        "title": "CanonicalForkLocalResult",
+        "type": "object"
+      },
       "CanonicalGroupsPeerInviteParams": {
         "additionalProperties": false,
         "properties": {
@@ -10350,6 +10481,23 @@
             ],
             "default": null,
             "title": "Display Kind"
+          },
+          "display_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Text"
+          },
+          "display_truncated": {
+            "default": false,
+            "title": "Display Truncated",
+            "type": "boolean"
           }
         },
         "required": [
@@ -11151,6 +11299,25 @@
         "title": "CanonicalRoomCreateParams",
         "type": "object"
       },
+      "CanonicalRunningTool": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "tool_id": {
+            "title": "Tool Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "tool_id"
+        ],
+        "title": "CanonicalRunningTool",
+        "type": "object"
+      },
       "CanonicalSessionHandle": {
         "additionalProperties": false,
         "properties": {
@@ -11435,6 +11602,24 @@
               }
             ],
             "default": null
+          },
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
           },
           "source": {
             "title": "Source",
@@ -11971,6 +12156,35 @@
       "CanonicalSnapshot": {
         "additionalProperties": false,
         "properties": {
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
+          },
+          "active_turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalActiveTurn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "session_id": {
             "title": "Session Id",
             "type": "string"
@@ -12369,6 +12583,24 @@
               }
             ],
             "default": null
+          },
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
           },
           "desktop_protocol": {
             "const": "hermes-gateway-v1",
@@ -12991,6 +13223,64 @@
           "voice_stopped"
         ],
         "title": "CanonicalVoiceStopped",
+        "type": "object"
+      },
+      "CanonicalWatchParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "profiles": {
+            "anyOf": [
+              {
+                "const": "all",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profiles"
+          }
+        },
+        "title": "CanonicalWatchParams",
+        "type": "object"
+      },
+      "CanonicalWatchResult": {
+        "additionalProperties": false,
+        "properties": {
+          "watching": {
+            "title": "Watching",
+            "type": "boolean"
+          },
+          "seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Seq"
+          }
+        },
+        "required": [
+          "watching"
+        ],
+        "title": "CanonicalWatchResult",
         "type": "object"
       },
       "CapabilityEntry": {
@@ -27573,6 +27863,18 @@
             "default": null,
             "title": "Display Text"
           },
+          "display_truncated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Truncated"
+          },
           "notification_category": {
             "anyOf": [
               {
@@ -41282,6 +41584,24 @@
           "status": {
             "$ref": "#/components/schemas/LiveSessionStatus"
           },
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
+          },
           "title": {
             "title": "Title",
             "type": "string"
@@ -43097,6 +43417,24 @@
             "title": "Stored Session Id",
             "type": "string"
           },
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
+          },
           "desktop_contract": {
             "anyOf": [
               {
@@ -44451,6 +44789,24 @@
             "default": "",
             "title": "Stored Session Id",
             "type": "string"
+          },
+          "session_surface_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "live_im",
+                  "detached",
+                  "read_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Surface Mode"
           },
           "desktop_contract": {
             "anyOf": [
@@ -47019,6 +47375,58 @@
           }
         },
         "title": "SessionWorktreesResult",
+        "type": "object"
+      },
+      "SessionsActivityItem": {
+        "additionalProperties": false,
+        "properties": {
+          "target_session_id": {
+            "title": "Target Session Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "needs_human",
+              "idle",
+              "detached"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_session_id",
+          "state"
+        ],
+        "title": "SessionsActivityItem",
+        "type": "object"
+      },
+      "SessionsActivityPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SessionsActivityItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile",
+          "seq",
+          "items"
+        ],
+        "title": "SessionsActivityPayload",
         "type": "object"
       },
       "SessionsChangedPayload": {
@@ -57500,6 +57908,24 @@
       }
     },
     {
+      "name": "session.fork_local",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalForkLocalParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalForkLocalResult"
+        }
+      }
+    },
+    {
       "name": "session.info",
       "summary": "Frozen launch policy projection of one local session.",
       "params": [
@@ -57712,6 +58138,42 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SessionWorktreesResult"
+        }
+      }
+    },
+    {
+      "name": "sessions.unwatch",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/Params"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalWatchResult"
+        }
+      }
+    },
+    {
+      "name": "sessions.watch",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalWatchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalWatchResult"
         }
       }
     },
@@ -58929,6 +59391,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/SessionUsagePayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "sessions.activity",
+      "summary": "A watched session changed state.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/SessionsActivityPayload"
           }
         }
       ]

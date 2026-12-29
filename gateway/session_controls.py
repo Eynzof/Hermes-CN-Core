@@ -123,7 +123,7 @@ def _log_storage_failure(profile, method, session_id, exc: sqlite3.Error | Persi
 # ``session.detach end_reason``: a short snake_case label, stored verbatim as ``sessions.end_reason``.
 _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 # Verbs whose param sets are closed and never carried a ``profile`` key.
-_PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
+_PROFILE_IMPLICIT = frozenset({'session.fork_local', 'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
                                'session.interrupt', 'session.retry_now', 'session.events.since', 'session.mutate', 'session.stats',
@@ -254,7 +254,8 @@ class AuthorityConnection:
         from hermes_cli.profiles import profile_matches_home
         if profile_matches_home(profile, Path(self.authority.profile_id)):
             return None
-        if not self.host_scoped:
+        if (not self.host_scoped or not self.actor.capabilities
+                or self.actor.profile_id != self.authority.profile_id):
             raise AuthorityRefusal('profile_mismatch')
         registry = getattr(getattr(self.authority, 'runner', None), 'session_authorities', None)
         for sibling in (registry or ()):
@@ -313,6 +314,11 @@ class AuthorityConnection:
                     'session.interrupt': self.interrupt, 'session.retry_now': self.retry_now, 'session.events.since': self.events_since,
                     'approval.respond': self.respond, 'approval.save_rule': self.save_rule,
                     'clarify.respond': self.respond_clarify}
+        from gateway.live_sessions import activity
+        from gateway.live_sessions.fork import fork_local
+        handlers['session.fork_local'] = partial(fork_local, self)
+        handlers['sessions.watch'] = partial(activity.watch, self)
+        handlers['sessions.unwatch'] = partial(activity.unwatch, self)
         from gateway.session_busy_controls import handlers as busy_handlers
         handlers.update(busy_handlers(self))
         from gateway.session_queued_controls import handlers as queued_handlers
@@ -336,7 +342,6 @@ class AuthorityConnection:
         from gateway.session_teammate_waits import handlers as teammate_wait_handlers
         handlers.update(teammate_wait_handlers(self))
         from gateway.session_images import attach_bytes
-        from functools import partial
         handlers['image.attach_bytes'] = partial(attach_bytes, self)
         from gateway.session_complete_path import complete_path
         handlers['complete.path'] = partial(complete_path, self)
@@ -393,7 +398,8 @@ class AuthorityConnection:
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 4001, 'message': exc.reason, 'data': _refusal_data(exc)}}
         profile = params.get('profile')
-        if isinstance(profile, str) and profile:
+        # A watch belongs to the socket, even when its selector names just one sibling.
+        if isinstance(profile, str) and profile and method != 'sessions.watch':
             try:
                 routed = self._sibling_for(profile)
             except AuthorityRefusal as exc:
@@ -431,7 +437,8 @@ class AuthorityConnection:
         original_params = dict(params)
         contract = contract or METHODS.get(method)
         authority = self.authority
-        if (isinstance(ref.session_id, str) and ref.session_id and not getattr(authority, 'retiring', False)
+        if (method != 'session.fork_local' and isinstance(ref.session_id, str)
+                and ref.session_id and not getattr(authority, 'retiring', False)
                 and ref.profile_id == getattr(authority, 'profile_id', None)
                 and ref.session_id not in getattr(authority, 'sessions', {ref.session_id: None})):
             # A first read of a session recovery never restored: its compression catch-up (#140060)
@@ -864,7 +871,9 @@ class AuthorityConnection:
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+        from gateway.live_sessions.projection import surface_mode
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
+                'session_surface_mode': surface_mode(live), 'active_turn': snapshot.active_turn,
                 **await _resume_transcript(self.authority, ref, snapshot, history, omit), **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'authority_epoch': snapshot.handle.authority_epoch,
@@ -1207,6 +1216,8 @@ class AuthorityConnection:
             params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
 
     async def close(self):
+        from gateway.live_sessions import activity
+        activity.close(self)
         from gateway.session_llm_oneshot import forget
         forget(self)  # nobody is left to read its one-shot replies: cancel them before any await
         if not (self._siblings or self.subscriptions or self.handed_back):

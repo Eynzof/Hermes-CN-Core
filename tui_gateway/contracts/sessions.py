@@ -5,6 +5,8 @@ listing/browsing stored rows, spawn-tree snapshots, event replay and the statele
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
@@ -305,6 +307,7 @@ class SessionActiveItem(Result):
     source: str | None = None
     started_at: float
     status: LiveSessionStatus
+    session_surface_mode: Literal['local', 'live_im', 'detached', 'read_only'] | None = None
     title: str
 
 

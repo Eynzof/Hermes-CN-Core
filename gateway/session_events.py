@@ -45,6 +45,8 @@ class SessionEvents:
         # seals share its ``turn_id`` (tui_gateway/stream_segments.py). Read and advanced only under
         # ``lock``, by ``SessionAuthority._stamp_claim`` and ``SessionAuthority.publish_execution``.
         self.turn_segments = None
+        self.activity = None
+        self.activity_state = 'idle'
         # Synchronous same-thread recipients (API run projections): unlike fanout peers they
         # cannot lose a frame to a detach that races the writer thread.
         self.observers = set()
@@ -80,6 +82,14 @@ class SessionEvents:
             else:
                 progress['omitted'] = progress.get('omitted', 0) + 1
         progress['at'] = now
+
+    def active_tools(self, generation, limit):
+        """Bounded public status, never arguments or results. Caller holds the event lock."""
+        from itertools import islice
+        if not self._progress or self._progress['generation'] != generation:
+            return []
+        return [{'tool_id': key[:128], 'name': name[:128]}
+                for key, name in islice(self._progress['tools'].items(), limit)]
 
     def progress_for(self, generation):
         """``{"tool", "progress_at"}`` for *generation*'s execution: the newest open tool call
@@ -190,6 +200,8 @@ class SessionEvents:
                 return {'jsonrpc': '2.0', 'method': 'event', 'params': {
                     'type': 'session.replay_gap', 'session_id': session_id,
                     'payload': {'replay_epoch': self.epoch, 'latest_seq': self.sequence}}}
+            if self.activity is not None and event_type not in event_replay.STREAMING_EVENT_TYPES:
+                self.activity.update(event_type, payload, frame_params.get('admission_id'))
             delivered = self.fanout.write(frame, overflow=overflow)
             for observer in tuple(self.observers):
                 try:

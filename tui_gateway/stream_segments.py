@@ -25,7 +25,10 @@ def _utf16_len(text: str) -> int:
 class TurnSegments:
     """The segment cursor of one turn: created at ``message.start``, advanced by every delta and seal."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, keep_prefix: bool = False) -> None:
+        self.keep_prefix = keep_prefix
+        self.prefix = ""
+        self.truncated = False
         self.turn_id = uuid.uuid4().hex
         self.segment = 0
         self.attempt: int | None = None
@@ -38,16 +41,22 @@ class TurnSegments:
         # An IM retry replaces the failed prefix within the same turn and segment.
         if attempt is not None and attempt != self.attempt:
             self.attempt = attempt
-            self.offset = 0
+            self.offset, self.prefix, self.truncated = 0, "", False
         stamp = {"turn_id": self.turn_id, "segment": self.segment, "offset": self.offset}
         if isinstance(text, str):
             self.offset += _utf16_len(text)
+            if self.keep_prefix and not self.truncated:
+                # At most 16 KiB of UTF-8, without splitting a code point. The cursor still
+                # advances over the omitted suffix for JS replay deduplication.
+                remaining = 4096 - len(self.prefix)
+                self.prefix += text[:remaining]
+                self.truncated = len(text) > remaining
         return stamp
 
     def seal(self) -> dict[str, Any]:
         stamp = {"turn_id": self.turn_id, "segment": self.segment}
         self.segment += 1
-        self.offset = 0
+        self.offset, self.prefix, self.truncated = 0, "", False
         return stamp
 
 

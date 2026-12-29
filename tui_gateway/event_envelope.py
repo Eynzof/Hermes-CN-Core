@@ -232,3 +232,10 @@ def reset_turn_state() -> None:
     """Test hook."""
     with _lock:
         _open_turns.clear()
+
+
+def activity_frame(payload: dict) -> dict:
+    """A sidebar notice has no session_id. Desktop routes that field to a single pane."""
+    from tui_gateway.contracts.registry import check_payload
+    check_payload("sessions.activity", payload)
+    return {"jsonrpc": "2.0", "method": "event", "params": {"type": "sessions.activity", "payload": payload}}

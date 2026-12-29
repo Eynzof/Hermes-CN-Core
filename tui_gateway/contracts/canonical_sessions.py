@@ -109,6 +109,8 @@ class CanonicalPendingAdmission(AdmissionStatus):
     automation: bool | None = None
     #: ``hidden``: model-facing text (a widget intent, a goal control) no client shows as a user bubble.
     display_kind: Literal['hidden'] | None = None
+    display_text: str | None = None
+    display_truncated: bool = False
 
 
 class CanonicalPendingPrompt(Result):
@@ -136,6 +138,7 @@ class CanonicalPendingPrompt(Result):
 
 
 class CanonicalSnapshotInfo(SessionInventoryFields):
+    session_surface_mode: Literal['local', 'live_im', 'detached', 'read_only'] | None = None
     desktop_protocol: Literal['hermes-gateway-v1']
     source: str | None = None
     model: str | None = None
@@ -168,7 +171,47 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     config_warning: str | None = None
 
 
+class CanonicalRunningTool(Result):
+    name: str
+    tool_id: str
+
+
+class CanonicalActiveTurn(Result):
+    turn_id: str
+    admission_id: str | None
+    segment: int
+    attempt: int
+    offset: int
+    text: str
+    truncated: bool
+    tools: list[CanonicalRunningTool]
+
+
+class CanonicalForkLocalParams(CanonicalSessionParams):
+    request_id: str
+
+
+class CanonicalForkLocalResult(Result):
+    session_id: str
+    parent_session_id: str
+    source: Literal['gui']
+    profile: str
+    session_surface_mode: Literal['local']
+    copied_messages: int
+
+
+class CanonicalWatchParams(ProfileParams):
+    profiles: Literal['all'] | None = None
+
+
+class CanonicalWatchResult(Result):
+    watching: bool
+    seq: int | None = None
+
+
 class CanonicalSnapshot(Result):
+    session_surface_mode: Literal['local', 'live_im', 'detached', 'read_only'] | None = None
+    active_turn: CanonicalActiveTurn | None = None
     session_id: str
     stored_session_id: str
     messages: list[TranscriptMessage]
@@ -398,6 +441,9 @@ class CanonicalEventsResult(Result):
 
 
 for _name, _params, _result in (
+    ('session.fork_local', CanonicalForkLocalParams, CanonicalForkLocalResult),
+    ('sessions.watch', CanonicalWatchParams, CanonicalWatchResult),
+    ('sessions.unwatch', Params, CanonicalWatchResult),
     ('session.create', CanonicalCreateParams, CanonicalSnapshot),
     ('session.resume', CanonicalResumeParams, CanonicalSnapshot),
     ('session.list', CanonicalListParams, CanonicalListResult),

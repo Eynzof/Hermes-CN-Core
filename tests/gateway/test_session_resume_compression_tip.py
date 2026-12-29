@@ -15,6 +15,7 @@ def _attach_snapshot(owner_ref):
     return SimpleNamespace(
         subscription_id='sub',
         history=(),
+        active_turn=None,
         pending=(),
         prompts=(),
         replay_epoch='e',
@@ -64,3 +65,4 @@ async def test_session_resume_still_remaps_legacy_cli_source(monkeypatch):
     result = await connection.resume(SessionRef('fixture', tip_id), {})
     assert resolved == [tip_id]
     assert result['session_id'] == owner_id
+    assert result['active_turn'] is None

@@ -31,6 +31,24 @@ _MOA_KEYS = {"moa.reference": {"moa_index": "index", "moa_count": "count"},
              "moa.aggregating": {}}
 
 
+def wire_observer(turn, agent) -> dict:
+    """Only tool generation is missing from IM's existing correlated tool callbacks.
+
+    Never install the local reasoning, print or window sinks: they change provider
+    behavior or give a messaging turn capabilities belonging to a local viewer.
+    """
+    authority, sid, _ = turn._approval_owner
+
+    def generating(name):
+        live = authority.sessions.get(sid)
+        if live is not None and live.event_stream.has_subscribers():
+            turn._publish_execution("tool.generating", {"name": str(name or "")[:128]})
+
+    previous = {"tool_gen_callback": getattr(agent, "tool_gen_callback", None)}
+    agent.tool_gen_callback = generating
+    return previous
+
+
 def wire(turn, agent) -> dict:
     """Install this turn's local-viewer sinks on ``agent``; returns what ``restore`` needs."""
     previous = {name: getattr(agent, name, None) for name in _TURN_ATTRS}

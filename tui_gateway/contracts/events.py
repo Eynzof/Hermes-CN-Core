@@ -184,6 +184,7 @@ class MessageStartPayload(Payload):
     fallback_from: FallbackFrom | None = None
     display_kind: str | None = None
     display_text: str | None = None
+    display_truncated: bool | None = None
     notification_category: str | None = None
     text: str | None = None
     #: ``stream_segments.TurnSegments`` identity of the prompt turn; a client that sees the same id again is
@@ -982,6 +983,20 @@ class SessionsChangedPayload(OpenPayload):
     changes: list[ProfileSessionsChangePayload] | None = None
     full_refresh: bool | None = None
     broadcast_id: str | None = None
+
+
+class SessionsActivityItem(Payload):
+    target_session_id: str
+    state: Literal["running", "needs_human", "idle", "detached"]
+
+
+class SessionsActivityPayload(Payload):
+    profile: str
+    seq: int
+    items: list[SessionsActivityItem]
+
+
+event("sessions.activity", SessionsActivityPayload, doc="A watched session changed state.")
 
 
 class ProjectsChangedPayload(OpenPayload):

@@ -50,6 +50,42 @@ def test_global_is_the_owning_profiles_default_and_not_a_session_override(sessio
     assert not (server._hermes_home / "config.yaml").exists()
 
 
+def test_global_switch_refreshes_only_unpinned_sessions_in_its_profile(sessions):
+    import threading
+
+    session, _, events = sessions
+    session.update(history_lock=threading.Lock(), attached_images=[])
+    agent = attach(session)
+    server._sessions["lazy"] = {"session_key": "lazy", "profile_home": session["profile_home"],
+                                "cwd": session["cwd"], "history": []}
+    events.clear()
+    call("config.set", session_id="s", key="swarm", value="zerg", scope="global")
+    assert agent.swarm_mode.level_name() == "zerg"
+    assert {sid: info["swarm_mode"] for kind, sid, info in events if kind == "session.info"} == {
+        "s": "zerg", "lazy": "zerg"}
+    frame = server._compute_host_turn_frame("req", "s", session, "Next")
+    assert frame["swarm_mode"] == "zerg" and not frame["swarm_task"]
+
+    call("config.set", session_id="lazy", key="swarm", value="off")
+    events.clear()
+    call("config.set", profile="worker", key="swarm_mode", value="swarm", scope="global")
+    assert agent.swarm_mode.level_name() == "swarm"
+    assert call("config.get", key="swarm", session_id="lazy")["result"]["value"] == "off"
+    assert [(sid, info["swarm_mode"]) for kind, sid, info in events if kind == "session.info"] == [("s", "swarm")]
+
+
+def test_global_switch_during_lazy_build_respects_a_later_one_shot(sessions):
+    session, _, events = sessions
+    call("config.set", profile="worker", key="swarm", value="zerg", scope="global")
+    agent = attach(session)
+    assert agent.swarm_mode.level_name() == "zerg"
+    call("slash.exec", session_id="s", command="/swarm Verify")
+    call("config.set", session_id="s", key="swarm", value="off", scope="global")
+    assert agent.swarm_mode.trigger is SwarmTrigger.TASK
+    SwarmReminderProvider().on_turn_end(agent)
+    assert events[-1][2]["swarm_mode"] == "off"
+
+
 def test_wrong_profile_cannot_read_or_change_another_sessions_pin(sessions):
     session, worker, _ = sessions
     call("config.set", session_id="s", key="swarm_mode", value="zerg")

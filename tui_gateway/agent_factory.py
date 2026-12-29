@@ -629,11 +629,16 @@ def _startup_system_prompt(cfg: dict, task_id: str) -> str:
     return system_prompt
 
 
+def _session_swarm_setting(session: dict) -> str | None:
+    # Only an explicit session pick masks subsequent profile saves, including a manual off.
+    return session.get("swarm_mode", session.get("swarm_default"))
+
+
 def _session_swarm_level(session: dict) -> str:
     from agent.swarm_mode import SwarmMode, default_swarm_level
 
-    if "swarm_mode" in session:
-        return session["swarm_mode"]
+    if (level := _session_swarm_setting(session)) is not None:
+        return level
     mode = getattr(session.get("agent"), "swarm_mode", None)
     if isinstance(mode, SwarmMode):
         return mode.level_name()
@@ -645,12 +650,12 @@ def _apply_session_swarm(sid, session, agent):
     from contextvars import copy_context
     from agent.swarm_mode import SwarmLevel, SwarmTrigger
 
-    if "swarm_mode" not in session:
+    if (level := _session_swarm_setting(session)) is None:
         return
     mode = agent._init_swarm_mode()
     task = session.get("swarm_task")
     # RPC workers are reused across sessions. Bind the plugin mirror only in the turn.
-    copy_context().run(mode.set_level, SwarmLevel(session["swarm_mode"]),
+    copy_context().run(mode.set_level, SwarmLevel(level),
                        SwarmTrigger.TASK if task else SwarmTrigger.MANUAL)
 
     def settled():

@@ -1403,7 +1403,7 @@ def _apply_agent_section(agent, _agent_cfg):
     # delegate_task stamps _delegate_depth after construction, inside this child scope.
     if getattr(agent, "_delegate_depth", 0) == 0 and not is_delegated_child_context():
         agent._reminder_registry.register_system_provider(SwarmReminderProvider())
-        # Pin even the off default so a later global save cannot change this session's status.
+        # Seed the profile default. Gateways apply session overrides when attaching the agent.
         agent.swarm_mode = SwarmMode(SwarmLevel(default_swarm_level(_agent_cfg)))
     if agent.compact_reminder_enabled:
         from agent.compact_reminder import CompactReminderProvider

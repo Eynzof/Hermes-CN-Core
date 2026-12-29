@@ -82,12 +82,23 @@ def _emit_session_info(sid: str, session: dict) -> None:
     agent = session.get("agent")
     if agent is not None:
         _emit("session.info", sid, _session_info(agent, session))
-    elif "swarm_mode" in session:
+    elif _session_swarm_setting(session) is not None:
         _emit("session.info", sid, _fallback_session_info(session))
 
 
-def _emit_all_session_info() -> None:
+def _emit_all_session_info(*, swarm_default: str | None = None) -> None:
+    home = _active_config_path().parent if swarm_default is not None else None
     for sid, sess in list(_sessions.items()):
+        if swarm_default is not None:
+            if not _live_profile_matches(sess, None if home == _hermes_home else home):
+                continue
+            with _sessions_lock:
+                if _sessions.get(sid) is not sess or "swarm_mode" in sess:
+                    continue
+                # Also replay the change on attachment if a lazy build read the old config.
+                sess["swarm_default"] = swarm_default
+                if (agent := sess.get("agent")) is not None:
+                    _apply_session_swarm(sid, sess, agent)
         with _session_profile_runtime_scope(sess, hydrate_secrets=False):
             _emit_session_info(sid, sess)
 
@@ -370,7 +381,7 @@ def _set_swarm_mode(rid, params, key, value, session):
         return _err(rid, 4001, "session not found")
     if scope == "global":
         _write_config_key("swarm.default_mode", level)
-        _emit_all_session_info()
+        _emit_all_session_info(swarm_default=level)
     elif session is None:
         return _err(rid, 4001, "session not found")
     else:

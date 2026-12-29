@@ -76,8 +76,8 @@ def _compute_host_turn_frame(
         "pending_model_switch": session.get("pending_model_switch"),
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
-        **({"swarm_mode": session["swarm_mode"], "swarm_task": bool(session.get("swarm_task"))}
-           if "swarm_mode" in session else {}),
+        **({"swarm_mode": level, "swarm_task": bool(session.get("swarm_task"))}
+           if (level := _session_swarm_setting(session)) is not None else {}),
         "source": _session_source(session), "attached_images": attached_images,
         "auth_user_id": _session_auth_user_id(session),
         "queued_prompt_generation": queued_prompt_generation,

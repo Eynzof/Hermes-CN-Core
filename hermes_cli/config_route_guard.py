@@ -44,8 +44,25 @@ def _url(value: Any) -> str:
     return str(value or "").strip().rstrip("/")
 
 
+def _requested_mode(old: dict, submitted: Any, *, form: bool) -> bool:
+    """A sparse route edit can deliberately select the same protocol at a new endpoint."""
+    if not isinstance(submitted, dict):
+        return False
+    mode = submitted.get("api_mode")
+    if not isinstance(mode, str) or not mode.strip():
+        return False
+    if mode != old.get("api_mode"):
+        return True
+    # A settings form echoes every old value. A block-only replay of the old URL
+    # and mode also carries both, even when a new provider invalidates that URL.
+    if form:
+        return False
+    url = _url(submitted.get("base_url"))
+    return not url or normalize_route_base_url(url) != normalize_route_base_url(_url(old.get("base_url")))
+
+
 def drop_carried_route_state(old: Any, new: Any, config: dict, *, submitted: Any = None,
-                             keep_credentials: bool = False) -> None:
+                             keep_credentials: bool = False, form: bool = False) -> None:
     """Guard for whole-document writers (``PUT /api/config``) that merge a form over the disk block.
     The form re-sends or omits the block's base_url/key fields, so a provider change keeps the old
     route's base_url and credentials, and the runtime hands them to the new provider (#141832).
@@ -55,14 +72,16 @@ def drop_carried_route_state(old: Any, new: Any, config: dict, *, submitted: Any
     old block's go too; values the form changed are its own and stay.
     An inline api_key set under an unset/auto block with no endpoint is kept: it was entered for
     the provider being chosen now, not for an old endpoint."""
-    if not isinstance(old, dict) or not isinstance(new, dict):
+    if not isinstance(new, dict):
+        return
+    if isinstance(submitted, dict) and "api_mode" in submitted and submitted["api_mode"] in ("", None):
+        new.pop("api_mode", None)
+    if not isinstance(old, dict):
         return
     old_route = _route_of(old.get("provider"), old.get("base_url"))
     if old_route == _route_of(new.get("provider"), new.get("base_url")):
         return
-    # A protocol can be deliberately re-selected, even with the identical value. Only
-    # the original PUT block proves intent: denormalizing a scalar model copies disk fields.
-    if not isinstance(submitted, dict) or "api_mode" not in submitted:
+    if not _requested_mode(old, submitted, form=form):
         new.pop("api_mode", None)
     if keep_credentials:
         return

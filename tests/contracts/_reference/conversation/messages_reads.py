@@ -11,6 +11,7 @@ from persistence import ProfileScope, RowVisibility
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from persistence.conversation.messages import (
     CONTENT_JSON_PREFIX,
+    DISPLAY_CLIENT_KINDS,
     AnchoredView,
     AnchoredWindow,
     CompressionCooldown,
@@ -86,6 +87,29 @@ def _messages(dicts: list[dict[str, Any]]) -> tuple[ConversationMessage, ...]:
     return tuple(ConversationMessage.from_openai_message(message) for message in dicts)
 
 
+def _client_kind(sid: str, row: _StoredRow, admissions: dict) -> Optional[str]:
+    """Only the physical user row's own admission may fill an absent display marker."""
+    message = row.message
+    if message.role != "user":
+        return None
+    metadata = message.display_metadata or {}
+    marker = metadata.get("client_kind")
+    if isinstance(marker, str) and marker in DISPLAY_CLIENT_KINDS:
+        return DISPLAY_CLIENT_KINDS[marker]
+    admission = admissions.get(message.platform_message_id)
+    if not admission or admission["target_session_id"] != sid:
+        return None
+    request = metadata.get("submission_id")
+    if request is not None and request != admission["request_id"]:
+        return None
+    value = admission["payload"]
+    for key in ("surface_v1", "client", "kind"):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return DISPLAY_CLIENT_KINDS.get(value) if isinstance(value, str) else None
+
+
 class MessageReadsMixin(MessageBase):
     """Every read verb; none changes a stored row."""
 
@@ -97,6 +121,28 @@ class MessageReadsMixin(MessageBase):
 
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
         return self.read_transcript_page(session_id, request).rows
+
+    def message_client_kinds(self, ids: Sequence[MessageId]) -> dict[MessageId, str]:
+        scope = self._backend.scope
+        admissions = authority_state(self._backend, scope).snapshot["admissions"]
+        wanted = set(ids)
+        return {MessageId(row.id): kind
+                for sid, transcript in self._ns(scope)["transcripts"].items()
+                for row in transcript.rows
+                if row.id in wanted and (kind := _client_kind(sid, row, admissions))}
+
+    def session_client_kinds(self, ids: Sequence[SessionId]) -> dict[SessionId, tuple[str, str]]:
+        scope = self._backend.scope
+        admissions = authority_state(self._backend, scope).snapshot["admissions"]
+        origins: dict[SessionId, tuple[str, str]] = {}
+        for sid, row in self._pairs(scope, [str(session) for session in ids]):
+            if row.visibility is RowVisibility.REWOUND:
+                continue
+            kind = _client_kind(sid, row, admissions)
+            if kind:
+                key = SessionId(sid)
+                origins[key] = (origins[key][0] if key in origins else kind, kind)
+        return origins
 
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:
         scope = self._backend.scope

@@ -790,6 +790,7 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             if record is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
             session = record.as_session_row()
+        _project_session_clients(store, [session])
         # [CN-fork] P-209: read only the selected profile's receipt and current config.
         from gateway.route_guard.snapshot import stored_fields
         session.update(stored_fields(store, sid))
@@ -1482,8 +1483,10 @@ async def get_session_messages_around(
             read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
+        messages = [row.as_wire_row() for row in page.messages]
+        _project_message_clients(store, messages)
         return {"session_id": sid, "profile": owner,
-                "messages": [row.as_wire_row() for row in page.messages],
+                "messages": messages,
                 "pagination": {"row_id": page.row_id, "limit": page.limit, "returned": page.returned,
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
@@ -1513,7 +1516,9 @@ async def get_session_message(
         row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
         if row is None:
             return None
-        return sid, row.as_wire_row()
+        message = row.as_wire_row()
+        _project_message_clients(store, [message])
+        return sid, message
 
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:

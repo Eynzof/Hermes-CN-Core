@@ -146,6 +146,11 @@ async def get_egress_status(profile: Optional[str] = None):
 def _drop_carried_route_state(existing: dict, merged: dict, submitted: dict) -> None:
     """Check the raw PUT per route, including each auxiliary task independently."""
     from hermes_cli.config_route_guard import drop_carried_route_state
+    # GET returns every public default plus a synthetic model_context_length. A
+    # sparse edit may also change the context window, so that key alone isn't enough.
+    form = "model_context_length" in submitted and all(
+        key in submitted for key in DEFAULT_CONFIG if not key.startswith("_")
+    )
     drop_carried_route_state(existing.get("model"), merged.get("model"), merged, submitted=submitted.get("model"))
     deleg = merged.get("delegation")
     # A keyless delegation.base_url runs on the PARENT's key, so keep the existing credential
@@ -153,12 +158,12 @@ def _drop_carried_route_state(existing: dict, merged: dict, submitted: dict) -> 
     keep = bool(isinstance(deleg, dict) and deleg.get("base_url")
                 and str(deleg.get("provider") or "").strip().lower() in ("", "custom", "auto"))
     drop_carried_route_state(existing.get("delegation"), deleg, merged,
-                             submitted=submitted.get("delegation"), keep_credentials=keep)
+                             submitted=submitted.get("delegation"), keep_credentials=keep, form=form)
     old_aux, new_aux = existing.get("auxiliary"), merged.get("auxiliary")
     sent_aux = submitted.get("auxiliary")
-    if isinstance(old_aux, dict) and isinstance(new_aux, dict):
+    if isinstance(new_aux, dict):
         for task, block in new_aux.items():
-            drop_carried_route_state(old_aux.get(task), block, merged,
+            drop_carried_route_state(old_aux.get(task) if isinstance(old_aux, dict) else None, block, merged, form=form,
                                      submitted=sent_aux.get(task) if isinstance(sent_aux, dict) else None)
 
 

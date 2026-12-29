@@ -278,6 +278,87 @@ class TestCnWebServerEndpoints:
         monkeypatch.setenv("HERMES_DESKTOP", "1")
         assert read(work).status_code == read(home, "work").status_code == 403
 
+    def test_media_file_streams_only_the_selected_upload_profile(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        home = tmp_path / ".hermes"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        work = home / "profiles" / "alpha"
+        for root in (home, work):
+            (root / "uploads").mkdir(parents=True)
+            (root / "config.yaml").write_text("{}", encoding="utf-8")
+            (root / "uploads" / "clip.mp4").write_bytes(root.name.encode())
+        url = "/api/media/file"
+        path = str(work / "uploads" / "clip.mp4")
+        assert self.client.get(url, params={"path": path}).status_code == 403
+        params = {"path": path, "profile": "alpha"}
+        assert self.client.get("/api/media", params=params).status_code == 200
+        response = self.client.get(url, params=params, headers={"Range": "bytes=1-3"})
+        assert response.status_code == 206
+        assert response.content == b"lph"
+        assert self.client.get(url, params={"path": str(home / "uploads" / "clip.mp4"),
+                                            "profile": "alpha"}).status_code == 403
+
+    @pytest.mark.platforms("macos", "windows")
+    @pytest.mark.parametrize("url, filename", [("/api/media", "a.png"), ("/api/media/file", "clip.mp4")])
+    def test_desktop_media_refuses_case_variant_before_existence_check(
+        self, tmp_path, monkeypatch, _media_delivery_base, url, filename
+    ):
+        home = tmp_path / ".hermes"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        directory = home / "profiles" / "alpha" / "uploads"
+        directory.mkdir(parents=True)
+        (directory / filename).write_bytes(b"private")
+        alias = tmp_path / ".HERMES" / "profiles" / "alpha" / "uploads"
+        for target in (alias / filename, alias / ("missing-" + filename)):
+            assert self.client.get(url, params={"path": str(target)}).status_code == 403
+
+    @pytest.mark.platforms("macos")
+    def test_desktop_media_refuses_equivalent_unicode_install_root(
+        self, tmp_path, monkeypatch, _media_delivery_base
+    ):
+        home = tmp_path / "caf\u00e9"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        directory = home / "profiles" / "alpha" / "uploads"
+        directory.mkdir(parents=True)
+        (directory / "a.png").write_bytes(b"private")
+        alias = tmp_path / "cafe\u0301" / "profiles" / "alpha" / "uploads" / "a.png"
+        if not alias.exists():
+            pytest.skip("volume distinguishes composed and decomposed filenames")
+        assert self.client.get("/api/media", params={"path": str(alias)}).status_code == 403
+
+    @pytest.mark.parametrize("error", [False, True])
+    def test_desktop_media_checks_external_ancestor_identity_and_fails_closed(
+        self, tmp_path, monkeypatch, _media_delivery_base, error
+    ):
+        from hermes_cli.web_routers import cn_media
+
+        home = tmp_path / "other-install"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        install = tmp_path / "default-install"
+        install.mkdir()
+        monkeypatch.setattr(cn_media, "get_default_hermes_root", lambda: install)
+        alias = tmp_path / "volume-alias"
+        directory = alias / "nested"
+        directory.mkdir(parents=True)
+        image = directory / "a.png"
+        image.write_bytes(b"private")
+        samefile = os.path.samefile
+
+        def compare(left, right):
+            if Path(left) == alias and Path(right) == install:
+                if error:
+                    raise PermissionError("cannot check volume")
+                return True
+            return samefile(left, right)
+
+        monkeypatch.setattr(os.path, "samefile", compare)
+        assert self.client.get("/api/media", params={"path": str(image)}).status_code == 403
+
     @pytest.mark.parametrize("redirect", ["profiles", "profiles/work", "profiles/work/uploads",
                                           "profiles/work/uploads/thread"])
     def test_media_profile_redirect_is_never_followed(self, monkeypatch, tmp_path, redirect):

@@ -357,3 +357,77 @@ def test_put_config_route_change_keeps_only_explicit_mode_per_block(home, explic
         assert block.get("api_mode") == (mode if explicit else None)
         assert not any(block.get(key) for key in ("api_key", "key_env", "base_url"))
     assert not saved["auxiliary"]["vision"].get("api_mode")
+
+
+@pytest.mark.parametrize("provider, with_url", [("openai", True), ("anthropic", True), ("openai", False)])
+def test_route_form_drops_echoed_mode_and_credentials_on_provider_switch(home, provider, with_url):
+    import asyncio
+    from hermes_cli.config import read_raw_config
+    from hermes_cli.web_routers.config_env import get_config
+
+    old = {"provider": "custom", "model": "m", "base_url": "https://a.example/v1",
+           "api_key": OLD_SECRET, "api_mode": "anthropic_messages"}
+    if not with_url:
+        old.pop("base_url")
+        old["provider"] = "openrouter"
+    seed = {"auxiliary": {"vision": dict(old), "review": dict(old)}, "delegation": dict(old)}
+    (home / "config.yaml").write_text(yaml.safe_dump(seed), encoding="utf-8")
+    form = asyncio.run(get_config())
+    for block in (form["auxiliary"]["vision"], form["delegation"]):
+        assert block["api_mode"] == old["api_mode"]
+        block["provider"] = provider
+    form["auxiliary"]["review"].update(provider=provider, api_mode="chat_completions")
+    _put_config(form)
+
+    saved = read_raw_config()
+    assert saved["auxiliary"]["review"]["api_mode"] == "chat_completions"
+    for block in (saved["auxiliary"]["vision"], saved["delegation"]):
+        assert block["provider"] == provider
+        assert not {"base_url", "api_key", "api_mode"}.intersection(block)
+
+
+@pytest.mark.parametrize("mode", ["anthropic_messages", "chat_completions", "", None])
+def test_sparse_route_save_selects_or_unsets_protocol_once(home, mode):
+    from hermes_cli.config import read_raw_config
+
+    old = {"provider": "custom", "model": "m", "base_url": "https://a.example/v1",
+           "api_mode": "anthropic_messages"}
+    seed = {"auxiliary": {"vision": dict(old), "review": dict(old)}, "delegation": dict(old)}
+    (home / "config.yaml").write_text(yaml.safe_dump(seed), encoding="utf-8")
+    change = {"base_url": "https://b.example/v1", "api_mode": mode}
+    _put_config({"auxiliary": {"vision": dict(change), "review": {"base_url": change["base_url"]}},
+                 "delegation": dict(change)})
+    saved = read_raw_config()
+    assert "api_mode" not in saved["auxiliary"]["review"]
+    for block in (saved["auxiliary"]["vision"], saved["delegation"]):
+        assert block["base_url"] == change["base_url"]
+        if mode:
+            assert block["api_mode"] == mode
+        else:
+            assert "api_mode" not in block
+
+
+def test_sparse_route_and_context_edit_is_not_a_full_settings_form(home):
+    from hermes_cli.config import read_raw_config
+
+    mode = "chat_completions"
+    old = {"provider": "custom", "base_url": "https://a.example/v1", "api_mode": mode}
+    (home / "config.yaml").write_text(yaml.safe_dump({
+        "model": {"default": "m"}, "auxiliary": {"review": old},
+    }), encoding="utf-8")
+    _put_config({"model": "m", "model_context_length": 32768,
+                 "auxiliary": {"review": {"base_url": "https://b.example/v1", "api_mode": mode}}})
+    saved = read_raw_config()
+    assert saved["model"]["context_length"] == 32768
+    assert saved["auxiliary"]["review"]["api_mode"] == mode
+
+
+@pytest.mark.parametrize("empty", ["", None])
+def test_first_aux_route_with_empty_mode_does_not_persist_a_placeholder(home, empty):
+    from hermes_cli.config import read_raw_config
+
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    _put_config({"auxiliary": {"review": {"provider": "openai", "api_mode": empty}}})
+    block = read_raw_config()["auxiliary"]["review"]
+    assert block["provider"] == "openai"
+    assert "api_mode" not in block

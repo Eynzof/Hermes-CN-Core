@@ -588,6 +588,8 @@ def get_profiles_sessions(
     Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
     treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
     validator answered 304 with zero bytes."""
+    from hermes_cli.web_routers.sessions import _project_session_clients
+
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
@@ -631,13 +633,13 @@ def get_profiles_sessions(
                 pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
                 rows = [row for row in rows if row_filter.matches(row, pinned)]
                 totals[name] = len(rows)
-                merged.extend(_tag_rows(rows, name, now))
-                return
-            sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
-            totals[name] = store.sessions.count_sessions(SessionCountQuery(
-                sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
-                min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
-                archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
+            else:
+                sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
+                totals[name] = store.sessions.count_sessions(SessionCountQuery(
+                    sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
+                    min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
+                    archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
+            _project_session_clients(store, rows)
             merged.extend(_tag_rows(rows, name, now))
         _read_profile_db(name, home, errors, _read)
 
@@ -709,6 +711,8 @@ def _sidebar_sessions_payload(
             include_subagents=include_subagents)
 
     def _build_slices(store, cache_key, recents_subagents):
+        from hermes_cli.web_routers.sessions import _project_session_clients
+
         # ``usage`` is aggregated in SQL rather than over the recents window: the window is a
         # page, and a total that shrank when you scrolled would be worse than no total at all.
         recents = _slice(store, "recents", recents_subagents)
@@ -720,9 +724,12 @@ def _sidebar_sessions_payload(
         sessions = store.sessions.count_sessions(SessionCountQuery(
             exclude_sources=tuple(exclude or ()), min_message_count=1, exclude_children=True,
             include_subagents=include_subagents))
-        slices = {"recents": recents,
-                  "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions},
-                  "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
+        # Batch the overlapping slices before caching, while this profile's store is still open.
+        cron = _slice(store, "cron")
+        messaging = _slice(store, "messaging")
+        _project_session_clients(store, [*recents, *cron, *messaging])
+        slices = {"recents": recents, "cron": cron, "messaging": messaging,
+                  "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions}}
         _sidebar_profile_cache_put(cache_key, slices)
         return slices
 

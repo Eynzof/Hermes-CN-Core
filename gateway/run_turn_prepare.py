@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 import asyncio
 import dataclasses
 import inspect
 import json
 import os
 import queue
-import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
@@ -39,9 +38,6 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 # ``_resolve_turn_agent_config``'s default tier: the runner's per-turn ``_service_tier``.
 _TIER_FROM_RUNNER = object()
-# Serializes a first contact's read-check-latch of the one-time profile-build offer (taken in the
-# worker thread). One process-wide lock: first contacts are rare and the latch is per install.
-_FIRST_CONTACT_CLAIM = threading.Lock()
 
 
 def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notice=True) -> tuple[str, dict]:
@@ -739,74 +735,45 @@ class GatewayTurnPrepareMixin:
             self._session_state(_quick_key).turn.lease_tokens[run_generation] = _lease_token
 
     async def _hmwa_first_contact_notes(self, source, history, turn_sidecar_notes, internal=False):
-        """First-ever-message onboarding note + one-time 'no home channel' prompt (both only when
-        the session has no history). Delivered on the user message (sidecar), NOT the ephemeral
-        system prompt: present-on-turn-1/absent-on-turn-2 was a guaranteed prompt diff + rebuild."""
-        from gateway.run import _gateway_config_home, _home_target_env_var, _load_gateway_config
-        if history or internal:  # internal = plugin/system turn: no human made first contact
-            return
-        # LOCAL sessions (one-shot, chat -q, ACP, TUI attach) are the classic in-process CLI's
-        # surfaces: it never appended this note, and mark_seen would rewrite config.yaml under
-        # an ordinary launch that promises to leave the profile's files untouched.
-        human_platform = bool(source.platform) and source.platform not in (Platform.LOCAL, Platform.WEBHOOK)
-        if human_platform and source.chat_type == "dm" and not await self.async_session_store.has_any_sessions():
-            # Same branch logic as the TUI (profile-build offer once when "ask", else plain intro);
-            # first_contact_turn_note already falls back to the plain intro on error.
-            from agent.onboarding import first_contact_turn_note
-
-            def first_contact_note():
-                # Load, check and latch as one claim: two first contacts racing in workers would
-                # otherwise both read "not offered" and both get the one-time offer.
-                with _FIRST_CONTACT_CLAIM:
-                    return first_contact_turn_note(
-                        _load_gateway_config(), _gateway_config_home() / "config.yaml",
-                        session_history_empty=True, install_has_prior_sessions=False,
-                    )
-            # Loads config.yaml and may latch the offer into it: disk work, so off the loop (#153063);
-            # the claim lock is taken in the worker, so a waiting first contact never holds the loop.
-            note = await asyncio.to_thread(first_contact_note)
-            if note:
-                turn_sidecar_notes.append(note)
-
-        # One-time prompt if no home channel is set (webhooks deliver to configured targets instead).
-        if not human_platform:
-            return
-        # Under allow_admin_from gating a non-admin can't run /sethome; on a customer-facing bot
-        # the nudge would only leak operator setup to the customer.
+        """Onboard the runtime profile once. Only admitted, /sethome-eligible DMs can claim Home."""
+        from agent.onboarding import first_contact_turn_note
+        from gateway.config import HOME_CHANNEL_LOCK
+        from gateway.platform_registry import platform_registry
+        from gateway.run import _gateway_config_home, _load_gateway_config
+        from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
         from gateway.slash_access import policy_for_runner_source
-        if not policy_for_runner_source(self, source).can_run(source.user_id, "sethome"):
+        from gateway.slash_commands import claim_home_channel
+
+        if history or internal or not source.platform or source.platform.value in NON_MESSAGING_SESSION_SURFACES:
             return
-        platform_name = source.platform.value
-        env_key = _home_target_env_var(platform_name)
-        # Multiplex: the home channel may live only in the profile secret scope, not os.environ.
-        home_env = ""
-        if env_key:
-            # A secondary with no home channel must not borrow the default profile's from
-            # os.environ; only an UNSCOPED single-profile read may fall back to the process env.
-            from agent.secret_scope import UnscopedSecretError, get_secret
+
+        def first_contact_note():
+            with HOME_CHANNEL_LOCK:
+                return first_contact_turn_note(
+                    _load_gateway_config(), _gateway_config_home() / "config.yaml",
+                    session_history_empty=True, install_has_prior_sessions=False,
+                )
+
+        runner = cast("GatewayRunner", self)
+        async with runner._async_profile_scope_for_source(source):
+            if source.chat_type == "dm" and not await runner.async_session_store.has_any_sessions():
+                note = await asyncio.to_thread(first_contact_note)
+                if note:
+                    turn_sidecar_notes.append(note)
+            # Authorization belongs to the receiving bot, even for a routed satellite.
+            if not policy_for_runner_source(self, source).can_run(source.user_id, "sethome"):
+                return
             try:
-                home_env = (get_secret(env_key) or "").strip()
-            except UnscopedSecretError:
-                home_env = (os.getenv(env_key) or "").strip()
+                if await asyncio.to_thread(claim_home_channel, self, source, automatic=True):
+                    return
             except Exception:
-                logger.debug("Home-channel secret %s unreadable; treating it as unset", env_key, exc_info=True)
-                home_env = ""
-        # Also honor in-memory / yaml home_channel on this platform.
-        with suppress(Exception):
-            if not home_env and self.config.get_home_channel(source.platform):
-                home_env = "set"
-        # Secondary-profile platforms may only exist under that profile's config — re-read in scope.
-        prof = (getattr(source, "profile", None) or "").strip()
-        if not home_env and prof and prof != "default":
-            with suppress(Exception):
-                from gateway.config import load_gateway_config as _lgc
-                if (await asyncio.to_thread(_lgc)).get_home_channel(source.platform):  # a full load: off the loop
-                    home_env = "set"
-        if not home_env:
-            # Slack routes every command through the parent `/hermes`; bare `/sethome` would fail.
+                logger.warning("Could not seed Home for %s", source.platform.value, exc_info=True)
+            name = source.platform.value
+            entry = platform_registry.get(name)
+            label = getattr(entry, "label", None) or ("QQ Bot" if name == "qqbot" else name.title())
             sethome_cmd = "/hermes sethome" if source.platform == Platform.SLACK else "/sethome"
             await self._deliver_platform_notice(
-                source, t("gateway.notify.no_home_channel", platform=platform_name.title(), sethome_cmd=sethome_cmd),
+                source, t("gateway.notify.no_home_channel", platform=label, sethome_cmd=sethome_cmd),
             )
 
     def _hmwa_apply_message_timestamp(self, event, message_text):

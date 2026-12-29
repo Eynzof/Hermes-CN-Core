@@ -6719,6 +6719,7 @@ export interface MessageDeltaPayload {
   turn_id?: string | null
   segment?: number | null
   offset?: number | null
+  attempt?: number | null
 }
 /** ``prompt_turn._invoke_agent._stream`` (message.delta: ``text`` + optional ``rendered``), ``agent_callbacks._agent_cbs`` (reasoning.delta / thinking.delta), ``tool_progress._progress_reasoning`` (reasoning.available). ``verbose`` rides only when the session's verbose reasoning mode is on. */
 export interface StreamDeltaPayload {

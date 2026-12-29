@@ -236,6 +236,16 @@ class AuthorityConnection:
         client = self.client
         return isinstance(client, dict) and client.get('kind') in {'desktop', 'webapp', 'tui'}
 
+    def session_change_profiles(self):
+        """Read-only snapshot for the watcher thread. Never attach a sibling to deliver a notice."""
+        from gateway.session_authorities import served_profile_name
+        if "session:read" not in self.actor.capabilities or self.actor.profile_id != self.authority.profile_id:
+            return set()
+        registry = getattr(self.authority.runner, "session_authorities", None)
+        serving = registry.serving() if registry is not None else [self.authority]
+        return {served_profile_name(a.profile_id) for a in serving
+                if (a is self.authority or self.host_scoped) and not getattr(a, "retiring", False)}
+
     def _sibling_for(self, profile):
         """Connection bound to the sibling authority a ``profile`` param names, or None for our own
         home. Only a host-scoped grant (the Desktop's shared-primary socket, the dashboard gate)

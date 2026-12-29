@@ -34,12 +34,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import shlex
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
 
 CLAUDE_AGENT = "claude-code"
 CODEX_AGENT = "codex"
@@ -1364,15 +1367,40 @@ class _Entry:
     is_alive: Optional[Callable[[str], bool]] = None
     created_at: float = field(default_factory=time.time)
     process_session_id: Optional[str] = None
+    # A registry id can be reused, and get() also accepts unique prefixes. Pin the exact
+    # registration returned at binding, never adopt a later process with the same name.
+    process_session: Any = field(default=None, repr=False, compare=False)
+    process_handle: Any = field(default=None, repr=False, compare=False)
+    process_owner: tuple = field(default=(), repr=False)
+    renewed_at: Optional[float] = None
     process_offset: int = 0
     pending: str = ""
     remainder: str = ""
+    skipping_line: bool = False
     streamed: int = 0
     stream_capped: bool = False
 
     def __post_init__(self) -> None:
         if not self.entry_key:
             self.entry_key = self.delegation_id
+
+    def owns(self, proc) -> bool:
+        return (proc is not None and self.process_session is proc and self.process_session_id == proc.id
+                and self.process_handle is getattr(proc, "process", None)
+                and self.process_owner == _process_owner(proc))
+
+    def append_output(self, text: str) -> None:
+        """Caller holds the tracker lock. Keep a bounded tail and remember a cut record."""
+        self.pending += _strip_ansi(text)
+        if len(self.pending) > PENDING_BUFFER_CAP:
+            self.skipping_line = self.pending[-PENDING_BUFFER_CAP - 1] != "\n"
+            self.pending = self.pending[-PENDING_BUFFER_CAP:]
+            self.remainder = ""
+
+
+def _process_owner(proc) -> tuple:
+    # ProcessRegistry.transfer_ownership updates the registration in place.
+    return (getattr(proc, "owner_task_id", None), getattr(proc, "session_key", None))
 
 
 def _redact(text: str) -> str:
@@ -1532,7 +1560,9 @@ class DelegationTracker:
                 # ProcessSession is seeded with an exact char watermark and never duplicated
                 # or lost against concurrent reader on_chunk callbacks.
                 proc = self._lookup_process(process_session_id)
-                proc_lock = getattr(proc, "_lock", None) if proc is not None else None
+                if getattr(proc, "id", None) != process_session_id:
+                    proc = None
+                proc_lock = getattr(proc, "_lock", None)
                 with proc_lock if proc_lock is not None else contextlib.nullcontext():
                     early = str(getattr(proc, "output_buffer", "") or "") if proc is not None else ""
                     total_chars = (
@@ -1542,8 +1572,11 @@ class DelegationTracker:
                     )
                     with self._lock:
                         if early and entry.process_offset == 0 and not entry.pending:
-                            entry.pending = _strip_ansi(early)[-PENDING_BUFFER_CAP:]
+                            entry.append_output(early)
                         entry.process_offset = total_chars
+                        entry.process_session = proc
+                        entry.process_handle = getattr(proc, "process", None)
+                        entry.process_owner = _process_owner(proc)
                         entry.process_session_id = process_session_id
                         self._by_process[process_session_id] = entry.entry_key
                 self._ensure_watcher()
@@ -1590,7 +1623,7 @@ class DelegationTracker:
                 if entry_key is None:
                     return
                 entry = self._entries.get(entry_key)
-                if entry is None:
+                if entry is None or not entry.owns(process_session):
                     return
                 if has_watermark:
                     delta = total_chars - entry.process_offset
@@ -1600,9 +1633,7 @@ class DelegationTracker:
                     entry.process_offset = total_chars
                 else:
                     fresh = str(chunk)
-                entry.pending += _strip_ansi(fresh)
-                if len(entry.pending) > PENDING_BUFFER_CAP:
-                    entry.pending = entry.pending[-PENDING_BUFFER_CAP:]
+                entry.append_output(fresh)
 
     def on_foreground_chunk(self, tool_call_id: str, chunk: str) -> None:
         """Accept live stdout/stderr from a foreground terminal invocation."""
@@ -1617,9 +1648,7 @@ class DelegationTracker:
             entry = self._entries.get(keys[0])
             if entry is None or entry.spec.flags.get("background"):
                 return
-            entry.pending += _strip_ansi(str(chunk))
-            if len(entry.pending) > PENDING_BUFFER_CAP:
-                entry.pending = entry.pending[-PENDING_BUFFER_CAP:]
+            entry.append_output(str(chunk))
         self._ensure_watcher()
 
     def _active_entries_locked(self) -> list[_Entry]:
@@ -1667,13 +1696,17 @@ class DelegationTracker:
                         self._watcher = None
                     return
 
-    def _tick_entry(self, entry: _Entry) -> None:
+    def _tick_entry(self, entry: _Entry, *, renew_at: Optional[float] = None) -> None:
         self._flush_entry(entry)
-
         process_session = self._lookup_process(entry.process_session_id)
-        if process_session is None:
+        if not entry.owns(process_session):
             self._complete(entry, status="lost", exit_code=None, output="")
             return
+        if renew_at is not None and self._can_renew(process_session):
+            with self._lock:
+                if self._by_process.get(process_session.id) == entry.entry_key:
+                    entry.renewed_at = renew_at
+                    return
         if getattr(process_session, "exited", False):
             reason = str(getattr(process_session, "completion_reason", "") or "")
             exit_code = getattr(process_session, "exit_code", None)
@@ -1692,6 +1725,21 @@ class DelegationTracker:
                 exit_code=exit_code if isinstance(exit_code, int) else None,
                 output=buffer,
             )
+        elif renew_at is not None:
+            self._complete(entry, status="lost", exit_code=None, output="")
+
+    @staticmethod
+    def _can_renew(process_session: Any) -> bool:
+        if getattr(process_session, "exited", None) is not False:
+            return False
+        # A sandbox/PTY registration can have no Popen. If it has one, a stopped
+        # handle overrides an exited flag the reader has not caught up with yet.
+        handle = getattr(process_session, "process", None)
+        try:
+            return handle is None or handle.poll() is None
+        except Exception:
+            logger.debug("CLI process liveness probe failed", exc_info=True)
+            return False
 
     def _flush_entry(self, entry: _Entry) -> None:
         chunk_out, events = self._drain(entry, final=False)
@@ -1720,17 +1768,26 @@ class DelegationTracker:
             pending = entry.pending
             entry.pending = ""
             data = entry.remainder + pending
+            if entry.skipping_line:
+                # Never parse the suffix of an oversized JSONL record as a new event.
+                _, end, data = data.partition("\n")
+                entry.skipping_line = not end
             if final:
                 lines = data.splitlines()
                 entry.remainder = ""
             else:
                 parts = data.split("\n")
                 entry.remainder = parts.pop()
+                if len(entry.remainder) > PENDING_BUFFER_CAP:
+                    entry.remainder = ""
+                    entry.skipping_line = True
                 lines = parts
             capped = entry.stream_capped
-            entry.streamed += len(pending)
-            if entry.streamed > STREAM_TOTAL_CAP:
+            remaining = STREAM_TOTAL_CAP - entry.streamed
+            entry.streamed += min(len(pending), remaining)
+            if len(pending) > remaining:
                 entry.stream_capped = True
+                pending = pending[:remaining]
 
         events: list[dict] = []
         for line in lines:
@@ -1757,16 +1814,14 @@ class DelegationTracker:
         now = time.time()
         with self._lock:
             entries = list(self._entries.values())
-        stale = [
-            entry for entry in entries
-            if (now - entry.created_at) > MAX_AGE_S
-            or not self._entry_is_alive(entry)
-        ]
-        for entry in stale:
-            if entry.process_session_id is not None and (now - entry.created_at) > MAX_AGE_S:
-                self._complete(entry, status="lost", exit_code=None, output="")
-            else:
+        for entry in entries:
+            if not self._entry_is_alive(entry):
                 self._forget(entry)
+            elif now - (entry.renewed_at or entry.created_at) >= MAX_AGE_S:
+                if entry.process_session_id is None:
+                    self._forget(entry)
+                else:
+                    self._tick_entry(entry, renew_at=now)
 
     # -- 终态 ---------------------------------------------------------------
 
@@ -1779,7 +1834,7 @@ class DelegationTracker:
         workdir: Any = None,
     ) -> None:
         with self._lock:
-            if entry.entry_key not in self._entries:
+            if self._entries.get(entry.entry_key) is not entry:
                 return
         chunk_out, events = self._drain(entry, final=True)
         if chunk_out or events:
@@ -1813,6 +1868,8 @@ class DelegationTracker:
 
     def _forget(self, entry: _Entry) -> None:
         with self._lock:
+            if self._entries.get(entry.entry_key) is not entry:
+                return
             self._entries.pop(entry.entry_key, None)
             if (
                 entry.process_session_id is not None

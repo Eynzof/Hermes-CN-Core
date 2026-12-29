@@ -18,11 +18,13 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from agent.i18n import t
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
-from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
+from gateway.config import (
+    HOME_CHANNEL_LOCK, HomeChannel, Platform, PlatformConfig, home_env_targets, persist_home_channel,
+)
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
 from gateway.session import AsyncSessionStore, is_single_principal_session
@@ -36,6 +38,9 @@ from gateway.slash_commands_status import GatewayStatusCommandsMixin, history_un
 from hermes_cli.config import atomic_config_write, cfg_get
 from utils import atomic_json_write, is_truthy_value
 from hermes_cli._startup_fast import project_root_str
+
+if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
 
 logger = logging.getLogger("gateway.run")
 
@@ -189,6 +194,80 @@ def _home_thread_from_source(source) -> Optional[str]:
                  and str(thread_id) == str(source.message_id))
     return None if synthetic else str(thread_id)
 
+
+def _home_from_source(runner, source) -> HomeChannel:
+    if getattr(source, "delivered_via_upstream_relay", False) is True:
+        adapter = runner._intake_adapter_for(source)
+        fronts = getattr(adapter, "fronts_platform", None)
+        if (source.platform in (Platform.LOCAL, Platform.RELAY) or not source.user_id
+                or not callable(fronts) or not fronts(source.platform)):
+            raise ValueError(t("gateway.set_home.err_relay_unauthenticated"))
+    return HomeChannel(
+        platform=source.platform, chat_id=str(source.chat_id), name=source.chat_name or source.chat_id,
+        thread_id=_home_thread_from_source(source),
+        user_id=str(source.user_id) if source.user_id else None,
+        scope_id=str(source.scope_id) if getattr(source, "scope_id", None) else None)
+
+
+def _home_settings(runner, source):
+    """The runtime profile owns the target even when its receiving bot belongs to another profile."""
+    from gateway.session_identity import identity_of
+    from gateway.session_authorities import served_profile_name
+    from hermes_constants import get_hermes_home
+    if not runner.config.multiplex_profiles:
+        return runner.config, None
+    identity = identity_of(source)
+    runtime = identity.runtime_profile if identity else served_profile_name(get_hermes_home())
+    if runtime == (getattr(runner, "_primary_profile_name", None) or "default"):
+        return runner.config, None
+    configs = runner._profile_configs
+    if runtime not in configs:
+        from gateway.config import load_gateway_config
+        configs[runtime] = load_gateway_config(strict=True)
+    return configs[runtime], runtime
+
+
+def _has_home(settings, platform) -> bool:
+    from gateway.config_loader import platform_blocks
+    from gateway.platforms._shared import get_scoped_secret
+    from gateway.run import _gateway_config_home, _home_target_env_var
+    from hermes_cli.profile_env import load_env_file
+
+    if settings.get_home_channel(platform):
+        return True
+    root = _gateway_config_home()
+    name = platform.value
+    block = platform_blocks(root, also=frozenset({name})).get(name, {})
+    if "home_channel" in block:
+        return bool(block["home_channel"])
+    env = load_env_file(root / ".env")
+    return any(str(env.get(key) or get_scoped_secret(key) or "").strip()
+               for key in home_env_targets(name, _home_target_env_var(name)))
+
+
+def claim_home_channel(runner, source, *, automatic: bool) -> bool:
+    """Called in the runtime scope. Return False only for a missing home outside a DM."""
+    from gateway.session_identity import identity_of
+    with HOME_CHANNEL_LOCK:
+        settings, secondary = _home_settings(runner, source)
+        if automatic:
+            if _has_home(settings, source.platform):
+                return True
+            if source.chat_type != "dm" or not source.chat_id or not source.user_id:
+                return False
+        home = _home_from_source(runner, source)
+        identity = identity_of(source)
+        shared = (identity.transport_profile != identity.runtime_profile if identity is not None else
+                  secondary is not None and runner._is_shared_bot_satellite(secondary, source.platform))
+        enable = not shared and not getattr(source, "delivered_via_upstream_relay", False)
+        persist_home_channel(home, enabled_if_new=enable)
+        settings.platforms.setdefault(source.platform, PlatformConfig(enabled=enable)).home_channel = home
+        if secondary is not None:
+            from gateway.run_platform_reconcile import publish_adapter_settings
+            owned = (getattr(runner, "_profile_adapters", None) or {}).get(secondary) or {}
+            if source.platform in owned:
+                publish_adapter_settings({source.platform: owned[source.platform]}, settings.platforms)
+        return True
 
 
 def _local_audio_status_lines(source) -> list[str]:
@@ -761,47 +840,17 @@ class GatewaySlashCommandsMixin(
         return self._telegramized_command_reply(
             event, _execute("help", args=args if paged else "", options=options).text)
 
-    async def _handle_set_home_command(self, event: MessageEvent) -> str:
+    async def _handle_set_home_command(self: GatewayRunner, event: MessageEvent) -> str:
         """Handle /sethome command -- set the current chat as the platform's home channel."""
-        from gateway.run import _home_target_env_var, _home_thread_env_var
         source = event.source
-        platform_name = source.platform.value if source.platform else "unknown"
-        chat_id = source.chat_id
-        chat_name = source.chat_name or chat_id
         if source.platform is None:
             return t("gateway.set_home.save_failed", error=t("gateway.set_home.err_missing_platform"))
-        via_relay = getattr(source, "delivered_via_upstream_relay", False) is True
-        if via_relay:
-            adapter_for_source = getattr(self, "_intake_adapter_for", None)
-            relay_adapter = adapter_for_source(source) if callable(adapter_for_source) else None
-            fronts_platform = getattr(relay_adapter, "fronts_platform", None)
-            if (source.platform in {None, Platform.LOCAL, Platform.RELAY}
-                    or not getattr(source, "user_id", None)
-                    or not callable(fronts_platform) or not fronts_platform(source.platform)):
-                return t("gateway.set_home.save_failed", error=t("gateway.set_home.err_relay_unauthenticated"))
-        thread_id = _home_thread_from_source(source)
-        home = HomeChannel(
-            platform=source.platform, chat_id=str(chat_id), name=chat_name, thread_id=thread_id,
-            user_id=str(source.user_id) if getattr(source, "user_id", None) else None,
-            scope_id=str(source.scope_id) if getattr(source, "scope_id", None) else None)
-        # config.yaml is canonical because it can persist the authenticated logical-target
-        # provenance required by Relay after a restart.
         try:
-            persist_home_channel(home, enabled_if_new=not via_relay)
+            async with self._async_profile_scope_for_source(source):
+                await asyncio.to_thread(claim_home_channel, self, source, automatic=False)
         except Exception as e:
             return t("gateway.set_home.save_failed", error=e)
-        # Preserve legacy home env vars for existing cron/setup consumers.
-        try:
-            from hermes_cli.config import save_env_value
-            save_env_value(_home_target_env_var(platform_name), str(chat_id))
-            save_env_value(_home_thread_env_var(platform_name), str(thread_id or ""))
-        except Exception as e:
-            logger.warning("Home config saved but legacy env persistence failed: %s", e)
-        # Keep the running gateway config in sync too. The pre-restart notification path reads
-        # self.config before the process reloads config.
-        platform_config = self.config.platforms.setdefault(source.platform, PlatformConfig(enabled=not via_relay))
-        platform_config.home_channel = home
-        return t("gateway.set_home.success", name=chat_name, chat_id=chat_id)
+        return t("gateway.set_home.success", name=source.chat_name or source.chat_id, chat_id=source.chat_id)
 
     async def _handle_mute_command(self, event: MessageEvent) -> str:
         """Handle /mute — a harness-level toggle that silences this chat.

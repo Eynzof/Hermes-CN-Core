@@ -92,11 +92,13 @@ def _digest(material: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
-def _runner_read_env(entry: Any) -> frozenset:
+def _runner_read_env(entry: Any, platform_name: str) -> frozenset:
     """Env names the RUNNER reads per message/delivery (the entry's declared gates, its home channel):
     a change there applies without rebuilding the adapter, so it is not build material."""
+    from gateway.config import home_env_targets
     names = {getattr(entry, attr, "") for attr in (
         "allowed_users_env", "allow_all_env", "group_allowed_chats_env", "allow_bots_env", "cron_deliver_env_var")}
+    names.update(home_env_targets(platform_name))
     return frozenset(n for n in names if n)
 
 
@@ -163,7 +165,7 @@ def platform_build_print(platform: Any, platform_config: Any, home: Optional[Pat
     if home is None:
         return BuildPrint(config, plugin=plugin)
     from hermes_cli.profile_channels import platform_env_prefixes
-    skip = _runner_read_env(entry)
+    skip = _runner_read_env(entry, platform.value)
     prefixes = platform_env_prefixes(platform.value)
     owned = {k: v for k, v in load_env_file(Path(home) / ".env").items()
              if k.startswith(prefixes) and k not in skip and not k.startswith(tuple(f"{n}_" for n in skip))}
@@ -251,15 +253,22 @@ def load_platform_config_strict():
 def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -> None:
     """Copy the settings the runner (not the adapter) reads, e.g. ``home_channel``, from a fresh load
     into the live platform configs in place: no rebuild is owed, and every holder of the live object
-    (the delivery router, the adapter built from it) sees the new value. A served profile needs none:
-    its rescan replaces the cached config the runner reads."""
+    (the delivery router, the adapter built from it) sees the new value."""
     for platform, current in live_platforms.items():
         new = fresh_platforms.get(platform)
-        if new is None or new is current:
+        if new is current:
             continue
         for name in _RUNNER_OWNED_FIELDS:
-            if getattr(current, name) != getattr(new, name):
-                setattr(current, name, getattr(new, name))
+            value = getattr(new, name, None)
+            if getattr(current, name) != value:
+                setattr(current, name, value)
+
+
+def publish_adapter_settings(adapters: dict, fresh_platforms: dict) -> None:
+    """A secondary rescan replaces the runner cache. Its retained sockets still hold older configs."""
+    from gateway.config import PlatformConfig
+    live = {p: a.config for p, a in adapters.items() if isinstance(getattr(a, "config", None), PlatformConfig)}
+    publish_runner_owned_settings(live, fresh_platforms)
 
 
 def _read_dotenv(home: Path) -> dict:
@@ -842,6 +851,7 @@ class GatewayPlatformReconcileMixin:
             ctx = copy_context()
         wanted = await asyncio.to_thread(
             ctx.run, lambda: {p: self._secondary_build_print(profile_home, p, c) for p, c in wanted_cfg.items()})
+        publish_adapter_settings(profile_map, current.platforms)
         plan = plan_platform_changes(wanted, built, {*profile_map, *queued})
         for platform in plan.forget:
             built.pop(platform, None)

@@ -18,6 +18,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_events import SessionEvents
 from gateway.session_local import LocalSessionAdapter
 from gateway.session_results import execution_result
+from gateway.stream_consumer import StreamConsumerConfig
 from gateway.session_settlement_recovery import completion_payload
 from gateway.turn_context import TurnContext
 from tests.gateway.test_local_viewer_events_submit import _gateway_runner, _RecordingAgent
@@ -98,9 +99,12 @@ def _run_local_tool_turn(
     runner.config = SimpleNamespace(
         streaming=StreamingConfig(enabled=streamed, edit_interval=0.01, buffer_threshold=1, cursor="")
     )
-    local_adapter = LocalSessionAdapter(authority) if platform == Platform.LOCAL else None
-    runner._delivery_adapter_for = lambda _src: local_adapter
-    runner._build_stream_consumer_config = lambda *_a, **_k: (SimpleNamespace(enabled=streamed), None)
+    # The suppressed final below assumes a real chat sink accepted the streamed reply.
+    adapter = (LocalSessionAdapter(authority) if platform == Platform.LOCAL
+               else SimpleNamespace(platform=platform, SUPPORTS_MESSAGE_EDITING=True))
+    runner._delivery_adapter_for = lambda _src: adapter
+    runner._show_reasoning_for_source = lambda _src: False
+    runner._build_stream_consumer_config = lambda *_a, **_k: (StreamConsumerConfig(), None)
 
     ctx = TurnContext(
         source=source,
@@ -234,13 +238,16 @@ def test_streamed_reused_final_keeps_text_and_response_reused_flag():
 
 
 def test_messaging_route_and_muted_turns_keep_suppressed_completion_text():
-    _frames, messaging_complete = _run_local_tool_turn(
+    frames, messaging_complete = _run_local_tool_turn(
         pre_tool_commentary="Checking.",
         final_reply="Done.",
         streamed=True,
         platform=Platform.TELEGRAM,
     )
     assert messaging_complete["text"] is None
+    assert [(p["text"], p["attempt"]) for kind, p in frames if kind == "message.delta"] == [
+        ("Checking.", 1), ("\n\nDone.", 1),
+    ]
 
     _frames, muted_complete = _run_local_tool_turn(
         pre_tool_commentary=None,

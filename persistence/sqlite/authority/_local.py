@@ -37,7 +37,8 @@ def project_route_to_session_row(conn, sid, route, *, clear_override=False):
     conn.execute('UPDATE sessions SET model=?,model_config=? WHERE id=?', (selected['model'] or None, _json(data), sid))
 
 
-def commit_local_session(holder, *, epoch, receipt, client_request, created_source, owner=None, selected_route=None):
+def commit_local_session(holder, *, epoch, receipt, client_request, created_source, owner=None, selected_route=None,
+                         fork_source=None):
     """Reserve the row, route and immutable policy together, before publication. Returns ``(receipt, created)``:
     the stored receipt of an exact retry with False, else the receipt this write inserted with True."""
     request = client_request  # the staged request's own client_env, never stored
@@ -95,6 +96,8 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
              _json(entry['origin']), started, _row_project_id(policy)))
+        if fork_source is not None:
+            _fork_history(holder, conn, sid, fork_source)
         if selected_route is not None:
             project_route_to_session_row(conn, sid, selected_route)
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
@@ -102,6 +105,59 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
         return receipt, True
     return holder._execute_write(write)
+
+
+def _fork_target(holder, conn, root, through):
+    """A rotation published during the turn contains its own uncommitted handoff.
+
+    Find the last segment that already existed when this turn began. A rotation
+    always inserts a nonempty handoff and leaves the preceding segment intact.
+    Include archived ids in the existence check so a rewrite never revives old text.
+    """
+    from ..conversation._store.compression import _CHAIN_STEP_SQL, _walk_compression_chain
+    from ..conversation._store.sessions import _own_profile_name
+    from ._runtime import _session
+    profile = _own_profile_name(holder) or 'default'
+    chain = _walk_compression_chain(root, lambda sid: conn.execute(_CHAIN_STEP_SQL, (sid,)).fetchone())
+    for sid in chain:
+        if _session(conn, sid)['profile_name'] not in (None, '', profile):
+            raise AuthorityRefusal('profile_mismatch')
+    if through is not None:
+        for sid in reversed(chain[1:]):
+            first = conn.execute('SELECT MIN(id) FROM messages WHERE session_id=?', (sid,)).fetchone()[0]
+            if first is None or first <= through:
+                return sid
+        return root
+    return chain[-1]
+
+
+def _fork_history(holder, conn, child, parent):
+    """Clone the committed conversation in the same transaction as the fresh GUI receipt.
+
+    The agent flushes user and tool messages during execution. A query of all active rows
+    would copy those partial turns. A claim's transcript_mark predates even its first flush.
+    """
+    from ..conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
+    root = parent.session_id
+    claim = conn.execute("SELECT admission_id, status FROM session_admissions "
+                         "WHERE target_session_id=? AND status IN ('started','unknown')", (root,)).fetchone()
+    through = None
+    if claim is not None:
+        if (claim['status'] == 'unknown' or claim['admission_id'] != parent.admission_id
+                or parent.transcript_mark is None):
+            raise AuthorityRefusal('unknown_execution')
+        through = parent.transcript_mark
+    target = _fork_target(holder, conn, root, through)
+    ids, tools = _tail_rows_after_watermark(holder, conn,
+        'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 AND (? IS NULL OR id<=?) ORDER BY id',
+        [target, through, through])
+    if ids:
+        _clone_message_rows(holder, conn, ids, session_id=child)
+    last = conn.execute('SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?', (child,)).fetchone()[0]
+    # The explicit branch marker excludes this independent child from compression walks.
+    config = {'_branched_from': root, '_fork_after_row_id': last, '_fork_message_count': len(ids)}
+    conn.execute('UPDATE sessions SET parent_session_id=?,message_count=?,tool_call_count=?,model_config=? WHERE id=?',
+                 (root, len(ids), tools, _json(config), child))
 
 
 def _row_cwd(policy):

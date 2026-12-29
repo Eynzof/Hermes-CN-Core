@@ -65,6 +65,8 @@ def detach(authority, live, session_id) -> None:
     # No reply anchor: its replies reach the apps, and a background result's event is this very source.
     live.source = replace_source(live.source, detached_route=live.route, message_id=None)
     adapter.register_source(live.source)  # what admits its background results (``authorize_source``)
+    from gateway.live_sessions.activity import route_changed
+    route_changed(authority, session_id, live)
 
 
 def lane_source(source):

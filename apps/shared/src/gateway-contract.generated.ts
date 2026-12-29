@@ -1057,6 +1057,7 @@ export interface SessionLiveInfo {
   turn_started_at?: number | null
   title?: string
   stored_session_id?: string
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   desktop_contract?: number | string | null
   version?: string
   release_date?: string
@@ -3807,6 +3808,7 @@ export interface SessionActiveItem {
   source?: string | null
   started_at: number
   status: LiveSessionStatus
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   title: string
 }
 export type LiveSessionStatus = 'idle' | 'starting' | 'waiting' | 'working' | 'streaming' | 'resuming'
@@ -3885,6 +3887,7 @@ export interface SessionCwdSetResult {
   turn_started_at?: number | null
   title?: string
   stored_session_id?: string
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   desktop_contract?: number | string | null
   version?: string
   release_date?: string
@@ -5399,6 +5402,7 @@ export interface CanonicalSessionInfo {
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
   usage?: Usage | null
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   source: string
   model?: string | null
   lazy: boolean
@@ -5731,6 +5735,27 @@ export interface CanonicalGroupsPeerRegisterParams {
   grant: string
   catalog: Record<string, unknown>
 }
+export interface CanonicalForkLocalParams {
+  profile?: string | null
+  session_id: string
+  request_id: string
+}
+export interface CanonicalForkLocalResult {
+  session_id: string
+  parent_session_id: string
+  source: 'gui'
+  profile: string
+  session_surface_mode: 'local'
+  copied_messages: number
+}
+export interface CanonicalWatchParams {
+  profile?: string | null
+  profiles?: 'all' | null
+}
+export interface CanonicalWatchResult {
+  watching: boolean
+  seq?: number | null
+}
 export interface CanonicalCreateParams {
   profile?: string | null
   request_id?: string | null
@@ -5765,6 +5790,8 @@ export interface CanonicalCreateParams {
   client?: CanonicalClientIdentity | null
 }
 export interface CanonicalSnapshot {
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
+  active_turn?: CanonicalActiveTurn | null
   session_id: string
   stored_session_id: string
   messages: TranscriptMessage[]
@@ -5786,6 +5813,20 @@ export interface CanonicalSnapshot {
   todo_state?: TodoState | null
   open_requests?: OpenRequestEntry[] | null
 }
+export interface CanonicalActiveTurn {
+  turn_id: string
+  admission_id: string | null
+  segment: number
+  attempt: number
+  offset: number
+  text: string
+  truncated: boolean
+  tools: CanonicalRunningTool[]
+}
+export interface CanonicalRunningTool {
+  name: string
+  tool_id: string
+}
 export interface CanonicalPendingAdmission {
   admission_id: string
   ref: CanonicalSessionRef
@@ -5801,6 +5842,8 @@ export interface CanonicalPendingAdmission {
   client?: CanonicalClientLabel | null
   automation?: boolean | null
   display_kind?: 'hidden' | null
+  display_text?: string | null
+  display_truncated?: boolean
 }
 export interface CanonicalPendingPrompt {
   kind: 'approval' | 'clarify'
@@ -5838,6 +5881,7 @@ export interface CanonicalSnapshotInfo {
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
   usage?: Usage | null
+  session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   desktop_protocol: 'hermes-gateway-v1'
   source?: string | null
   model?: string | null
@@ -6697,6 +6741,7 @@ export interface MessageStartPayload {
   fallback_from?: FallbackFrom | null
   display_kind?: string | null
   display_text?: string | null
+  display_truncated?: boolean | null
   notification_category?: string | null
   text?: string | null
   turn_id?: string | null
@@ -7106,6 +7151,15 @@ export interface PetHatchProgressPayload {
   done?: string | null
   total?: string | null
   [key: string]: unknown
+}
+export interface SessionsActivityPayload {
+  profile: string
+  seq: number
+  items: SessionsActivityItem[]
+}
+export interface SessionsActivityItem {
+  target_session_id: string
+  state: 'running' | 'needs_human' | 'idle' | 'detached'
 }
 /** ``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet/groups/sessions/projects. */
 export type ChangeSignalPayload = Record<string, unknown>
@@ -8060,6 +8114,7 @@ export interface CanonicalRpcMethods {
   'session.events.since': { params: CanonicalEventsParams; result: CanonicalEventsResult }
   /** The /save transcript rendered for the client to write (the gateway writes nothing). */
   'session.export': { params: SessionExportParams; result: SessionExportResult }
+  'session.fork_local': { params: CanonicalForkLocalParams; result: CanonicalForkLocalResult }
   /** Frozen launch policy projection of one local session. */
   'session.info': { params: CanonicalSessionInfoParams; result: CanonicalSessionInfo }
   'session.interrupt': { params: CanonicalInterruptParams; result: CanonicalSessionHandle }
@@ -8078,6 +8133,8 @@ export interface CanonicalRpcMethods {
   'session.transcript': { params: StoredTranscriptParams; result: StoredTranscriptResult }
   /** The git checkouts this conversation and its subagents ran commands or edited files in, one row per (folder, lane); folders that no longer exist are omitted. */
   'session.worktrees': { params: CanonicalSessionParams; result: SessionWorktreesResult }
+  'sessions.unwatch': { params: Params; result: CanonicalWatchResult }
+  'sessions.watch': { params: CanonicalWatchParams; result: CanonicalWatchResult }
   /** Ink ``!cmd`` / ``{!cmd}`` on the shared owner: one safe command for a local session, in its frozen launch cwd (``gateway/session_shell.py``). */
   'shell.exec': { params: CanonicalShellExecParams; result: ShellExecResult }
   /** Adopt a registered execution after verifying the live producer claim. */
@@ -8133,6 +8190,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.detach',
   'session.events.since',
   'session.export',
+  'session.fork_local',
   'session.info',
   'session.interrupt',
   'session.list',
@@ -8145,6 +8203,8 @@ export const CANONICAL_RPC_METHODS = [
   'session.steer',
   'session.transcript',
   'session.worktrees',
+  'sessions.unwatch',
+  'sessions.watch',
   'shell.exec',
   'worker.adopt',
   'worker.persist',
@@ -8354,6 +8414,8 @@ export interface BackendGatewayEventMap {
   'session.title': SessionTitlePayload
   /** Mid-turn usage tick; message.complete carries the authoritative final usage. */
   'session.usage': SessionUsagePayload
+  /** A watched session changed state. */
+  'sessions.activity': SessionsActivityPayload
   /** state.db moved; names affected profile(s) and changed chat ids (empty {} = legacy full refresh). */
   'sessions.changed': SessionsChangedPayload
   /** The free-tier bootstrap finished (broadcast); the desktop's setup gate reads the record. */
@@ -8471,6 +8533,7 @@ export const GATEWAY_EVENT_TYPES = [
   'session.resume_progress',
   'session.title',
   'session.usage',
+  'sessions.activity',
   'sessions.changed',
   'setup.ready',
   'skills.changed',

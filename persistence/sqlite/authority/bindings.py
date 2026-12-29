@@ -60,7 +60,7 @@ class SQLiteSessionBindingRepository:
                 self._store.holder(), epoch=epoch, receipt=_new_receipt(binding),
                 client_request=None if client_request is None else dict(client_request),
                 created_source=binding.created_source, owner=owner,
-                selected_route=binding.selected_route)  # [CN-fork] P-209: in the reservation transaction
+                selected_route=binding.selected_route, fork_source=binding.fork_source)
             return ReservedBinding(binding=_local.binding_record(receipt), created=created)
 
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:

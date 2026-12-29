@@ -228,7 +228,10 @@ async def probe(peer, target):
             assert event['replay_epoch'] == snapshot['replay_epoch']
         assert all(isinstance(e['payload']['text'], str) for e in events if e['type'] == 'message.delta'), 'native segment sentinel leaked as text delta'
         tools = [e for e in events if e['type'].startswith('tool.')]
-        assert [e['type'] for e in tools] == ['tool.start', 'tool.complete']
+        # IM viewers see tool generation before the executor assigns its stable call id.
+        assert [e['type'] for e in tools] == ['tool.generating', 'tool.start', 'tool.complete'], tools
+        assert tools[0]['payload'] == {'name': 'terminal'}
+        tools = tools[1:]
         assert all(e['payload']['tool_call_id'] == 'owned-tool' for e in tools)
         assert 'PRIVATE_REASONING_NOT_PUBLIC' not in json.dumps(events)
         # Tool arguments/results are transcript data every session:read viewer can resume, so the

@@ -250,7 +250,7 @@ def create_local_session(authority, actor, params, *, trusted_policy=None, trust
     return staged
 
 
-def commit_local_session(store, *, epoch, receipt, owner=None):
+def commit_local_session(store, *, epoch, receipt, owner=None, fork_source=None):
     """Reserve the row, route and immutable policy of a staged creation *receipt* together on *store*, before
     publication. A staged receipt's ``on_create`` (owner memory, never stored) reads before the write, is held
     before the row is visible, so no reader lazy-loads around it, and stays only when this write created the
@@ -264,7 +264,7 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
     # [CN-fork] P-209: the immutable receipt and row share a primary route.
     from gateway.route_guard.snapshot import creation_route
     binding = NewSessionBinding(
-        selected_route=creation_route(receipt['policy']),
+        selected_route=creation_route(receipt['policy']), fork_source=fork_source,
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
@@ -642,7 +642,8 @@ def _selection_info(authority, ref, live, agent, policy):
         source = policy.source if policy else live.source.platform.value
     selection = fields(snapshot(authority, ref, policy=policy)) if policy else {
         'model': getattr(agent, 'model', None), 'provider': _session_provider(authority, agent, None)}
-    info = {'source': source, **selection,
+    from gateway.live_sessions.projection import surface_mode
+    info = {'source': source, **selection, 'session_surface_mode': surface_mode(live),
             'lazy': agent is None,
             'profile_id': authority.profile_id, 'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
             # Main's TUI labels a named profile's composer (``alpha ❯``) from this field.

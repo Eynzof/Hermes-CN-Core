@@ -69,7 +69,7 @@ logger = logging.getLogger("hermes_state")
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
-                        hosted=None, fold=None) -> tuple[dict, bool]:
+                        hosted=None, fold=None, mark_unread=False) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
@@ -116,6 +116,10 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+        if mark_unread:
+            # Same lineage as the sidebar read receipt. A redelivery must not undo a later PATCH.
+            from ..conversation._store.sessions import _set_lineage_column_in_transaction
+            _set_lineage_column_in_transaction(holder, conn, 'last_read_at', session_id, 0.0)
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
 

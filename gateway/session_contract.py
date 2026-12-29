@@ -78,6 +78,8 @@ class PendingAdmission(AdmissionReceipt):
     automation: bool = False
     # ``hidden`` for model-facing text no client may show as a user bubble (``session_display``).
     display_kind: str | None = None
+    display_text: str | None = None
+    display_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,7 @@ class SubscriptionSnapshot:
     prompts: tuple[JsonObject, ...]
     # The physical transcript a history-less attach read with the rest of its snapshot (``history=False``).
     transcript_target: str | None = None
+    active_turn: JsonObject | None = None
 
 
 class SessionAuthority(Protocol):

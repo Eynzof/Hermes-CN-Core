@@ -23,6 +23,8 @@ from gateway.session_contract import (
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_events import READ_THEN_LOCK_READS, SessionEvents
 from gateway.session_live_listing import masked_pending, shown_before_read
+from gateway.live_sessions.activity import TurnActivity, route_changed
+from gateway.live_sessions.projection import active_turn, desktop_viewing, im_display, surface_mode
 from gateway.session_pending_controls import PendingControls
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
@@ -371,6 +373,7 @@ class SessionAuthority:
             live.source, live.route = source, route
             if left is not None:
                 forget_detached(self, left)
+                route_changed(self, sid, live)
 
     def agent(self, ref):
         from gateway.session_detached import running_key
@@ -489,7 +492,7 @@ class SessionAuthority:
         prompts = live.controls.snapshot(ref.session_id, active_generation)
         epoch, sequence = live.event_stream.watermark()
         return SubscriptionSnapshot(subscription, handle, epoch, sequence, history, pending, prompts,
-                                    transcript_target=target)
+                                    transcript_target=target, active_turn=active_turn(live.event_stream, active_generation))
 
     def _retire_overflowed(self, session_id, transport):
         """The fanout dropped this peer's backlog: its subscription is over even though the
@@ -551,7 +554,9 @@ class SessionAuthority:
         from gateway.session_queued_controls import queued_controls
         # The automation descriptor ``session_automation.admission_display`` reads its card from.
         automation = bool(payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation'))
-        return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
+        display = im_display(payload)
+        return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'],
+                                text=display.get('display_text', text), **display,
                                 controls=queued_controls(self, row), steering=row['outcome'] == STEERING,
                                 client=(payload.get('surface_v1') or {}).get('client'), automation=automation,
                                 display_kind=(payload.get('display_v1') or {}).get('kind'))
@@ -586,6 +591,7 @@ class SessionAuthority:
                 # prepared mutation must present.
                 events.publish(ref.session_id, {
                     **selected, 'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
+                    'session_surface_mode': surface_mode(live),
                     'queue_held': queue_held(live, pending),
                     'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
                     'running': handle.execution_state == 'running',
@@ -874,6 +880,8 @@ class SessionAuthority:
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
+                                                  mark_unread=bool(im_display(payload)) and not desktop_viewing(
+                                                      self.sessions.get(session_id)),
                                                   rewrite=rewrite.rewrite if rewrite is not None else None)
             if rewrite is not None:
                 rewrite.applied = created
@@ -1630,10 +1638,12 @@ class SessionAuthority:
                 self.executing[ref.session_id] = row['generation']
                 from gateway.session_automation import admission_display
                 from tui_gateway.stream_segments import TurnSegments, stamp_reply_frame
-                segments = TurnSegments()
+                segments = TurnSegments(keep_prefix=True)
+                live.event_stream.activity = TurnActivity(self, ref.session_id, live, row)
                 live.event_stream.turn_segments = (row['generation'], segments)
+                payload = row.get('payload') or {}
                 start_payload = stamp_reply_frame(
-                    segments, 'message.start', admission_display(row.get('payload') or {}))
+                    segments, 'message.start', {**admission_display(payload), **im_display(payload)})
                 if claim := getattr(live, 'route_claim', None):
                     from gateway.route_guard.view import execution_fields
                     start_payload = {**(start_payload or {}), **execution_fields(claim.route)}
@@ -1777,6 +1787,8 @@ class SessionAuthority:
             with live.event_stream.lock:
                 live.event_stream.execution = {}
                 live.event_stream.turn_segments = None
+                live.event_stream.activity = None
+                route_changed(self, ref.session_id, live)
             self.pending_stops.pop(ref.session_id, None)
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)

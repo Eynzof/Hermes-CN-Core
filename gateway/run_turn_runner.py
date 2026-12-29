@@ -352,6 +352,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _im_stream_callback(self, consumer, tts):
         from agent.stream_delivery import ObservedStreamCallback
+        from gateway.live_sessions.projection import observe_delta
         from gateway.run_turn_progress import local_viewer_turn
         from gateway.session_api_turn import api_execution
         from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
@@ -368,9 +369,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 if text:
                     try:
                         live = authority.sessions.get(session_id)
-                        if live is not None and live.event_stream.has_subscribers():
-                            if self._publish_execution("message.delta", {"text": text, "attempt": observer.attempt}):
-                                observer.mark_projected()
+                        if live is not None:
+                            observe_delta(self, live.event_stream, text, observer)
                     except Exception:
                         logger.debug("IM observer unavailable", exc_info=True)
                 if consumer is not None and consumer.stream_deltas_enabled:
@@ -1518,6 +1518,29 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         self._finish_stream_consumer(refusal, [], stream_consumer)
         return refusal
 
+    def _wire_viewer_sinks(self, agent):
+        from agent.stream_delivery import ObservedStreamCallback
+        from gateway import local_viewer_events
+        from gateway.run_turn_progress import local_viewer_turn
+
+        if isinstance(agent.stream_delta_callback, ObservedStreamCallback):
+            return None, local_viewer_events.wire_observer(self, agent)
+        if not local_viewer_turn(self) or self._ctx.mute_notification_reply:
+            return None, None
+        from gateway.session_usage import TURN_BASE_ATTR
+        previous = local_viewer_events.wire(self, agent)
+        setattr(agent, TURN_BASE_ATTR, int(getattr(agent, "session_output_tokens", 0) or 0))
+        return previous, None
+
+    def _restore_viewer_sinks(self, agent, local_sinks, observer_sinks):
+        from gateway import local_viewer_events
+        local_viewer_events.restore(agent, local_sinks or observer_sinks)
+        if local_sinks is not None:
+            from gateway.session_usage import publish_usage
+            publish_usage(self, agent, record=True)
+            from gateway.session_local_inventory import publish_settled_info
+            publish_settled_info(self, agent)
+
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
 
@@ -1653,14 +1676,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from agent.primary_auth_fallback import attach_primary_auth_failure
         attach_primary_auth_failure(agent, pending_primary_auth)
         self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim)
-        from gateway.run_turn_progress import local_viewer_turn
-        local_sinks = None
-        if local_viewer_turn(self) and not ctx.mute_notification_reply:
-            # Per turn on the shared cached agent: installed here, restored when the run returns.
-            from gateway import local_viewer_events
-            local_sinks = local_viewer_events.wire(self, agent)
-            from gateway.session_usage import TURN_BASE_ATTR
-            setattr(agent, TURN_BASE_ATTR, int(getattr(agent, "session_output_tokens", 0) or 0))
+        local_sinks, observer_sinks = self._wire_viewer_sinks(agent)
         from gateway import user_device_bridge
         device_token = user_device_bridge.bind_turn(self)  # device="user" calls of this turn reach the session's device
         try:
@@ -1676,13 +1692,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     agent, agent_history, observed_group_context, persist_msg, persist_ts))
         finally:
             user_device_bridge.release_turn(device_token)
-            if local_sinks is not None:
-                from gateway import local_viewer_events
-                local_viewer_events.restore(agent, local_sinks)
-                from gateway.session_usage import publish_usage
-                publish_usage(self, agent, record=True)  # turn end: the final API call's counters
-                from gateway.session_local_inventory import publish_settled_info
-                publish_settled_info(self, agent)
+            self._restore_viewer_sinks(agent, local_sinks, observer_sinks)
         persisted_turn = _persisted_turn(agent, agent_history, result, compressions)
         self._finish_stream_consumer(result, agent_history, stream_consumer)
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:

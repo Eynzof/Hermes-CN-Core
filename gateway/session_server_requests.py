@@ -245,6 +245,7 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
     if target is not None and getattr(target, "closed", False):
         return None
     request_id = f"srq-{uuid.uuid4().hex[:12]}"
+    activity = getattr(events, 'activity', None) if replay and target is None else None
     pending = _Pending(session_id, qids, events, method, {"session_id": session_id, **params}, replay, target)
     with _lock:
         _open[request_id] = pending
@@ -259,6 +260,10 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
             pending.recipients = frozenset(events.fanout.transports())
         events.fanout.write(frame)
     from gateway import session_prompt_hooks
+    if activity is not None:
+        with events.lock:
+            if events.activity is activity:
+                activity.update('request.open', {'id': request_id}, None)
     hooked = session_prompt_hooks.request_opened(events, session_id, request_id, method, pending.params, replay)
     waited = 0.0
     reason = "timeout"

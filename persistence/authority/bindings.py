@@ -24,6 +24,7 @@ from .vocabulary import CRON_REQUEST_PREFIX, OwnerRule
 __all__ = [
     "ApiBinding",
     "BindingMarks",
+    "ForkSource",
     "LegacyAdoptionScan",
     "LocalLineage",
     "NewApiBinding",
@@ -112,6 +113,15 @@ def _require_text(record: object, names: tuple[str, ...], *, optional: bool = Fa
 
 
 @dataclass(frozen=True, slots=True)
+class ForkSource:
+    """Logical IM parent and the executing claim's pre-turn high water mark, if any."""
+
+    session_id: SessionId
+    admission_id: str | None
+    transcript_mark: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class NewSessionBinding:
     """The receipt ``reserve`` stores.
 
@@ -129,6 +139,7 @@ class NewSessionBinding:
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
     selected_route: Mapping[str, str] | None = None  # [CN-fork] P-209: public row projection
+    fork_source: ForkSource | None = None
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))

@@ -97,6 +97,7 @@ class SessionLiveInfo(OpenModel):
     turn_started_at: float | None = None
     title: str = ""
     stored_session_id: str = ""
+    session_surface_mode: Literal['local', 'live_im', 'detached', 'read_only'] | None = None
     desktop_contract: int | str | None = None
     version: str = ""
     release_date: str = ""

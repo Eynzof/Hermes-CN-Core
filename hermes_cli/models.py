@@ -34,6 +34,7 @@ from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
     CuratedFallbackModels,
     CANONICAL_PROVIDERS,
+    KIMI_CODE_MODELS,
     OPENROUTER_MODELS,
     PREFERRED_SILENT_DEFAULT_MODEL,
     VERCEL_AI_GATEWAY_MODELS,
@@ -50,6 +51,7 @@ from hermes_cli.models_catalog_static import (
     _PROVIDER_RETIRED_ALIASES,
     _SILENT_DEFAULT_PROVIDERS,
     _xai_finalize_catalog,
+    kimi_code_endpoint,
     static_catalog_providers)
 from hermes_cli.models_reasoning_caps import (
     _OPENROUTER_CATALOG_URL,
@@ -575,9 +577,20 @@ def static_catalog(provider: str) -> list[str]:
     return list(profile.static_models) if profile is not None else []
 
 
+def _uses_kimi_code(provider: str, base_url: str | None = None) -> bool:
+    """Read the effective endpoint without probing it, including on a cold GUI cache."""
+    if provider not in {"kimi-coding", "kimi-coding-cn"}:
+        return False
+    if base_url is None:
+        cfg = _get_model_config_dict()
+        configured = cfg.get("base_url") if normalize_provider(cfg.get("provider")) == provider else None
+        base_url = str(configured or _api_key_credentials(provider)[1])
+    return kimi_code_endpoint(base_url)
+
+
 def get_default_model_for_provider(provider: str) -> str:
     """Cost-safe default model for a provider, or "" when configured with no model selected."""
-    models = static_catalog(provider)
+    models = KIMI_CODE_MODELS if _uses_kimi_code(provider) else static_catalog(provider)
     if provider in _SILENT_DEFAULT_PROVIDERS:
         preferred = get_preferred_silent_default_model(provider)
         if preferred and (preferred in models or not models):
@@ -1391,15 +1404,8 @@ def _api_key_provider_live(normalized: str, force_refresh: bool) -> Optional[lis
 
 
 def _stepfun_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
-    """Step Plan live list merged with the curated catalog (the ``_anthropic_catalog`` pattern).
-
-    The StepFun inference endpoint is the Step Plan API, whose ``/models`` returns a subset of
-    the full catalog: it omits models served by the Standard API (e.g. ``step-3.7-flash``),
-    so a healthy live response would shadow curated-only models from every picker surface
-    (#41147). Live rows first, then curated-only additions — and when the probe declines
-    (no credentials / failure) ``None`` falls through to the generic profile path, whose
-    ``merge_profile_catalog`` already serves the curated floor as a placeholder.
-    """
+    """Step Plan omits some Standard API models. Keep live rows first, then curated-only
+    additions (#41147). A failed probe falls through to the offline placeholder."""
     live = _api_key_provider_live(normalized, force_refresh)
     if not live:
         return live
@@ -1426,15 +1432,7 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     if not api_key:
         return None
     base = _openai_discovery_base_url(normalized)
-    # Custom OpenAI-compatible endpoints serve a small curated catalog — use it verbatim. Official
-    # OpenAI hosts (canonical and data-residency regional) return 120+ embeddings/whisper/tts/…
-    # entries, so intersect with the curated agentic catalog so ``/model`` matches ``hermes model``.
-    # Model not in live /v1/models — check the curated catalog before rejecting. Providers may omit models
-    # from their live listing that are still valid (stale cache, partial rollout, gated previews). Use the
-    # pure-catalog helper (no extra live fetch) so we only accept models Hermes actually ships. (#46850)
-    # Their /v1/models listing is access-scoped and authoritative — a model absent from it is one this key
-    # CANNOT serve, so the curated soft-accept would manufacture a selection that 400s at first use. Custom
-    # OpenAI-compatible proxies keep the fallback (incomplete listings are common there).
+    # Only intersect the account listing on official hosts. Relays own their whole catalog.
     from hermes_cli.providers import is_official_openai_host
 
     try:
@@ -1450,7 +1448,7 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     # Curated order, only models the account has access to; an account serving none of them (rare)
     # falls back to curated so the picker still offers sane defaults.
     discovered = [m for m in curated if m.lower() in live_lower]
-    # Astra is intentionally absent from offline/static catalogs: the official API's
+    # The original gpt-6-astra is absent from offline/static catalogs: the official API's
     # account-scoped /models response is the only source that may advertise it.
     discovered.extend(m for m in live if is_astra_model(m))
     return discovered or curated or live
@@ -1547,14 +1545,7 @@ def _catalog_fetcher(normalized: str):
 
 
 def _profile_live_catalog(normalized: str) -> Optional[list[str]]:
-    """Generic live fetch for any provider registered in providers/ with ``auth_type="api_key"``.
-
-    Live results are merged with the curated list so models the live endpoint omits still appear:
-    curated-first by default so the newest curated models lead when the live API lags;
-    ``_LIVE_FIRST_PICKER_PROVIDERS`` (OpenCode Zen/Go, authoritative live API) live-first so stale
-    curated entries stop polluting the top. Plugin providers without a static entry use the
-    profile's ``fallback_models`` as the curated list (Fireworks lists an image model first).
-    """
+    """Merge profile discovery with curated rows. Live-first relays keep their own order."""
     from providers import get_provider_profile
 
     profile = get_provider_profile(normalized)
@@ -1588,7 +1579,15 @@ def probe_profile_catalog(normalized: str, profile, api_key: Optional[str], base
             live = profile.fetch_models(api_key=api_key, base_url=base_url)
         except Exception:
             live = None
+    # Select the wire spelling before alias dedup. Moonshot's kimi-* slugs can silently
+    # select a different model on Code (https://www.kimi.com/code/docs/en/kimi-code/models.html).
+    if _uses_kimi_code(normalized, base_url):
+        return _kimi_code_catalog(live)
     return merge_profile_catalog(normalized, profile, live)
+
+
+def _kimi_code_catalog(live: list[str] | None) -> list[str]:
+    return _merge_unique(KIMI_CODE_MODELS, live, key=_model_dedup_key) if live else CuratedFallbackModels(KIMI_CODE_MODELS)
 
 
 def merge_profile_catalog(normalized: str, profile, live: Optional[list[str]]) -> Optional[list[str]]:
@@ -1699,14 +1698,6 @@ def _static_catalog(normalized: str, fetcher: Any) -> list[str]:
     Shared by the normal path's final fallback and by the configured-relay degrade path, which
     must never reach a live vendor fetcher (#121387).
     """
-    # Merge static curated list with live API results so models that the live endpoint omits (stale cache,
-    # partial rollout) still appear in the picker. Single providers (kimi, zai) use curated-first (commit
-    # 658ac1d86) to surface newest models even when live API lags (#46309). OpenCode Zen / Go are different:
-    # their live API is the authoritative catalog, so they merge live-first — live entries lead and stale
-    # curated entries no longer pollute the top of the picker. (#49129) Plugin providers with no static
-    # _PROVIDER_MODELS entry fall back to the profile's curated fallback_models so their agentic picks lead
-    # the picker instead of whatever the live catalog happens to return first (e.g. Fireworks lists an image
-    # model, flux-*, ahead of its chat models).
     # A provider with a live fetcher that declined is serving a placeholder; one without any live
     # source is serving its authoritative catalog.
     curated_static = (CuratedFallbackModels if fetcher is not None else list)(static_catalog(normalized))
@@ -1733,6 +1724,8 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
     relay = _configured_relay_base_url(provider or "")
     if relay:
         relayed = _relay_model_catalog(normalized, relay)
+        if _uses_kimi_code(normalized, relay):
+            return _chat_catalog_rows(_kimi_code_catalog(relayed))
         if relayed:
             return _chat_catalog_rows(relayed)
         return _static_catalog(normalized, _catalog_fetcher(normalized))
@@ -1867,6 +1860,8 @@ def _credential_fingerprint(provider: str) -> str:
     from hermes_cli.models_process_fingerprint import process_catalog_identity
     process_profile, process_parts = process_catalog_identity(provider)
     parts += process_parts
+    if provider in {"kimi-coding", "kimi-coding-cn"}:
+        parts.append(f"kimi_code={_uses_kimi_code(provider)}")
 
     # config.yaml's model.base_url changes the endpoint discovery probes (data-residency hosts)
     # without touching any env var, so it must change the fingerprint too.
@@ -2018,7 +2013,7 @@ def cached_provider_model_ids(
             return _chat_catalog_rows([
                 model for model in entry["models"]
                 if not _model_requires_account_discovery(normalized, model)])
-        return []
+        return CuratedFallbackModels(KIMI_CODE_MODELS) if _uses_kimi_code(normalized) else []
 
     live = provider_model_ids(normalized, force_refresh=force_refresh)
     if live:

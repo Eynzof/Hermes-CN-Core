@@ -345,21 +345,20 @@ DEFAULT_CONTEXT_LENGTHS = {
     # Google / Gemma ("gemma4" is Ollama-style naming, e.g. gemma4:31b-cloud)
     "gemini": 1048576,
     "gemma-4": 256000, "gemma4": 256000, "gemma-4-31b": 256000, "gemma-3": 131072, "gemma": 8192,
-    # DeepSeek — V4 family is 1M; deepseek-chat/-reasoner alias v4-flash modes. ``deepseek-flash``
-    # (version-less canonical id, 2026-09 Flash refresh) needs a discrete entry or the
-    # longest-key-first scan falls through to the 128K ``deepseek`` catch-all below.
-    # https://api-docs.deepseek.com/zh-cn/quick_start/pricing
-    "deepseek-v4-pro": 1_000_000, "deepseek-v4.1-flash": 1_000_000, "deepseek-v4-flash": 1_000_000, "deepseek-chat": 1_000_000,
-    "deepseek-reasoner": 1_000_000, "deepseek-flash": 1_000_000, "deepseek": 128000,
+    # Native and OpenRouter V4 windows are binary 1M (https://api-docs.deepseek.com/api/list-models/).
+    # Retired aliases resolve to Flash. Older generations keep the 128K family fallback.
+    "deepseek-v4-pro": 1_048_576, "deepseek-v4.1-flash": 1_048_576, "deepseek-v4-flash": 1_048_576,
+    "deepseek-chat": 1_048_576, "deepseek-reasoner": 1_048_576, "deepseek-flash": 1_048_576, "deepseek": 128000,
     # Meta; Muse Spark family (1.1/1.2/1.3, -contributor(-free), meta/ prefixed) is 1M per OpenRouter,
     # models.dev and api.commandcode.ai /models — keep the "muse-spark" prefix (bare "muse" would match
     # muse-image/muse-voice). Thinking Machines inkling (covers inkling-small and :free/:batch variants)
     "llama": 131072, "muse-spark-1.3": 1_048_576, "muse-spark": 1_048_576, "inkling": 1_048_576,
-    # Qwen — https://help.aliyun.com/zh/model-studio/developer-reference/ (3.8-max/flash
-    # 1M verified on OpenRouter & Nous portal 2026-08; qwen3-max = 256K Coding Plan snapshot)
+    "muse-glimmer": 1_048_576, "muse-ember": 1_048_576,
+    "qwen4-max": 1_000_000, "qwen4-35b-a3b": 1_000_000, "qwen/qwen4-35b-a3b": 1_048_576,
     "qwen3.8-max": 1_000_000, "qwen3.8-flash": 1_000_000, "qwen3.6-plus": 1048576, "qwen3.7-plus": 1048576,
     "qwen3-coder-plus": 1000000, "qwen3-coder": 262144, "qwen3-max": 262144, "qwen": 131072,
-    # MiniMax — M4 / M3 are 1M; M2.x is 204,800. https://platform.minimax.io/docs/api-reference/text-chat-openai
+    # Direct Step Plan and MiniMax have decimal limits. The aggregator slugs use binary 1M.
+    "step-5": 1_000_000, "stepfun/step-5": 1_048_576, "minimax/minimax-m4": 1_048_576, "minimax/minimax-m3": 1_048_576,
     "minimax-m4": 1000000, "minimax-m3": 1000000, "minimax": 204800,
     # GLM — 5.3 / -flash / -flashx 1,048,576: Zhipu documents "1M" and the Nous, OpenRouter and NanoGPT
     # (?detailed=true) catalogs all list exactly 1,048,576 (2026-11-18; the old 1,310,720 overstated, #154406);
@@ -387,7 +386,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     # default to 512K (Upstage /v1/solar/models max_model_len, 2026-09).
     "solar-open2": 262144, "solar-pro3": 131072, "solar-pro2": 65536, "solar-mini": 32768, "solar-": 524288,
     # Tencent Hunyuan (262144 = 256 × 1024, aligned with OpenRouter live metadata); Amazon Ergo (Nous + OpenRouter /models)
-    "hy4-preview": 1_048_576, "hy3-preview": 262144, "hy3": 262144, "ergo-1": 1_048_576,
+    "hy4": 1_048_576, "hy3-preview": 262144, "hy3": 262144, "ergo-1": 1_048_576,
     # "Ox Alpha" stealth model (OpenCode Zen / OpenRouter slugs); "Union Alpha" stealth model
     # (OpenRouter ``stealth/union-alpha``, 262144 per /api/v1/models); NVIDIA Nemotron (128K
     # except 3.5 Lightning and 3.5 Super); Poolside Laguna 2.1 (:free / -free slugs); Arcee; OpenRouter.
@@ -479,7 +478,7 @@ def _is_custom_endpoint(base_url: str) -> bool:
 _URL_TO_PROVIDER: dict[str, str] = {
     "api.openai.com": "openai", "chatgpt.com": "openai", "api.anthropic.com": "anthropic",
     "api.z.ai": "zai", "open.bigmodel.cn": "zai",
-    "api.moonshot.ai": "kimi-coding", "api.moonshot.cn": "kimi-coding-cn", "api.kimi.com": "kimi-coding",
+    "api.moonshot.ai": "kimi-coding", "api.moonshot.cn": "kimi-coding-cn", "api.kimi.com": "kimi-coding", "api.kimi.ai": "kimi-coding",
     "api.stepfun.ai": "stepfun", "api.stepfun.com": "stepfun", "api.arcee.ai": "arcee",
     "api.minimax.io": "minimax", "api.minimaxi.com": "minimax", "api.minimax.chat": "minimax",
     "dashscope.aliyuncs.com": "alibaba", "dashscope-intl.aliyuncs.com": "alibaba", "portal.qwen.ai": "qwen-oauth",
@@ -628,15 +627,16 @@ def _ollama_show_context(data: dict[str, Any], *, gguf_first: bool, minimum: Opt
 
 # (host, canonical paths, model ids, context) — see _endpoint_scoped_context_length.
 _ENDPOINT_SCOPED_CONTEXT = (
-    ("api.kimi.com", {"/coding", "/coding/v1"}, {"k3", "kimi-k3", "kimi-k3-cot"}, 1_048_576),
+    *((host, {"/coding", "/coding/v1"}, ids, window) for host in ("api.kimi.com", "api.kimi.ai") for ids, window in (
+        ({"k3", "k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding", "kimi-k3", "kimi-k3-cot"}, 1_048_576),
+        ({"k3-256k", "kimi-for-coding-highspeed"}, 262_144))),
     ("integrate.api.nvidia.com", {"/v1"}, {"deepseek-ai/deepseek-v4-pro"}, 262_144),
 )
 
 
 def _endpoint_scoped_context_length(model: str, base_url: str) -> Optional[int]:
     """Context confirmed for one provider endpoint only (see _ENDPOINT_SCOPED_CONTEXT): Kimi Coding
-    serves K3 at 1 Mi only on the canonical ``api.kimi.com/coding`` host (legacy Moonshot keys do
-    not); NVIDIA NIM serves deepseek-v4-pro at 262,144 while DeepSeek's native endpoint is 1M."""
+    uses bare K3 slugs only on Code endpoints. NVIDIA NIM caps deepseek-v4-pro at 262,144."""
     try:
         parsed = urlparse(_normalize_base_url(base_url))
         port = parsed.port
@@ -1514,7 +1514,7 @@ _PRE_CATALOG_STALE_KEYS = frozenset({
     "muse-spark-1.3", "muse-spark",  # 1M; pre-entry builds fell through to the 256K fallback
     "grok-4.3", "grok-4.6", "grok-4.7",  # 1M / 500K / 500K; "grok-4" catch-all persisted 256,000
     "grok-4-fast", "grok-4.20", "claude-haiku-5", "gpt-5.6",  # 2M / 1M: 256K fallback; 1M / 1.05M: "claude" / "gpt-5" catch-alls
-    "qwen3.6-plus",  # 1M; "qwen" catch-all persisted 131,072
+    "qwen3.6-plus", "qwen4-max", "qwen4-35b-a3b", "step-5", "hy4", "muse-glimmer", "muse-ember",
     # V4 / V4.1 Flash: 1M. Pre-entry builds matched the family catch-all and persisted 128K.
     "deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "deepseek-v4-pro",
     "deepseek-chat", "deepseek-reasoner",

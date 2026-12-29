@@ -286,7 +286,7 @@ class TestDefaultContextLengths:
                     "deepseek-ai/deepseek-v4-pro",
                     provider="nvidia",
                     base_url=base_url,
-                ) == 1_000_000
+                ) == 1_048_576
 
     def test_k3_context_is_scoped_to_confirmed_coding_endpoint(self):
         """The bare ``k3`` slug's 1 Mi context must not leak to unverified endpoints.
@@ -321,7 +321,7 @@ class TestDefaultContextLengths:
             )
 
             for base_url in accepted_urls:
-                for model in ("k3", "kimi-k3", "kimi-k3-cot"):
+                for model in ("k3", "k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "kimi-k3", "kimi-k3-cot"):
                     assert get_model_context_length(
                         model, provider="kimi-coding", base_url=base_url
                     ) == 1_048_576

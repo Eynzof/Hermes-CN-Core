@@ -158,9 +158,10 @@ class ModelCapabilities:
 PROVIDER_TO_MODELS_DEV: dict[str, str] = {
     "openrouter": "openrouter", "novita": "novita-ai", "anthropic": "anthropic",
     "openai": "openai", "openai-api": "openai", "openai-codex": "openai", "zai": "zai",
-    "kimi": "kimi-for-coding", "kimi-coding": "kimi-for-coding",
-    "moonshot": "kimi-for-coding", "stepfun": "stepfun",
-    "kimi-coding-cn": "kimi-for-coding", "minimax": "minimax",
+    # The old kimi-for-coding registry was split. Public IDs are Moonshot's,
+    # while Code uses bare IDs scoped to its own endpoint.
+    "kimi": "moonshotai", "kimi-coding": "moonshotai", "moonshot": "moonshotai",
+    "kimi-coding-cn": "moonshotai-cn", "stepfun": "stepfun", "minimax": "minimax",
     "minimax-oauth": "minimax", "minimax-cn": "minimax-cn", "deepseek": "deepseek",
     "alibaba": "alibaba", "qwen-oauth": "alibaba",
     "ai-gateway": "vercel", "opencode-zen": "opencode",
@@ -245,13 +246,23 @@ def _configured_catalog_provider(
     return alias or None
 
 
+# Keep regional and plan variants out of the picker's generic credential discovery.
+# A shared DashScope key alone must not light up both the international and CN plans.
+_METADATA_ONLY_PROVIDERS = {
+    "alibaba-cn": "alibaba-cn", "alibaba-token-plan": "alibaba-token-plan",
+    "alibaba-token-plan-cn": "alibaba-token-plan-cn", "alibaba-coding-plan": "alibaba-coding-plan",
+    "alibaba-coding-plan-cn": "alibaba-coding-plan-cn", "tencent-tokenhub": "tencent-tokenhub",
+    "tencent-tokenplan": "tencent-token-plan",
+}
+
+
 def _models_dev_id(
     provider: str, *, config: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """models.dev provider id for a Hermes provider id, or None. A custom provider reaches the
     catalog only through its configured ``catalog_provider`` alias (#112649)."""
     key = (provider or "").strip()
-    mdev_id = models_dev_id_for(key)
+    mdev_id = models_dev_id_for(key) or _METADATA_ONLY_PROVIDERS.get(key)
     if mdev_id is None:
         alias = _configured_catalog_provider(key, config=config)
         mdev_id = (models_dev_id_for(alias) or alias) if alias else None
@@ -732,12 +743,22 @@ def _registry_models(mdev_id: str, *, allow_network: bool) -> Optional[dict[str,
     return models if isinstance(models, dict) else None
 
 
+def _model_registry_id(provider: str, model: str, *, config: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Select metadata by wire ID without exposing plan rows in Moonshot discovery."""
+    source = _models_dev_id(provider, config=config)
+    if source in {"moonshotai", "moonshotai-cn"}:
+        mid = (model or "").strip().lower()
+        if mid == "k3" or mid.startswith(("k3.", "k3-", "kimi-for-coding")):
+            return "kimi-code-plan-cn" if source == "moonshotai-cn" else "kimi-code-plan-global"
+    return source
+
+
 def _get_provider_models(
-    provider: str, *, allow_network: bool = False, config: Optional[dict[str, Any]] = None,
+    provider: str, *, model: str = "", allow_network: bool = False, config: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """Resolve a Hermes provider ID to its models dict, or None if unknown.
     ``allow_network`` defaults to False — hot-path callers must never block."""
-    mdev_id = _models_dev_id(provider, config=config)
+    mdev_id = _model_registry_id(provider, model, config=config)
     return _registry_models(mdev_id, allow_network=allow_network) if mdev_id else None
 
 
@@ -843,6 +864,8 @@ def lookup_models_dev_context(provider: str, model: str, *, allow_network: bool 
     declared_ctx = _override_int(_provider_model_capabilities(provider, model), "context_window")
     if declared_ctx is not None:
         return declared_ctx
+    # Without an endpoint, a bare K3 ID must not pick up the Coding Plan window
+    # on Moonshot. model_metadata resolves those IDs on confirmed Code URLs first.
     models = _get_provider_models(provider, allow_network=allow_network)
     catalog_ctx = next((ctx for _mid, entry in _iter_model_entries(models, model, provider=provider) if (ctx := _extract_context(entry))), None) if models is not None else None
     return catalog_ctx if catalog_ctx is not None else _default_override_context(provider)
@@ -860,15 +883,30 @@ _OVERRIDE_WARNED_KEYS: set = set()
 # output limit stay absent so consumers see them as unknown instead of a synthesized value.
 _UNKNOWN_MODEL_BASE: dict[str, Any] = {"limit": {"context": 200000}, "tool_call": True}
 
-# Account-gated models may be usable before models.dev has indexed them.  Keep
-# their capabilities available for an explicitly selected/discovered model
-# without adding them to any picker catalog.
-_DEEPSEEK_FLASH_VISION: dict[str, Any] = {
-    "limit": {"context": 1_000_000, "output": 384_000},
-    "modalities": {"input": ["text", "image"], "output": ["text"]},
-    "tool_call": True,
-    "reasoning": True,
-    "family": "deepseek-flash",
+# Compact capability floor for old disk caches and installations without the bundled
+# snapshot. Exact provider/model keys only: resellers often have different token limits.
+def _reasoning_model(family: str, context: int, output: int, *, inputs: str = "text image video",
+                     open_weights: bool = False) -> dict[str, Any]:
+    return {
+        "family": family, "limit": {"context": context, "output": output},
+        "modalities": {"input": inputs.split(), "output": ["text"]},
+        "tool_call": True, "reasoning": True, "open_weights": open_weights,
+    }
+
+
+_DEEPSEEK_FLASH_VISION = _reasoning_model("deepseek-flash", 1_048_576, 393_216, inputs="text image", open_weights=True)
+_KIMI_FLASH = _reasoning_model("kimi-flash", 1_048_576, 1_048_576)
+_KIMI_PRO = _reasoning_model("kimi-pro", 1_048_576, 1_048_576, open_weights=True)
+_ROUTED_MODELS = {
+    "moonshotai/kimi-k3.2-flash": _KIMI_FLASH,
+    "moonshotai/kimi-k3.1-pro": _KIMI_PRO,
+    "deepseek/deepseek-v4.1-flash": _reasoning_model("deepseek-flash", 1_048_576, 384_000, inputs="text image", open_weights=True),
+    "deepseek/deepseek-v4.1-flash-1214": _DEEPSEEK_FLASH_VISION,
+    "z-ai/glm-5.4": _reasoning_model("glm", 1_048_576, 131_072, open_weights=True),
+    "minimax/minimax-m4": _reasoning_model("minimax-m", 1_048_576, 524_288),
+    "minimax/minimax-m3.1-flash": _reasoning_model("minimax-m-flash", 1_048_576, 524_288, open_weights=True),
+    "qwen/qwen4-max": _reasoning_model("qwen-max", 1_000_000, 131_072),
+    "stepfun/step-5": _reasoning_model("step", 1_048_576, 65_536),
 }
 
 _BUILTIN_MODEL_METADATA: dict[tuple[str, str], dict[str, Any]] = {
@@ -886,14 +924,20 @@ _BUILTIN_MODEL_METADATA: dict[tuple[str, str], dict[str, Any]] = {
         "reasoning": True,
         "family": "gpt-6",
     },
-    # Native DeepSeek V4.1-Flash is multimodal (https://api-docs.deepseek.com/guides/vision).
-    # models.dev lagged the 2026-09-10 rename; without this, a cold/empty cache treats
-    # ``deepseek-flash`` as unknown → image_input_mode falls through to lossy text.
-    # ``deepseek-v4-pro`` stays catalog-only: vendor docs still mark it text-only.
-    ("deepseek", "deepseek-flash"): _DEEPSEEK_FLASH_VISION,
-    ("deepseek", "deepseek-v4-flash"): _DEEPSEEK_FLASH_VISION,
-    ("deepseek", "deepseek-v4.1-flash"): _DEEPSEEK_FLASH_VISION,
-    ("deepseek", "deepseek-v4-flash-vision-exp"): _DEEPSEEK_FLASH_VISION,
+    # Native IDs and precise limits from https://api-docs.deepseek.com/api/list-models/.
+    ("deepseek", "deepseek-v4-pro"): _reasoning_model("deepseek-pro", 1_048_576, 393_216, inputs="text", open_weights=True),
+    **{("deepseek", mid): _DEEPSEEK_FLASH_VISION for mid in (
+        "deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4-flash-vision-exp")},
+    **{(provider, mid): entry for provider in ("openrouter", "nous") for mid, entry in _ROUTED_MODELS.items()},
+    **{(provider, prefix + mid): entry
+       for provider in ("moonshotai", "moonshotai-cn") for prefix in ("", "kimi-")
+       for mid, entry in (("k3.2-flash", _KIMI_FLASH), ("k3.1-pro", _KIMI_PRO), ("k3.1-pro-highspeed", _KIMI_PRO))},
+    ("zai", "glm-5.4"): _reasoning_model("glm", 1_000_000, 131_072, inputs="text image video pdf", open_weights=True),
+    **{(provider, mid): _reasoning_model("minimax-m", 1_000_000, 262_144)
+       for provider in ("minimax", "minimax-cn") for mid in ("minimax-m4", "minimax-m4-highspeed")},
+    **{(provider, "qwen4-max"): _reasoning_model("qwen-max", 1_000_000, 262_144, inputs="text image video pdf")
+       for provider in ("alibaba", "alibaba-cn", "alibaba-token-plan", "alibaba-token-plan-cn")},
+    ("stepfun", "step-5"): _reasoning_model("step", 1_000_000, 65_536),
 }
 
 
@@ -1228,7 +1272,7 @@ def get_model_capabilities(
     like ``/api/model/info``. Extra fork fields: supports_pdf/audio/video (modalities.input),
     supports_reasoning_control (reasoning_options), open_weights — read by hermes_cli/inventory.py.
     """
-    models = _get_provider_models(provider, allow_network=allow_network, config=config)
+    models = _get_provider_models(provider, model=model, allow_network=allow_network, config=config)
     entry = _find_model_entry(models, model, provider) if models is not None else None
     unknown_base = (
         entry is None
@@ -1291,7 +1335,12 @@ _GOOGLE_HIDDEN_MODELS = frozenset({
 
 
 def _should_hide_from_provider_catalog(provider: str, model_id: str) -> bool:
-    return (provider or "").strip().lower() in {"gemini", "google"} and (model_id or "").strip().lower() in _GOOGLE_HIDDEN_MODELS
+    provider, mid = (provider or "").strip().lower(), (model_id or "").strip().lower()
+    # The setup wizard merges the registry even when the main picker is curated-only.
+    # Keep historical aliases readable for saved profiles, never suggest them on a new one.
+    if provider == "deepseek":
+        return mid in {"deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"}
+    return provider in {"gemini", "google"} and mid in _GOOGLE_HIDDEN_MODELS
 
 
 def list_agentic_models(provider: str, *, allow_network: bool = True) -> list[str]:
@@ -1356,7 +1405,7 @@ def get_model_info(
     this boundary, and sub-dicts (``limit``, ``modalities``) are merged rather than clobbered. See #84482,
     #8731.
     """
-    mdev_id = _models_dev_id(provider_id, config=config) or provider_id
+    mdev_id = _model_registry_id(provider_id, model_id, config=config) or provider_id
     models = _registry_models(mdev_id, allow_network=allow_network)
     mid, entry = next(_iter_model_entries(models, model_id, suffix_fallback=False, provider=provider_id), (model_id, None)) if models is not None else (model_id, None)
     # Not in catalog — an override (explicit or _default) may still provide it.

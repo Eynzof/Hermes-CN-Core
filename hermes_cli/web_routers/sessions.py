@@ -303,9 +303,10 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
 def _project_session_clients(store, sessions: list[dict]) -> None:
     chains = [row.get("_lineage_ids") or [row["id"]] for row in sessions]
     ids = list(dict.fromkeys(sid for chain in chains for sid in chain))
-    if not ids:
+    lookup = getattr(getattr(store, "messages", None), "session_client_kinds", None)
+    if not ids or not callable(lookup):
         return
-    origins = store.messages.session_client_kinds(ids)
+    origins = lookup(ids)
     for row, chain in zip(sessions, chains):
         known = [origins[sid] for sid in chain if sid in origins]
         if known:
@@ -330,8 +331,9 @@ def _project_message_clients(store, rows: list[dict]) -> None:
             row["client_kind"] = kind
         elif row.get("platform_message_id"):
             missing[row["id"]] = row
-    if missing:
-        for key, kind in store.messages.message_client_kinds(list(missing)).items():
+    lookup = getattr(getattr(store, "messages", None), "message_client_kinds", None)
+    if missing and callable(lookup):
+        for key, kind in lookup(list(missing)).items():
             missing[key]["client_kind"] = kind
 
 

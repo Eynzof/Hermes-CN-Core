@@ -24,3 +24,10 @@ def test_missing_staging_sibling_does_not_skip_remaining_image_hashes(missing_in
     # Restore the surviving file: a partially pruned exact retry remains valid.
     remaining.write_bytes(b'\x89PNG\r\n\x1a\n' + str(1 - missing_index).encode())
     assert admit_attachments(attachments, admitted=lambda: row) == committed
+
+
+def test_empty_attachments_are_plain_text_only_for_lists():
+    assert admit_attachments([]) == admit_attachments(None) == {}
+    for invalid in ("", 0, False, {}, (), [{}], [{"path": "x", "mime": "text/plain"}]):
+        with pytest.raises(AuthorityRefusal, match="invalid_params"):
+            admit_attachments(invalid)

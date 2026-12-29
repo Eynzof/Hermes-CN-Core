@@ -11,9 +11,11 @@ so these handlers win the ``/api/media`` path.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import stat
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
@@ -21,9 +23,9 @@ from typing import Any, BinaryIO, Iterator
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from hermes_cli.web_deps import late
-
-get_hermes_home = late("get_hermes_home", "hermes_cli.config")
+from hermes_cli.staged_uploads import resolve_upload_home
+from hermes_constants import get_default_hermes_root, profile_layout_root
+from hermes_platform.host.facts import os_family
 
 router = APIRouter()
 
@@ -86,37 +88,62 @@ def _local_dashboard_request(request: Request) -> bool:
     return host in local_hosts and client_host in local_hosts
 
 
-def _media_root_candidates() -> list[Path]:
-    """Return configured media roots without following filesystem links."""
-    home = get_hermes_home()
-    return [home / "images", home / "screenshots", home / "cache"]
-
-
-def _lexical_media_roots() -> list[Path]:
-    """Return absolute media roots without resolving symlinks or junctions."""
-    out: list[Path] = []
-    for root in _media_root_candidates():
-        try:
-            out.append(Path(os.path.abspath(os.path.normpath(str(root)))))
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return out
-
-
-def _media_serve_roots() -> list[Path]:
-    """Directories ``GET /api/media`` trusts without further validation.
-
-    Confined to where the agent and attach pipeline actually write media on the
-    gateway host — its images dir and cache subtree. Paths outside these roots
-    must pass the shared gateway media-delivery policy before they are served.
-    """
+def _media_roots(home: Path) -> tuple[Path, Path]:
+    """Trust an installation's home alias, never redirects under its profiles directory."""
+    root = profile_layout_root(home)
+    _reject_media_link_components(home, root)
     try:
-        canonical_home = get_hermes_home().expanduser().resolve()
+        # Never trust a resolved named profile as its own containment boundary.
+        return home.absolute(), root.resolve(strict=True) / home.relative_to(root)
     except (OSError, RuntimeError, ValueError):
-        return []
-    # Do not resolve the child roots here. A cache/images junction must be
-    # rejected component-by-component before anything follows its target.
-    return [canonical_home / root.name for root in _media_root_candidates()]
+        raise HTTPException(status_code=403, detail="Media home is unavailable") from None
+
+
+def _match_media_root(target: Path, home: Path) -> tuple[Path, Path] | None:
+    lexical, canonical = _media_roots(home)
+    for root in (lexical, canonical):
+        if not target.is_relative_to(root):
+            continue
+        parts = target.relative_to(root).parts
+        if parts and parts[0] in ("images", "screenshots", "cache", "uploads"):
+            return root, canonical / parts[0]
+    return None
+
+
+def _external_media_boundaries(request: Request | None, path: Path, home: Path) -> tuple[Path, ...]:
+    """Only local Desktop may read outside a profile. Deny managed paths before probing the file."""
+    if request is None or os.getenv("HERMES_DESKTOP") != "1" or not _local_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Media path is not allowed")
+    try:
+        roots = tuple(dict.fromkeys((get_default_hermes_root(), profile_layout_root(home))))
+        aliases = [alias for root in roots for alias in (root.absolute(), root.resolve())]
+        if os_family() in ("darwin", "win32"):
+            # Apply folding only to the denylist. A spelling variant must never grant access.
+            path = _fold_media_path(path)
+            aliases = [_fold_media_path(alias) for alias in aliases]
+        if _path_within_media_roots(path, aliases):
+            raise HTTPException(status_code=403, detail="Media path is not allowed")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Media path is not allowed") from exc
+    return roots
+
+
+def _fold_media_path(path: Path) -> Path:
+    return Path(unicodedata.normalize("NFC", str(path)).casefold())
+
+
+def _reject_managed_media_alias(target: Path, roots: tuple[Path, ...]) -> None:
+    """Volume aliases and short filenames can have the same identity despite different spellings."""
+    try:
+        for root in roots:
+            try:
+                root.stat()
+            except FileNotFoundError:
+                continue
+            if any(os.path.samefile(parent, root) for parent in (target, *target.parents)):
+                raise HTTPException(status_code=403, detail="Media path is not allowed")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Media path is not allowed") from exc
 
 
 def _unsafe_media_path_syntax(path: str) -> bool:
@@ -166,8 +193,9 @@ def _reject_media_link_components(path: Path, base: Path) -> None:
 
 def _resolve_media_path(
     path: str,
-    request: Request,
+    request: Request | None,
     *,
+    home: Path,
     video_only: bool = False,
 ) -> tuple[Path, str, bool]:
     """Resolve a supported media path and enforce the shared egress policy."""
@@ -179,7 +207,7 @@ def _resolve_media_path(
         candidate_path = Path(candidate).expanduser()
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid path")
-    if not candidate_path.is_absolute():
+    if not candidate_path.is_absolute() or ".." in candidate_path.parts:
         raise HTTPException(status_code=400, detail="Invalid path")
 
     content_types = _VIDEO_MEDIA_CONTENT_TYPES if video_only else _MEDIA_CONTENT_TYPES
@@ -191,31 +219,14 @@ def _resolve_media_path(
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    lexical_roots = _lexical_media_roots()
-    canonical_roots = _media_serve_roots()
-    root_match: tuple[Path, Path] | None = None
-    for lexical_root, canonical_root in zip(lexical_roots, canonical_roots):
-        if _path_within_media_roots(lexical_target, [lexical_root]):
-            root_match = (lexical_root.parent, canonical_root)
-            break
-        if _path_within_media_roots(lexical_target, [canonical_root]):
-            root_match = (canonical_root.parent, canonical_root)
-            break
-
-    external_allowed = (
-        os.getenv("HERMES_DESKTOP") == "1" and _local_dashboard_request(request)
-    )
-    if root_match is None and not external_allowed:
-        # Fail before resolve/stat so a remote caller cannot use response codes
-        # as a file-existence oracle or trigger UNC/device access.
-        raise HTTPException(status_code=403, detail="Media path is not allowed")
-
+    root_match = _match_media_root(lexical_target, home)
     if root_match is not None:
         trusted_home, canonical_root = root_match
         # HERMES_HOME itself may be a deliberate link, but no component below
         # it may redirect resolution outside the configured media tree.
         _reject_media_link_components(lexical_target, trusted_home)
     else:
+        boundaries = _external_media_boundaries(request, lexical_target, home)
         if not lexical_target.anchor:
             raise HTTPException(status_code=400, detail="Invalid path")
         _reject_media_link_components(
@@ -234,6 +245,7 @@ def _resolve_media_path(
         if not _path_within_media_roots(target, [canonical_root]):
             raise HTTPException(status_code=403, detail="Media path is not allowed")
     else:
+        _reject_managed_media_alias(target, boundaries)
         # MEDIA: delivery already has the denylist/strict-mode policy needed
         # for user-selected paths such as Desktop files. Reuse it here so the
         # desktop relay and messaging gateways make the same trust decision.
@@ -258,13 +270,16 @@ def _open_media_file(
     request: Request,
     *,
     video_only: bool = False,
+    profile: str | None = None,
 ) -> tuple[BinaryIO, Path, str, bool, int]:
-    """Open a validated media file once and bind checks to that handle."""
-    target, content_type, is_video = _resolve_media_path(
-        path,
-        request,
-        video_only=video_only,
-    )
+    """Only the original, unscoped Desktop route can serve external files."""
+    home = resolve_upload_home(profile)
+    resolved = _resolve_media_path(path, request if profile is None else None, home=home, video_only=video_only)
+    return _open_checked_media(*resolved)
+
+
+def _open_checked_media(target: Path, content_type: str, is_video: bool) -> tuple[BinaryIO, Path, str, bool, int]:
+    """Bind size and identity checks to the handle used for the read."""
     try:
         handle = target.open("rb")
     except FileNotFoundError:
@@ -394,7 +409,7 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 
 @router.get("/api/media")
-async def get_media(request: Request, path: str):
+async def get_media(request: Request, path: str, profile: str | None = None):
     """Return a gateway-local image or video file as a base64 data URL.
 
     Lets remote clients (the desktop app over the network, or the web dashboard
@@ -406,7 +421,14 @@ async def get_media(request: Request, path: str):
     media roots or the shared gateway media-delivery policy (both resolved and
     symlink-safe) so it can't read denied files.
     """
-    handle, _target, content_type, is_video, size = _open_media_file(path, request)
+    return await asyncio.to_thread(_read_media, request, path, profile)
+
+
+def _read_media(request: Request, path: str, profile: str | None):
+    return _media_data_url(*_open_media_file(path, request, profile=profile))
+
+
+def _media_data_url(handle: BinaryIO, _target: Path, content_type: str, is_video: bool, size: int):
     max_bytes = (
         _VIDEO_MEDIA_MAX_BYTES
         if is_video
@@ -424,12 +446,13 @@ async def get_media(request: Request, path: str):
 
 
 @router.get("/api/media/file")
-async def stream_media_file(request: Request, path: str):
+async def stream_media_file(request: Request, path: str, profile: str | None = None):
     """Stream a gateway-local video with bounded, single-range support."""
     handle, target, content_type, _is_video, size = _open_media_file(
         path,
         request,
         video_only=True,
+        profile=profile,
     )
     try:
         if size > _VIDEO_MEDIA_STREAM_MAX_BYTES:

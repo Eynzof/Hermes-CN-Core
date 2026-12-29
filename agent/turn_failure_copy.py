@@ -13,6 +13,7 @@ import time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from agent.error_classifier import FailoverReason
+from agent.i18n import t
 from agent.stream_max_lifetime import StreamLifetimeExceeded
 from hermes_constants import display_hermes_home
 from persistence.conversation.messages import (
@@ -30,7 +31,6 @@ def launch_credentials_copy(error: Any) -> str:
     """The refusal for a session whose own launch/route API key changed or is gone (``AuthorityRefusal``
     or an RPC refusal carrying ``field``/``detail``). A session never sends a different key than it
     started with, so /retry repeats the refusal: the copy names /new on every surface."""
-    from agent.i18n import t
 
     data = getattr(error, "data", None)
     data = data if isinstance(data, dict) else {}
@@ -94,6 +94,8 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
     if role == "assistant" and isinstance(content, str) and content.strip() in (
         FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        t("gateway.errors.failed_turn_notice"), t("gateway.errors.partial_failed_turn_notice"),
+        t("gateway.errors.automation_interrupted_notice"),
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
@@ -105,8 +107,8 @@ def failed_turn_notice(turn_messages: Any) -> str:
         if isinstance(row, dict) and (
             row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
         ):
-            return PARTIAL_FAILED_TURN_NOTICE
-    return FAILED_TURN_NOTICE
+            return t("gateway.errors.partial_failed_turn_notice")
+    return t("gateway.errors.failed_turn_notice")
 
 
 def provider_label_for(provider: Any) -> str:
@@ -229,10 +231,6 @@ _NONRETRYABLE_COPY: dict[str, str] = {
     FailoverReason.reasoning_configuration.value: (
         "{label} rejected the configured reasoning level for {model}. Choose an available reasoning effort "
         "in the session/model settings or the relevant auxiliary task's reasoning_effort setting."
-    ),
-    FailoverReason.model_not_found.value: (
-        "Model '{model}' isn't available on {label}. Pick a different model with /model "
-        "(or `hermes model` in a terminal).{prefix_hint}"
     ),
     FailoverReason.format_error.value: (
         "{label} rejected this request as malformed, so the model didn't answer. Start a clean "
@@ -606,20 +604,21 @@ def nonretryable_copy(
         from agent.error_surface import auth_kind
 
         template = _AUTH_COPY[auth_kind(str(provider or ""), agent)]
+    elif classified.reason == FailoverReason.model_not_found:
+        desktop = getattr(agent, "platform", None) == "desktop"
+        key = "gateway.errors.model_not_found_desktop" if desktop else "gateway.errors.model_not_found"
+        hint = t("gateway.errors.model_prefix_hint", suggestion=prefix_suggestion) if prefix_suggestion else ""
+        body = t(key, model=model, label=label, prefix_hint=f" {hint}" if hint else "")
+        return body + "\n\n" + t("gateway.errors.model_provider_reply", summary=summary)
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
         if classified.reason is FailoverReason.data_policy_denied and is_free_model(model):
             template = DATA_POLICY_FREE_MODEL_COPY
-    prefix_hint = (
-        f" If you typed the name yourself it may be missing its vendor prefix — did you mean "
-        f"'{prefix_suggestion}'?"
-        if prefix_suggestion else ""
-    )
     remedy = discontinued_login_remedy(provider) if getattr(classified, "is_auth", False) else ""
     if remedy:
         template = _DISCONTINUED_LOGIN_COPY
     relogin = oauth_relogin_command(provider) if "{relogin}" in template else ""
-    body = template.format(label=label, model=model, home=display_hermes_home(), prefix_hint=prefix_hint,
+    body = template.format(label=label, model=model, home=display_hermes_home(),
                            relogin=relogin, remedy=remedy)
     return f"{body}\n\nProvider said: {summary}"
 

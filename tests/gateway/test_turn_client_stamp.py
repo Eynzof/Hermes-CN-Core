@@ -138,3 +138,27 @@ async def test_a_sibling_profile_turn_on_the_same_socket_carries_the_same_stamp(
     assert _rows(beta)['routed']['surface_v1'] == {'client': DESKTOP}
     assert 'routed' not in _rows(launch)
     assert seen == [('hi', DESKTOP, '')]
+
+
+@pytest.mark.asyncio
+async def test_mobile_to_desktop_plain_text_records_each_origin(tmp_path, monkeypatch):
+    from gateway.response_filters import persisted_user_metadata_for_event
+
+    origins = []
+
+    async def answer(event):
+        origins.append(persisted_user_metadata_for_event(event))
+        return "ok"
+
+    authority = await _authority(tmp_path / "home", monkeypatch, answer)
+    for label, extra in (({"kind": "mobile", "name": "hermes-mobile-android"}, {}), (DESKTOP, {"attachments": []})):
+        client = _Client(authority)
+        try:
+            assert "result" in await client.call("client.capabilities", client=label)
+            await client.call("session.resume", session_id="s")
+            reply = await client.call("prompt.submit", session_id="s", submission_id=label["kind"], text="hi", **extra)
+            assert "result" in reply, reply
+            await authority.sessions["s"].task
+        finally:
+            await client.connection.close()
+    assert origins == [{"submission_id": kind, "client_kind": kind} for kind in ("mobile", "desktop")]

@@ -781,6 +781,7 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 @router.get("/api/skills")
 async def get_skills(profile: Optional[str] = None):
     from agent.skill_utils import is_required_skill
+    from tools.skills_hub import _skills_dir
     from tools.skills_tool import find_all_skills
     from hermes_cli.skills_config import get_disabled_skills
     from tools.skill_usage import (
@@ -792,6 +793,8 @@ async def get_skills(profile: Optional[str] = None):
             disabled = get_disabled_skills(config)
             skills = find_all_skills(skip_disabled=True)
             usage = load_usage()
+            pinned = {name for name, record in usage.items() if record.get("pinned")}
+            skills_root = _skills_dir().resolve()
             # Set-based provenance (same classification as skill_usage.provenance,
             # without a per-skill manifest read): hub > bundled > external > agent.
             # "external" is mounted from skills.external_dirs and absent locally —
@@ -815,6 +818,13 @@ async def get_skills(profile: Optional[str] = None):
             if s.get("source_path"):
                 with suppress(OSError):
                     row_path = Path(s["source_path"]).resolve()
+            s["pinned"] = False
+            if pinned:
+                rel = (row_path.relative_to(skills_root).as_posix()
+                       if row_path is not None and row_path.is_relative_to(skills_root) else None)
+                entry = hub_paths.get(row_path, {}) if row_path else {}
+                aliases = _skill_policy_candidates(s["name"], row_path, rel, entry.get("name"), entry)
+                s["pinned"] = not pinned.isdisjoint(aliases)
             is_hub = (
                 (row_path in hub_paths or s["name"] in unmapped_hub_names)
                 if row_path is not None
@@ -830,12 +840,12 @@ async def get_skills(profile: Optional[str] = None):
     return await asyncio.to_thread(_run)
 
 
-def _hub_installed_resolved_paths() -> tuple[set[Path], set[str]]:
-    """Return ``(resolved_install_paths, lock_names_with_paths)`` from the active profile's ``HubLockFile``."""
+def _hub_installed_resolved_paths() -> tuple[dict[Path, dict], set[str]]:
+    """Index the active profile's hub entries once for both provenance and usage aliases."""
     from tools.skills_hub import HubLockFile
     from tools.skills_hub_install import _resolve_lock_install_path
 
-    resolved_paths: set[Path] = set()
+    resolved_paths: dict[Path, dict] = {}
     lock_names: set[str] = set()
     with suppress(Exception):
         for entry in HubLockFile().list_installed():
@@ -843,7 +853,7 @@ def _hub_installed_resolved_paths() -> tuple[set[Path], set[str]]:
             if not entry_name:
                 continue
             with suppress(ValueError, OSError):
-                resolved_paths.add(_resolve_lock_install_path(entry.get("install_path") or "", entry_name))
+                resolved_paths[_resolve_lock_install_path(entry.get("install_path") or "", entry_name)] = entry
                 lock_names.add(entry_name)
     return resolved_paths, lock_names
 
@@ -990,6 +1000,8 @@ def _validate_delete_skill_name(raw_name: str) -> str:
     """Validate ``DELETE /api/skills?name=...`` against empty and traversal inputs."""
     from utils.path_safety import has_traversal_component
 
+    if raw_name != raw_name.strip():
+        raise HTTPException(status_code=400, detail="Skill names cannot start or end with whitespace.")
     skill_name = require(raw_name, "name is required")
     if (
         "\x00" in skill_name

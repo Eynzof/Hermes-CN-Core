@@ -564,20 +564,6 @@ def _raise_fs_backend_error(exc: Exception) -> None:
     raise HTTPException(status_code=status, detail=detail)
 
 
-def _media_serve_roots() -> list[Path]:
-    """Directories GET /api/media may read: where the agent and attach pipeline
-    actually write media (images, screenshots, cache). Stops an authenticated
-    client reading image-suffixed files anywhere else on disk."""
-    home = get_hermes_home()
-    out: list[Path] = []
-    for root in (home / "images", home / "screenshots", home / "cache"):
-        try:
-            out.append(root.resolve())
-        except (OSError, RuntimeError):
-            continue
-    return out
-
-
 def _read_base64_file(path: Path) -> str:
     """Read and encode a bounded file from a worker thread; 409 while a SQLite connection to it is live."""
     with _serve_offline(path):
@@ -587,27 +573,20 @@ def _read_base64_file(path: Path) -> str:
 
 
 @router.get("/api/media")
-async def get_media(path: str):
-    """Return a gateway-local image as a base64 data URL for remote clients
-    that can't read this machine's disk. Auth-gated; restricted to the image
-    allowlist, a size cap AND the resolved (symlink-safe) media roots."""
-    try:
-        target = Path(path).expanduser().resolve()
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=400, detail="Invalid path")
+async def get_media(path: str, profile: str | None = None):
+    """Serve only images within the same profile roots as the CN media route."""
+    return await asyncio.to_thread(_read_profile_image, path, profile)
 
-    if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
+
+def _read_profile_image(path: str, profile: str | None):
+    from hermes_cli.web_routers.cn_media import _media_data_url, _open_checked_media, _resolve_media_path
+
+    home = resolve_upload_home(profile) if profile is not None else get_hermes_home()
+    target, content_type, is_video = _resolve_media_path(path, None, home=home)
+    if is_video:
         raise HTTPException(status_code=415, detail="Unsupported media type")
-    roots = _media_serve_roots()
-    if not any(target == root or root in target.parents for root in roots):
-        raise HTTPException(status_code=403, detail="Path outside media roots")
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    if target.stat().st_size > _MEDIA_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-
-    encoded = await asyncio.to_thread(_read_base64_file, target)
-    return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+    with _serve_offline(target):
+        return _media_data_url(*_open_checked_media(target, content_type, is_video))
 
 
 # Remote image URLs an authenticated proxy may fetch for a client that cannot

@@ -42,6 +42,10 @@ def _system_package_install_cmd(pkg: str) -> str:
 
 def _sqlite_upgrade_hint(install_method: str | None = None) -> str:
     """Return an actionable SQLite upgrade hint for this install layout."""
+    from tools.runtime_compat import is_frozen_runtime
+    if is_frozen_runtime():
+        return ("(update the desktop runtime via Settings → Check for updates. Fixed versions include "
+                "3.51.3+ / 3.50.7 / 3.44.6 — see https://sqlite.org/wal.html#walresetbug)")
     from hermes_cli.doctor import PROJECT_ROOT
     from hermes_cli.config import detect_install_method
     method = install_method or detect_install_method(PROJECT_ROOT)

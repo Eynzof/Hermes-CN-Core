@@ -1935,3 +1935,13 @@ def test_env_check_reports_a_credential_exactly_where_a_turn_finds_one(
 
     assert ("API key or custom endpoint configured" in buf.getvalue()) is configured
     assert ("Run 'hermes setup' to configure API keys" in finding.issues) is not configured
+
+
+def test_frozen_sqlite_hint_points_to_desktop_updater(monkeypatch):
+    from hermes_cli import doctor_platform
+    from tools import runtime_compat
+
+    monkeypatch.setattr(runtime_compat, "is_frozen_runtime", lambda: True)
+    hint = doctor_platform._sqlite_upgrade_hint("git")
+    assert "Check for updates" in hint
+    assert "hermes update" not in hint

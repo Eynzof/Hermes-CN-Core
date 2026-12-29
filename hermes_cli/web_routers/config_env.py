@@ -143,21 +143,33 @@ async def get_egress_status(profile: Optional[str] = None):
     return {"text": await config_scoped_to_thread(profile, format_status_text)}
 
 
-def _drop_carried_route_state(existing: dict, merged: dict) -> None:
-    """The form never sends key_env/api_mode and re-sends base_url unchanged, so the merge keeps
-    the old route's under a new ``model``/``auxiliary.<task>``/``delegation`` provider (#141832)."""
+def _drop_carried_route_state(existing: dict, merged: dict, submitted: dict) -> None:
+    """Check the raw PUT per route, including each auxiliary task independently."""
     from hermes_cli.config_route_guard import drop_carried_route_state
-    drop_carried_route_state(existing.get("model"), merged.get("model"), merged)
+    # GET returns every public default plus a synthetic model_context_length. A
+    # sparse edit may also change the context window, so that key alone isn't enough.
+    form = "model_context_length" in submitted and all(
+        key in submitted for key in DEFAULT_CONFIG if not key.startswith("_")
+    )
+    drop_carried_route_state(existing.get("model"), merged.get("model"), merged, submitted=submitted.get("model"))
     deleg = merged.get("delegation")
-    # A keyless delegation.base_url runs on the PARENT's key (_resolve_delegation_credentials), so a drop
-    # there sends the main model's key to the new URL; only a named provider resolves its own key.
-    if not (isinstance(deleg, dict) and deleg.get("base_url")
-            and str(deleg.get("provider") or "").strip().lower() in ("", "custom", "auto")):
-        drop_carried_route_state(existing.get("delegation"), deleg, merged)
+    # A keyless delegation.base_url runs on the PARENT's key, so keep the existing credential
+    # exception separate from whether this request selected a protocol.
+    keep = bool(isinstance(deleg, dict) and deleg.get("base_url")
+                and str(deleg.get("provider") or "").strip().lower() in ("", "custom", "auto"))
+    drop_carried_route_state(existing.get("delegation"), deleg, merged,
+                             submitted=submitted.get("delegation"), keep_credentials=keep, form=form)
     old_aux, new_aux = existing.get("auxiliary"), merged.get("auxiliary")
-    if isinstance(old_aux, dict) and isinstance(new_aux, dict):
+    sent_aux = submitted.get("auxiliary")
+    if isinstance(new_aux, dict):
         for task, block in new_aux.items():
-            drop_carried_route_state(old_aux.get(task), block, merged)
+            drop_carried_route_state(old_aux.get(task) if isinstance(old_aux, dict) else None, block, merged, form=form,
+                                     submitted=sent_aux.get(task) if isinstance(sent_aux, dict) else None)
+
+
+def _model_context_length(config: dict):
+    model = config.get("model")
+    return model.get("context_length") if isinstance(model, dict) else None
 
 
 def _without_paths(config: dict, paths: list[list[str]]) -> dict:
@@ -216,7 +228,7 @@ async def update_config(
                 # CN fork: ``providers`` is replaced wholesale so a provider the Desktop removed
                 # does not survive the merge (config._deep_merge replace_keys).
                 merged = _deep_merge(_without_paths(existing, body.unset), incoming, replace_keys={"providers"})
-                _drop_carried_route_state(existing, merged)
+                _drop_carried_route_state(existing, merged, body.config)
                 # Compare normalized approvals.mode across the in-memory
                 # documents, not config blocks and not cache re-reads: the page
                 # PUTs the defaulted GET record while disk holds sparse YAML (a
@@ -226,8 +238,7 @@ async def update_config(
                 approvals_mode_changed = _approval_mode_of(merged) != _approval_mode_of(existing)
                 compression_changed = (
                     merged.get("compression") != existing.get("compression")
-                    or (merged.get("model") or {}).get("context_length")
-                    != (existing.get("model") or {}).get("context_length")
+                    or _model_context_length(merged) != _model_context_length(existing)
                 )
                 target_home = get_hermes_home().resolve()
                 # Explicit English must survive default stripping: an absent

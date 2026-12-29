@@ -1,0 +1,44 @@
+diff --git a/weixin/adapter.py b/weixin/adapter.py
+index f4a4ff94235..2248d2beee6 100644
+--- a/weixin/adapter.py
++++ b/weixin/adapter.py
+@@ -1634,7 +1634,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+
+     async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None, reply_to=None, metadata=None, **kwargs) -> SendResult:
+         # Native outbound voice bubbles are not proven-working upstream; a file attachment at least plays (even .silk).
+-        return await self._send_file_result(chat_id, audio_path, caption or self.warning_text(t("platform.weixin.voice_as_attachment")), "send_voice", force_file_attachment=True)
++        return await self._send_file_result(chat_id, audio_path, caption or "", "send_voice", force_file_attachment=True)
+
+     async def _download_remote_media(self, url: str) -> str:
+         from tools.url_safety import is_safe_url
+@@ -1653,17 +1653,27 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+         filekey, aes_key = secrets.token_hex(16), secrets.token_bytes(16)
+         rawsize, rawfilemd5 = len(plaintext), hashlib.md5(plaintext).hexdigest()
+         context_token = self._token_store.get(self._account_id, chat_id)
+-        upload_response = await _get_upload_url(
+-            self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
++        negotiate = partial(
++            _get_upload_url, self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, filekey=filekey,
+             rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex(),
+             context_token=context_token)
++        upload_response = await negotiate(media_type=media_type)
++        # [CN-fork] P-216: only send_voice forces a file. Retry negotiation once, before
++        # uploading bytes or sending a caption. Stale session variants of -2 are not throttles.
++        if (force_file_attachment and media_type == MEDIA_FILE
++                and upload_response.get("ret") == RATE_LIMIT_ERRCODE
++                and not _is_session_expired(upload_response, RATE_LIMIT_ERRCODE, upload_response.get("errcode"))):
++            media_type, item_builder = MEDIA_VOICE, _voice_item
++            upload_response = await negotiate(media_type=media_type)
++        if force_file_attachment and media_type == MEDIA_FILE and not caption:
++            caption = self.warning_text(t("platform.weixin.voice_as_attachment")) or ""
+         upload_param = str(upload_response.get("upload_param") or "")
+         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
+         # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
+         upload_url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
+             f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
+         if not upload_url:
+-            raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
++            raise RuntimeError(f"getUploadUrl returned no upload URL: ret={_safe_int_code(upload_response.get('ret'))}")
+         encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext=ciphertext, upload_url=upload_url)
+         # iLink expects aes_key as base64(hex_string), not base64(raw_bytes) — otherwise images render as grey boxes.
+         item_kwargs = {

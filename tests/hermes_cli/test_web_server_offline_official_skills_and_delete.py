@@ -402,6 +402,43 @@ class TestOfflineOfficialSkillInstall:
 
 
 class TestDeleteSkillEndpoint:
+    @pytest.mark.parametrize("space", [" ", "\t", "\u0085", "\u001c", "\u001d", "\u001e", "\u001f", "\u3000"])
+    def test_delete_rejects_surrounding_whitespace_without_touching_trimmed_skill(
+        self, client, isolated_profiles, space
+    ):
+        root = isolated_profiles["default"] / "skills"
+        _write_skill(root, "dash")
+        for name in (f"dash{space}", f"{space}dash"):
+            response = client.delete("/api/skills", params={"name": name, "profile": "default"})
+            assert response.status_code == 400
+            assert (root / "dash" / "SKILL.md").is_file()
+
+    @pytest.mark.parametrize("alias", ["folder", "team/folder", "label", "full", "hub-key"])
+    def test_skill_list_pin_matches_delete_across_profile_and_usage_aliases(
+        self, client, isolated_profiles, alias
+    ):
+        from tools.skills_hub import HubLockFile
+        from tools.skills_tool_plugin import MAX_NAME_LENGTH
+
+        root = isolated_profiles["worker_alpha"] / "skills"
+        name = "example" * MAX_NAME_LENGTH
+        label = name[:MAX_NAME_LENGTH]
+        _write_optional_skill(root, "team/folder", name=name)
+        if alias == "hub-key":
+            HubLockFile(root / ".hub" / "lock.json").record_install(
+                name="folder", source="clawhub", identifier="clawhub/folder", trust_level="community",
+                scan_verdict="safe", skill_hash="sha256:0000000000000000",
+                install_path="team/folder", files=["SKILL.md"],
+            )
+        key = {"label": label, "full": name, "hub-key": "folder"}.get(alias, alias)
+        (root / ".usage.json").write_text(json.dumps({key: {"pinned": True}}), encoding="utf-8")
+        params = {"profile": "worker_alpha"}
+        rows = {s["name"]: s for s in client.get("/api/skills", params=params).json()}
+        assert rows[label]["pinned"] is True
+        assert rows["worker-skill"]["pinned"] is False
+        assert client.delete("/api/skills", params={**params, "name": "team/folder"}).status_code == 409
+        assert (root / "team" / "folder" / "SKILL.md").is_file()
+
     def test_delete_hub_skill_uninstalls_dir_and_lock_entry(
         self, client, isolated_profiles, synthetic_optional_catalog, block_all_network, monkeypatch
     ):

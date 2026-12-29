@@ -43,7 +43,7 @@ from hermes_cli.web_routers._common import (
     CORRUPT_STORE_DETAIL, client_error, config_scoped_to_thread, corrupt_store_as_status, corrupt_store_status,
     log as _log, destructive_profile, http_failure, is_transient_store_error,
 )
-from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
+from persistence.conversation.messages import DISPLAY_CLIENT_KINDS, TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
@@ -300,6 +300,43 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
 
 # ``le=100`` on limit: an unbounded limit lets one request drag every session
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
+def _project_session_clients(store, sessions: list[dict]) -> None:
+    chains = [row.get("_lineage_ids") or [row["id"]] for row in sessions]
+    ids = list(dict.fromkeys(sid for chain in chains for sid in chain))
+    lookup = getattr(getattr(store, "messages", None), "session_client_kinds", None)
+    if not ids or not callable(lookup):
+        return
+    origins = lookup(ids)
+    for row, chain in zip(sessions, chains):
+        known = [origins[sid] for sid in chain if sid in origins]
+        if known:
+            row["initiated_client_kind"] = known[0][0]
+            row["last_client_kind"] = known[-1][1]
+
+
+def _project_message_clients(store, rows: list[dict]) -> None:
+    # Today's messages need no extra DB read. Promote only the allowlisted marker
+    # and avoid echoing malformed metadata imported from older clients.
+    missing = {}
+    for row in rows:
+        metadata = row.get("display_metadata")
+        marker = None
+        if isinstance(metadata, dict) and "client_kind" in metadata:
+            row["display_metadata"] = metadata.copy()
+            marker = row["display_metadata"].pop("client_kind")
+        if row.get("role") != "user":
+            continue
+        kind = DISPLAY_CLIENT_KINDS.get(marker) if isinstance(marker, str) else None
+        if kind:
+            row["client_kind"] = kind
+        elif row.get("platform_message_id"):
+            missing[row["id"]] = row
+    lookup = getattr(getattr(store, "messages", None), "message_client_kinds", None)
+    if missing and callable(lookup):
+        for key, kind in lookup(list(missing)).items():
+            missing[key]["client_kind"] = kind
+
+
 @list_router.get("/api/sessions")
 def get_sessions(
     request: Request,
@@ -312,6 +349,8 @@ def get_sessions(
     ``order=recent`` sorts by latest activity across the compression chain, so
     a long-running chat stays on page one after it auto-compresses onto a fresh
     id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+    Optional ``initiated_client_kind`` and ``last_client_kind`` name the first and last
+    known user origins in transcript order (mobile, desktop, web or cli).
     """
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
@@ -347,6 +386,7 @@ def get_sessions(
                 compact_rows=not full,
                 include_pinned=True,
                 **scope)
+            _project_session_clients(store, sessions)
             total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
@@ -752,6 +792,7 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             if record is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
             session = record.as_session_row()
+        _project_session_clients(store, [session])
         # [CN-fork] P-209: read only the selected profile's receipt and current config.
         from gateway.route_guard.snapshot import stored_fields
         session.update(stored_fields(store, sid))
@@ -1187,6 +1228,9 @@ async def get_session_messages(
     request: Request = None,
     response: Response = None,
 ):
+    """User rows may include a self-declared ``client_kind`` (mobile, desktop, web or cli).
+    It is a display label only and is omitted when unknown.
+    """
     _validate_tail_query(
         order=order, offset=offset, tail=tail,
         before_cursor=before_cursor, before_id=before_id, min_turns=min_turns,
@@ -1240,7 +1284,7 @@ async def get_session_messages(
         etag = None
         if rev is not None and total_count is not None:
             query_sig = (
-                serving_profile, view.value, _limit, offset, latest_page,
+                "client-kind-v1", serving_profile, view.value, _limit, offset, latest_page,
                 before_cursor, before_id, min_turns, max_bytes,
                 inline_images, tool_preview_chars, include_failed_turns,
             )
@@ -1277,6 +1321,7 @@ async def get_session_messages(
                     view=view,
                     lineage_root=_lineage_root_id(rev, read_sid),
                 )
+        _project_message_clients(store, rows)
         _label_open_turn(store, rows, (sid, read_sid), open_turn or _open_turn(sid, read_sid))
         failures = None
         if include_failed_turns and failed_rows is not None:
@@ -1440,8 +1485,10 @@ async def get_session_messages_around(
             read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
+        messages = [row.as_wire_row() for row in page.messages]
+        _project_message_clients(store, messages)
         return {"session_id": sid, "profile": owner,
-                "messages": [row.as_wire_row() for row in page.messages],
+                "messages": messages,
                 "pagination": {"row_id": page.row_id, "limit": page.limit, "returned": page.returned,
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
@@ -1471,7 +1518,9 @@ async def get_session_message(
         row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
         if row is None:
             return None
-        return sid, row.as_wire_row()
+        message = row.as_wire_row()
+        _project_message_clients(store, [message])
+        return sid, message
 
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:

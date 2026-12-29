@@ -547,7 +547,7 @@ def test_short_longpolling_timeout_stalled_connect_stays_retrying_and_idle_read_
                 base_url=f"http://127.0.0.1:{port}",
                 token="tok",
                 sync_buf="buf-idle",
-                timeout_ms=120,
+                timeout_ms=2000,
             )
             assert idle_resp == {"ret": 0, "msgs": [], "get_updates_buf": "buf-idle"}
         finally:
@@ -710,6 +710,7 @@ def test_redirect_hop_connect_stall_does_not_inherit_request_sent_or_mark_connec
 
     async def _run():
         stall_forever = asyncio.Event()
+        redirect_seen = asyncio.Event()
 
         async def _redirect_handler(reader, writer):
             await reader.read(4096)
@@ -727,6 +728,7 @@ def test_redirect_hop_connect_stall_does_not_inherit_request_sent_or_mark_connec
         class _RedirectStallConnector(aiohttp.TCPConnector):
             async def _create_connection(self, req, traces, timeout):
                 if req.url.host == "stalled-hop.invalid":
+                    redirect_seen.set()
                     await stall_forever.wait()
                 return await super()._create_connection(req, traces, timeout)
 
@@ -739,8 +741,9 @@ def test_redirect_hop_connect_stall_does_not_inherit_request_sent_or_mark_connec
                     base_url=f"http://127.0.0.1:{port}",
                     token="tok",
                     sync_buf="buf-redir",
-                    timeout_ms=150,
+                    timeout_ms=2000,
                 )
+            assert redirect_seen.is_set()
         finally:
             await session.close()
             srv.close()
@@ -757,6 +760,9 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
     weixin = load_mirror_plugin("weixin", "adapter")
 
     async def _run():
+        # A process-wide 80 ms wait_for cap can expire before loopback headers
+        # arrive on a busy runner, exercising idle long polling instead of a stalled body.
+        timeout_ms = 2000
         hold_body = asyncio.Event()
         mode = {"status": 502}
 
@@ -791,7 +797,7 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
                     base_url=f"http://127.0.0.1:{port}",
                     token="tok",
                     sync_buf="buf-502",
-                    timeout_ms=120,
+                    timeout_ms=timeout_ms,
                 )
 
             # 2) 200 partial body stalled past timeout_ms -> must raise ServerTimeoutError, never ret=0.
@@ -802,7 +808,7 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
                     base_url=f"http://127.0.0.1:{port}",
                     token="tok",
                     sync_buf="buf-200",
-                    timeout_ms=120,
+                    timeout_ms=timeout_ms,
                 )
 
             # 3) End-to-end _poll_loop already in retrying: 502 partial body stalls -> stays retrying, never connected.
@@ -813,7 +819,6 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
             events: list[dict] = []
             sleeps: list[float] = []
             real_api_post = weixin._api_post
-            real_wait_for = asyncio.wait_for
             step = 0
 
             async def _scripted_api_post(sess, **kwargs):
@@ -822,12 +827,10 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
                 if step <= 3:
                     raise ConnectionRefusedError("down")
                 if step <= 6:
+                    kwargs["timeout_ms"] = timeout_ms
                     return await real_api_post(sess, **kwargs)
                 adapter._running = False
                 raise asyncio.CancelledError()
-
-            async def _fast_wait_for(coro, timeout):
-                return await real_wait_for(coro, timeout=min(timeout, 0.08))
 
             async def _fake_sleep(delay):
                 sleeps.append(delay)
@@ -836,7 +839,6 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
                 return None
 
             monkeypatch.setattr(weixin, "_api_post", _scripted_api_post)
-            monkeypatch.setattr(weixin.asyncio, "wait_for", _fast_wait_for)
             monkeypatch.setattr(weixin, "_load_sync_buf", lambda *a, **k: "")
             monkeypatch.setattr(weixin, "_save_sync_buf", lambda *a, **k: None)
             monkeypatch.setattr(weixin.asyncio, "sleep", _fake_sleep)
@@ -860,3 +862,52 @@ def test_partial_body_timeout_on_502_and_200_never_counts_as_idle_long_poll(monk
 
     asyncio.run(_run())
 
+
+
+def _send_audio(monkeypatch, tmp_path, responses, *, document=False, extension=".mp3"):
+    from unittest.mock import AsyncMock, Mock
+
+    wx = load_mirror_plugin("weixin", "adapter")
+    adapter = _adapter(wx)
+    adapter._send_session = _FakeSession()
+    adapter._cdn_base_url = "https://cdn.example"
+    adapter._token_store = Mock()
+    adapter._token_store.get.return_value = "context"
+    monkeypatch.setattr(type(adapter), "name", property(lambda self: "Weixin"), raising=False)
+    upload = AsyncMock(side_effect=responses)
+    body = AsyncMock(return_value="media")
+    send = AsyncMock(return_value={"ret": 0})
+    monkeypatch.setattr(wx, "_get_upload_url", upload)
+    monkeypatch.setattr(wx, "_upload_ciphertext", body)
+    monkeypatch.setattr(wx, "_send_items", send)
+    audio = tmp_path / ("audio" + extension)
+    audio.write_bytes(b"test audio")
+    method = adapter.send_document if document else adapter.send_voice
+    result = asyncio.run(method("chat", str(audio), caption="single caption"))
+    return wx, result, [call.kwargs for call in upload.await_args_list], body.await_count, [
+        call.kwargs["item_list"][0] for call in send.await_args_list]
+
+
+def test_voice_retries_only_upload_negotiation_on_file_rate_limit(monkeypatch, tmp_path):
+    for extension in (".mp3", ".silk"):
+        wx, result, requests, uploads, items = _send_audio(
+            monkeypatch, tmp_path, [{"ret": -2}, {"upload_param": "ok"}], extension=extension)
+        assert result.success, result.error
+        assert [req["media_type"] for req in requests] == [wx.MEDIA_FILE, wx.MEDIA_VOICE]
+        assert all(req["context_token"] == "context" for req in requests)
+        assert uploads == 1
+        assert [item["type"] for item in items] == [wx.ITEM_TEXT, wx.ITEM_VOICE]
+        assert (items[1]["voice_item"]["encode_type"] == 6) == (extension == ".silk")
+
+
+def test_voice_preserves_file_success_and_bounds_retries(monkeypatch, tmp_path):
+    wx, result, requests, uploads, items = _send_audio(monkeypatch, tmp_path, [{"upload_param": "ok"}])
+    assert result.success and uploads == 1 and len(requests) == 1
+    assert items[-1]["type"] == wx.ITEM_FILE
+    for replies, document in (([{"ret": -2}], True), ([{"ret": -14}], False),
+                              ([{"ret": -2, "errmsg": "prepare failed"}], False),
+                              ([{"ret": -2}, {"ret": -2}], False)):
+        _, result, requests, uploads, items = _send_audio(monkeypatch, tmp_path, replies, document=document)
+        assert not result.success
+        assert len(requests) == len(replies)
+        assert uploads == 0 and not items

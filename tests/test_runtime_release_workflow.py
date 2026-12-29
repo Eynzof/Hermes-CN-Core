@@ -900,3 +900,12 @@ def test_runtime_workflow_stages_optional_skills_into_frozen_payload():
     assert '"optional-skills"' in stage_script
     verify_script = _workflow_step_script("build", "Verify frozen runtime resources")
     assert "$internal/optional-skills" in verify_script
+
+
+def test_runtime_drafts_generate_release_notes():
+    steps = yaml.safe_load(_workflow_text())["jobs"]["release"]["steps"]
+    publish = next(step for step in steps if step.get("uses", "").startswith("softprops/action-gh-release@"))
+    assert publish["with"]["draft"] is True
+    assert publish["with"].get("generate_release_notes") is True
+    recovery = next(step["run"] for step in steps if "gh release create" in step.get("run", ""))
+    assert "--generate-notes" in shlex.split(recovery)

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from gateway.session_client import client_problem, normalized_client
+from persistence.conversation.messages import DISPLAY_CLIENT_KINDS
 from persistence.core.errors import AuthorityRefusal
 
 SURFACES = frozenset({'hud', 'voice-live'})
@@ -117,6 +118,13 @@ def surface_turn_client():
     """A copy of the client label the executing admission was stamped with, or ``None``."""
     client = (_surface_turn.get() or {}).get('client')
     return dict(client) if client is not None else None
+
+
+def surface_client_metadata():
+    """Persist just a normalized origin, so retiring the admission preserves the badge."""
+    client = surface_turn_client()
+    kind = DISPLAY_CLIENT_KINDS.get(client.get('kind')) if client else None
+    return {'client_kind': kind} if kind else {}
 
 
 def surface_turn_note(agent):

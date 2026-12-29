@@ -25,6 +25,7 @@ __all__ = [
     "CONTENT_REFUSED_METADATA_KEY",
     "CONTENT_REFUSED_NOTICE",
     "DB_PERSISTED_MARKER_KEY",
+    "DISPLAY_CLIENT_KINDS",
     "GENERIC_LARGE_TEXT_TOOL_NAMES",
     "QUEUED_PROMPT_METADATA_KEY",
     "TOOL_PREVIEW_ENVELOPE_FAMILIES",
@@ -80,6 +81,13 @@ __all__ = [
     "batch_progress",
     "stamp_live",
 ]
+
+# Only these self-declared display values cross the REST boundary. The gateway
+# announces webapp/tui, while older imports may already use web/cli.
+DISPLAY_CLIENT_KINDS = {
+    "mobile": "mobile", "desktop": "desktop", "webapp": "web", "web": "web", "tui": "cli", "cli": "cli",
+}
+
 
 #: Tool names whose results are consumed whole by structured Desktop cards and renderers
 #: (diffs, clarify answers, todos, generated images, delegate fan-outs, connectors, MCP setup,
@@ -1275,6 +1283,14 @@ class MessageRepository(Protocol):
 
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
         """The stored rows ``request`` selects, chronological; ``DISPLAY`` pages logical messages (one per display identity, the live row preferred, then the newest)."""
+        ...
+
+    def message_client_kinds(self, ids: Sequence[MessageId]) -> dict[MessageId, str]:
+        """Known user origins on this page, keyed by durable message id."""
+        ...
+
+    def session_client_kinds(self, ids: Sequence[SessionId]) -> dict[SessionId, tuple[str, str]]:
+        """First and last known user origins in each session, in transcript order."""
         ...
 
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:

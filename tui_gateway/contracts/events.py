@@ -217,6 +217,7 @@ class MessageDeltaPayload(StreamDeltaPayload):
     turn_id: str | None = None
     segment: int | None = None
     offset: int | None = None
+    attempt: int | None = None  # IM only, from 1. A higher attempt replaces this segment from offset zero.
 
 
 event("message.delta", MessageDeltaPayload, doc="One streamed chunk of the assistant reply (null text: segment boundary).")

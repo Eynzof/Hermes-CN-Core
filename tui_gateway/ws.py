@@ -190,6 +190,7 @@ class WSTransport:
         #: ``gateway.capabilities`` says so (``resumed_handshake``) instead of advertising a fold that
         #: would answer -32601.
         self.has_session_authority = False
+        self.session_change_profiles: Callable[[], set[str]] = set
         #: Etag of the skin this socket's ``gateway.ready`` frame carried, so the folded handshake
         #: answers the SAME identity the client compared against (``gateway/session_hello.py``).
         self.skin_etag = ""
@@ -425,7 +426,9 @@ def _authority_connection(ws: Any, transport: WSTransport, auth_identity: dict |
     if authority is None:
         return None
     from gateway.session_controls import AuthorityConnection
-    return AuthorityConnection(authority, transport, auth_identity or {}, operator=operator)
+    connection = AuthorityConnection(authority, transport, auth_identity or {}, operator=operator)
+    transport.session_change_profiles = getattr(connection, "session_change_profiles", set)
+    return connection
 
 
 async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any, transport: WSTransport) -> Any:

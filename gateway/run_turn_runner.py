@@ -350,6 +350,46 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     # ── stream consumer / interim commentary wiring ─────────────────────────────────────────
 
+    def _im_stream_callback(self, consumer, tts):
+        from agent.stream_delivery import ObservedStreamCallback
+        from gateway.run_turn_progress import local_viewer_turn
+        from gateway.session_api_turn import api_execution
+        from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
+
+        platform = getattr(self._ctx.source, "platform", None)
+        if (self._approval_owner is None or local_viewer_turn(self) or api_execution.get() is not None
+                or getattr(platform, "value", "") in NON_MESSAGING_SESSION_SURFACES):
+            return None
+        authority, session_id, _ = self._approval_owner
+
+        def delta(text, observer):
+            delivered = False
+            if self._ctx._run_still_current():
+                if text:
+                    try:
+                        live = authority.sessions.get(session_id)
+                        if live is not None and live.event_stream.has_subscribers():
+                            if self._publish_execution("message.delta", {"text": text, "attempt": observer.attempt}):
+                                observer.mark_projected()
+                    except Exception:
+                        logger.debug("IM observer unavailable", exc_info=True)
+                if consumer is not None and consumer.stream_deltas_enabled:
+                    try:
+                        delivered = consumer.on_delta(text) is not False
+                    except Exception:
+                        logger.debug("IM stream sink unavailable", exc_info=True)
+                if tts is not None:
+                    try:
+                        tts.on_delta(text)
+                    except Exception:
+                        logger.debug("Streaming TTS unavailable", exc_info=True)
+            # Neither a desktop subscriber nor speech consumed the platform's text.
+            # An undelivered response must be retried in full after a stream drop.
+            if text is not None and not delivered:
+                raise _NoStreamConsumer()
+
+        return ObservedStreamCallback(delta)
+
     def _setup_stream_consumer(self, platform_key):
         ctx = self._ctx
         # A voice-only Grok Voice hand-off: its text must never reach the bound channel, not even
@@ -422,10 +462,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 stts,
             ) if sc is not None
         ]
-        stream_delta_cb = None
+        stream_delta_cb = self._im_stream_callback(stream_consumer, stts)
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
         segment_has_deltas = False
-        if delta_sinks or self._approval_owner is not None:
+        if stream_delta_cb is None and (delta_sinks or self._approval_owner is not None):
             def stream_delta_cb(text: Optional[str]) -> None:
                 nonlocal segment_has_deltas
                 if not ctx._run_still_current():
@@ -874,9 +914,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # A native decline must finish before any observer can authorize work.
         self._render_approval_sync(approval_data)
         if self._approval_owner is not None:
+            from approval.gate import observe_gateway_settle
             from gateway import local_viewer_events
-            authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
+            route, request_id = self._ctx.session_key or "", approval_data["request_id"]
+            authority.register_approval(session_id, generation, route, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
+            live = authority.sessions.get(session_id)
+            if live is not None:
+                def settled(_reason):
+                    live.controls.settle_approval(session_id, generation, request_id)
+
+                if not observe_gateway_settle(route, request_id, settled):
+                    settled("already_resolved")
 
     def _render_approval_sync(self, approval_data: dict, *, background=False) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button

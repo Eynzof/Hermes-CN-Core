@@ -28,12 +28,17 @@ class TurnSegments:
     def __init__(self) -> None:
         self.turn_id = uuid.uuid4().hex
         self.segment = 0
+        self.attempt: int | None = None
         self.offset = 0
 
     def start(self) -> dict[str, Any]:
         return {"turn_id": self.turn_id}
 
-    def delta(self, text: Any) -> dict[str, Any]:
+    def delta(self, text: Any, attempt: int | None = None) -> dict[str, Any]:
+        # An IM retry replaces the failed prefix within the same turn and segment.
+        if attempt is not None and attempt != self.attempt:
+            self.attempt = attempt
+            self.offset = 0
         stamp = {"turn_id": self.turn_id, "segment": self.segment, "offset": self.offset}
         if isinstance(text, str):
             self.offset += _utf16_len(text)
@@ -66,7 +71,7 @@ def stamp_reply_frame(segments: TurnSegments | None, event: str, payload: dict |
     if event == "message.interim" and payload is not None:
         return {**payload, **segments.seal()}
     if event == "message.delta" and payload is not None and isinstance(payload.get("text"), str):
-        return {**payload, **segments.delta(payload["text"])}
+        return {**payload, **segments.delta(payload["text"], payload.get("attempt"))}
     return payload
 
 

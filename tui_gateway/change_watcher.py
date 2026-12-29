@@ -562,12 +562,24 @@ def _profile_name_for_watched_home(home: Path, launch_home: Path, launch_resolve
     return home.name or "default"
 
 
+def _session_roots() -> set[Path]:
+    """Legacy RPCs name homes lazily. An IM session may move before the first such RPC."""
+    runner = getattr(sys.modules.get("gateway.run_api"), "_ACTIVE_RUNNER", None)
+    registry = getattr(runner, "session_authorities", None)
+    homes = set(_served_profile_homes)
+    if registry is not None:
+        homes.update(Path(a.profile_id) for a in registry.serving())
+    else:
+        homes.update(map(Path, dict(getattr(runner, "_served_profile_homes", None) or {}).values()))
+    return homes
+
+
 def _watched_profile_homes() -> dict[str, Path]:
     """``{profile_name: home_path}`` across the launch home and served sibling homes, cached
     while the launch home and served-profile set are unchanged."""
     global _watched_homes_cache
     launch = _watcher_home()
-    served_snapshot = tuple(sorted(_served_profile_homes, key=str))
+    served_snapshot = tuple(sorted(_session_roots(), key=str))
     cache_key = (str(launch), tuple(map(str, served_snapshot)), profile_name_for_home)
     cached = _watched_homes_cache
     if cached is not None and cached[0] == cache_key:
@@ -661,6 +673,22 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
     return payload
 
 
+def _write_global_frame(transport, frame: dict) -> None:
+    params = frame["params"]
+    if params["type"] == "sessions.changed" and getattr(transport, "has_session_authority", False):
+        allowed = transport.session_change_profiles()
+        payload = params.get("payload") or {}
+        changes = [c for c in payload.get("changes", ()) if c["profile"] in allowed]
+        if not changes:
+            return
+        scoped = {"changes": changes, "profiles": [c["profile"] for c in changes],
+                  "broadcast_id": payload.get("broadcast_id")}
+        if all(c.get("full_refresh") for c in changes):
+            scoped["full_refresh"] = True
+        frame = {**frame, "params": {**params, "payload": scoped}}
+    transport.write(frame)
+
+
 def _projects_sig():
     """Per-profile stat signature of projects.db (+ WAL) for the watcher home and every served
     sibling profile. The CLI and other windows write projects.db directly — nothing in
@@ -671,7 +699,10 @@ def _projects_sig():
     counting it turned each projects.tree read into a projects.changed that triggered more reads.
     A commit still moves the signature, as WAL frames and then as the checkpointed DB file."""
     sigs: dict[str, tuple] = {}
+    project_homes = set(_watched_homes())
     for profile, root in _watched_profile_homes().items():
+        if root not in project_homes:
+            continue
         paths = [root / "projects.db"]
         wal = root / "projects.db-wal"
         with contextlib.suppress(OSError):

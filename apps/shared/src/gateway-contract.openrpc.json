@@ -27291,6 +27291,18 @@
             ],
             "default": null,
             "title": "Offset"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attempt"
           }
         },
         "required": [

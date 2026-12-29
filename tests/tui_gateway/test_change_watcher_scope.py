@@ -454,3 +454,73 @@ def test_read_session_fingerprints_percent_encodes_hash_in_db_path(tmp_path):
     assert fingerprints is not None
     assert list(fingerprints.keys()) == ["s1"]
 
+
+
+def test_runner_served_sibling_needs_no_legacy_rpc(multi_profile_watcher, monkeypatch):
+    from types import SimpleNamespace
+    from gateway import run_api
+
+    homes, events = multi_profile_watcher
+    monkeypatch.setattr(server, "_served_profile_homes", {homes["ops"]})
+    runner = SimpleNamespace(_served_profile_homes={"coder": homes["coder"]})
+    monkeypatch.setattr(run_api, "_ACTIVE_RUNNER", runner)
+    db = homes["coder"] / "state.db"
+    _init_minimal_sessions_db(db, [("im", "Private", 1, None, None)])
+    server._broadcast_watched_changes(now=0.0)
+    _exec_sql(db, "UPDATE sessions SET message_count = 2")
+    server._broadcast_watched_changes(now=1.0)
+    _exec_sql(db, "UPDATE sessions SET message_count = 3")
+    server._broadcast_watched_changes(now=1.5)
+    assert len(events) == 1
+    server._broadcast_watched_changes(now=3.1)
+    changes = [item["changes"][0] for item in _events_of(events, "sessions.changed")]
+    assert [(c["profile"], c["session_ids"], c["seq"]) for c in changes] == [
+        ("coder", ["im"], 1), ("coder", ["im"], 2),
+    ]
+    runner._served_profile_homes.clear()
+    assert "coder" not in server._watched_profile_homes()
+
+
+@pytest.mark.asyncio
+async def test_canonical_changes_filter_by_ticket_and_live_authorities(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from gateway.session_authorities import SessionAuthorities
+    from tui_gateway.ws import WSTransport, _authority_connection
+
+    registry = SessionAuthorities(tmp_path)
+    runner = SimpleNamespace(session_authorities=registry)
+    primary = SimpleNamespace(instance_id="i", profile_id=str(tmp_path), runner=runner, events={})
+    home = tmp_path / "profiles" / "coder"
+    coder = SimpleNamespace(instance_id="j", profile_id=str(home), runner=runner, events={})
+    registry.add(tmp_path, primary)
+    registry.add(home, coder)
+    monkeypatch.setattr(server, "_live_transports", set())
+
+    def peer(authority, scope, capabilities):
+        ws = SimpleNamespace(scope={"hermes.session_authority": authority})
+        frames = []
+        transport = WSTransport(ws, asyncio.get_running_loop())
+        transport.write = frames.append
+        ticket = {"user_id": "test", "profile_scope": scope, "capabilities": capabilities}
+        conn = _authority_connection(ws, transport, ticket, False)
+        transport.host_scoped = conn.host_scoped
+        transport.has_session_authority = True
+        server.register_live_transport(transport)
+        return frames
+
+    host = peer(primary, "host", ["session:read"])
+    own = peer(coder, "profile", ["session:read"])
+    denied = peer(primary, "host", [])
+    profiles = ["default", "coder", "unserved"]
+    changes = [{"profile": p, "session_ids": [p + "-only"], "seq": 1, "tree_changed": False,
+                "full_refresh": False} for p in profiles]
+    payload = {"changes": changes, "profiles": profiles, "broadcast_id": "notice"}
+    server._broadcast_global_event("sessions.changed", payload)
+    assert not denied
+    assert host[0]["params"]["payload"]["profiles"] == ["default", "coder"]
+    assert own[0]["params"]["payload"] == {**payload, "profiles": ["coder"], "changes": [changes[1]]}
+    registry.remove(home)
+    server._broadcast_global_event("sessions.changed", payload)
+    assert host[-1]["params"]["payload"]["changes"] == changes[:1]
+    assert len(own) == 1

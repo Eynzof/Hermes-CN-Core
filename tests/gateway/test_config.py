@@ -52,6 +52,13 @@ def test_gateway_file_layers_preserve_unicode_and_fallback(tmp_path, monkeypatch
     assert load_gateway_config().quick_commands == {}
 
 
+def test_non_mapping_legacy_gateway_falls_back_to_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "gateway.json").write_text('["abc"]', encoding="utf-8")
+    (tmp_path / "config.yaml").write_text("gateway: {systemd_watchdog_seconds: 52}\n", encoding="utf-8")
+    assert load_gateway_config().systemd_watchdog_seconds == 0
+
+
 @pytest.mark.parametrize("yaml_text", ["session_store_max_age_days: 3\n",
                                        "gateway:\n  session_store_max_age_days: 3\n"])
 def test_session_store_max_age_days_is_read_from_config_yaml(tmp_path, monkeypatch, yaml_text):

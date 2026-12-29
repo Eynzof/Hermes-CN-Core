@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Dict, List, Optional, Any, Callable
@@ -458,15 +459,49 @@ class HomeChannel:
         return cls(platform=Platform(data["platform"]), chat_id=str(data["chat_id"]), name=data.get("name", "Home"), **optional)
 
 
+# The onboarding latch, the first-DM claim and /sethome all edit the same profile document.
+# Hold only in a worker, never while awaiting the event loop.
+HOME_CHANNEL_LOCK = threading.Lock()
+
+
+def home_env_targets(platform_name: str, declared: str = "") -> set[str]:
+    """Target keys and their _NAME / _THREAD_ID families share one ownership rule."""
+    from hermes_cli.profile_channels import platform_env_prefixes
+    targets = {prefix + "HOME_CHANNEL" for prefix in platform_env_prefixes(platform_name)}
+    if declared:
+        targets.add(declared)
+    return targets
+
+
 def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> None:
-    """Persist a logical home without falsely enabling a Relay-fronted adapter."""
-    from hermes_cli.config import load_config, save_config
-    config = load_config()
-    platform_config = _dict_slot(_dict_slot(config, "platforms"), home.platform.value)
+    """Write the scoped raw YAML document, then retire obsolete dotenv assignments."""
+    from gateway.run import _home_target_env_var
+    from hermes_cli.config import (
+        atomic_config_replace, get_config_path, get_env_path, remove_env_value, require_env_writable,
+        require_writable_config,
+    )
+    from hermes_cli.profile_env import load_env_file
+    name = home.platform.value
+    targets = home_env_targets(name, _home_target_env_var(name))
+    prefixes = tuple(key + "_" for key in targets)
+    aliases = {key for key in load_env_file(get_env_path(), for_overwrite_check=True)
+               if key in targets or key.startswith(prefixes)}
+    for key in aliases:
+        require_env_writable(key, "remove")
+    path = get_config_path()
+    config = require_writable_config(path)
+    platform_config = _dict_slot(_dict_slot(config, "platforms"), name)
     if enabled_if_new:
         platform_config.setdefault("enabled", True)
     platform_config["home_channel"] = home.to_dict()
-    save_config(config)
+    # gateway.<platform> is merged last, so an old shorthand entry could shadow the new target.
+    gateway = _coerce_dict(config.get("gateway"))
+    for block in (gateway.get(name), _coerce_dict(gateway.get("platforms")).get(name)):
+        if isinstance(block, dict):
+            block.pop("home_channel", None)
+    atomic_config_replace(path, config)
+    for key in sorted(aliases):
+        remove_env_value(key)
 
 
 @dataclass
@@ -940,6 +975,7 @@ class GatewayConfig:
 
 def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     """Load gateway configuration. Priority: env > ~/.hermes/config.yaml > legacy gateway.json > defaults.
+    An explicit YAML home_channel, including null, overrides a legacy environment target.
 
     ``strict=True`` raises a config.yaml failure instead of falling back to env + gateway.json: a live
     allowlist refresh keeps its last good lists rather than apply an env-only config."""
@@ -976,8 +1012,18 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
         return gw_data
 
     notice, bad = _channel_config_hold(_home, strict)
-    config = GatewayConfig.from_dict(config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict))
+    data = config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict)
+    config = GatewayConfig.from_dict(data)
+    # A YAML home (including explicit null) outranks all plugin env hooks. Keep reading
+    # legacy env-only installs that have never selected a target in the profile document.
+    blocks = _coerce_dict(_coerce_dict(data).get("platforms"))
+    by_platform = {platform_value(key): _coerce_dict(block) for key, block in blocks.items()}
+    homes = {p: cfg.home_channel for p, cfg in config.platforms.items()
+             if "home_channel" in by_platform.get(p.value, {})}
     _apply_env_overrides(config)
+    for platform, home in homes.items():
+        if platform in config.platforms:
+            config.platforms[platform].home_channel = home
     if notice:
         _apply_channel_config_hold(config, notice, bad)
     _validate_gateway_config(config)

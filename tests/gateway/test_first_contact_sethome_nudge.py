@@ -11,6 +11,7 @@ from gateway.session import SessionSource, SessionStore
 
 def _runner(tmp_path, monkeypatch, extra):
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("WHATSAPP_HOME_CHANNEL", raising=False)
     (tmp_path / "config.yaml").write_text("model: test\n", encoding="utf-8")
     runner = GatewayRunner.__new__(GatewayRunner)
@@ -31,6 +32,7 @@ async def _first_contact(runner, user_id, *, chat_type="dm"):
 async def test_non_admin_customer_never_sees_the_sethome_nudge(tmp_path, monkeypatch):
     runner = _runner(tmp_path, monkeypatch, {"allow_admin_from": ["operator"]})
     assert await _first_contact(runner, "customer") == []
+    assert runner.config.get_home_channel(Platform.WHATSAPP) is None
 
 
 @pytest.mark.asyncio
@@ -39,10 +41,11 @@ async def test_non_admin_customer_never_sees_the_sethome_nudge(tmp_path, monkeyp
     ({"allow_admin_from": ["operator"], "user_allowed_commands": ["sethome"]}, "customer"),
     ({}, "anyone"),  # no admin list: gating off, historical behaviour
 ])
-async def test_senders_who_may_run_sethome_still_get_the_nudge(tmp_path, monkeypatch, extra, user_id):
+async def test_senders_who_may_run_sethome_seed_their_first_dm(tmp_path, monkeypatch, extra, user_id):
     runner = _runner(tmp_path, monkeypatch, extra)
     calls = await _first_contact(runner, user_id)
-    assert len(calls) == 1 and "sethome" in calls[0].args[1]
+    assert calls == []
+    assert runner.config.get_home_channel(Platform.WHATSAPP).chat_id == f"{user_id}@s.whatsapp.net"
 
 
 @pytest.mark.asyncio

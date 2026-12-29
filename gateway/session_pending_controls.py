@@ -48,6 +48,18 @@ class PendingControls:
             self.pending[prompt_id] = (route, prompt)
             self.events.publish(session_id, prompt, event_type='approval.request')
 
+    def settle_approval(self, session_id, generation, prompt_id):
+        """A delayed native settlement may only withdraw its own generation's prompt."""
+        with self.events.lock:
+            entry = self.pending.get(prompt_id)
+            if entry is None or prompt_id in self.remote_responders:
+                return
+            _, prompt = entry
+            if prompt["kind"] == "approval" and prompt["execution_generation"] == generation:
+                del self.pending[prompt_id]
+                self.events.publish(session_id, {"prompt_id": prompt_id, "execution_generation": generation},
+                                    event_type="approval.settled")
+
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
         from gateway.run import _redact_approval_command
         with self.events.lock:

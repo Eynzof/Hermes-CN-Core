@@ -55,6 +55,55 @@ def publish_held_final_row(agent: Any, final_msg: dict[str, Any], final_response
         final_msg["content"] = final_response
 
 
+class ObservedStreamCallback:
+    """Track attempts independently of delivery. A viewer can see text the chat never received."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.attempt = 1
+        self.started = False
+        self._projected = False
+        self._committed = False
+
+    def mark_projected(self) -> None:
+        # The observer can receive a delta even when the adapter declines it.
+        self._projected = self.started = True
+
+    def commit(self) -> None:
+        """The next response appends to the current segment, including any leading newline."""
+        self._committed = True
+
+    def reset(self) -> None:
+        # Both request preparation and the provider claim a fresh writer. Only an
+        # abandoned, published prefix needs replacing, and only once per retry.
+        if self._projected and not self._committed:
+            self.attempt += 1
+            self.started = False
+        self._projected = self._committed = False
+
+    def __call__(self, text: str | None) -> None:
+        if text is None:
+            # The tool boundary follows successful persistence, even when duplicate
+            # commentary suppressed the interim message.
+            self.commit()
+        self.callback(text, self)
+        if text:  # Successful return means the IM sink accepted the delta.
+            self.started = True
+
+
+def commit_observed_stream(agent) -> None:
+    callback = getattr(agent, "stream_delta_callback", None)
+    if isinstance(callback, ObservedStreamCallback):
+        callback.commit()
+
+
+def _first_text_delta(agent) -> bool:
+    callback = getattr(agent, "stream_delta_callback", None)
+    if isinstance(callback, ObservedStreamCallback):
+        return not callback.started
+    return not getattr(agent, "_streamed_assistant_text_parts", None)
+
+
 class HandoffStreamHold:
     """Hold a response's visible text while it may be a compaction frame the model echoed: the
     handoff (#132934) or the merged carrier's prior-context header (#131104).
@@ -104,7 +153,7 @@ def settle_handoff_hold(agent: Any, *, deliver: bool) -> None:
     text = hold.release() if hold is not None else ""
     if not (deliver and text) or agent._stream_writer_superseded():
         return
-    if not getattr(agent, "_streamed_assistant_text_parts", None):
+    if _first_text_delta(agent):
         text = text.lstrip("\n")
     if agent._deliver_to_stream_callbacks(text):
         agent._record_streamed_assistant_text(text)
@@ -203,6 +252,12 @@ class StreamDeliveryMixin:
         if (hold := _handoff_hold(self)) is not None:
             hold.reset()
         self._current_streamed_assistant_text = ""
+        self._reset_observed_stream()
+
+    def _reset_observed_stream(self) -> None:
+        callback = getattr(self, "stream_delta_callback", None)
+        if isinstance(callback, ObservedStreamCallback):
+            callback.reset()
 
     @property
     def _current_streamed_assistant_text(self) -> str:
@@ -317,6 +372,7 @@ class StreamDeliveryMixin:
         different final summary."""
         if not isinstance(assistant_msg, dict):
             return
+        commit_observed_stream(self)
         commentary_parts = self._extract_codex_interim_visible_parts(assistant_msg)
         # Dedup within this message and against earlier deliveries, first occurrence wins.
         pending: dict[str, str] = {}
@@ -377,6 +433,7 @@ class StreamDeliveryMixin:
         with self._stream_writer_lock:
             self._stream_writer_token = token = self._stream_writer_token + 1
         self._stream_writer_tls.token = token
+        self._reset_observed_stream()
         return token
 
     def _stream_writer_is_current(self, token: int) -> bool:
@@ -456,7 +513,7 @@ class StreamDeliveryMixin:
             text = _feed_handoff_hold(self, scrubber.feed(text) if scrubber is not None else sanitize_context(text))
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
-            if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
+            if not prepended_break and _first_text_delta(self):
                 text = text.lstrip("\n")
         if not text:
             return

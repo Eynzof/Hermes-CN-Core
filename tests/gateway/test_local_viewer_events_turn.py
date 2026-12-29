@@ -52,10 +52,13 @@ def test_local_viewer_gets_the_segment_boundary_as_null_delta():
 
 def test_messaging_route_never_publishes_the_boundary():
     published = []
-    delta_cb = _delta_cb(_turn(Platform.TELEGRAM, published))
-    delta_cb('hello')
+    from gateway.run_turn_runner import _NoStreamConsumer
+    live = SimpleNamespace(event_stream=SimpleNamespace(has_subscribers=lambda: True))
+    delta_cb = _delta_cb(_turn(Platform.TELEGRAM, published, live=live))
+    with pytest.raises(_NoStreamConsumer):
+        delta_cb('hello')
     delta_cb(None)
-    assert published == [('message.delta', {'text': 'hello'})]
+    assert published == [('message.delta', {'text': 'hello', 'attempt': 1})]
 
 
 def test_turn_sinks_publish_and_restore_on_the_shared_agent():
@@ -239,6 +242,7 @@ def test_prompts_carry_the_gateway_wait_window_only_for_local_viewers(monkeypatc
     events = SimpleNamespace(lock=threading.RLock(), publish=lambda sid, prompt, event_type: published.append((event_type, prompt)))
     controls = PendingControls(events)
     authority = SimpleNamespace(
+        sessions={"s": SimpleNamespace(controls=controls)},
         check_approval_generation=lambda *a: None,
         register_approval=lambda sid, gen, route, data, timeout_s=None: controls.register(sid, route, gen, data, timeout_s=timeout_s),
         register_clarify=lambda sid, gen, entry, timeout_s=None: controls.register_clarify(sid, gen, entry, timeout_s=timeout_s))
@@ -250,7 +254,8 @@ def test_prompts_carry_the_gateway_wait_window_only_for_local_viewers(monkeypatc
     entry = SimpleNamespace(clarify_id='c1', question='Which?', choices=['x'], multi_select=False)
     from gateway import local_viewer_events
     authority.register_clarify('s', 1, entry, timeout_s=local_viewer_events.prompt_timeout_s(turn, 'clarify'))
-    approval, clarify = published[0][1], published[1][1]
+    prompts = dict(published)
+    approval, clarify = prompts["approval.request"], prompts["clarify.request"]
     if platform == Platform.LOCAL:
         assert (approval['timeout_s'], clarify['timeout_s']) == (90, 600)
         from tui_gateway.contracts.canonical_sessions import CanonicalPendingPrompt

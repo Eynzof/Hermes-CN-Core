@@ -156,6 +156,11 @@ class SessionEvents:
                 return result
         raise Overtaken(f'{reads} reads overtaken by durable frames')
 
+    def has_subscribers(self) -> bool:
+        """The replay ring by itself does not need speculative IM text."""
+        with self.lock:
+            return bool(self.observers) or self.fanout.has_transports()
+
     def publish(self, session_id, payload, *, event_type="message.complete", execution=None):
         # ``execution`` stamps this frame alone; the shared stamp is read without the lock elsewhere.
         with self.lock:

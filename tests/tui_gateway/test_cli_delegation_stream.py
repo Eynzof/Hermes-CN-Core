@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,7 @@ class FakeProcessSession:
     output_buffer: str = ""
     session_key: str = "sk"
     pid: int = 4242
+    process: object = None
     extra: dict = field(default_factory=dict)
 
 
@@ -49,13 +51,15 @@ def rig(monkeypatch):
     return tracker, processes, collected
 
 
-def _bind_background(tracker, processes, *, agent="claude", psid="proc_1", sid="sid-1"):
+def _bind_background(tracker, processes, *, agent="claude", psid="proc_1", sid="sid-1", handle=None):
     command = (
         "claude -p 'Summarize repo' --output-format stream-json --verbose"
         if agent == "claude"
         else "codex exec --json 'task'"
     )
     args = {"command": command, "background": True, "pty": agent != "claude"}
+    process = FakeProcessSession(id=psid, process=handle)
+    processes[psid] = process
     tracker.handle_tool_start(sid, f"deleg-{psid}", "terminal", args)
     tracker.handle_tool_complete(
         sid,
@@ -63,8 +67,6 @@ def _bind_background(tracker, processes, *, agent="claude", psid="proc_1", sid="
         "terminal",
         {"output": "Background process started", "session_id": psid, "exit_code": 0},
     )
-    process = FakeProcessSession(id=psid)
-    processes[psid] = process
     return tracker._entries[f"deleg-{psid}"], process
 
 
@@ -256,14 +258,70 @@ def test_dead_session_is_swept_silently(rig):
     assert tracker._by_process == {}
 
 
-def test_expired_entry_emits_lost(rig):
+@pytest.mark.parametrize("handle", [None, SimpleNamespace(poll=lambda: None)])
+def test_running_process_renews_at_six_hours_and_keeps_total_duration(rig, monkeypatch, handle):
     tracker, processes, collected = rig
-    entry, _process = _bind_background(tracker, processes, psid="proc_old")
-    entry.created_at -= cli_delegation.MAX_AGE_S + 10
+    entry, proc = _bind_background(tracker, processes, handle=handle)
+    started = entry.created_at
+    for elapsed in (21600, 21601, 43202, 86403):
+        monkeypatch.setattr(cli_delegation.time, "time", lambda: started + elapsed)
+        tracker._sweep()
+        assert tracker._entries[entry.entry_key] is entry
+        assert tracker._by_process[proc.id] == entry.entry_key
+        assert not _events_of(collected, "delegation.cli.completed")
+    proc.exited, proc.exit_code = True, 0
+    tracker._tick_entry(entry)
+    (completion,) = _events_of(collected, "delegation.cli.completed")
+    assert completion["status"] == "completed"
+    assert completion["duration_s"] == elapsed
+    assert tracker._entries == tracker._by_process == {}
+
+
+@pytest.mark.parametrize("state", ["gone", "reused", "closed", "exited", "handle_stopped", "handle_replaced"])
+def test_expiry_requires_the_same_live_registration_and_session(rig, monkeypatch, state):
+    tracker, processes, collected = rig
+    handle = SimpleNamespace(poll=lambda: None)
+    entry, proc = _bind_background(tracker, processes, handle=handle)
+    monkeypatch.setattr(cli_delegation.time, "time", lambda: entry.created_at + 21600)
+
+    def replace_registration():
+        processes[proc.id] = FakeProcessSession(id=proc.id)
+        tracker.on_chunk(processes[proc.id], "other owner's output")
+
+    def finish_process():
+        proc.exited, proc.exit_code = True, 0
+
+    actions = {
+        "gone": lambda: processes.pop(proc.id),
+        "reused": replace_registration,
+        "closed": lambda: tracker.configure(tracker._emit, is_alive=lambda sid: False),
+        "exited": finish_process,
+        "handle_stopped": lambda: setattr(handle, "poll", lambda: 7),
+        "handle_replaced": lambda: setattr(proc, "process", SimpleNamespace(poll=lambda: None)),
+    }
+    actions[state]()
     tracker._sweep()
+    tracker._sweep()
+    assert tracker._entries == tracker._by_process == {}
+    assert not _events_of(collected, "delegation.cli.output")
     completed = _events_of(collected, "delegation.cli.completed")
-    assert completed[-1]["status"] == "lost"
-    assert tracker._entries == {}
+    expected = {"closed": [], "exited": ["completed"]}.get(state, ["lost"])
+    assert [item["status"] for item in completed] == expected
+
+
+def test_unterminated_output_stays_bounded_across_flushes_and_next_json_line_survives(rig):
+    tracker, processes, collected = rig
+    entry, proc = _bind_background(tracker, processes)
+    for _ in range(12):
+        tracker.on_chunk(proc, "界" * cli_delegation.PENDING_BUFFER_CAP)
+        assert len(entry.pending) <= cli_delegation.PENDING_BUFFER_CAP
+        tracker._tick_entry(entry)
+        assert len(entry.remainder) <= cli_delegation.PENDING_BUFFER_CAP
+    tracker.on_chunk(proc, '\n{"type":"result","subtype":"success","session_id":"still-here"}\n')
+    tracker._tick_entry(entry)
+    last = _events_of(collected, "delegation.cli.output")[-1]
+    assert last["truncated"] and last["chunk"] == ""
+    assert last["events"][-1]["session_id"] == "still-here"
 
 
 def test_background_early_output_watermark_deduplicates_late_on_chunk(rig):
@@ -327,3 +385,25 @@ def test_ensure_watcher_starts_single_thread_and_checks_identity_on_exit(monkeyp
 
     tracker.reset()
     assert wait_until(lambda: tracker._watcher is None, timeout=2.0)
+
+
+def test_transferred_process_neither_renews_nor_leaks_output_to_previous_owner(rig, monkeypatch):
+    tracker, processes, collected = rig
+    entry, proc = _bind_background(tracker, processes)
+    # ProcessRegistry.transfer_ownership mutates an existing registration in place.
+    proc.owner_task_id = "new-owner"
+    proc.session_key = "other-session"
+    tracker.on_chunk(proc, "private to other-session\n")
+    monkeypatch.setattr(cli_delegation.time, "time", lambda: entry.created_at + 21601)
+    tracker._sweep()
+    assert not _events_of(collected, "delegation.cli.output")
+    assert [item["status"] for item in _events_of(collected, "delegation.cli.completed")] == ["lost"]
+
+
+def test_single_oversized_record_cannot_be_parsed_as_a_fresh_event(rig):
+    tracker, processes, collected = rig
+    entry, proc = _bind_background(tracker, processes)
+    suffix = '{"type":"result","subtype":"success","session_id":"spurious"}\n'
+    tracker.on_chunk(proc, "ignored" + suffix.rjust(cli_delegation.PENDING_BUFFER_CAP))
+    tracker._tick_entry(entry)
+    assert not _events_of(collected, "delegation.cli.output")[-1]["events"]

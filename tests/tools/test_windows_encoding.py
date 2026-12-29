@@ -4,7 +4,7 @@ import sys
 import pytest
 
 # Skip entire module on non-Windows
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only tests")
+pytestmark = pytest.mark.platforms("windows")
 
 
 class TestPsWithUtf8:

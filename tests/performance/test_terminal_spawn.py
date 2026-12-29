@@ -68,7 +68,7 @@ def test_shell_resolution_timing(timing_context):
 @pytest.mark.perf
 def test_terminal_description_timing(timing_context):
     """Measure dynamic terminal description build."""
-    from tools.terminal_description import _build_dynamic_terminal_description
+    from tools.terminal_tool import _build_dynamic_terminal_description
 
     with timing_context.measure("build_terminal_description"):
         _desc = _build_dynamic_terminal_description()

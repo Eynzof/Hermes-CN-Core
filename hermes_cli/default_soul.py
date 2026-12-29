@@ -13,8 +13,7 @@ DEFAULT_SOUL_MD = (
     "\"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating "
     "tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's "
     "right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or "
-    "the stakes demand it, not by default. "
-    "Always respond in Chinese."
+    "the stakes demand it, not by default."
 )
 
 _SCAFFOLD_HEAD = (
@@ -49,6 +48,11 @@ _LEGACY_TEMPLATE_SOULS = (
         "being verbose unless otherwise directed below. Be targeted and efficient in your exploration and "
         "investigations."
     ),
+    # The CN-fork generation that appended "Always respond in Chinese." to the auto-seeded default.
+    # Unedited files upgrade in place now that the directive is a config setting
+    # (agent.response_language); any user-edited SOUL.md stays untouched.
+    DEFAULT_SOUL_MD.replace("not by default.", "not by default. Always respond in Chinese."),
+    DEFAULT_SOUL_MD.replace("not by default.", "not by default. Always respond in Chinese.").replace("\u2014", "--"),
     # ASCII-dashed variant seeded by scripts/install.ps1 (must stay pure ASCII, see
     # tests/scripts/install/test_install_ps1_ascii_only.py); upgrading converges Windows installs on the em-dash text.
     DEFAULT_SOUL_MD.replace("\u2014", "--"),

@@ -28,7 +28,7 @@ import os
 from typing import Optional
 
 from agent.vault_backends.base import LoginBackend
-from agent.vault_store import VaultItemMeta, normalize_origin
+lazy from agent.vault_store import VaultItemMeta, normalize_origin
 
 logger = logging.getLogger(__name__)
 

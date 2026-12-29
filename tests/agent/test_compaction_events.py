@@ -399,9 +399,10 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
     from run_agent import AIAgent
 
     with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            session_db=SessionDB(db_path=Path(tmpdir) / "state.db"), session_id="rotating-session",
+            session_db=db, session_id="rotating-session",
             skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = False
@@ -409,6 +410,7 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
         with patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"):
             agent._compress_context(_messages(), "sys", approx_tokens=80_000, trigger="pre_api")
         agent.close()
+        db.close()  # Windows locks an open state.db; POSIX tolerates its removal.
 
     assert agent.session_id != "rotating-session"
     [(session_id, name, payload)] = published
@@ -438,6 +440,7 @@ def test_a_split_that_fails_after_rewriting_history_is_still_a_compaction(publis
                 patch.object(SessionDB, "update_system_prompt", side_effect=OSError("disk full")):
             compressed, _ = agent._compress_context(_messages(), "sys", approx_tokens=80_000, trigger="pre_api")
         agent.close()
+        db.close()  # Windows locks an open state.db; POSIX tolerates its removal.
 
     assert len(compressed) < len(_messages())
     [(_sid, name, payload)] = published
@@ -479,6 +482,7 @@ def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compa
                 messages, "sys", approx_tokens=80_000, trigger="pre_api", commit_fence=CompressionCommitFence(),
             )
         agent.close()
+        db.close()  # Windows locks an open state.db; POSIX tolerates its removal.
 
     assert compressed is messages and len(compressed) < len(_messages())
     [(_sid, name, payload)] = published

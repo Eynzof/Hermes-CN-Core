@@ -832,6 +832,25 @@ class TestLargeFileHint(unittest.TestCase):
         _read_tracker.clear()
 
     @patch("tools.file_tools._get_file_ops")
+    def test_wide_read_with_unread_lines_gets_a_slice_hint(self, mock_ops):
+        """hermes_defection.md 2026-12-24 defect 2: a >8K-char read that leaves lines unread names the
+        narrower alternative (offset/limit) instead of silently replaying the slice."""
+        lines = "".join(f"{i:04d} " + "y" * 60 + "\n" for i in range(400))
+        fake = _make_fake_ops(content=lines, total_lines=10_000, file_size=400_000)
+        mock_ops.return_value = fake
+        result = orjson.loads(read_file_tool("/tmp/wide.py", task_id="wide"))
+        assert len(lines) > 8_000
+        assert "offset=" in result["_hint"] and "limit=120" in result["_hint"]
+        assert "of 10000" in result["_hint"]
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_wide_read_that_reaches_the_end_of_the_file_stays_quiet(self, mock_ops):
+        lines = "".join(f"{i:04d} " + "y" * 60 + "\n" for i in range(120))
+        mock_ops.return_value = _make_fake_ops(content=lines, total_lines=120, file_size=8_000)
+        result = orjson.loads(read_file_tool("/tmp/small_tail.py", task_id="tail"))
+        assert "_hint" not in result
+
+    @patch("tools.file_tools._get_file_ops")
     def test_large_truncated_file_gets_hint(self, mock_ops):
         content = "line\n" * 400  # 2000 chars, small enough to pass char guard
         fake = _make_fake_ops(content=content, total_lines=10000, file_size=600_000)
@@ -878,6 +897,22 @@ class TestConfigOverride(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertEqual(result["truncated_by"], "bytes")
         self.assertLessEqual(len(result["content"]), 50)
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_default_budget_caps_one_read_at_24k_chars(self, mock_ops):
+        """P-097 / hermes_defection.md H-7: the default read is ~6K tokens (24K chars), trimmed at a
+        line boundary with a next_offset continuation — the widest single read in the measured run
+        was 25,324 chars and pushed peak prompts above the control client's."""
+        line = "x" * 118 + "\n"
+        content = "".join(f"{i}|" + line for i in range(1, 401))  # 400 lines ≈ 48K chars
+        mock_ops.return_value = _make_fake_ops(
+            content=content, total_lines=400, file_size=len(content),
+        )
+        result = orjson.loads(read_file_tool("/tmp/wide.txt", task_id="default-budget"))
+        assert _DEFAULT_MAX_READ_CHARS == 24_000
+        assert result["truncated"] is True and result["truncated_by"] == "bytes"
+        assert len(result["content"]) <= _DEFAULT_MAX_READ_CHARS
+        assert result["next_offset"] > 1 and "offset" in result["hint"]
 
     @patch("tools.file_tools._get_file_ops")
     @patch("hermes_cli.config.load_config_readonly", return_value={"file_read_max_chars": 500_000})

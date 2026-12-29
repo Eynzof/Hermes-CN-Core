@@ -2,7 +2,7 @@
 
 from openai import AsyncOpenAI, OpenAI
 
-from agent.transports.chat_completions import ChatCompletionsTransport
+lazy from agent.transports.chat_completions import ChatCompletionsTransport
 
 
 def prepare_chat_messages(client, kwargs: dict) -> dict:

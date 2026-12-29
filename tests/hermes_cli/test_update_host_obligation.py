@@ -364,6 +364,7 @@ def test_a_failing_main_pid_probe_keeps_its_own_restart():
 
 @pytest.mark.parametrize("env", [
     {"HERMES_GATEWAY_LOCK_DIR": "/srv/override/locks"},
+    {"HERMES_GATEWAY_RUNTIME_DIR": "/srv/rt"},
     {"XDG_STATE_HOME": "/srv/xdg-state"},
     {"XDG_STATE_HOME": "relative/state"},
     {},
@@ -373,7 +374,8 @@ def test_recovery_host_state_dir_matches_the_gateway_resolver(monkeypatch, env):
     at runtime); the duplicate must not drift from ``gateway.status._get_lock_dir``."""
     from gateway.status import _get_lock_dir
 
-    for name in ("HERMES_GATEWAY_LOCK_DIR", "XDG_STATE_HOME"):
+    for name in ("HERMES_GATEWAY_LOCK_DIR", "HERMES_GATEWAY_RUNTIME_DIR",
+                "XDG_STATE_HOME"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)

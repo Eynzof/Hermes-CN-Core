@@ -2516,7 +2516,7 @@ def test_load_enabled_toolsets_honors_disabled_project_on_configured_fallback(
 def test_with_session_toolsets_keeps_desktop_ui_when_project_disabled(monkeypatch):
     """#54433: a disabled name is subtracted from the client-surface fold-in, but
     ``desktop_ui`` — the client's own control surface — survives the subtraction."""
-    monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: ["project"])
+    monkeypatch.setattr(server, "_load_disabled_toolsets", lambda: ["project"]); monkeypatch.setenv("HERMES_DESKTOP_UI_TOOLS", "1")
 
     assert server._with_session_toolsets(["memory"], "desktop") == ["memory", "catalog", "desktop_ui"]
     # Nothing disabled: the fold-in keeps every client-surface toolset.

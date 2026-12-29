@@ -277,3 +277,132 @@ class TestRunBoundedByTimeout:
         assert elapsed < 3.0, f"_run blocked on grandchild for {elapsed:.1f}s"
         assert rc == 0, f"expected clean exit, got rc={rc} err={err!r}"
         assert out == "ok"
+
+
+class TestClientEnvPathIsolation:
+    """One gateway process serves sessions with different client_env PATHs/venvs: the
+    probe must key its cache on the effective PATH, not a single process-wide line."""
+
+    @staticmethod
+    def _fake_env(monkeypatch):
+        """Patch the probe's subprocess layer to answer by the effective env's PATH."""
+        calls = []
+
+        def fake_which(binary, path=None):
+            probe_path = path if path is not None else env_probe._ambient_path()
+            if binary == "uv":
+                return None
+            return f"{probe_path}/{binary}"
+
+        def fake_run(cmd, timeout=3.0, *, env=None):
+            probe_path = (env or {}).get("PATH", "")
+            calls.append((tuple(cmd), probe_path))
+            binary = cmd[0]
+            if "--version" in cmd and binary == "pip":
+                ver = "3.15" if "host" in probe_path else "3.9"
+                return 0, f"pip 24.0 from /x (python {ver})", ""
+            if "-m" in cmd and "pip" in cmd:
+                if "host" in probe_path:
+                    return 1, "", "No module named pip"
+                return 0, "pip 24.0", ""
+            # python -c <code>: version query vs PEP668 probe
+            code = cmd[-1]
+            if "sys.version_info" in code:
+                return 0, ("3.15.2" if "host" in probe_path else "3.9.25"), ""
+            return 0, ("yes" if "venv" in probe_path else "no"), ""
+
+        monkeypatch.setattr(env_probe.shutil, "which", fake_which)
+        monkeypatch.setattr(env_probe, "_run", fake_run)
+        return calls
+
+    def test_client_env_scope_switches_probed_path_and_caches_per_path(self, monkeypatch, tmp_path):
+        from agent.session_client_env import client_env_scope
+
+        monkeypatch.setenv("PATH", "/host/bin")
+        calls = self._fake_env(monkeypatch)
+
+        # Warm the ambient (host) PATH first → 3.15.2.
+        host_line = env_probe.get_environment_probe_line()
+        assert "3.15.2" in host_line
+        host_calls = len(calls)
+        assert host_calls > 0 and all("host" in p for _, p in calls)
+
+        # Session bound to a task venv PATH → probes 3.9.25, NOT the cached 3.15.2.
+        with client_env_scope({"PATH": "/venv/bin", "VIRTUAL_ENV": "/venv"}):
+            venv_line = env_probe.get_environment_probe_line()
+        assert "3.9.25" in venv_line
+        assert "3.15.2" not in venv_line
+        assert any(p == "/venv/bin" for _, p in calls)
+
+        # Back in ambient scope: served from its own cached slot, no new subprocesses.
+        before = len(calls)
+        assert env_probe.get_environment_probe_line() == host_line
+        assert len(calls) == before
+
+    def test_cache_is_bounded_per_path(self, monkeypatch):
+        from agent.session_client_env import client_env_scope
+
+        self._fake_env(monkeypatch)
+        for i in range(env_probe._MAX_PATH_CACHE + 6):
+            with client_env_scope({"PATH": f"/many/bin{i}"}):
+                env_probe.get_environment_probe_line()
+        assert len(env_probe._probe_cache) <= env_probe._MAX_PATH_CACHE
+
+    def test_concurrent_different_client_env_scopes_stay_isolated(self, monkeypatch):
+        import threading as _threading
+        from agent.session_client_env import client_env_scope
+
+        monkeypatch.setenv("PATH", "/host/bin")
+        self._fake_env(monkeypatch)
+        barrier = _threading.Barrier(2)
+        results: dict[str, str] = {}
+        errors: list[BaseException] = []
+
+        def run_scope(label: str, path: str, venv: str):
+            try:
+                barrier.wait(timeout=5)
+                with client_env_scope({"PATH": path, "VIRTUAL_ENV": venv}):
+                    results[label] = env_probe.get_environment_probe_line()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = _threading.Thread(target=run_scope, args=("host", "/host/bin", ""))
+        t2 = _threading.Thread(target=run_scope, args=("venv", "/venv/bin", "/venv"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert not errors
+        assert "3.15.2" in results["host"]
+        assert "3.9.25" in results["venv"]
+        assert "3.15.2" not in results["venv"]
+
+    def test_reset_while_worker_running_unblocks_waiter_promptly(self, monkeypatch):
+        import threading as _threading
+        import time
+
+        started = _threading.Event()
+        release = _threading.Event()
+
+        def slow_probe():
+            started.set()
+            release.wait(timeout=10)
+            return "Python toolchain: stale."
+
+        monkeypatch.setattr(env_probe, "_build_probe_line", slow_probe)
+        monkeypatch.setattr(env_probe, "_PROBE_WAIT_TIMEOUT", 10.0)
+        out: list[str] = []
+
+        t = _threading.Thread(target=lambda: out.append(env_probe.get_environment_probe_line()))
+        start = time.monotonic()
+        t.start()
+        assert started.wait(timeout=5)
+        env_probe._reset_cache_for_tests()
+        release.set()
+        t.join(timeout=5)
+        elapsed = time.monotonic() - start
+
+        assert not t.is_alive(), "waiter hung after _reset_cache_for_tests"
+        assert elapsed < 5.0
+        assert out == [""]

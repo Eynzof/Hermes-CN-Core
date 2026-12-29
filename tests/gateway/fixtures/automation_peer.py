@@ -15,6 +15,7 @@ import websockets
 from tests.gateway.test_normal_runtime_boot import control
 from tests.waiting import async_wait_until
 from local_recovery_probe import websocket, rpc
+from tests.windows_child_env import child_env_allowlist
 
 
 class Model(BaseHTTPRequestHandler):
@@ -32,9 +33,13 @@ class Model(BaseHTTPRequestHandler):
             self.server.release.wait(120)
         message = {'role': 'assistant', 'content': 'AUTOMATION_ACK'}
         if 'SPAWN_AUTOMATION' in str(last) and messages[-1]['role'] != 'tool':
-            code = ('import pathlib,time; p=pathlib.Path(' + repr(str(self.server.gate)) + '); '
-                    '\nwhile not p.exists(): time.sleep(.02)\nprint("REAL_TERMINAL_COMPLETION",flush=True)')
-            command = shlex.join([sys.executable, '-c', code])
+            # The path travels as argv, never inside the -c source: a Windows path embedded in a
+            # Python literal loses its backslashes to the shell. Join with the host's own quoting
+            # (POSIX shlex vs CreateProcess rules).
+            code = ('import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); '
+                    '\nwhile not p.exists(): time.sleep(.02)\nprint(sys.argv[2],flush=True)')
+            argv = [sys.executable, '-c', code, str(self.server.gate), 'REAL_TERMINAL_COMPLETION']
+            command = shlex.join(argv) if os.name != 'nt' else subprocess.list2cmdline(argv)
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'terminal-spawn',
                 'type': 'function', 'function': {'name': 'terminal', 'arguments': json.dumps({
                     'command': command, 'background': True, 'notify_on_complete': not getattr(self.server, 'watch', False),
@@ -119,8 +124,8 @@ async def probe(root, base, mode):
                 'approvals': {'mode': 'off'},
                 'auxiliary': {'title_generation': {'enabled': False}}}
             (home / 'config.yaml').write_text(json.dumps(cfg))
-            env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-            env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+            env = child_env_allowlist(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'), home=user)
+            env.update(HERMES_HOME=str(home), PYTHONPATH=str(root),
                 OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1',
                 GATEWAY_RELAY_URL=f'ws://127.0.0.1:{relay.sockets[0].getsockname()[1]}/relay',
                 GATEWAY_RELAY_PLATFORMS='telegram', GATEWAY_RELAY_BOT_IDS='{"telegram":"fixture-bot"}',

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import queue
 import secrets
 import signal
@@ -51,8 +50,22 @@ _STRIP_PREFIXES = ("HERMES_", "OPENAI", "ANTHROPIC", "OPENROUTER", "AWS_", "AZUR
                    "GEMINI", "PYTEST_", "NOUS_", "XAI_", "LLM_", "CUSTOM_")
 
 
+def _real_home() -> Path:
+    """The invoking user's home, on Windows too (``pwd`` is POSIX-only).
+
+    Only used to prove the fake HOME below cannot reach the developer's real install, so
+    ``Path.home()`` is the same answer wherever ``pwd`` exists.
+    """
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, AttributeError, KeyError, OSError):
+        return Path.home().resolve()
+
+
 def hermetic_env(home: Path, hermes_home: Path | None = None, proxy: str | None = None) -> dict[str, str]:
-    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    real_home = _real_home()
     fake = home.resolve()
     # The state-db guard is bypassed below, so prove first that this child can never reach the
     # real install: its HOME (and therefore every profile root) lives outside the real home.

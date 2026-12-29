@@ -765,6 +765,22 @@ CREATE TABLE IF NOT EXISTS resumable_subagents (
     expires_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS constraint_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    space_key TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('correction','constraint','open_question')),
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    expires_when TEXT,
+    supersedes_id INTEGER,
+    closed_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_constraint_ledger_session_status
+    ON constraint_ledger (session_id, status);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);

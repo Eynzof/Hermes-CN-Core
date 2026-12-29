@@ -25,8 +25,8 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS,
-    TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
-    get_disabled_skill_names, get_skill_search_roots,
+    TIER_LOCAL, _normalize_skill_description, clip_skill_description, extract_skill_conditions,
+    extract_skill_description, get_disabled_skill_names, get_skill_search_roots,
     iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
     skill_matches_platform, skill_matches_platform_list,
 )
@@ -175,21 +175,20 @@ HERMES_AGENT_HELP_GUIDANCE = (
     # resolution). No "when the two differ" clause: docs-are-authoritative already carries the precedence.
     # Names Hermes Agent without restating identity: SOUL.md line 1 already says who you are, while a custom
     # persona (no Hermes identity line) still learns from "Hermes Agent itself" + "your own features" what it runs on.
-    "For help with Hermes Agent itself — configuring, setting up, using, extending, or troubleshooting it — "
-    "or to understand your own features, tools, or capabilities, the documentation at "
-    "https://hermes-agent.nousresearch.com/docs is your "
-    "authoritative reference and always holds the latest, most up-to-date information. The `hermes-agent` "
-    "skill has the actual commands and proven workflows — load it with skill_view(name='hermes-agent') "
-    "before configuring, modifying, or troubleshooting Hermes so you don't guess or invent workarounds."
+    "For anything about Hermes Agent itself — configuring, setting up, using, extending or "
+    "troubleshooting it, or understanding your own tools and capabilities — "
+    "https://hermes-agent.nousresearch.com/docs is the authoritative reference and holds the "
+    "current information. The `hermes-agent` skill has the actual commands and proven workflows: "
+    "load it with skill_view(name='hermes-agent') before configuring, modifying or troubleshooting "
+    "Hermes, so you don't guess or invent workarounds."
 )
 
 # Variant for sessions without the skills toolset (e.g. Blank Slate): naming skill_view() there would dangle.
 HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS = (
-    "For help with Hermes Agent itself — configuring, setting up, using, extending, or troubleshooting it — "
-    "or to understand your own features, tools, or capabilities, the documentation at "
-    "https://hermes-agent.nousresearch.com/docs is the "
-    "authoritative reference and always holds the latest, most up-to-date information. Point the user there "
-    "(or read it yourself if you have a way to fetch web content)."
+    "For anything about Hermes Agent itself — configuring, setting up, using, extending or "
+    "troubleshooting it, or understanding your own tools and capabilities — "
+    "https://hermes-agent.nousresearch.com/docs is the authoritative reference and holds the "
+    "current information. Point the user there, or read it yourself if you can fetch web content."
 )
 
 
@@ -202,36 +201,30 @@ def build_memory_guidance(
         return ""
     if memory_enabled:
         frame = (
-            "You have persistent memory, carried across sessions and loaded "
-            "into each new session's context; the memory tool's schema defines what belongs there. "
+            "You have persistent memory, loaded into every session's context; the memory "
+            "tool's schema defines what belongs there. "
         )
     else:
         frame = (
-            "You have a persistent user profile, carried across sessions and "
-            "loaded into each new session's context; save durable facts about the user with the "
-            "memory tool (target='user') — the built-in notes store is disabled, so never target='memory'. "
+            "You have a persistent user profile, loaded into every session's context; save "
+            "durable facts about the user with the memory tool (target='user') — the built-in "
+            "notes store is disabled, so never target='memory'. "
         )
     skill_routing = (
-        "Skills come first: when you learn something while doing a task — a "
-        "procedure, a pitfall, and the user's preferences and corrections "
-        "for that kind of work — record it in the skill you used or built "
-        "for the task (skill_manage), where it loads only when relevant. "
+        "Skills come first: knowledge learned while doing a task — procedures, pitfalls, "
+        "the user's preferences and corrections for that kind of work — belongs in the "
+        "skill you used or built (skill_manage), which loads only when relevant. "
         if skill_manage_available else
-        "Task-specific knowledge — procedures, pitfalls, and the user's preferences "
-        "and corrections for that kind of work — belongs in skills, not in memory, "
-        "even when skill writing is unavailable. "
+        "Task-specific knowledge — procedures, pitfalls, the user's preferences and "
+        "corrections for that kind of work — belongs in skills, not memory, even when "
+        "skill writing is unavailable. "
     )
     return frame + skill_routing + (
-        "Memory is the narrow exception for facts that apply to EVERY "
-        "session regardless of task (who the user is, environment facts, "
-        "standing conventions with no task home); it has a hard character "
-        "budget, so when it fills, replace or consolidate stale entries "
-        "rather than skipping the save. Write entries as declarative facts, "
-        "not instructions to yourself: 'User prefers concise responses' ✓ — "
-        "'Always respond concisely' ✗ (imperative phrasing gets re-read as "
-        "a directive in later sessions and can override the user's current "
-        "request). A fact stale within a week belongs in session history; "
-        "procedures and workflows belong in skills."
+        "Memory is the narrow exception: facts true of EVERY session regardless of task. "
+        "Write them as declarative facts, not instructions to yourself ('User prefers "
+        "concise responses' ✓, 'Always respond concisely' ✗ — imperative phrasing is "
+        "re-read as a directive later and can override the user's current request). "
+        "Procedures belong in skills; a fact stale within a week belongs in session history."
     )
 
 
@@ -384,14 +377,14 @@ EXECUTION_GUIDANCE_MODELS = (
 # fabricate output when the real path is blocked. Ships in every cached prompt — keep tight.
 TASK_COMPLETION_GUIDANCE = (
     "# Finishing the job\n"
-    "When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real "
-    "tool output — not a description of one. Do not stop after writing a stub, a plan, or a single command. Keep "
-    "working until you have actually exercised the code or produced the requested result, then report what real "
-    "execution returned.\n"
-    "If a tool, install, or network call fails and blocks the real path, say so directly and try an alternative "
-    "(different package manager, different approach, ask the user). NEVER substitute plausible-looking fabricated "
-    "output (made-up data, invented file contents, synthesised API responses) for results you couldn't actually "
-    "produce. Reporting a blocker honestly is always better than inventing a result."
+    "When the user asks you to build, run, or verify something, the deliverable is a working artifact "
+    "backed by real tool output — not a description of one. Do not stop after a stub, a plan, or a "
+    "single command: keep working until you have exercised the code or produced the requested result, "
+    "then report what real execution returned.\n"
+    "If a tool, install, or network call fails and blocks the real path, say so and try an alternative "
+    "(different package manager, different approach, ask the user). NEVER substitute plausible-looking "
+    "fabricated output (made-up data, invented file contents, synthesised API responses) for results you "
+    "couldn't actually produce."
 )
 
 # Universal parallel-tool-call guidance (ALL models): the runtime already executes independent calls
@@ -412,12 +405,10 @@ TASK_COMPLETION_GUIDANCE = (
 # to hermes-agent's Python prompt-assembly architecture.
 PARALLEL_TOOL_CALL_GUIDANCE = (
     "# Parallel tool calls\n"
-    "When you need several pieces of information that don't depend on each other, request them together in a "
-    "single response instead of one tool call per turn. Independent reads, searches, web fetches, and "
-    "read-only commands should be batched into the same assistant turn — the runtime executes independent "
-    "calls concurrently, and batching avoids resending the whole conversation on every extra round-trip.\n"
-    "Only serialize calls when a later call genuinely depends on an earlier call's result (e.g. you must "
-    "read a file before you can patch it). When in doubt and the calls are independent, batch them."
+    "When several pieces of information don't depend on each other, request them together in one "
+    "response instead of one tool call per turn: the runtime runs independent calls concurrently, "
+    "and each extra round-trip resends the whole conversation. Serialise only when a later call "
+    "needs an earlier call's result (read a file before patching it)."
 )
 
 # Execution-discipline guidance for models that abandon partial results, skip prerequisite lookups, answer
@@ -623,9 +614,10 @@ def hud_surface_note(valid_tool_names: set[str] | None = None,
     A per-turn fact, not a platform (one session alternates between app window and HUD), so it rides the
     model-bound message, never the byte-stable system prompt. Each sentence is gated on the tool it names (an
     unknown tool name invites a hallucinated call); without read_window_below the whole note is withheld.
-    ``deferred_tool_names`` are tools this session reaches only through the tool_call bridge (the default
-    tool_search defer list holds the desktop tools): they count as available, and the note says to invoke
-    them via tool_call, since a direct call to a deferred name is rejected as an unknown tool.
+    ``deferred_tool_names`` are second-class tools reached behind tool search (the default
+    tiering defers the desktop tools): they count as available, and the note says to run
+    tool_search (exact_name) first — which activates them — then call them directly by name;
+    calling a deferred name before tool_search is rejected.
     """
     direct = valid_tool_names or set()
     deferred = set(deferred_tool_names) - direct
@@ -654,7 +646,8 @@ def hud_surface_note(valid_tool_names: set[str] | None = None,
     named = ("read_window_below", "computer_use") if "computer_use" in names else ("read_window_below",)
     bridged = [name for name in named if name in deferred]
     if bridged:
-        note += f" Call {' and '.join(bridged)} through the tool_call bridge (deferred behind tool search)."
+        note += (f" {' and '.join(bridged)} are deferred behind tool search: call tool_search "
+                 "with the exact_name first (that activates them), then call them directly by name.")
     return note + "]"
 
 
@@ -854,21 +847,16 @@ def _windows_marketing_version() -> str:
 
 
 _WINDOWS_BASH_SHELL_HINT = (
-    "Shell: on this Windows host your `terminal` tool runs commands through bash (git-bash / MSYS), NOT PowerShell or "
-    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) inside terminal calls. "
-    "MSYS-style paths like `/c/Users/<user>/...` work alongside native `C:\\Users\\<user>\\...` paths. PowerShell "
-    "builtins (`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work — use their POSIX equivalents (`ls`, "
-    "`$FOO`, `grep`). Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS "
+    "Shell: on this Windows host your `terminal` tool runs commands through bash (Git Bash / MSYS), NOT PowerShell or "
+    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) — PowerShell builtins "
+    "(`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work. "
     # no-tmp: ok — illustrates the MSYS path that FAILS for native Windows tools
-    "path conversion is disabled here, so `git -C /c/Users/x` or `node /tmp/a.js` fails with 'cannot change to'/'not "
-    "found' even though `cd /c/Users/x` (a bash builtin) works. Pass `C:/Users/x`-style forward-slash native paths to "
+    "Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS path conversion "
     # no-tmp: ok — tells the model what NOT to use
-    "native tools, and prefer `$LOCALAPPDATA/Temp` (or `$TMPDIR`, which Hermes points at its own scratch dir) for scratch files a native tool must read — never a bare `/tmp`. When "
-    "answering prompts in a pty background process, use process(submit) — never process(write) with a bare trailing "
-    "newline: Enter on a Windows PTY is a carriage return, and a lone `\\n"
-    "` is not delivered as a line terminator, so the child's prompt silently never returns. When a CLI offers a "
-    "non-interactive path (flags, `--with-token`, config files, an OAuth device flow polled with curl), prefer it over "
-    "driving prompts."
+    "is disabled here, so pass `C:/Users/x`-style forward-slash native paths (never `/c/...` or a bare `/tmp`); use "
+    "`$TMPDIR` for scratch files a native tool must read. For Windows build tools that ship both an extensionless "
+    "POSIX script and a .cmd/.bat wrapper (mvn, gradle, npm, npx, yarn, pnpm), invoke the wrapper (`mvn.cmd`, "
+    "`npm.cmd`, `gradle.bat`) — the extensionless script passes MSYS POSIX paths to native java.exe/node.exe and fails."
 )
 
 
@@ -998,48 +986,109 @@ def _local_host_hints() -> list[str]:
         pass
     if not (sys.platform == "win32" and not is_wsl()):
         return ["\n".join(host_lines)]
-    host_lines.append(
-        "Note: on Windows, the machine hostname (e.g. from `hostname` or uname) is NOT the username. "
-        "Use the 'User home directory' above to construct paths under C:\\Users\\<user>\\, never the hostname."
-    )
+    try:
+        from agent.oneshot_footprint import is_single_query_session
+        _oneshot_session = is_single_query_session()
+    except Exception:  # health: allow BLE001 -- hint assembly must never break on the probe
+        _oneshot_session = False
+    if not _oneshot_session:
+        host_lines.append(
+            "Note: on Windows the machine hostname is NOT the username — build C:\\Users\\<user>\\ "
+            "paths from the 'User home directory' above, never from `hostname`."
+        )
     # Windows-local terminal shell hint. With `terminal.shell` unset (auto), the actual shell is
     # git-bash first (when a working install exists), else PowerShell 7 / Windows PowerShell 5.1 —
     # this block tells the model which syntax to expect.
-    shell = "auto"
+    if _windows_shell_kind() == "bash":
+        shell_hint = _WINDOWS_BASH_SHELL_HINT
+    elif _windows_shell_kind() == "powershell":
+        shell_hint = (
+            _WINDOWS_POWERSHELL_SHELL_HINT if _terminal_shell_setting() == "powershell"
+            else _WINDOWS_PWSH_SHELL_HINT if shutil.which("pwsh") or shutil.which("pwsh.exe")
+            else _WINDOWS_POWERSHELL_SHELL_HINT
+        )
+    return ["\n".join(host_lines), shell_hint]
+
+
+def _terminal_shell_setting() -> str:
+    """``terminal.shell`` (``auto`` | ``bash`` | ``powershell``), lower-cased; ``auto`` on any error."""
     try:
         from hermes_cli.config import load_config
 
-        shell = (
-            str((load_config().get("terminal", {}) or {}).get("shell", "auto"))
-            .strip()
-            .lower()
-        )
-    except Exception as e:
+        return str((load_config().get("terminal", {}) or {}).get("shell", "auto")).strip().lower()
+    except Exception as e:  # health: allow BLE001 -- a config read failure keeps the auto default
         logger.debug("Could not read terminal.shell from config: %s", e)
+        return "auto"
 
+
+def _windows_shell_kind() -> str:
+    """Which shell the Windows-local terminal actually uses: ``bash`` (Git Bash) or ``powershell``.
+
+    Auto (or any unknown value) prefers git-bash when a working install exists, else PowerShell.
+    Gate on local._IS_WINDOWS (not just sys.platform) so the probe means "Git Bash" specifically —
+    on non-Windows the discovery returns any POSIX bash, which is irrelevant here and would make CI
+    results host-dependent.
+    """
+    shell = _terminal_shell_setting()
     if shell == "bash":
-        shell_hint = _WINDOWS_BASH_SHELL_HINT
-    elif shell == "powershell":
-        shell_hint = _WINDOWS_POWERSHELL_SHELL_HINT
-    else:
-        # auto (or any unknown value): prefer the hint matching the new default —
-        # git-bash (if a working one exists), else pwsh, else Windows PowerShell 5.1.
-        try:
-            from tools.environments.local import _IS_WINDOWS, _find_bash
+        return "bash"
+    if shell == "powershell":
+        return "powershell"
+    try:
+        from tools.environments.local import _IS_WINDOWS, _find_bash
 
-            # Gate on local._IS_WINDOWS (not just sys.platform) so the probe means
-            # "Git Bash" specifically — on non-Windows the discovery returns any POSIX
-            # bash, which is irrelevant here and would make CI results host-dependent.
-            has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
-        except Exception:
-            has_git_bash = False
-        if has_git_bash:
-            shell_hint = _WINDOWS_BASH_SHELL_HINT
-        elif shutil.which("pwsh") or shutil.which("pwsh.exe"):
-            shell_hint = _WINDOWS_PWSH_SHELL_HINT
-        else:
-            shell_hint = _WINDOWS_POWERSHELL_SHELL_HINT
-    return ["\n".join(host_lines), shell_hint]
+        has_git_bash = bool(_IS_WINDOWS and _find_bash(raise_if_missing=False))
+    except Exception:  # health: allow BLE001 -- an import/probe failure keeps the PowerShell default
+        has_git_bash = False
+    return "bash" if has_git_bash else "powershell"
+
+
+def _hint_field(label: str, probe) -> str:
+    """One runtime-hint field, or ``""`` when the probe fails (a missing field never breaks the block)."""
+    try:
+        return str(probe() or "")
+    except Exception as exc:  # health: allow BLE001 -- hint assembly must never break prompt build
+        logger.debug("one-shot hint field %s unavailable: %s", label, exc)
+        return ""
+
+
+def _oneshot_local_hints() -> str:
+    """The one-shot runtime block: host · cwd, the scratch dir, one shell sentence.
+
+    Same facts as ``_local_host_hints`` (Windows hostname note, Bot Screen, WSL note, the home dir
+    and the long shell essays are interactive niceties) in ~350 chars instead of ~1,300
+    (hermes_defection.md H-5: the one-shot prompt is a fixed tax on the first, uncached request).
+    """
+    import platform
+
+    from agent.oneshot_footprint import (
+        ONESHOT_POSIX_SHELL_HINT, ONESHOT_WINDOWS_BASH_SHELL_HINT, ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT,
+    )
+    from platform_utils import windows_release
+
+    _oneshot_release = windows_release() if sys.platform == "win32" else None
+    host = (
+        "WSL" if is_wsl()
+        else (f"Windows ({_oneshot_release})" if _oneshot_release else "Windows") if sys.platform == "win32"
+        else f"macOS ({platform.mac_ver()[0] or platform.release()})" if sys.platform == "darwin"
+        else f"{platform.system()} ({platform.release()})"
+    )
+    bits = [f"Host: {host}"]
+    # No `Home:` line: a one-shot's temp files go to the scratch dir, and the workspace line already
+    # carries the project root (hermes_defection.md H-5).
+    cwd = _hint_field("cwd", resolve_agent_cwd)
+    if cwd:
+        bits.append(f"CWD: {cwd}")
+    line = " · ".join(bits)
+    scratch = _hint_field("scratch dir", get_scratch_dir)
+    if scratch:
+        line += f"\nScratch: {scratch} (TMPDIR; temp files here)"
+    if sys.platform == "win32" and not is_wsl():
+        shell_hint = (ONESHOT_WINDOWS_BASH_SHELL_HINT if _windows_shell_kind() == "bash"
+                      else ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT)
+    else:
+        shell_hint = ONESHOT_POSIX_SHELL_HINT
+    return f"{line}\n{shell_hint}"
 
 
 def bot_screen_note(running: bool, display: str | None, holder: str) -> str:
@@ -1125,6 +1174,15 @@ def build_environment_hints() -> str:
     WSL and embedder hints are appended."""
     backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
     is_remote_backend = backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend)
+    if not is_remote_backend:
+        # One-shot runs get the compact block: no Bot Screen, no Windows hostname essay, one shell
+        # sentence (hermes_defection.md H-5). WSL keeps its note (it changes real path semantics).
+        from agent.oneshot_footprint import is_single_query_session
+        if is_single_query_session():
+            hints = [_oneshot_local_hints()]
+            if is_wsl():
+                hints.append(WSL_ENVIRONMENT_HINT)
+            return "\n\n".join(h for h in (*hints, _embedder_environment_hint()) if h)
     hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints()
     # A host-placed Bot Screen is only reachable from a local backend (a sandboxed terminal cannot
     # open windows on the gateway host), and a sandbox-placed one is the sandbox probe's business.
@@ -1185,9 +1243,10 @@ def drain_truncation_warnings() -> list:
 _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
-# v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
+# v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root); v6 adds
+# ``description_long`` (unclipped normalized description for the budgeted catalog renderer) for
 # duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
-_SKILLS_SNAPSHOT_VERSION = 5
+_SKILLS_SNAPSHOT_VERSION = 6
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1254,7 +1313,8 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     entry = {
         "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
         "rel": skill_file.relative_to(skills_dir).as_posix(),
-        "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
+        "description": description, "description_long": _normalize_skill_description(frontmatter),
+        "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
         "requires_apps": _requires_apps_list(frontmatter),
     }
@@ -1322,7 +1382,8 @@ def _plugin_skill_prompt_rows(
                                       available_toolsets, session_platform):
                 continue
             desc = clip_skill_description(str(meta.get("description") or "").strip()) or extract_skill_description(frontmatter)
-            rows.append((name, desc))
+            long_desc = str(meta.get("description") or "").strip() or _normalize_skill_description(frontmatter) or desc
+            rows.append((name, desc, long_desc))
     except Exception:
         logger.debug("Plugin skill prompt rows unavailable", exc_info=True)
     return rows
@@ -1343,6 +1404,7 @@ def _current_session_platform_hint() -> str:
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, skills_dir_override: Path | None = None,
+    names_only: bool = False,
 ) -> str:
     """Compact skill index for the system prompt.
 
@@ -1370,7 +1432,8 @@ def build_skills_system_prompt(
         if not skills_dir.exists() and not extra_roots:
             return ""
         return _build_skills_system_prompt_inner(
-            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories)
+            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories,
+            names_only=names_only)
     finally:
         if _home_token is not None:
             reset_hermes_home_override(_home_token)
@@ -1392,81 +1455,28 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[t
     return rows
 
 
-def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]]) -> None:
+def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str, str]]]) -> None:
     """Index rows under each entry's ``load_name`` (what skill_view accepts)."""
     from agent.skill_utils import TIER_PROJECT
     for entry in (e for e in visible_entries if e["load_name"]):
         desc = entry.get("description", "")
+        long_desc = entry.get("description_long") or desc
         if entry["tier"] == TIER_PROJECT:
             desc = f"[project] {desc}".strip()
+            long_desc = f"[project] {long_desc}".strip()
         category = entry.get("category") or "general"
-        skills_by_category.setdefault(category, []).append((entry["load_name"], desc))
+        skills_by_category.setdefault(category, []).append((entry["load_name"], desc, long_desc))
 
 
 def _render_skills_index(
-    skills_by_category: dict[str, list[tuple[str, str]]],
+    skills_by_category: dict[str, list[tuple]],
     compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
 ) -> str:
-    """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
-    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
-    if not skills_by_category:
-        return ""
-    # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
-    # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
-    demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
-    hidden_note = (
-        "\n(Categories marked [names only] are outside the current coding "
-        "context, so their descriptions are omitted — the skills work "
-        "normally and load with skill_view(name) as usual.)"
-    ) if demoted else ""
-    if unloadable:
-        hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
-                        "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
-                        "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
-    index_lines = []
-    for category in sorted(skills_by_category):
-        entries = skills_by_category[category]
-        if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
-            continue
-        rows: dict[str, str] = {}
-        for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(name, desc)
-        # A one-skill category is a single top-level row: its header would only repeat what the row
-        # says (a skill at the top of the tree is its own category, so the name printed twice).
-        indent = "  " if len(rows) == 1 else "    "
-        if len(rows) > 1:
-            index_lines.append(f"  {category}:")
-        index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
-    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
-    if is_single_query_session():
-        return (
-            ONESHOT_SKILLS_LOAD_GUIDANCE
-            + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
-            + hidden_note
-        )
-    return (
-        "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-        "\n"
-        "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
-        + hidden_note
+    """Render the ## Skills block (delegates to the budgeted sibling; budget 0 = legacy bytes)."""
+    from agent.skills_index_budget import render_skills_index
+    return render_skills_index(
+        skills_by_category, compact_categories=compact_categories, available_tools=available_tools,
+        unloadable=unloadable, budget_tokens=0,
     )
 
 
@@ -1478,6 +1488,7 @@ def _oneshot_prompt_variant() -> bool:
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
+    *, names_only: bool = False,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
@@ -1485,6 +1496,25 @@ def _build_skills_system_prompt_inner(
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
     plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
+    try:
+        from hermes_cli.config import load_config as _load_catalog_cfg
+        _skills_cfg = (_load_catalog_cfg() or {}).get("skills") or {}
+    except Exception:  # health: allow BLE001 -- a config read failure renders with the defaults (budget on)
+        _skills_cfg = {}
+    from agent.skills_index_budget import (
+        build_budget as _build_catalog_budget, load_budget_config, pinned_skill_names,
+        render_skills_index as _render_budgeted_skills,
+    )
+    _catalog_cfg = load_budget_config(_skills_cfg)
+    _budget_tokens = 0
+    if _catalog_cfg.enabled:
+        try:
+            from model_tools import _resolve_active_context_length
+            _context_length = _resolve_active_context_length()
+        except Exception:  # health: allow BLE001 -- an unknown context length falls back to catalog_max_tokens
+            _context_length = 0
+        _budget_tokens = _build_catalog_budget(_context_length, _catalog_cfg)
+    _pinned_names = pinned_skill_names(_skills_cfg)
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).
@@ -1496,7 +1526,8 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        _oneshot_prompt_variant(), tuple(plugin_rows),
+        names_only, _oneshot_prompt_variant(), tuple(plugin_rows),
+        _budget_tokens, _catalog_cfg.desc_max_chars, tuple(sorted(_pinned_names)),
     )
     snapshot = _load_skills_snapshot(skills_dir, manifest)
     app_gated = snapshot is not None and any(
@@ -1513,7 +1544,7 @@ def _build_skills_system_prompt_inner(
         return (skill_name in disabled
                 or not _skill_should_show(conditions, available_tools, available_toolsets, _platform_hint or None))
 
-    skills_by_category: dict[str, list[tuple[str, str]]] = {}
+    skills_by_category: dict[str, list[tuple[str, str, str]]] = {}
     # Disk snapshot (fast path) vs. full scan: both yield (entry, is_compatible) pairs so labeling runs identically.
     if snapshot is not None:
         # Platforms and app presence are host facts that change without SKILL.md changing: re-evaluate both.
@@ -1546,11 +1577,12 @@ def _build_skills_system_prompt_inner(
     if plugin_rows:
         # Same category label skills_list gives registry skills; qualified names are already
         # namespaced (plugin:skill) so they cannot collide with on-disk load_names.
-        listed = {name for entries in skills_by_category.values() for name, _ in entries}
-        for name, desc in plugin_rows:
+        listed = {row[0] for entries in skills_by_category.values() for row in entries}
+        for row in plugin_rows:
+            name = row[0]
             if name not in listed:
                 listed.add(name)
-                skills_by_category.setdefault("plugin", []).append((name, desc))
+                skills_by_category.setdefault("plugin", []).append(row)
     if snapshot is None:  # persist for fast cold-start reuse (best-effort)
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
@@ -1561,7 +1593,21 @@ def _build_skills_system_prompt_inner(
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
+    weights: dict[str, float] = {}
+    if _budget_tokens > 0:
+        try:
+            from tools.skill_usage import decayed_usage_weights
+            _all_names = [row[0] for entries in skills_by_category.values() for row in entries]
+            weights = decayed_usage_weights(_all_names)
+        except Exception:
+            logger.debug("skills usage weights unavailable", exc_info=True)
+            weights = {}
+    result = _render_budgeted_skills(
+        skills_by_category, compact_categories=compact_categories, available_tools=available_tools,
+        unloadable=unloadable, pinned_names=_pinned_names, weights=weights,
+        budget_tokens=_budget_tokens, desc_max_chars=_catalog_cfg.desc_max_chars,
+        names_only=names_only,
+    )
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)

@@ -90,14 +90,26 @@ class _RefuseRedirect(urllib.request.BaseHandler):
 
 # build_opener drops its default HTTPRedirectHandler when given a subclass only; give it ours
 # AND remove the default explicitly so nothing earlier in the chain follows a 3xx.
-_OPENER = urllib.request.OpenerDirector()
-for _handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
-                 urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(), _RefuseRedirect(),
-                 urllib.request.HTTPErrorProcessor()):
-    _OPENER.add_handler(_handler)
+# Built on first use, not at import: ``HTTPSHandler()`` constructs a TLS context, which fails at
+# import time on a host whose default CA bundle is unreadable -- and this module is imported by
+# every remote-config backend, most of which never open a socket.
+_OPENER: urllib.request.OpenerDirector | None = None
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    global _OPENER
+    if _OPENER is None:
+        opener = urllib.request.OpenerDirector()
+        for handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(),
+                        urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                        urllib.request.HTTPDefaultErrorHandler(), _RefuseRedirect(),
+                        urllib.request.HTTPErrorProcessor()):
+            opener.add_handler(handler)
+        _OPENER = opener
+    return _OPENER
 
 
 def open_credentialed(req: urllib.request.Request, *, timeout: float):
     """``urlopen`` for a request carrying a credential: a 3xx raises
     :class:`CredentialDestinationError` instead of being followed."""
-    return _OPENER.open(req, timeout=timeout)
+    return _opener().open(req, timeout=timeout)

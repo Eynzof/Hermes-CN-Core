@@ -10,8 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from agent.message_sanitization import coalesce_tool_call_id
-from agent.model_metadata import estimate_messages_tokens_rough
+lazy from agent.message_sanitization import coalesce_tool_call_id
+lazy from agent.model_metadata import estimate_messages_tokens_rough
 
 logger = logging.getLogger(__name__)
 

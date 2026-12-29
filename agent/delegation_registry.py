@@ -57,11 +57,24 @@ def _bundled_disabled(name: str) -> bool:
     return bool({name, f"delegation/{name}"} & _get_disabled_plugins())
 
 
+def _plugin_code_blocked() -> bool:
+    """Whether this process must import no plugin code from disk: a safe worker's frozen policy, or a
+    config-only read whose profile's discovery is suppressed. A bundled strategy is a plugin too."""
+    from agent.safe_worker_policy import safe_worker_enabled
+    if safe_worker_enabled():
+        return True
+    from hermes_cli.plugins_discovery import plugin_discovery_suppressed
+    return plugin_discovery_suppressed()
+
+
 def _load_bundled(name: str) -> Optional[DelegationProvider]:
     """The bundled strategy ``plugins/delegation/<name>/`` on first use when the plugin sweep has not
     registered it (a runtime that never ran discovery, or pinned it with zero plugins): delegation is a
     core tool and must not depend on the sweep. ``plugins.disabled`` wins on every call, so a later
     disable takes effect without a restart."""
+    # Before any plugin import: importing ``plugins.plugin_loader`` already reads the tree.
+    if _plugin_code_blocked():
+        return None
     from hermes_cli.plugins import get_bundled_plugins_dir
     from plugins import plugin_loader
     if not _BUNDLED_NAME_RE.match(name) or _bundled_disabled(name):  # the name comes from config.yaml: never a path
@@ -112,6 +125,10 @@ def backend_status(name: str) -> tuple[Optional[DelegationProvider], str]:
     if provider is not None:
         return provider, ""
     registered = _registry.get_provider(name)
+    if registered is None and _plugin_code_blocked():
+        return None, (
+            f"Delegation backend '{name}' cannot run in this session: its policy is frozen, so no plugin — "
+            "the bundled delegation/default included — is loaded here. Delegate from a normal session.")
     if registered is None and name == DEFAULT_BACKEND:
         return None, ("No default delegation strategy is available: the bundled plugin delegation/default is "
                       "disabled. Remove it from plugins.disabled in config.yaml.")

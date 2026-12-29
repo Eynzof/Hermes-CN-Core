@@ -71,10 +71,15 @@ _MOSS_API_KEY = (
     )
 )
 
-pytestmark = pytest.mark.skipif(
-    not _MOSS_API_KEY,
-    reason="No Moss API key — pass --moss-key or --moss-key-file (e.g. D:/moss.txt), or set MOSS_API_KEY/MOSS_KEY_FILE",
-)
+pytestmark = [
+    # Real Moss API calls (money, network): pyproject addopts excludes `live`, so the
+    # default suite skips this file everywhere and `-m live` opts in.
+    pytest.mark.live,
+    pytest.mark.skipif(
+        not _MOSS_API_KEY,
+        reason="No Moss API key — pass --moss-key or --moss-key-file (e.g. D:/moss.txt), or set MOSS_API_KEY/MOSS_KEY_FILE",
+    ),
+]
 
 
 @pytest.fixture

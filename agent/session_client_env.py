@@ -24,8 +24,23 @@ BEHAVIOUR_ENV = ('HERMES_EPHEMERAL_SYSTEM_PROMPT', 'HERMES_PREFILL_MESSAGES_FILE
                  'HERMES_ENABLE_PROJECT_PLUGINS')
 # Behaviour values that name the client's host: a path, or the opt-in that inspects the client's folder.
 HOST_BEHAVIOUR = ('HERMES_PREFILL_MESSAGES_FILE', 'HERMES_ENABLE_PROJECT_PLUGINS')
-TOOL_ENV = ('PATH', 'VIRTUAL_ENV', 'GOPATH', 'GOROOT', 'CARGO_HOME', 'RUSTUP_HOME', 'JAVA_HOME')
-TOOL_ENV_PREFIXES = ('CONDA_', 'NODE_', 'NVM_', 'PYENV_')
+TOOL_ENV = ('PATH', 'VIRTUAL_ENV', 'GOPATH', 'GOROOT', 'CARGO_HOME', 'RUSTUP_HOME', 'JAVA_HOME',
+            # Build/test configuration a caller exported: the session's tools must see the same
+            # project setup its shell did. Dropping these made a gateway-attached session's
+            # terminal run with the daemon's defaults — a measured benchmark lost `PYTHONPATH=src`
+            # (two failed `python -m pytest` per pytest task) and Maven's `MAVEN_ARGS`
+            # (`-s settings.xml -Dmaven.repo.local`, three failed `mvn` per Java task) to it
+            # (hermes_defection.md H-3/H-7).
+            'PYTHONPATH', 'PYTHONHOME', 'PYTHONNOUSERSITE',
+            'MAVEN_ARGS', 'MAVEN_OPTS', 'MAVEN_HOME', 'M2_HOME', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS',
+            'GRADLE_OPTS', 'GRADLE_HOME', 'GOFLAGS', 'GOMODCACHE', 'GOTOOLCHAIN',
+            'NODE_OPTIONS', 'NODE_PATH', 'RUSTFLAGS', 'CARGO_TARGET_DIR', 'PKG_CONFIG_PATH',
+            'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH',
+            'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'SOURCE_DATE_EPOCH', 'TMPDIR')
+TOOL_ENV_PREFIXES = ('CONDA_', 'NODE_', 'NVM_', 'PYENV_',
+                     # `npm_config_*` / `NPM_CONFIG_*` carry npm's own config (registry aside, no
+                     # credential is allowlisted: `_travels` still drops every secret-shaped name).
+                     'NPM_CONFIG_', 'npm_config_', 'CARGO_', 'GRADLE_')
 # ``terminal.client_env_passthrough`` names more non-secret toolchain variables for a profile.
 CONFIG_KEY = 'client_env_passthrough'
 # The session-start notice of a session whose client the gateway could not place on its own host.

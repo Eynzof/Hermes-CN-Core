@@ -25,6 +25,7 @@ import ipaddress
 import os
 import shutil
 import socket
+import urllib.request
 import sqlite3
 import sys
 import tempfile
@@ -1512,6 +1513,21 @@ def _fenced_getaddrinfo(host, *args, **kwargs):
 
 socket.getaddrinfo = _fenced_getaddrinfo
 
+# ...and the OS's own proxy settings are not part of the test environment. A system proxy
+# (a VPN client on 127.0.0.1) takes the name resolution out of this process: httpx reads the
+# map urllib builds from the registry, tunnels the request, and the proxy resolves the host —
+# straight past the fence above. Environment proxies are still honoured, so a test that sets
+# HTTP(S)_PROXY on purpose is unaffected.
+_env_only_proxies = urllib.request.getproxies_environment
+urllib.request.getproxies = _env_only_proxies
+for _proxy_seam in ("httpx._utils", "requests.utils"):
+    try:
+        _proxy_module = importlib.import_module(_proxy_seam)
+    except Exception:  # the client is optional, or not installed in this environment
+        continue
+    if hasattr(_proxy_module, "getproxies"):
+        _proxy_module.getproxies = _env_only_proxies
+
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
@@ -1723,14 +1739,10 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
 
 @pytest.fixture
 def real_bash() -> str:
-    """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to
-    System32's WSL launcher, which prints a UTF-16 "no installed distributions" notice and
-    exits 1. Prefer Git for Windows' bash there; elsewhere the PATH one is real."""
-    found = shutil.which("bash")
-    if sys.platform == "win32" and (
-            not found or any(marker in found.lower() for marker in ("system32", "windowsapps"))):
-        for rel in (("Git", "bin", "bash.exe"), ("Git", "usr", "bin", "bash.exe")):
-            candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")).joinpath(*rel)
-            if candidate.exists():
-                return str(candidate)
-    return found or "bash"
+    """A bash that runs shell scripts (see :func:`tests.shells.bash`).
+
+    On the Windows runners PATH resolves ``bash`` to System32's WSL launcher, which
+    prints a UTF-16 "no installed distributions" notice and exits 1."""
+    from tests.shells import bash
+
+    return bash()

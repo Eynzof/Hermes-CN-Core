@@ -159,6 +159,7 @@ def test_tab_never_queues_what_a_prompt_owns(prompt):
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.layout import BufferControl, Layout, Window
+    from prompt_toolkit.output import DummyOutput
     from hermes_cli.cli_modern_layout import modern_input_rules
 
     cli = SimpleNamespace(_agent_running=True, _tui_input_rule_height=lambda pos: 1)
@@ -167,7 +168,9 @@ def test_tab_never_queues_what_a_prompt_owns(prompt):
     tab = next(b for b in kb.bindings if b.keys == (Keys.ControlI,))
     buf = Buffer(document=None)
     buf.text = "REVIEW_CANARY_NOT_A_CREDENTIAL"
-    app = Application(layout=Layout(Window(BufferControl(buffer=buf))))
+    # DummyOutput: the subject is the Tab filter, and a Windows host without a console
+    # cannot build the win32 output (NoConsoleScreenBufferError).
+    app = Application(layout=Layout(Window(BufferControl(buffer=buf))), output=DummyOutput())
     with set_app(app):
         assert tab.filter()  # control: a plain busy composer does queue on Tab
         setattr(cli, prompt, {"phase": "form"})

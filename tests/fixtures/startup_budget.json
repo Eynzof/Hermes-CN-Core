@@ -1,0 +1,43 @@
+{
+  "_comment": "Cold-start budget per entry point. Generated with `python scripts/bench_startup.py --reps 3 --rss --json .benchmarks/startup.json` on Windows / CPython 3.15.2; regenerate after an intentional import change and commit the new numbers with the PR. Tests assert MODULE COUNT (stable across machines) within +5 and RSS delta within +10%; the millisecond column is reference only and never asserted.",
+  "entries": {
+    "acp_adapter.entry": {
+      "median_ms_reference": 66.9,
+      "modules": 219,
+      "rss_delta_mib": 13.1
+    },
+    "cron.scheduler": {
+      "median_ms_reference": 124.2,
+      "modules": 336,
+      "rss_delta_mib": 22.2
+    },
+    "gateway.run": {
+      "median_ms_reference": 413.2,
+      "modules": 939,
+      "rss_delta_mib": 66.7
+    },
+    "hermes_cli.main": {
+      "median_ms_reference": 184.6,
+      "modules": 448,
+      "rss_delta_mib": 28.0
+    },
+    "model_tools": {
+      "median_ms_reference": 58.2,
+      "modules": 207,
+      "rss_delta_mib": 10.7
+    },
+    "run_agent": {
+      "median_ms_reference": 279.8,
+      "modules": 652,
+      "rss_delta_mib": 45.2
+    },
+    "tui_gateway.server": {
+      "median_ms_reference": 526.4,
+      "modules": 907,
+      "rss_delta_mib": 76.4
+    }
+  },
+  "generated_on": "2026-12-12",
+  "platform": "win32",
+  "python": "3.15.2"
+}

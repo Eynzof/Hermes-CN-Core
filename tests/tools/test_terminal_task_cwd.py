@@ -46,7 +46,7 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
     assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
-def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
+def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_path):
     calls = []
 
     class FakeEnv:
@@ -57,6 +57,8 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
             return {"output": "ok", "returncode": 0}
 
     task_id = "acp-session-1"
+    explicit = tmp_path / "explicit-workdir"
+    explicit.mkdir()
     monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
     monkeypatch.setattr(terminal_tool, "_last_activity", {})
     monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace/acp"}})
@@ -71,16 +73,16 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
         terminal_tool.terminal_tool(
             command="pwd",
             task_id=task_id,
-            workdir="/explicit/workdir",
+            workdir=str(explicit),
         )
     )
 
     assert result["exit_code"] == 0
     assert len(calls) == 1
-    assert calls[0] | {"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True} == calls[0]
+    assert calls[0] | {"timeout": 60, "cwd": str(explicit), "bounded_capture": True} == calls[0]
 
 
-def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
+def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch, tmp_path):
     """A per-command ``workdir`` must not hijack the durable session cwd.
 
     Regression: the post-command dual-write recorded ``env.cwd`` (stamped to
@@ -99,6 +101,8 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
             return {"output": "ok", "returncode": 0}
 
     task_id = "acp-session-2"
+    one_off = tmp_path / "one-off"
+    one_off.mkdir()
     monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
     monkeypatch.setattr(terminal_tool, "_last_activity", {})
     monkeypatch.setattr(terminal_tool, "_task_env_overrides", {task_id: {"cwd": "/workspace/acp"}})
@@ -114,10 +118,10 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
         lambda session_key, cwd: recorded.append((session_key, cwd)),
     )
 
-    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir="/one/off/dir")
+    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir=str(one_off))
 
     # The transient workdir must NOT have been recorded as the session cwd.
-    assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
+    assert all(cwd != str(one_off) for _, cwd in recorded), recorded
 
 
 
@@ -200,6 +204,9 @@ def test_foreground_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
     # Upstream's foreground→background handoff passes a yield_handler on the
     # local backend; every other kwarg is still exactly as before.
     assert callable(executed_kwargs.pop("yield_handler", None))
+    # [CN-fork P-075] `auto` (the default) resolves to a concrete shell mode here, so the
+    # spawn no longer leaves the choice to the environment. It is the one extra kwarg.
+    assert executed_kwargs.pop("shell_mode", None) in ("bash", "pwsh")
     assert executed_kwargs == {"timeout": 60, "cwd": "/workspace/live", "bounded_capture": True}
 
 
@@ -400,3 +407,66 @@ def test_safe_getcwd_falls_back_to_home_when_no_terminal_cwd(monkeypatch):
     monkeypatch.delenv("TERMINAL_CWD", raising=False)
     monkeypatch.setattr(terminal_tool.os.path, "expanduser", lambda p: "/home/me")
     assert terminal_tool._safe_getcwd() == "/home/me"
+
+
+def _finalize_cwd_case(tmp_path, *, observed_cwd, command_cwd, workspace_root, workdir=None):
+    import json as _json
+    from types import SimpleNamespace
+    from tools.terminal_tool_result import finalize_foreground_result
+
+    env = SimpleNamespace(cwd=str(observed_cwd))
+    result = {
+        "output": "ok", "returncode": 0,
+        "cwd_observed": True, "cwd": str(observed_cwd),
+    }
+    return _json.loads(finalize_foreground_result(
+        command="cd x", result=result, env=env, env_type="local", effective_task_id="t",
+        task_id="t", session_id="s", session_key=_unique_key(), workdir=workdir,
+        command_cwd=str(command_cwd), approval_note=None, workspace_root=str(workspace_root),
+    ))
+
+
+def _unique_key():
+    import uuid
+    return f"cwd-drift-test-{uuid.uuid4().hex}"
+
+
+def test_cwd_subdir_change_emits_cwd_changed_and_previous_cwd_without_warning(tmp_path):
+    root = tmp_path / "workspace"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    out = _finalize_cwd_case(tmp_path, observed_cwd=sub, command_cwd=root, workspace_root=root)
+    assert out["cwd"] == str(sub)
+    assert out["cwd_changed"] is True
+    assert out["previous_cwd"] == str(root)
+    assert "cwd_warning" not in out
+
+
+def test_cwd_escape_outside_workspace_emits_warning(tmp_path):
+    root = tmp_path / "workspace"
+    nested = root / "a" / "b"
+    nested.mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    out = _finalize_cwd_case(tmp_path, observed_cwd=outside, command_cwd=nested, workspace_root=root)
+    assert out["cwd"] == str(outside)
+    assert out["cwd_changed"] is True
+    assert out["previous_cwd"] == str(nested)
+    assert "cwd_warning" in out and "OUTSIDE" in out["cwd_warning"]
+
+
+def test_cwd_unchanged_omits_drift_fields(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    out = _finalize_cwd_case(tmp_path, observed_cwd=root, command_cwd=root, workspace_root=root)
+    for key in ("cwd", "cwd_changed", "previous_cwd", "cwd_warning"):
+        assert key not in out
+
+
+def test_explicit_workdir_does_not_emit_drift_warning(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    out = _finalize_cwd_case(
+        tmp_path, observed_cwd=root, command_cwd=root, workspace_root=root, workdir=str(root))
+    assert "cwd_changed" not in out
+    assert "cwd_warning" not in out

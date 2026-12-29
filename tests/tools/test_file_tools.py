@@ -44,7 +44,7 @@ class TestReadFileHandler:
         result = orjson.loads(read_file_tool("/tmp/test.txt"))
         assert result["content"] == "line1\nline2"
         assert result["total_lines"] == 2
-        mock_ops.read_file.assert_called_once_with("/tmp/test.txt", 1, 2000)
+        mock_ops.read_file.assert_called_once_with("/tmp/test.txt", 1, 400)
 
 
     @patch("tools.file_tools._get_file_ops")
@@ -1214,3 +1214,138 @@ class TestConflictMarkerFlag:
         prose.write_text("print('<<<<<<< not a conflict')\n", encoding="utf-8")
         assert "conflict_blocks" not in json.loads(read_file_tool(str(prose)))
 
+
+
+# ── WS-7: compact patch payload, read default, search context clamp ───────────
+class TestCompactPatchOutput:
+    _DIFF = (
+        "--- a/foo.py\n+++ b/foo.py\n@@ -40,6 +40,4 @@\n ctx\n-old\n-more\n+new\n ctx2\n"
+    )
+
+    def _run(self, payload, *, mode="replace", monkeypatch=None, diff_mode=None):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.to_dict.return_value = dict(payload)
+        mock_ops.patch_replace.return_value = result_obj
+        mock_ops.patch_v4a.return_value = result_obj
+        if diff_mode is not None:
+            monkeypatch.setattr(
+                "hermes_cli.config.load_config_readonly",
+                lambda: {"file_tools": {"patch_diff_mode": diff_mode}},
+            )
+        with patch("tools.file_tools._get_file_ops", return_value=mock_ops):
+            from tools.file_tools import patch_tool
+            if mode == "replace":
+                raw = patch_tool(mode="replace", path="foo.py", old_string="x", new_string="y")
+            else:
+                raw = patch_tool(mode="patch", patch="*** Begin Patch\n*** End Patch\n")
+        return json.loads(raw)
+
+    def test_default_compact_omits_redundant_diff_and_keeps_changed_lines(self, monkeypatch):
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+        out = self._run({
+            "success": True, "diff": self._DIFF, "changed_lines": "L40-L45 (+1/-2)",
+            "files_modified": ["foo.py"],
+        }, monkeypatch=monkeypatch)
+        assert out["success"] is True
+        assert out["changed_lines"] == "L40-L45 (+1/-2)"
+        assert "diff" not in out
+
+    def test_default_compact_derives_changed_lines_from_diff_when_absent(self, monkeypatch):
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+        out = self._run({"success": True, "diff": self._DIFF, "files_modified": ["foo.py"]},
+                        monkeypatch=monkeypatch)
+        assert out["changed_lines"] == "L40-L43 (+1/-2)"
+        assert "diff" not in out
+
+    def test_full_mode_keeps_full_diff(self, monkeypatch):
+        out = self._run({"success": True, "diff": self._DIFF, "changed_lines": "L40-L45 (+1/-2)"},
+                        monkeypatch=monkeypatch, diff_mode="full")
+        assert out["diff"] == self._DIFF
+
+    def test_range_mode_omits_diff(self, monkeypatch):
+        out = self._run({"success": True, "diff": self._DIFF, "changed_lines": "L40-L45 (+1/-2)"},
+                        monkeypatch=monkeypatch, diff_mode="range")
+        assert "diff" not in out
+        assert out["changed_lines"] == "L40-L45 (+1/-2)"
+
+    def test_fuzzy_note_keeps_bounded_diff_snippet(self, monkeypatch):
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+        big_diff = self._DIFF + ("+x" * 500) + "\n"
+        out = self._run({
+            "success": True, "diff": big_diff, "changed_lines": "L40-L45 (+1/-2)",
+            "note": "Non-exact match (strategy: whitespace-normalized).",
+        }, monkeypatch=monkeypatch)
+        assert "diff" in out
+        assert len(out["diff"]) <= 402
+        assert "@@ -40,6 +40,4 @@" in out["diff"]
+
+    def test_summarize_unified_diff_ignores_multifile_headers(self):
+        from tools.file_operations_common import summarize_unified_diff
+
+        multi = (
+            "--- a/first.py\n"
+            "+++ b/first.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "-old1\n"
+            "+new1\n"
+            "--- a/second.py\n"
+            "+++ b/second.py\n"
+            "@@ -10,1 +10,2 @@\n"
+            " keep\n"
+            "+added2\n"
+        )
+        summary, _snippet = summarize_unified_diff(multi)
+        assert summary == "L1-L2 (+1/-1), L10-L11 (+1/-0)"
+
+
+class TestSearchContextClampAndHints:
+    def _run(self, payload, monkeypatch, **kwargs):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.to_dict.return_value = dict(payload)
+        mock_ops.search.return_value = result_obj
+        monkeypatch.setattr("tools.file_tools._get_file_ops", lambda _task: mock_ops)
+        from tools.file_tools import search_tool
+        raw = search_tool(pattern="foo", task_id="search-clamp-test", **kwargs)
+        return json.loads(raw), mock_ops
+
+    def test_context_clamped_to_max_and_noted(self, monkeypatch):
+        out, mock_ops = self._run({"total_count": 3, "matches": [{"path": "a.py", "line": 1, "content": "foo"}]},
+                                  monkeypatch, context=25)
+        assert mock_ops.search.call_args.kwargs["context"] == 5
+        assert "clamped from 25 to 5" in out["_note"]
+
+    def test_small_context_untouched_no_note(self, monkeypatch):
+        out, mock_ops = self._run({"total_count": 3, "matches": []}, monkeypatch, context=3)
+        assert mock_ops.search.call_args.kwargs["context"] == 3
+        assert "_note" not in out
+
+    def test_broad_match_hint_names_narrowing_options(self, monkeypatch):
+        out, _ = self._run({
+            "total_count": 248,
+            "matches": [{"path": "a.py", "line": 1, "content": "foo"}] * 5,
+        }, monkeypatch)
+        hint = out["_hint"]
+        assert "file_glob" in hint and "files_only" in hint
+
+    def test_truncated_hint_keeps_offset_guidance(self, monkeypatch):
+        out, _ = self._run({"total_count": 150, "truncated": True,
+                            "matches": [{"path": "a.py", "line": 1, "content": "foo"}] * 5},
+                           monkeypatch, offset=50, limit=50)
+        assert "offset=100" in out["_hint"]
+        assert "file_glob" in out["_hint"]
+
+
+class TestReadLimitDefaults:
+    def test_default_limit_is_400_and_explicit_2000_still_works(self, monkeypatch):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.to_dict.return_value = {"content": "x", "total_lines": 1}
+        mock_ops.read_file.return_value = result_obj
+        monkeypatch.setattr("tools.file_tools._get_file_ops", lambda _task: mock_ops)
+        from tools.file_tools import read_file_tool
+        read_file_tool("big.txt", task_id="read-default-test")
+        assert mock_ops.read_file.call_args.args[2] == 400
+        read_file_tool("big.txt", limit=2000, task_id="read-default-test-2")
+        assert mock_ops.read_file.call_args.args[2] == 2000

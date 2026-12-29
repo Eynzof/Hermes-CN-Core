@@ -7,8 +7,8 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import logging
 import time
 
-from agent.lazy_forward import forward as _forward, forward_static as _forward_static
-from agent.message_sanitization import matches_reasoning_echo_family
+lazy from agent.lazy_forward import forward as _forward, forward_static as _forward_static
+lazy from agent.message_sanitization import matches_reasoning_echo_family
 from utils import base_url_host_matches
 
 # Static OpenRouter fallback when the live /v1/models capability cache is cold.

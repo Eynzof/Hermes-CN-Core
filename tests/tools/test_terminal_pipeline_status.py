@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from tests.shells import bash
 from tools.environments.base_session_env import _split_cwd_marker, _wrap_command_script
 
 CWD_MARKER = "__HERMES_CWD_test__"
@@ -20,7 +21,8 @@ def _script(command: str, pipe_marker: str = PIPE_MARKER) -> str:
 
 def _run_result(command: str, pipe_marker: str = PIPE_MARKER) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["bash", "-c", _script(command, pipe_marker)], capture_output=True, text=True, check=False,
+        [bash(), "-c", _script(command, pipe_marker)], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", check=False,
     )
 
 

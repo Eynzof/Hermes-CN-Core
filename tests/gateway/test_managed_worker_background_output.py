@@ -20,6 +20,7 @@ import threading
 
 import pytest
 
+from tests.fakes.fake_llm_provider import advertised_tool_call
 from tests.waiting import async_wait_until
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,8 +71,9 @@ class Model(BaseHTTPRequestHandler):
             name, args = 'terminal', {'command': COMMAND, 'background': True}
         elif last['role'] == 'user' and last.get('content') == 'WAIT':
             proc = re.findall(r'proc_[0-9a-f]{12}', json.dumps(messages))[0]
-            name, args = 'tool_call', {'calls': [{'name': 'process_manage',
-                                                  'arguments': {'action': 'wait', 'session_id': proc, 'timeout': 30}}]}
+            call = advertised_tool_call(body, 'process_manage',
+                                        {'action': 'wait', 'session_id': proc, 'timeout': 30})
+            name, args = call['name'], call['arguments']
         else:
             name, args = None, {}
         message = ({'role': 'assistant', 'content': None, 'tool_calls': [{'id': f'c{len(messages)}', 'index': 0,

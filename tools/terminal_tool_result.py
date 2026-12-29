@@ -208,6 +208,7 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
+    workspace_root: Optional[str] = None,
 ) -> str:
     """Turn a raw ``env.execute`` result into the tool's JSON result string."""
     from tools.terminal_tool import record_session_cwd
@@ -228,7 +229,15 @@ def finalize_foreground_result(
     returncode = result.get("returncode", 0)
     output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type)
     output = _apply_output_transform_hook(command, output, returncode, effective_task_id, env_type)
-    output = _truncate_head_tail(output)
+    try:
+        from tools.tool_output_bound import executor_bounds_output
+        _executor_bounds = executor_bounds_output.get()
+    except Exception:  # health: allow BLE001 -- probe module optional; direct handler calls keep the legacy cap
+        _executor_bounds = False
+    if not _executor_bounds:
+        # Direct handler calls (no agent executor) keep the project-configured cap;
+        # inside the agent loop the executor owns the single bounded-output envelope.
+        output = _truncate_head_tail(output)
     # Strip ANSI so the model never copies escapes into file writes, then
     # redact secrets; redact_terminal_output is command-aware (env-dump
     # commands get the KEY=value pass, source/config dumps skip it).
@@ -244,12 +253,39 @@ def finalize_foreground_result(
 
     exit_note = _interpret_exit_code(command, returncode)
     failure_hint = _failure_hint(command, returncode, output, exit_note)
+    # Maven: compress the [INFO] scaffolding (full log kept in the spillover store) and name the
+    # scoped command when the run built the whole reactor (hermes_defection.md H-2).
+    with _quiet("maven output digest"):
+        from tools.maven_output import digest_terminal_output, maven_scope_hint
+        digested = digest_terminal_output(command, output)
+        if digested is not None:
+            output = digested
+        scope_hint = maven_scope_hint(command)
+        if scope_hint:
+            failure_hint = f"{failure_hint} {scope_hint}" if failure_hint else scope_hint
     # cwd echo when the command changed directory (gated on the observation
     # flag so an interrupted command can't echo another session's cwd).
     changed_cwd = None
+    cwd_warning = None
     with _quiet("cwd comparison"):
         if observed_cwd and command_cwd and os.path.realpath(str(observed_cwd)) != os.path.realpath(str(command_cwd)):
             changed_cwd = str(observed_cwd)
+    # Workspace-escape warning: a `cd ../..` that leaves the configured workspace root
+    # silently breaks later relative paths — name it in the result.
+    if changed_cwd is not None and workspace_root:
+        with _quiet("workspace escape check"):
+            root_real = os.path.realpath(str(workspace_root))
+            changed_real = os.path.realpath(changed_cwd)
+            try:
+                inside = os.path.commonpath([root_real, changed_real]) == root_real
+            except ValueError:
+                inside = False  # different Windows drive letters: outside the workspace
+            if not inside:
+                cwd_warning = (
+                    f"Session cwd moved OUTSIDE the workspace root ({workspace_root}) to {changed_cwd}. "
+                    "Later relative paths resolve from there — pass workdir= for subdirectory "
+                    "commands or cd back to the workspace root."
+                )
     # rc=130 is an interrupt only with the executor's marker — a command can
     # legitimately `exit 130` itself. An interrupted approved run keeps the
     # audit note but must never imply success.
@@ -261,6 +297,9 @@ def finalize_foreground_result(
     # metadata is present only when output overflowed the capture window.
     optional_fields: list[tuple[str, Any]] = [
         ("cwd", changed_cwd),
+        ("cwd_changed", True if changed_cwd is not None else None),
+        ("previous_cwd", str(command_cwd) if changed_cwd is not None and command_cwd else None),
+        ("cwd_warning", cwd_warning),
         ("environment_recreated", _ENV_RECREATED_NOTE if result.get("environment_recreated") else None),
         *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command),
         ("verification_evidence", _verification_evidence(

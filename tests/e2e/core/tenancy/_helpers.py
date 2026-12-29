@@ -48,8 +48,13 @@ _STRIP_PREFIXES = ("HERMES_", "OPENAI", "ANTHROPIC", "OPENROUTER", "AWS_", "AZUR
 
 
 def real_user_home() -> Path:
-    import pwd
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    """The invoking user's home, on Windows too (``pwd`` is POSIX-only)."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, AttributeError, KeyError, OSError):
+        return Path.home().resolve()
 
 
 def hermetic_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -296,6 +301,27 @@ def _routing_owner(key: str, tenants: dict[str, Tenant]) -> str | None:
     return name if parts[:1] == ["agent"] and name in tenants else None
 
 
+def _row_text(value: Any) -> str:
+    """A routing row as faithful text: str() of every leaf, never JSON/repr escaping.
+
+    The scan below looks for a canary in the bytes it builds, and a Windows workdir
+    ("C:\\Users\\alpha") appears as "C:\\\\Users\\\\alpha" in both json.dumps and repr, so
+    either would hide a real leak. Keys are included: a foreign path in a key is a leak too.
+    """
+    if isinstance(value, dict):
+        return "\n".join(f"{k}: {_row_text(v)}" for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return "\n".join(_row_text(v) for v in value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "["):  # a JSON column: decode it, its own escaping hides the canary
+            try:
+                return _row_text(json.loads(text))
+            except ValueError:
+                pass
+    return str(value)
+
+
 def _launch_index_view(path: Path, rel: Path, tenants: dict[str, Tenant]) -> list[tuple[str, bytes]] | None:
     """The launch home's state.db / sessions.json split by owner: a multiplexed gateway keeps every
     profile's routing entries in its one launch-home index by design (8d74cb52dac6, #66887), so each
@@ -306,7 +332,7 @@ def _launch_index_view(path: Path, rel: Path, tenants: dict[str, Tenant]) -> lis
 
     if rel == Path("sessions/sessions.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
-        return split((k, json.dumps({k: v})) for k, v in data.items())
+        return split((k, _row_text(v)) for k, v in data.items())
     if rel.name in ("state.db-wal", "state.db-shm") and rel.parent == Path("."):
         return []  # non-secret canaries are read through the database's current rows below
     if rel != Path("state.db"):
@@ -319,7 +345,9 @@ def _launch_index_view(path: Path, rel: Path, tenants: dict[str, Tenant]) -> lis
             cur = conn.execute(f'SELECT * FROM "{table}"')
             cols = [c[0] for c in cur.description]
             key = cols.index("session_key") if table == "gateway_routing" else None
-            rows += [(r[key] if key is not None else "", repr(r)) for r in cur.fetchall()]
+            # _row_text: repr()/json.dumps escape backslashes, which hides a Windows workdir canary.
+            rows += [(r[key] if key is not None else "", _row_text(tuple(r)))
+                     for r in cur.fetchall()]
     finally:
         conn.close()
     return split(rows)
@@ -332,6 +360,7 @@ def file_leaks(tenants: dict[str, Tenant], launch: str = "default") -> list[str]
     belongs to those tenants, and the launch index's routing rows are each checked against their own
     profile for every canary (a secondary profile's routing row carries its own workdir, and the
     launch profile's secret in it is a leak the launch-owned raw scan cannot see)."""
+
     def foreign_to(owner: str, *, secrets_only: bool = False) -> list[tuple[str, str, bytes]]:
         return [(u.name, kind, value.encode()) for u in tenants.values() if u.name != owner
                 for kind, value in u.canaries().items() if not secrets_only or kind in u.secrets()]
@@ -340,6 +369,9 @@ def file_leaks(tenants: dict[str, Tenant], launch: str = "default") -> list[str]
     for t in tenants.values():
         for path in t.home.rglob("*"):
             rel = path.relative_to(t.home)
+            # posix spelling in the messages: they are asserted verbatim, and str(Path) on Windows
+            # renders a relative path as "sessions\sessions.json".
+            rel_text = rel.as_posix()
             if not path.is_file() or (t.name == launch and "profiles" in rel.parts[:1]):
                 continue
             try:
@@ -347,10 +379,11 @@ def file_leaks(tenants: dict[str, Tenant], launch: str = "default") -> list[str]
                 parts = _launch_index_view(path, rel, tenants) if t.name == launch else None
             except OSError:
                 continue
-            problems += [f"{t.name}: {rel} contains {who}'s {kind}"
+            problems += [f"{t.name}: {rel_text} contains {who}'s {kind}"
                          for who, kind, value in foreign_to(t.name, secrets_only=True) if value in raw]
             for owner, data in [(None, raw)] if parts is None else parts:
-                where = f"{t.name}: {rel}" if owner in (None, t.name) else f"{t.name}: {owner}'s routing row in {rel}"
+                where = (f"{t.name}: {rel_text}" if owner in (None, t.name)
+                         else f"{t.name}: {owner}'s routing row in {rel_text}")
                 problems += [f"{where} contains {who}'s {kind}"
                              for who, kind, value in foreign_to(owner or t.name) if value in data]
     return list(dict.fromkeys(problems))
@@ -406,7 +439,9 @@ def cron_requests(t: Tenant) -> int:
 # Processes -----------------------------------------------------------------------------------------
 
 
-def kill_group(proc: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
+def kill_group(proc: subprocess.Popen, sig: int = getattr(signal, "SIGKILL", signal.SIGTERM)) -> None:
+    # SIGKILL has no Windows equivalent; a module-level default must not raise on import there
+    # (the POSIX-only suites that call this are gated, the helper module is not).
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):

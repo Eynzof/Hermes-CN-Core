@@ -9,7 +9,7 @@ from contextlib import nullcontext
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.context_compressor import (
+lazy from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY,
     _DB_PERSISTED_MARKER,
     ContextCompressor,
@@ -18,15 +18,15 @@ from agent.context_compressor import (
     drop_shadowed_checkpoints,
     user_originated_turn_view,
 )
-from agent.lazy_forward import forward as _forward, forward_static as _forward_static
-from agent.memory_context import sanitize_context
+lazy from agent.lazy_forward import forward as _forward, forward_static as _forward_static
+lazy from agent.memory_context import sanitize_context
 
-from agent.tool_dispatch_helpers import _is_multimodal_tool_result, _multimodal_text_summary
-from agent.trajectory import save_trajectory as _save_trajectory_to_file
-from agent.message_metadata import (
+lazy from agent.tool_dispatch_helpers import _is_multimodal_tool_result, _multimodal_text_summary
+lazy from agent.trajectory import save_trajectory as _save_trajectory_to_file
+lazy from agent.message_metadata import (
     DB_ROW_SNAPSHOT, MERGED_TURN_PREFIX, REPAIR_BOOKKEEPING_FIELDS, RESTORED_FROM_STORE, TOOL_CALL_UID,
     copy_identity_fields, message_uid_or_none, tool_call_uid_from_history)
-from agent.transcript_repair import sync_flushed_message_markers
+lazy from agent.transcript_repair import sync_flushed_message_markers
 
 
 logger = logging.getLogger("run_agent")  # origin module's name: log records / caplog filters unchanged

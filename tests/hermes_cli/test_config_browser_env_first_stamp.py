@@ -6,6 +6,9 @@ stamped (boot used to skip it as below the support floor) or first stamped by an
 never reaches that step, so the move happens at its first stamp instead, exactly once.
 """
 
+import tempfile
+from pathlib import Path
+
 import hermes_yaml as yaml
 import pytest
 
@@ -13,9 +16,12 @@ from hermes_cli.config_defaults import DEFAULT_CONFIG
 
 _AB_ENV = ("AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_ARGS",
            "AGENT_BROWSER_HEADED", "AGENT_BROWSER_ENGINE")
-_LEGACY = ("AGENT_BROWSER_ENGINE=lightpanda\nAGENT_BROWSER_PROFILE=/probe/chrome-profile\n"
+# A real absolute path: "/probe/..." is drive-relative on Windows, and the launcher anchors
+# it to whatever drive the test runs from.
+_PROFILE = str(Path(tempfile.gettempdir()).resolve() / "probe" / "chrome-profile")
+_LEGACY = (f"AGENT_BROWSER_ENGINE=lightpanda\nAGENT_BROWSER_PROFILE={_PROFILE}\n"
            "AGENT_BROWSER_HEADED=true\n")
-_KEPT = {"engine": "lightpanda", "headed": True, "user_data_dir": "/probe/chrome-profile"}
+_KEPT = {"engine": "lightpanda", "headed": True, "user_data_dir": _PROFILE}
 _LATEST = DEFAULT_CONFIG["_config_version"]
 
 
@@ -97,12 +103,12 @@ def test_the_retained_env_is_converted_once_never_over_later_edits(tmp_path, mon
     _home(tmp_path, monkeypatch, None)
     _boot()
     config = load_config()
-    config["browser"].update(engine="auto", headed=False, user_data_dir="/mine")
+    config["browser"].update(engine="auto", headed=False, user_data_dir=str(Path(tempfile.gettempdir()).resolve() / "mine"))
     save_config(config)
     _boot()
     migrate_config(interactive=False, quiet=True)
     _first_save()
-    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": "/mine"}
+    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": str(Path(tempfile.gettempdir()).resolve() / "mine")}
 
 
 @pytest.mark.parametrize("case", ["missing", "unstamped"])

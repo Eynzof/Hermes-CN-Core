@@ -3522,9 +3522,7 @@ class TestNewEndpoints:
     # --- Profiles ---
 
 
-    def test_profiles_create_builder_mcp_auth_is_profile_scoped(
-        self, monkeypatch
-    ):
+    def test_profiles_create_builder_mcp_auth_is_profile_scoped(self, monkeypatch):
         from hermes_constants import get_hermes_home
         import hermes_cli.profiles as profiles_mod
 
@@ -4308,7 +4306,10 @@ class TestDenormalizeProviderSwitch:
             }
         })
 
-        with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
+        with (
+            _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"),
+            _patch("hermes_cli.models.fetch_api_models", lambda *a, **kw: None),  # no live /v1/models probe: that listing drifts with the account
+        ):
             result = _denormalize_config_from_web({"model": "google/gemini-2.5-flash"})
         model = result["model"]
         assert model["provider"] == "openrouter"
@@ -4327,7 +4328,10 @@ class TestDenormalizeProviderSwitch:
 
         save_config({"model": {"default": "llama3.2", "provider": "ollama-local"}})
 
-        with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
+        with (
+            _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"),
+            _patch("hermes_cli.models.fetch_api_models", lambda *a, **kw: None),  # no live /v1/models probe: that listing drifts with the account
+        ):
             result = _denormalize_config_from_web({
                 "model": "google/gemini-2.5-flash",
                 "model_context_length": 128000,
@@ -6001,15 +6005,11 @@ class TestServeIndexMissingIndex:
         assert resp.status_code == 200
         assert "SPA-rebuilt" in resp.text
 
-    def test_index_uses_ssh_token_applied_after_spa_mount(
-        self, tmp_path, monkeypatch
-    ):
+    def test_index_uses_ssh_token_applied_after_spa_mount(self, tmp_path, monkeypatch):
         import hermes_cli.web_server as ws
 
         monkeypatch.setattr(ws, "_SESSION_TOKEN", "before-mount")
-        client, _dist = self._client_with_dist(
-            tmp_path, monkeypatch, write_index=True
-        )
+        client, _dist = self._client_with_dist(tmp_path, monkeypatch, write_index=True)
 
         ws._apply_ssh_session_token("after-mount")
         resp = client.get("/chat")
@@ -6311,9 +6311,7 @@ class TestSessionPatchUnread:
         rows = self.auth_client.get("/api/sessions?limit=100").json()["sessions"]
         assert all(s["id"] != "s1" for s in rows)
 
-        restored = self._patch(
-            {"hidden": False}
-        )
+        restored = self._patch({"hidden": False})
         assert restored.status_code == 200
         rows = self.auth_client.get("/api/sessions?limit=100").json()["sessions"]
         assert bool(next(s for s in rows if s["id"] == "s1")["hidden"]) is False

@@ -2,9 +2,11 @@
 against the UDS server loop and the remote file-RPC poller, and check that only
 the authenticated grant intersection is ever dispatched (#84271)."""
 
+import base64
 import fnmatch
 import json
 import os
+import pathlib
 import shlex
 import socket
 import subprocess
@@ -17,6 +19,10 @@ from unittest.mock import MagicMock, patch
 
 from tools.code_execution_tool import _sandbox_tools_for, generate_hermes_tools_module
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 def _mock_handle_function_call(function_name, function_args, task_id=None, user_task=None):
     if function_name == "terminal":
@@ -26,46 +32,91 @@ def _mock_handle_function_call(function_name, function_args, task_id=None, user_
 
 
 class _FakeFileRpcEnvironment:
-    """Map the remote poller's shell operations onto a local temp directory."""
+    """Map the remote poller's shell operations onto a local temp directory.
+
+    The poller builds POSIX shell commands, but the directory it names is this
+    host's temporary directory: on Windows that is ``C:\\Users\\...``, which
+    ``shlex.split`` would cut down to ``C:Users...``. So the command is parsed
+    without shell semantics, a POSIX-form path is translated back to the host
+    form before it touches the filesystem, and listings come back in POSIX form
+    (the poller filters them on ``/req_``).
+    """
 
     def __init__(self, rpc_dir):
         self.rpc_dir = rpc_dir
 
-    def execute(self, command, cwd=None, timeout=None, *, stdin_data=None):
-        if stdin_data is not None:
-            result = subprocess.run(
-                ["bash", "-c", command],
-                input=stdin_data,
-                text=True,
-                capture_output=True,
-                cwd=cwd,
-                timeout=timeout,
-                check=False,
-            )
-            return {"output": result.stdout, "returncode": result.returncode}
+    @staticmethod
+    def _words(command: str) -> list[str]:
+        """Split *command* into words: quotes group, backslashes stay literal."""
+        words: list[str] = []
+        i, size = 0, len(command)
+        while i < size:
+            while i < size and command[i].isspace():
+                i += 1
+            if i >= size:
+                break
+            word: list[str] = []
+            while i < size and not command[i].isspace():
+                if command[i] in "'\"":
+                    quote = command[i]
+                    i += 1
+                    while i < size and command[i] != quote:
+                        word.append(command[i])
+                        i += 1
+                    i += 1
+                else:
+                    word.append(command[i])
+                    i += 1
+            words.append("".join(word))
+        return words
 
-        parts = shlex.split(command)
-        if parts[:2] == ["ls", "-1"]:
-            pattern = os.path.normpath(parts[2])
+    @staticmethod
+    def _host(path: str) -> str:
+        """The host path a POSIX-form remote path names."""
+        return path.replace("/", os.sep) if os.sep != "/" else path
+
+    @staticmethod
+    def _remote(path: str) -> str:
+        """The POSIX-form path a host path is reported as."""
+        return path.replace(os.sep, "/") if os.sep != "/" else path
+
+    def execute(self, command, cwd=None, timeout=None, *, stdin_data=None):
+        words = self._words(command)
+        if stdin_data is not None:
+            # "umask 077 && base64 -d > <file>.tmp && mv -f <tmp> <file>"
+            targets = [word for word in words if word.endswith((".tmp", "res_")) or "/res_" in word]
+            payload = base64.b64decode(stdin_data)
+            written = None
+            for target in targets:
+                host = self._host(target)
+                if host.endswith(".tmp"):
+                    written = host
+                    pathlib.Path(host).write_bytes(payload)
+                else:
+                    pathlib.Path(host).parent.mkdir(parents=True, exist_ok=True)
+                    if written is not None:
+                        os.replace(written, host)
+                    else:
+                        pathlib.Path(host).write_bytes(payload)
+            return {"output": "", "returncode": 0}
+        if words[:2] == ["ls", "-1"]:
+            pattern = self._host(words[2])
             directory, filename = os.path.split(pattern)
             paths = sorted(
-                os.path.join(directory, name)
+                self._remote(os.path.join(directory, name))
                 for name in os.listdir(directory)
                 if fnmatch.fnmatch(name, filename)
             )
             return {"output": "\n".join(paths)}
-
-        if parts[0] == "cat":
-            with open(parts[1], encoding="utf-8") as request_file:
+        if words[0] == "cat":
+            with open(self._host(words[1]), encoding="utf-8") as request_file:
                 return {"output": request_file.read()}
-
-        if parts[:2] == ["rm", "-f"]:
+        if words[:2] == ["rm", "-f"]:
             try:
-                os.unlink(parts[2])
+                os.unlink(self._host(words[2]))
             except FileNotFoundError:
                 pass
             return {"output": ""}
-
         raise AssertionError(f"Unexpected fake remote command: {command}")
 
 

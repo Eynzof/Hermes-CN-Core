@@ -31,7 +31,8 @@ _GUARD_SCRIPTS = (
     "scripts/check_profile_create_entry.py", "scripts/ci/check_os_marker_fakes.py", "scripts/check-case-collisions.py",
     "scripts/ci/check_lazy_deps_imports.py", "scripts/ci/check_profile_archive_boundary.py",
     "scripts/ci/check_agents_md_size.py", "scripts/ci/check_blob_size.py", "scripts/ci/check_line_endings.py",
-    "scripts/ci/check_dockerfile_downloads.py",
+    "scripts/ci/check_dockerfile_downloads.py", "scripts/ci/check_lazy_import_floor.py",
+    "scripts/ci/check_host_platform_skips.py",
 )
 # ``scripts/check`` runs the footgun scanner with ``--all``, which subtracts this
 # checkout's inherited-findings baseline. A clone carries it (it is what keeps the
@@ -78,7 +79,9 @@ def _write(repo: Path, files: Mapping[str, str | None]) -> None:
             path.unlink()
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+            # LF on every host: the fixture repos are committed and then judged by the
+            # line-endings guard, so a Windows CRLF working tree would fail every hook test.
+            path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def _commit(repo: Path, files: Mapping[str, str | None]) -> str:
@@ -93,7 +96,7 @@ def _init(path: Path) -> Path:
     _git(path, "init", "-q", "-b", "main")
     _git(path, "config", "user.email", "t@example.com")
     _git(path, "config", "user.name", "t")
-    (path / ".gitignore").write_text(".venv\n", encoding="utf-8")
+    (path / ".gitignore").write_text(".venv\n", encoding="utf-8", newline="\n")
     shutil.copy(REPO / "pyproject.toml", path / "pyproject.toml")
     shutil.copy(REPO / "ruff.toml", path / "ruff.toml")
     return path
@@ -111,6 +114,12 @@ def _add_engine(repo: Path, checker: bool = True) -> list[str]:
                     ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
     _write(repo, {"hermes_agent/compat/moves.py": "MOVES: dict[str, str] = {}\n"})
     _write(repo, {"tests/README.md": "os-marker-fakes scans tests/\n"})
+    # host-skips refuses an empty inventory: one tracked test module stands in for the suite.
+    _write(repo, {"tests/test_fixture_placeholder.py": "def test_placeholder():\n    assert True\n"})
+    # lazy-floor seeds its parse floor from the frozen old-updater surface; the fixture's
+    # surface names the one module this synthetic repo ships.
+    _write(repo, {"tests/compat/old_updater_surface.json": json.dumps(
+        {"stats": {"fixture": {"files_analyzed": ["pkg/a.py"], "entrypoint_paths": []}}})})
     _write(repo, {tree if tree.endswith(".py") else f"{tree}/__init__.py": "" for tree in _SCANNED_TREES
                   if not (repo / tree).exists()})
     if checker:
@@ -315,7 +324,7 @@ def test_check_refuses_old_python_before_importing_anything():
             f"runpy.run_path({str(REPO / 'scripts/check')!r}, run_name='__main__')")
     proc = _sh(REPO, sys.executable, "-c", code)
     assert proc.returncode == 2, proc.stdout + proc.stderr
-    assert "3.11" in proc.stderr and "Traceback" not in proc.stderr
+    assert "3.15" in proc.stderr and "Traceback" not in proc.stderr
 
 
 # --- m3: the ENFORCEMENT switch ---------------------------------------------------------------

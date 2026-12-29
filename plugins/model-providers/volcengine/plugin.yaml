@@ -1,0 +1,5 @@
+name: volcengine-provider
+kind: model-provider
+version: 1.0.0
+description: Volcengine Ark (火山方舟)
+author: Nous Research

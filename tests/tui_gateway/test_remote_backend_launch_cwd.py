@@ -8,6 +8,7 @@ directory`` (exit 126). The backend's own default applies instead, as on the mes
 
 from __future__ import annotations
 
+import os
 import threading
 
 import pytest
@@ -193,6 +194,10 @@ def test_sandbox_resume_drops_a_stored_desktop_launch_dir(launch_dir, monkeypatc
     hydration or ``session.resume`` (both go through ``_resumable_stored_cwd``); local still adopts them."""
     from hermes_state import SessionDB
 
+    if launch == "root" and os.name == "nt":
+        # A Windows desktop stores a drive path, so there is no '/' row to drop;
+        # the os-home case above is the launch directory it writes.
+        pytest.skip("the filesystem-root row is a POSIX shape")
     stored = str(server.Path.home()) if launch == "os-home" else "/"
     _backend(monkeypatch, "modal")
     assert server._resumable_stored_cwd(stored, None) == ""

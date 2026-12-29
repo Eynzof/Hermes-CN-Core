@@ -4,11 +4,16 @@ Imported into ``tests/conftest.py`` so pytest registers the fixture there;
 ``pytest_plugins`` is not an option because ``tests/conftest.py`` is not the
 rootdir conftest (the rootdir is the repo root, where ``pyproject.toml`` lives).
 """
+import os
 from pathlib import Path
 
 import pytest
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
+
+# The account's home, resolved once at import: tests re-point ``Path.home`` (and HOME /
+# USERPROFILE) at a tmp directory, and the sandbox check below needs the real answer.
+_REAL_ACCOUNT_HOME = Path(os.path.expanduser("~")).resolve()
 
 
 # ── Live-system guard ──────────────────────────────────────────────────────
@@ -202,10 +207,19 @@ def _live_system_guard(request, monkeypatch):
 
     def _first_token_basename(cmd_str: str) -> str:
         try:
-            tokens = _shlex.split(cmd_str)
+            tokens = _shlex.split(cmd_str, posix=False)
         except ValueError:
             tokens = cmd_str.split()
-        return tokens[0].rsplit("/", 1)[-1].lower() if tokens else ""
+        if not tokens:
+            return ""
+        # A Windows launcher arrives with backslashes and an executable suffix
+        # (`...\stub-bin\docker.cmd`, `git.EXE`): both have to go before the name
+        # can be compared with a bare command name.
+        first = tokens[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        for suffix in (".exe", ".cmd", ".bat", ".com"):
+            if first.endswith(suffix):
+                return first[: -len(suffix)]
+        return first
     # Shell/launcher executables whose arguments are themselves commands —
     # argv[0]-only scanning must not exempt what they wrap.
     _WRAPPER_COMMANDS = (
@@ -333,7 +347,7 @@ def _live_system_guard(request, monkeypatch):
             import pwd
             real_home = Path(pwd.getpwuid(_os.getuid()).pw_dir).resolve()
         except (ImportError, KeyError):
-            real_home = Path.home().resolve()
+            real_home = _REAL_ACCOUNT_HOME
         # The child must not resolve the REAL Hermes root. Comparing HERMES_HOME against the whole
         # account home refused every Windows sandbox: %TEMP% lives under %USERPROFILE%.
         from hermes_state_guard import _real_platform_state_root

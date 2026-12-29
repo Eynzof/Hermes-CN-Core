@@ -30,17 +30,22 @@ _IS_LINUX = is_linux()
 # (git-bash → pwsh → powershell), so the shell-aware wrapper builders are imported here.
 from tools.environments.local_background import _build_bash_background_script, _build_powershell_background_script
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
+from tools.environments.output_decode import decode_windows_bytes, make_stream_decoder
 from tools.environments.local import (
     _append_dropped_path_entries,
     _find_shell,
-    _resolve_safe_cwd,
     _resolve_shell,
+    _resolve_safe_cwd,
     _sanitize_subprocess_env,
     _terminal_env,
-    _windows_to_msys_path,
     routed_terminal_base,
 )
 from hermes_cli._subprocess_compat import windows_hide_flags
+# [CN-fork P-073] a per-call shell mode picks the argv a background worker gets.
+from tools.environments.shell_modes import shell_for_spawn as _shell_for_spawn
+from tools.process_registry_shell import windows_spawn_argv as _windows_spawn_argv
+
+
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, NamedTuple, Optional
 
@@ -543,14 +548,14 @@ def _not_found(session_id: str) -> dict:
     return {"status": "not_found", "error": f"No process with ID {session_id}"}
 
 
-def _output_tail(session: "ProcessSession", n: int) -> str:
+def _output_tail(session: ProcessSession, n: int) -> str:
     """Last *n* chars of the session output with ANSI sequences stripped."""
     from tools.ansi_strip import strip_ansi
 
     return strip_ansi(session.output_buffer[-n:])
 
 
-def _completion_output(session: "ProcessSession") -> dict:
+def _completion_output(session: ProcessSession) -> dict:
     """``output`` sized by the session's ``completion_output_chars`` plus ``output_cut`` when trimmed.
 
     Shared by the completion notification AND the wait/poll/kill snapshots: a bot in an api_server
@@ -1156,7 +1161,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return tempfile.gettempdir()
 
     def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str,
-                    cwd_file: str | None = None) -> list[str]:
+                    cwd_file: str | None = None,
+                      shell: tuple[str, str] | None = None) -> list[str]:
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
@@ -1169,29 +1175,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         spawn never depends on git-bash being installed.
         """
         if _IS_WINDOWS:
-            shell_type, shell_path = _resolve_shell()
-            if shell_type == "bash":
-                script = _build_bash_background_script(
-                    command=safe_command,
-                    cwd=_windows_to_msys_path(session.cwd),
-                    cwd_file=_windows_to_msys_path(cwd_file) if cwd_file else None,
-                )
-                return [shell_path, "-lc", script]
-            script = _build_powershell_background_script(
-                command=safe_command,
-                cwd=session.cwd,
-                shell_type=shell_type,
-                cwd_file=cwd_file,
-            )
-            return [
-                shell_path,
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ]
+            # [CN-fork P-073] the caller's per-call shell mode wins over the session
+            # default; the argv spelling lives in process_registry_shell.
+            return _windows_spawn_argv(shell, session, safe_command, cwd_file, resolve=_resolve_shell)
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
@@ -1231,7 +1217,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict,
-                         cwd_file: str | None = None) -> ProcessSession:
+                         cwd_file: str | None = None,
+ shell_mode: str | None = None) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).
         Raises ImportError when no PTY backend is installed and re-raises any spawn
         failure; ``spawn_local`` falls back to pipe mode in both cases."""
@@ -1239,7 +1226,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             from winpty import PtyProcess as _PtyProcessCls
         else:
             from ptyprocess import PtyProcess as _PtyProcessCls
-        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY", cwd_file=cwd_file)
+        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY", cwd_file=cwd_file,
+ shell=_shell_for_spawn(shell_mode))
         pty_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             pty_env = systemd_user_bus_env(pty_env)
@@ -1259,7 +1247,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         env_vars: dict | None = None, use_pty: bool = False, owner_task_id: str = "",
         persist_on_release: bool = False, cwd_file: str | None = None,
-        restore_login_path: bool = False) -> ProcessSession:
+        restore_login_path: bool = False, shell_mode: str | None = None) -> ProcessSession:
         """Spawn a background process locally (TERMINAL_ENV=local; other backends: spawn_via_env()).
         ``use_pty`` asks ptyprocess/pywinpty for a pseudo-terminal; on failure: pipe + ``pty_fallback``.
         ``persist_on_release``: no agent kill sweeps (#41225); ``restore_login_path``: re-add reset PATH dirs (#56634).
@@ -1280,7 +1268,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         log = worker_output_log(session.id)
         if use_pty and log is None:
             try:
-                return self._spawn_local_pty(session, safe_command, env_vars, cwd_file=cwd_file)
+                return self._spawn_local_pty(session, safe_command, env_vars, cwd_file=cwd_file,
+                                              shell_mode=shell_mode)
             except ImportError:
                 session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
@@ -1299,7 +1288,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
         spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
-                                      unit_suffix, "Local", cwd_file=cwd_file)
+                                      unit_suffix, "Local", cwd_file=cwd_file,
+ shell=_shell_for_spawn(shell_mode))
         spawn_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             spawn_env = systemd_user_bus_env(spawn_env)
@@ -1453,7 +1443,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         head_noise = True
         # A split multibyte UTF-8 char would become U+FFFD with stateless decoding; the
         # incremental decoder holds the partial sequence until the rest arrives.
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # (openclaw/openclaw#112325)
+        decoder = make_stream_decoder()  # (openclaw/openclaw#112325); Windows GBK-aware
 
         def _append_chunk(chunk: str):
             nonlocal head_noise
@@ -1606,7 +1596,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Same split-multibyte handling as _reader_loop.
         # PTY reads can split a multibyte UTF-8 character across chunks just like pipe reads — hold partial
         # sequences until the rest arrives. (Ported from openclaw/openclaw#112325.)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder = make_stream_decoder()
         # Programs in a PTY can block waiting for replies to device-status / window-size /
         # cursor-position / DEC private-mode queries. Answer the bounded set and strip the
         # queries from captured output. POSIX only: Windows ConPTY is a real console host that
@@ -2120,7 +2110,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                     with suppress(BlockingIOError, OSError, ValueError):
                         chunk = stdout.read()
                         if chunk:
-                            session.append_output(chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace"))
+                            session.append_output(
+                                chunk if isinstance(chunk, str) else decode_windows_bytes(chunk)
+                            )
                 finally:
                     with suppress(Exception):
                         fcntl.fcntl(fd, fcntl.F_SETFL, flags)

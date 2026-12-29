@@ -361,6 +361,7 @@ jobs:
             --noupx \
             ${VERSION_FILE_ARG:-} \
             --collect-submodules hermes_cli \
+            --collect-submodules agent \
             --collect-submodules tui_gateway \
             --collect-submodules fastapi \
             --collect-submodules starlette \
@@ -852,4 +853,5 @@ jobs:
           fail_on_unmatched_files: false
           draft: false
           prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
-        if: startsWith(github.ref, 'refs/tags/runtime-v')
+          generate_release_notes: true
+          if: startsWith(github.ref, 'refs/tags/runtime-v')

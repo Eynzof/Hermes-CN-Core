@@ -87,8 +87,10 @@ class ProactivePruneMixin:
         if reclaimed < self.proactive_prune_min_reclaim_tokens:
             self._warn_reclamation_no_op("prune:reclaim_below_minimum", current_tokens, before=before)
             return messages, 0
-        # Require a full trigger-sized regrowth before the next cache-breaking rewrite.
-        runway = max(reclaimed, self.proactive_prune_tokens, self.proactive_prune_min_reclaim_tokens)
+        # Require a full regrowth before the next cache-breaking rewrite: the configured re-arm runway
+        # when one is armed (a one-shot session: 8K), else the trigger size.
+        runway = max(reclaimed, self.proactive_prune_rearm_tokens or self.proactive_prune_tokens,
+                     self.proactive_prune_min_reclaim_tokens)
         next_rearm_tokens = after + runway
         if session_db and session_id:
             _cc_ = _cc()

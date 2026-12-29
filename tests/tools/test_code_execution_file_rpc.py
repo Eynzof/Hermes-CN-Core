@@ -25,7 +25,7 @@ CALLS = {
     "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp",
                  "token_kill": False, "max_lines": 17, "interactive": True, "mode": "interactive",
                  "process_id": "fixture-session", "wait_for_pattern": "ready",
-                 "inactivity_timeout": 2, "promote_on_timeout": True},
+                 "inactivity_timeout": 2, "promote_on_timeout": True, "shell": "auto"},
 }
 
 

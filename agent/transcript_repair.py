@@ -8,7 +8,7 @@ import hashlib
 import sqlite3
 from typing import Any, Callable, Dict, List, Mapping
 
-from agent.context_compressor import _DB_PERSISTED_MARKER
+lazy from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_metadata import (
     ABSORBED_MESSAGE_UIDS, CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, RESTORED_FROM_STORE, TOOL_CALL_UIDS, TYPED_ASK,
     copy_identity_fields, message_uid_or_none)

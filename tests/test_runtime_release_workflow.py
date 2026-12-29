@@ -746,3 +746,18 @@ def test_missing_compile_options_reports_only_absent_required_options():
     # The 3.50.4 build from the report has every option; only its version is bad.
     reported = {"ENABLE_FTS3", "ENABLE_FTS4", "ENABLE_RTREE", "ENABLE_MATH_FUNCTIONS"}
     assert missing_compile_options(reported) == ("ENABLE_FTS5",)
+
+
+def test_runtime_release_publishes_generated_release_notes():
+    """A runtime tag's GitHub release must carry generated notes (no hand-written changelog
+    step exists in this workflow, so the release page used to be empty)."""
+    import hermes_yaml as yaml
+
+    workflow = yaml.safe_load(_workflow_text())
+    publish = [
+        step
+        for step in workflow["jobs"]["release"]["steps"]
+        if step.get("name") == "Publish release"
+    ]
+    assert publish, "the release job must publish through a 'Publish release' step"
+    assert publish[0]["with"].get("generate_release_notes") is True

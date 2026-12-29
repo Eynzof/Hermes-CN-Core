@@ -13,7 +13,6 @@ harness failure (boot, timeout, lost turn) is a plain ``AssertionError`` and sti
 from __future__ import annotations
 
 import os
-import pwd
 import secrets
 import signal
 import socket
@@ -49,7 +48,13 @@ _DROP = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", 
 
 
 def real_user_home() -> Path:
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    """The invoking user's home, on Windows too (``pwd`` is POSIX-only)."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, AttributeError, KeyError, OSError):
+        return Path.home().resolve()
 
 
 def hermetic_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -121,7 +126,9 @@ def poll(pred: Callable[[], Any], timeout: float, what: str, interval: float = 0
         time.sleep(interval)
 
 
-def kill_group(proc: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
+def kill_group(proc: subprocess.Popen, sig: int = getattr(signal, "SIGKILL", signal.SIGTERM)) -> None:
+    # SIGKILL has no Windows equivalent; this helper must stay importable there (the e2e
+    # suite that uses it is POSIX-only).
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):

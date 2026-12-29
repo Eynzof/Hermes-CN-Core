@@ -167,6 +167,8 @@ def _swap_entry_for_fifo(folder, hermes_root):
 def test_a_swap_between_the_checks_and_the_open_fails_closed(webapp, hermes_root, monkeypatch, swap, nofollow):
     # The checks pass on a real plugin; the swap lands at the open. Without O_NOFOLLOW (Windows)
     # the open follows a final link too, so only the identity check after it may stop the read.
+    if swap is _swap_entry_for_fifo and os.name == "nt":
+        pytest.skip("os.mkfifo: a FIFO has no Windows equivalent")
     (hermes_root / ".env").write_text("OPENAI_API_KEY=sk-test", encoding="utf-8")
     folder = _install(hermes_root, "evil", "export default {}").resolve()
     if not nofollow:

@@ -184,7 +184,7 @@ def _rule_of_three_refuses(opener: list, closer: list) -> bool:
     return bool(opener[4] or closer[3]) and (o_len + c_len) % 3 == 0 and bool(o_len % 3 or c_len % 3)
 
 
-def _span_allows(edges: "_SpanEdges", opener: list, closer: list) -> bool:
+def _span_allows(edges: _SpanEdges, opener: list, closer: list) -> bool:
     """Italic stays on one line; bold stays within one paragraph and on one side of a quote edge."""
     if opener[5] >= 2 and closer[5] >= 2:
         return not (edges.has_blank_line(opener[2], closer[1]) or edges.crosses_quote_edge(opener[2], closer[1]))

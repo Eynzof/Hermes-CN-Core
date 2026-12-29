@@ -41,23 +41,47 @@ def _td(name: str, description: str = "", properties: dict[str, Any] | None = No
 
 class TestConfigParsing:
 
-    def test_defer_default_is_the_registered_list_and_a_user_list_replaces_it(self, caplog):
-        """#116404: the curated deferral set lives in DEFAULT_CONFIG (so ``hermes config set``
-        recognizes the key); a user list replaces it wholesale, [] keeps every tool eager, and a
-        scalar is warned about (naming the expected shape) before falling back to the default."""
+    def test_first_class_default_and_explicit_overrides(self, caplog):
+        """Default config carries the first-class whitelist and an empty defer list; the
+        policy owns the same whitelist. A user list replaces it wholesale, an explicit defer
+        without first_class selects legacy mode, and a scalar warns + falls back."""
         from hermes_cli.config_defaults import DEFAULT_CONFIG
-        from tools.tool_search import ToolSearchConfig, _DEFAULT_DEFERRED_TOOLS
+        from tools.tool_search import ToolSearchConfig
+        from tools.tool_search_policy import default_first_class_names
 
-        configured = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"])
-        assert isinstance(DEFAULT_CONFIG["tools"]["tool_search"]["defer"], list) and configured
-        assert _DEFAULT_DEFERRED_TOOLS == configured
-        assert ToolSearchConfig.from_raw(None).effective_defer_tools == configured
-        assert ToolSearchConfig.from_raw({"defer": ["terminal"]}).effective_defer_tools == {"terminal"}
+        configured = DEFAULT_CONFIG["tools"]["tool_search"]["first_class"]
+        assert isinstance(configured, list) and configured
+        assert frozenset(configured) == default_first_class_names()
+        assert DEFAULT_CONFIG["tools"]["tool_search"]["defer"] == []
+
+        default = ToolSearchConfig.from_raw(None)
+        assert default.first_class_tools is None and default.defer_tools is None
+        assert not default.legacy_defer_mode and default.require_search_first is True
+        assert default.effective_defer_tools == set()
+
+        explicit = ToolSearchConfig.from_raw({"first_class": ["terminal", "web_search"]})
+        assert explicit.first_class_tools == {"terminal", "web_search"}
+        assert explicit.defer_tools is None and not explicit.legacy_defer_mode
+
+        legacy = ToolSearchConfig.from_raw({"defer": ["terminal"]})
+        assert legacy.defer_tools == {"terminal"} and legacy.legacy_defer_mode
+        assert legacy.effective_defer_tools == {"terminal"}
         assert ToolSearchConfig.from_raw({"defer": []}).effective_defer_tools == set()
 
         with caplog.at_level("WARNING", logger="tools.tool_search"):
-            assert ToolSearchConfig.from_raw({"defer": "todo_list"}).effective_defer_tools == configured
+            assert ToolSearchConfig.from_raw({"defer": "todo_list"}).defer_tools is None
+            assert ToolSearchConfig.from_raw({"first_class": "terminal"}).first_class_tools is None
         assert any(r.levelname == "WARNING" for r in caplog.records)
+
+    def test_explicit_first_class_and_defer_conflict_warns_and_defer_wins(self, caplog):
+        from tools.tool_search import ToolSearchConfig
+        with caplog.at_level("WARNING", logger="tools.tool_search"):
+            cfg = ToolSearchConfig.from_raw({"first_class": ["terminal", "todo_list"],
+                                             "defer": ["todo_list"]})
+        assert cfg.legacy_defer_mode is False
+        assert "terminal" in cfg.effective_first_class_tools
+        assert "todo_list" not in cfg.effective_first_class_tools
+        assert any("defer wins" in r.message for r in caplog.records)
 
     def test_bool_true_maps_to_auto(self):
         from tools.tool_search import ToolSearchConfig
@@ -81,25 +105,42 @@ class TestConfigParsing:
 
 
 class TestClassification:
-    def test_core_tools_never_defer(self):
-        """The critical invariant from the OpenClaw report."""
+    def test_first_class_tools_never_defer(self):
+        """First-class tools are always sent with full schema and never deferred."""
         from tools.tool_search import is_deferrable_tool_name
+        from tools.tool_search_policy import default_first_class_names
+        assert default_first_class_names()
+        for name in sorted(default_first_class_names()):
+            assert not is_deferrable_tool_name(name), name
+
+    def test_other_core_tools_defer_by_default(self):
+        """Every core tool outside the whitelist is second-class (deferred)."""
+        from tools.registry import discover_builtin_tools
+        from tools.tool_search import is_deferrable_tool_name
+        from tools.tool_search_policy import default_first_class_names
         from toolsets import _HERMES_CORE_TOOLS
-        assert _HERMES_CORE_TOOLS
-        for core_name in _HERMES_CORE_TOOLS:
-            assert not is_deferrable_tool_name(core_name), (
-                f"Core tool '{core_name}' must NEVER be deferrable"
-            )
+
+        from tools.registry import registry
+
+        discover_builtin_tools()
+        second_class = set(_HERMES_CORE_TOOLS) - set(default_first_class_names())
+        assert second_class
+        for name in sorted(second_class):
+            entry = registry.get_entry(name)
+            if entry is not None and entry.first_class is True:
+                continue  # an explicit author pin (the connectors door) beats the whitelist
+            assert is_deferrable_tool_name(name), name
 
     def test_bridge_tools_never_defer(self):
         from tools.tool_search import is_deferrable_tool_name, BRIDGE_TOOL_NAMES
         for name in BRIDGE_TOOL_NAMES:
             assert not is_deferrable_tool_name(name)
 
-    def test_gui_surface_tools_never_defer(self):
-        """Session-gated GUI tools stay direct and stay off the global core list."""
+    def test_gui_surface_tools_are_second_class_and_scope_gated(self):
+        """Session-gated GUI tools are second-class when in scope; out of scope the
+        desktop-session reason still explains why tool_search cannot reach them."""
         from tools.registry import discover_builtin_tools, registry
-        from tools.tool_search import _DIRECT_SURFACE_TOOLSETS, is_deferrable_tool_name
+        from tools.tool_search import _DIRECT_SURFACE_TOOLSETS, is_deferrable_tool_name, out_of_scope_reason
         from toolsets import _HERMES_CORE_TOOLS
 
         discover_builtin_tools()
@@ -107,8 +148,9 @@ class TestClassification:
                    if ts in _DIRECT_SURFACE_TOOLSETS]
         assert surface
         for name in surface:
-            assert not is_deferrable_tool_name(name), name
+            assert is_deferrable_tool_name(name), name
             assert name not in _HERMES_CORE_TOOLS
+            assert out_of_scope_reason(name)
 
 
     def test_defer_override_restores_legacy_direct_gui(self):
@@ -127,10 +169,10 @@ class TestClassification:
         assert not assembled.activated
         assert {td["function"]["name"] for td in assembled.tool_defs} == names
 
-    def test_core_working_set_never_defers_even_with_mcp_active(self):
-        """The bridge activates for MCP, but working-set core tools (terminal,
-        files, memory...) stay direct — the deferral set is the CURATED list,
-        not all of core."""
+    def test_first_class_working_set_stays_and_the_rest_defers_with_mcp_active(self):
+        """The bridge activates for any second-class tool: the first-class working set
+        (terminal/read_file/...) stays direct while remaining core tools, GUI tools and
+        MCP tools are all behind tool_search."""
         from tools.registry import discover_builtin_tools, registry
         from tools.tool_search import (
             BRIDGE_TOOL_NAMES,
@@ -160,13 +202,24 @@ class TestClassification:
         names = {td["function"]["name"] for td in assembled.tool_defs}
 
         assert assembled.activated
-        assert mcp_name not in names
+        assert assembled.first_class_count == 1
         assert BRIDGE_TOOL_NAMES <= names
-        assert {"terminal", "memory"} <= names
-        # computer_use IS in the curated defer set → behind the bridge.
-        assert "computer_use" not in names
+        assert "terminal" in names
+        assert {"memory", "computer_use", mcp_name}.isdisjoint(names)
 
 
+
+    def test_compact_tool_signature(self):
+        from tools.tool_search_catalog import compact_tool_signature
+        td = _td("mcp_sp__issue", "Create a GitHub issue in a repository. More prose follows.",
+                 {"title": {"type": "string"}, "body": {"type": "string"},
+                  "repo": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}},
+                  "limit": {"type": "integer"}})
+        td["function"]["parameters"]["required"] = ["title", "repo"]
+        sig = compact_tool_signature(td)
+        assert sig.startswith("mcp_sp__issue(title: str, body?: str, repo: str, labels?: list[str], limit?: int) — ")
+        assert "Create a GitHub issue in a repository." in sig
+        assert len(sig.split(" — ", 1)[1]) <= 120
 
     def test_classify_keeps_unknown_in_visible(self):
         """A tool we can't classify stays visible — never silently dropped.
@@ -749,19 +802,23 @@ class TestDeferredCallSchemaProbe:
 
     def test_valid_tool_call_still_dispatches(self):
         import model_tools
+        from agent.tool_search_activation import activate
 
         self._register("mcp_probe_valid_op", "mcp-probe-valid")
+        activate("probe-valid", ["mcp_probe_valid_op"])
         result = json.loads(model_tools.handle_function_call(
             function_name="tool_call",
             function_args={"name": "mcp_probe_valid_op",
                            "arguments": {"document_id": "abc"}},
             enabled_toolsets=["mcp-probe-valid"],
+            session_id="probe-valid",
         ))
         assert result.get("ok") is True
         assert result.get("doc") == "abc"
 
     def test_invalid_enum_is_blocked_before_dispatch(self):
         import model_tools
+        from agent.tool_search_activation import activate
 
         calls = []
         name = "mcp_probe_enum_validation"
@@ -773,11 +830,12 @@ class TestDeferredCallSchemaProbe:
             },
             "required": ["priority"],
         }, calls)
-
+        activate("probe-enum", [name])
         result = json.loads(model_tools.handle_function_call(
             function_name="tool_call",
             function_args={"name": name, "arguments": {"priority": "urgent"}},
             enabled_toolsets=[toolset],
+            session_id="probe-enum",
         ))
 
         assert calls == []
@@ -834,6 +892,7 @@ class TestDeferredCallSchemaProbe:
 
     def test_coercible_arguments_validate_then_dispatch_repaired(self):
         import model_tools
+        from agent.tool_search_activation import activate
 
         calls = []
         name = "mcp_probe_coercion_validation"
@@ -843,11 +902,12 @@ class TestDeferredCallSchemaProbe:
             "properties": {"count": {"type": "integer"}},
             "required": ["count"],
         }, calls)
-
+        activate("probe-coerce", [name])
         result = json.loads(model_tools.handle_function_call(
             function_name="tool_call",
             function_args={"name": name, "arguments": {"count": "42"}},
             enabled_toolsets=[toolset],
+            session_id="probe-coerce",
         ))
 
         assert result["ok"] is True
@@ -855,6 +915,7 @@ class TestDeferredCallSchemaProbe:
 
     def test_nullable_extension_remains_accepted(self):
         import model_tools
+        from agent.tool_search_activation import activate
 
         calls = []
         name = "mcp_probe_nullable_validation"
@@ -864,11 +925,12 @@ class TestDeferredCallSchemaProbe:
             "properties": {"value": {"type": "string", "nullable": True}},
             "required": ["value"],
         }, calls)
-
+        activate("probe-nullable", [name])
         result = json.loads(model_tools.handle_function_call(
             function_name="tool_call",
             function_args={"name": name, "arguments": {"value": None}},
             enabled_toolsets=[toolset],
+            session_id="probe-nullable",
         ))
 
         assert result["ok"] is True
@@ -890,6 +952,7 @@ class TestDeferredCallSchemaProbe:
 
     def test_malformed_schema_fails_open(self):
         import model_tools
+        from agent.tool_search_activation import activate
 
         calls = []
         name = "mcp_probe_malformed_validation"
@@ -898,11 +961,12 @@ class TestDeferredCallSchemaProbe:
             "type": "object",
             "properties": {"value": {"type": "not-a-json-schema-type"}},
         }, calls)
-
+        activate("probe-malformed", [name])
         result = json.loads(model_tools.handle_function_call(
             function_name="tool_call",
             function_args={"name": name, "arguments": {"value": "kept"}},
             enabled_toolsets=[toolset],
+            session_id="probe-malformed",
         ))
 
         assert result["ok"] is True
@@ -921,3 +985,125 @@ class TestDeferredCallSchemaProbe:
         }, calls)
 
         assert validate_deferred_call_args(name, {"payload": {"anything": True}}) is None
+
+
+# ── WS-5: tool_search(names=...) batch load & one-shot compact bridge ──────────
+class TestNamesBatchAndOneshotBridge:
+    def test_tool_search_names_loads_schemas_and_activates_batch(self):
+        from agent.tool_search_activation import activated_names, reset_session_activation
+        from tools.tool_search import ToolSearchConfig, dispatch_tool_search
+
+        defs = [
+            _td("todo_list", "Manage the todo list",
+                {"action": {"type": "string"}, "items": {"type": "array"}}),
+            _td("web_search", "Search the web", {"query": {"type": "string"}}),
+            _td("terminal", "Run shell"),
+        ]
+        cfg = ToolSearchConfig.from_raw(
+            {"enabled": "on", "defer": ["todo_list", "web_search"], "first_class": ["terminal"]},
+            explicit_keys={"enabled", "defer", "first_class"},
+        )
+        session = "test-names-batch-session"
+        reset_session_activation(session)
+        payload = json.loads(dispatch_tool_search(
+            {"names": ["todo_list", "web_search"]}, current_tool_defs=defs,
+            config=cfg, session_key=session))
+        assert set(payload["tools"]) == {"todo_list", "web_search"}
+        assert payload["tools"]["todo_list"]["parameters"]["properties"]["action"]["type"] == "string"
+        assert set(payload["activated"]) == {"todo_list", "web_search"}
+        assert activated_names(session) >= {"todo_list", "web_search"}
+
+    @staticmethod
+    def _register_mcp(names):
+        from tools.registry import registry
+        defs = []
+        for name in names:
+            td = _td(name, "Deferred capability for bridge tests.",
+                     {"arg": {"type": "string", "description": "An argument."}})
+            registry.register(name=name, handler=lambda args, **kw: "{}",
+                              schema=td["function"], toolset="mcp-tsbridge")
+            defs.append(td)
+        return defs
+
+    def test_oneshot_assembly_uses_compact_names_listing_and_two_tool_bridge(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+        names = [f"mcp_tsbridge__op_{i}" for i in range(4)]
+        defs = [_td(n, "Core tool.") for n in ("terminal", "read_file", "write_file", "patch", "search_files")]
+        defs += self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on"})
+
+        monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+        interactive = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        inter_names = [t["function"]["name"] for t in interactive.tool_defs]
+        assert {"tool_search", "tool_describe", "tool_call"} <= set(inter_names)
+        assert interactive.listing_form == "full"
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        oneshot = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        bridge = [t for t in oneshot.tool_defs
+                  if t["function"]["name"] in ("tool_search", "tool_describe", "tool_call")]
+        assert [t["function"]["name"] for t in bridge] == ["tool_search", "tool_call"]
+        assert oneshot.listing_form == "names"
+        search = next(t for t in bridge if t["function"]["name"] == "tool_search")
+        text = search["function"]["description"]
+        assert ", ".join(names) in text  # comma-separated names, not bulleted descriptions
+        assert "Deferred capability for bridge tests." not in text
+        assert "names" in search["function"]["parameters"]["properties"]
+        bridge_chars = sum(len(json.dumps(t)) for t in bridge)
+        assert bridge_chars < 1600
+        inter_bridge_chars = sum(
+            len(json.dumps(t)) for t in interactive.tool_defs
+            if t["function"]["name"] in ("tool_search", "tool_describe", "tool_call"))
+        assert bridge_chars < inter_bridge_chars
+
+    def test_oneshot_disable_bridge_drops_the_bridge_entirely(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        names = [f"mcp_tsbridge_off__op_{i}" for i in range(3)]
+        defs = [_td("terminal", "Core tool."), _td("read_file", "Core tool.")]
+        defs += self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on", "oneshot_disable_bridge": True})
+        res = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        out_names = [t["function"]["name"] for t in res.tool_defs]
+        assert not res.activated
+        assert "tool_search" not in out_names and "tool_call" not in out_names
+        assert set(out_names) == {"terminal", "read_file"}
+
+    def test_oneshot_seven_tool_schema_budget(self, monkeypatch):
+        import json as _json
+        from tools.environments import shell_modes as sm
+        from tools.terminal_tool import (
+            _build_dynamic_terminal_description, oneshot_terminal_function,
+        )
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        posix_bash = "/usr/bin/bash"
+        probes = sm.ShellProbes(
+            is_windows=False, find_bash=lambda **_: posix_bash,
+            find_bash_posix=lambda: posix_bash, find_pwsh=lambda: None,
+            find_powershell=lambda: "",
+        )
+        dynamic = _build_dynamic_terminal_description(probes)
+        terminal_def = {"type": "function",
+                        "function": {"name": "terminal", **oneshot_terminal_function(dynamic)}}
+        defs = [terminal_def] + [
+            _td(n, "Core coding tool.") for n in ("read_file", "write_file", "patch", "search_files")
+        ] + self._register_mcp(["mcp_tsbudget__op_0"])
+        res = assemble_tool_defs(defs, context_length=200_000,
+                                 config=ToolSearchConfig.from_raw({"enabled": "on"}))
+        assert len(res.tool_defs) == 7
+        total = sum(len(_json.dumps(t)) for t in res.tool_defs)
+        assert total < 8000
+
+    def test_oneshot_listing_on_never_mentions_omitted_tool_describe(self, monkeypatch):
+        from tools.tool_search import ToolSearchConfig, assemble_tool_defs
+
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        names = [f"mcp_tslisting_on__op_{i}" for i in range(3)]
+        defs = [_td("terminal", "Core tool.")] + self._register_mcp(names)
+        cfg = ToolSearchConfig.from_raw({"enabled": "on", "listing": "on"})
+        res = assemble_tool_defs(defs, context_length=200_000, config=cfg)
+        search = next(t for t in res.tool_defs if t["function"]["name"] == "tool_search")
+        assert "tool_describe" not in search["function"]["description"]
+        assert not any(t["function"]["name"] == "tool_describe" for t in res.tool_defs)

@@ -3,11 +3,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tests.windows_child_env import child_env_allowlist
 
 
 def _probe(tmp_path, mode):
     root = Path(__file__).resolve().parents[2]
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = child_env_allowlist(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'), home=tmp_path)
     env['PYTHONPATH'] = str(root)
     result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/automation_peer.py'),
                              str(tmp_path), mode], env=env, cwd=root, stdin=subprocess.DEVNULL,

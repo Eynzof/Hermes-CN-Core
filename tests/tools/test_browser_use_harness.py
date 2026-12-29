@@ -61,7 +61,10 @@ def test_browser_exec_child_environment(tmp_path, monkeypatch):
     result = json.loads(bu.browser_exec("print('payload')", session="research", task_id="owner"))
     assert result["success"], result
     child = json.loads(child_view.read_text(encoding="utf-8"))
-    assert child["stdin"] == "print('payload')"
+    from tools.browser_use_compact import COMPACT_HELPERS_PREAMBLE
+
+    # The harness receives the compact perception helpers in front of the caller's script.
+    assert child["stdin"] == COMPACT_HELPERS_PREAMBLE + "print('payload')"
     for key in ("PYTHONHOME", "OPENAI_API_KEY", "BROWSERBASE_API_KEY", "_HERMES_BU_PRIVATE_BROWSER"):
         assert key not in child["env"]
     assert child["env"].get("PYTHONPATH") == bu._harness_site_dir()

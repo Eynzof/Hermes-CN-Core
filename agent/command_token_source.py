@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Optional
 
-from agent.credential_source import KEY_CMD
+lazy from agent.credential_source import KEY_CMD
 
 logger = logging.getLogger(__name__)
 

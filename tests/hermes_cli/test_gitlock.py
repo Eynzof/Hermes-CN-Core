@@ -410,6 +410,7 @@ def _status_blocked_on_a_fifo(repo: Path, *argv: str) -> subprocess.Popen:
     return proc
 
 
+@pytest.mark.platforms("posix")  # os.mkfifo: a FIFO has no Windows equivalent
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="ownership proof via /proc (Linux)")
 def test_a_killed_gits_index_lock_goes_at_once_and_a_live_ones_stays(repo: Path) -> None:
     """The next update must not die on the lock a killed one left (the age floor kept it for 10

@@ -139,6 +139,37 @@ def test_rearms_only_after_reclaimed_token_runway():
     assert rearmed is not regrown
 
 
+def test_explicit_rearm_runway_shrinks_the_hysteresis_for_a_oneshot_session():
+    """hermes_defection.md 2026-12-24 defect 4: T30 pruned once (33,022 -> 28,903), re-armed at
+    55,614 tokens and never pruned again (10 requests above 30K). An explicit rearm runway — the 8K
+    one-shot default — lets the next commit land after 8K of regrowth instead of a trigger-sized one."""
+    c = _compressor(
+        proactive_prune_tokens=48_000,
+        proactive_prune_min_result_chars=8_000,
+        proactive_prune_rearm_tokens=8_000,
+    )
+    msgs = _build(8, big_indices={0, 1, 2, 6, 7})
+    before = sum(map(_estimate_msg_budget_tokens, msgs))
+    first, n1 = c.prune_tool_results_only(msgs, current_tokens=120_000)
+    assert n1 >= 3
+    reclaimed = before - sum(map(_estimate_msg_budget_tokens, first))
+    expected_rearm = sum(map(_estimate_msg_budget_tokens, first)) + max(reclaimed, 8_000)
+    assert c._proactive_prune_rearm_tokens == expected_rearm
+    assert c._proactive_prune_rearm_tokens < sum(map(_estimate_msg_budget_tokens, first)) + 48_000
+
+    grown = first + [
+        _assistant_call("call_8"),
+        _tool_msg("call_8", "ok"),
+        _assistant_call("call_9"),
+        _tool_msg("call_9", "ok"),
+    ]
+    missing = expected_rearm - sum(map(_estimate_msg_budget_tokens, grown))
+    if missing > 0:
+        grown = grown + [{"role": "user", "content": "x" * (missing * 4)}]
+    rearmed, n2 = c.prune_tool_results_only(grown, current_tokens=c.threshold_tokens - 1)
+    assert n2 >= 2 and rearmed is not grown
+
+
 def test_successful_full_compression_resets_proactive_runway():
     """A full compression establishes a fresh cache boundary and baseline."""
     c = _compressor(

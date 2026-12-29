@@ -19,6 +19,7 @@ import subprocess
 
 import pytest
 
+from tests.shells import bash
 from tools.file_operations import ShellFileOperations
 
 # Big enough to prove containment, small enough to keep the test fast.
@@ -36,7 +37,7 @@ class RecordingEnv:
 
     def execute(self, command, timeout=60, **kwargs):
         proc = subprocess.run(
-            ["bash", "-c", command],
+            [bash(), "-c", command],
             capture_output=True, text=True, errors="replace",
             timeout=timeout + 30,
             check=False,

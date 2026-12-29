@@ -21,8 +21,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from agent.errors import EmptyStreamError
-from agent.tool_history_as_text import tool_history_for_request
+lazy from agent.errors import EmptyStreamError
+lazy from agent.tool_history_as_text import tool_history_for_request
 
 logger = logging.getLogger(__name__)
 

@@ -51,7 +51,10 @@ def _dead_pid() -> int:
 def test_only_a_disabled_shipped_builtin_is_reported(monkeypatch):
     monkeypatch.setattr("tools.skill_provenance.is_background_review", lambda: False)
     route = {"model": "m", "provider": "openrouter"}
-    agent = SimpleNamespace(_delegate_depth=0)
+    # browser_exec is deferred behind tool_search by default, which counts as reachable (see
+    # test_deferred_builtins_and_cron_narrowing_are_not_unavailable); a session whose toolsets do
+    # not include it is where the shipped built-in is genuinely unavailable.
+    agent = SimpleNamespace(_delegate_depth=0, enabled_toolsets=["file", "terminal"], disabled_toolsets=None)
     fields = signals.tool_unavailable_fields(agent, "browser_exec", "unknown_tool", route)
     assert fields == {"model": "m", "provider": "openrouter", "tool_name": "browser_exec"}
     assert contract.counter_dimensions_are_valid(contract.TOOL_UNAVAILABLE_METRIC, fields)
@@ -82,7 +85,8 @@ def test_turn_validation_reports_disabled_builtin_once_and_unknown_names_never(m
 
     monkeypatch.setattr("tools.skill_provenance.is_background_review", lambda: False)
     agent = SimpleNamespace(provider="openrouter", model="anthropic/claude-sonnet-4", valid_tool_names={"memory"},
-                            tools=[], _delegate_depth=0)
+                            tools=[], _delegate_depth=0, enabled_toolsets=["file", "terminal"],
+                            disabled_toolsets=None)
     calls = [SimpleNamespace(function=SimpleNamespace(name=n, arguments="{}"))
              for n in ("browser_exec", "memory", "my_plugin_tool")]
     record_tool_call_quality(agent, calls, set())

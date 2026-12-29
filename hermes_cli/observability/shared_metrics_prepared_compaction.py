@@ -42,6 +42,10 @@ def prepare_ahead_state(config: Any) -> str:
 
     compression = config.get("compression") if isinstance(config, dict) else None
     value = compression.get("prepare_ahead") if isinstance(compression, dict) else None
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "on"
+    if value is None:
+        return "on"  # default is "auto"
     return "on" if is_truthy_value(value, default=False) else "off"
 
 

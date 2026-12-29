@@ -29,11 +29,19 @@ def _write_portable_app_plugin(root: Path, app: Path, os_key: str | None = None)
     from hermes_cli.agent_plugins import MCP_SCHEMA_V1, PLUGIN_SCHEMA_V1
     from hermes_platform.host.facts import os_family
 
+    home_os = os_family()
+    declared_os = os_key or home_os
+    # The manifest validator checks every entry with THAT platform's rules: a Windows temp path
+    # is not an absolute path on linux, so a foreign-OS entry needs a path native to it.
+    foreign_location = {"linux": "/opt/example-app", "darwin": "/Applications/Example.app",
+                        "win32": "C:/Example/app.exe"}
+    location = str(app) if declared_os == home_os else foreign_location[declared_os]
+
     (root / "plugin.json").write_text(json.dumps({
         "$schema": PLUGIN_SCHEMA_V1,
         "name": "example-plugin",
         "extensions": {"com.nousresearch.hermes": {"servers": {"worker": {
-            "app": {os_key or os_family(): {"presence": "executable", "location": str(app)}},
+            "app": {declared_os: {"presence": "executable", "location": location}},
             "requires": {"app": True},
         }}}},
     }), encoding="utf-8")

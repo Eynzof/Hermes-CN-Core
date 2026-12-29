@@ -5,7 +5,8 @@
     "properties": {
       "context": {
         "default": 0,
-        "description": "Content search only: lines of context before and after each match.",
+        "description": "Content search only: lines of context before and after each match (default: 0, max: 5; use read_file for larger blocks).",
+        "maximum": 5,
         "type": "integer"
       },
       "file_glob": {

@@ -60,11 +60,15 @@ def _text_response(text):
 def loop_agent(monkeypatch):
     from run_agent import AIAgent
 
-    with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
-        patch("agent.process_bootstrap.OpenAI"),
-    ):
+    # The no-tools stub must hold for the WHOLE test: a between-turn MCP refresh resolves
+    # model_tools.get_tool_definitions again, and a real stock list there would freeze into the
+    # window snapshot and stage a "tools changed" note on the next human message.
+    monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: [])
+    monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *a, **k: {})
+    # ... and the post-build tools the refresh re-injects only look "new" because the stub above
+    # empties the built list; that delta note is not what this notification-loop test is about.
+    monkeypatch.setattr("agent.mcp_tools_delta.stage_tools_index_note", lambda *a, **k: False)
+    with patch("agent.process_bootstrap.OpenAI"):
         agent = AIAgent(
             api_key="test-key-1234567890",
             base_url="https://openrouter.ai/api/v1",

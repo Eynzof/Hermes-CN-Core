@@ -11,11 +11,11 @@ import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from agent import chat_completion_wait_notice as wn
-from agent.process_transport import is_local_server
-from agent.proxy_bypass import is_loopback_host
-from agent.sleep_clock import SleepWatch
-from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
+lazy from agent import chat_completion_wait_notice as wn
+lazy from agent.process_transport import is_local_server
+lazy from agent.proxy_bypass import is_loopback_host
+lazy from agent.sleep_clock import SleepWatch
+lazy from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
 logger = logging.getLogger(__name__)
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.

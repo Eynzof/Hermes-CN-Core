@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -65,7 +66,9 @@ def test_desktop_publishes_final_commands_before_wait_and_runs_in_order(tmp_path
         source.write_text("input")
         calls[:0] = [SimpleNamespace(id=f"read-{i}", type="function", function=SimpleNamespace(
             name="read_file", arguments=json.dumps({"path": str(source)}))) for i in range(read_count)]
-    commands = {"original-first": f"rm -rf absent-first; cd '{nested}'", "original-second": "rm -rf absent-second; pwd"}
+    # `pwd` rides along with the `cd`: a Windows local shell does not keep cwd across terminal
+    # calls, and this test is about ordering, not cwd persistence.
+    commands = {"original-first": f"rm -rf absent-first; cd '{nested.as_posix()}'; pwd", "original-second": "rm -rf absent-second; pwd"}
     policy = []
     executed = []
     flushed = []
@@ -140,8 +143,9 @@ def test_desktop_publishes_final_commands_before_wait_and_runs_in_order(tmp_path
             # there), whose ``pwd`` prints the MSYS form ``/c/Users/...``; cmd/PowerShell print
             # ``C:\Users\...``. Assert the cwd reached the output in either rendering, with the
             # drive prefix/case normalised away.
-            output = json.loads(messages[-1]["content"])["output"].replace("\\", "/")
-            assert str(nested).replace("\\", "/").split(":/", 1)[-1] in output
+            outputs = [json.loads(m["content"])["output"].replace("\\", "/") for m in messages[-2:]]
+            output = "\n".join(outputs)
+            assert "/".join(Path(nested).parts[-3:]) in output
             assert approval.list_gateway_approvals(key) == []
         finally:
             agent.interrupt("test cleanup")

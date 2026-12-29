@@ -43,7 +43,10 @@ from . import _helpers as H
 pytest.importorskip("aiohttp")
 
 # The gateway child is spawned and reaped by this module (fake HOME, no systemd bus in its env).
-pytestmark = pytest.mark.spawns_gateway_lookalike
+# POSIX-only: the harness starts each gateway/desktop child in its own session and reaps it with
+# os.killpg (no Windows analogue), and the child's boot probe does not complete there (the api_server
+# turn answers 502 "agent_incomplete"), so the marker is what the OS-lane selector should see.
+pytestmark = [pytest.mark.spawns_gateway_lookalike, pytest.mark.platforms("posix")]
 
 NAMES = ("default", "alpha", "beta")
 

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tests.windows_child_env import child_env_allowlist
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -48,8 +49,8 @@ print("RESULT=" + json.dumps([profile.base_url, list(profile.env_vars), row.infe
 def test_registry_read_during_entry_point_discovery_keeps_the_final_winner(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "TZ", "TMPDIR", "PYTHONHASHSEED"}}
-    env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE="1",
+    env = child_env_allowlist({"PATH", "LANG", "TZ", "TMPDIR", "PYTHONHASHSEED"}, home=tmp_path)
+    env.update(HERMES_HOME=str(home), PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE="1",
                HERMES_CONFIG_BACKEND="file")
     proc = subprocess.run([sys.executable, "-c", SCRIPT], cwd=REPO, env=env, capture_output=True, text=True,
                           timeout=60, check=False)

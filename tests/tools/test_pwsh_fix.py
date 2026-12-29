@@ -109,7 +109,7 @@ NAIVE_REJECTED_RUN_CLEAN: list[tuple[str, str]] = [
     pytest.param(
         'cmd /c echo --% "hello world',
         '"hello world',
-        marks=pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe is Windows-only"),
+        marks=pytest.mark.platforms("windows"),
     ),
     ('Write-Output ("a" + \'b"\')', 'ab"'),
 ]
@@ -238,7 +238,7 @@ class TestFixPwshCommandWrapperSafety:
             pytest.param(
                 "cmd /c echo --% foo",
                 "foo",
-                marks=pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe is Windows-only"),
+                marks=pytest.mark.platforms("windows"),
             ),
             ('Write-Output ok # " done', "ok"),
         ],

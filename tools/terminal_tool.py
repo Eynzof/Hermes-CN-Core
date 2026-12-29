@@ -19,13 +19,9 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 ``terminal_tool_result`` (foreground result post-processing).
 """
 
-from tools.terminal_description import _build_dynamic_terminal_description
-
-import functools
 import json
 import logging
 import os
-import platform
 import sys
 import time
 import threading
@@ -57,7 +53,7 @@ from tools.terminal_tool_config import (
     _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
     _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
     _in_sandbox_home, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
-    translate_mounted_host_path,
+    token_kill_config_enabled, translate_mounted_host_path,
 )
 from tools.terminal_tool_backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
@@ -65,26 +61,6 @@ from tools.terminal_tool_backends import (
 )
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
 from tools.tool_backend_helpers import coerce_modal_mode, managed_nous_tools_enabled
-
-
-def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
-    """Parse a module-level numeric env var; a malformed value must never make
-    the module unloadable at import time (CLI, ACP, tests, tool discovery)."""
-    raw = os.getenv(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        return converter(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            "Invalid value for %s: %r (expected %s). Falling back to %r.",
-            name, raw, type_label, default,
-        )
-        return default
-
-
-# Hard cap on foreground timeout; override via TERMINAL_MAX_FOREGROUND_TIMEOUT env var.
-FOREGROUND_MAX_TIMEOUT = _safe_parse_import_env("TERMINAL_MAX_FOREGROUND_TIMEOUT", 600, int, "integer")
 
 
 # Approval / sudo-prompt UI callbacks (CLI registers prompt_toolkit-aware
@@ -184,28 +160,24 @@ def _check_all_guards(command: str, env_type: str,
 from tools.environments.base import EnvironmentConnectionError
 
 
-# Tool description for LLM
-# [CN-fork] P-058: the first sentence is the anchor ``_build_dynamic_terminal_description``
-# rewrites to the shell the terminal actually runs (git-bash / pwsh / powershell); upstream's
-# "stated in your environment section" sentence is kept verbatim behind it. The pager hint is
-# the second anchor (PowerShell gets "Out-Host -Paging").
-TERMINAL_TOOL_DESCRIPTION = """Execute shell commands on a Linux environment. The host OS, shell, and terminal backend are stated in your environment section — write commands for THAT platform. The working directory, files and exported variables persist between calls: activate a virtualenv or export once, not before every command.
+from tools.terminal_tool_schema import (
+    FOREGROUND_MAX_TIMEOUT, TERMINAL_SCHEMA, TERMINAL_TOOL_DESCRIPTION,
+)
 
-Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), sed/awk (use patch), or echo/heredoc file creation (use write_file). Reserve terminal for: builds, installs, git, processes, scripts, network, package managers — anything that needs a shell. Output is auto-truncated with the full text saved to a file — never pipe through tail/head to shorten it.
-Foreground (default): returns INSTANTLY when the command finishes, even with a high timeout — set timeout generously for long builds and fixed waits.
-Background: set background=true (returns a session_id) only for commands that must keep running independently after this tool call returns; add notify=true for bounded tasks, leave silent only for servers/daemons that never exit. Do not start sleep, timers, cooldowns, delays, or polling loops with background=true — to wait a fixed time, run the wait as a normal foreground command with a high enough timeout. After starting a server, verify readiness with a health check in a separate call (no blind sleep loops); manage with process_manage(action="poll"/"wait").
-Working directory: use 'workdir' for per-command cwd; when a command changes the session cwd (cd, pushd), trust the result's "cwd" field instead of prefixing every command with 'cd'.
-PTY: pty=true + background=true for interactive CLIs (they hang without a terminal); drive them with process_manage write/submit. Local backend only. Pipe git output to cat if it might page.
-Persist: background=true, persist_on_release=true keeps the job alive across agent lifecycle cleanup (session end, /new, compression, error recovery, stop-on-max-iterations). Use ONLY for long-running jobs the user explicitly wants to outlive the conversation; the user can still stop it on purpose.
-"""
+# [CN-fork] P-058/P-073/P-075: the logic lives in `tools/terminal_tool_shell_mode` (one
+# topical sibling); re-exported so `tools.terminal_tool.<name>` stays the import/patch target.
+from tools.terminal_tool_shell_mode import (
+    SHELL_PROPERTY,
+    build_dynamic_description as _build_dynamic_terminal_description,
+    detect_shell_for_description as _detect_shell_for_description,
+    interactive_shell_command as _interactive_shell_command,
+    resolve_shell_mode as _resolve_shell_mode,
+    shell_probes as _shell_probes,
+    shell_result_fields as _shell_result_fields,
+)
 
-
-# [CN-fork] P-058: shell-aware tool description. Upstream states the host OS, shell and
-# backend in the environment section; the fork additionally rewrites the platform sentence
-# and the forbidden-command examples to the shell the terminal actually runs
-# (git-bash → pwsh → powershell), so the model never emits PowerShell cmdlets into a
-# git-bash session (or POSIX syntax into PowerShell).
-
+# Kept addressable for callers/tests that probe the description (the facade contract).
+_SHELL_MODE_FACADE = (_detect_shell_for_description, _shell_probes)
 
 
 # Environment lifecycle state.
@@ -957,11 +929,13 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_port": _parse_env_var("TERMINAL_SSH_PORT", "22"),
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
         # Exported env carries across commands (cwd always does). SSH follows
-        # terminal.persistent_shell; local has its own knob. Both default on.
+        # terminal.persistent_shell (default on). Local defaults OFF: each command
+        # starts from the login snapshot so an `export` never poisons the next call
+        # (and .bashrc functions survive); opt in with terminal.local_persistent / true.
         "ssh_persistent": _tenv_bool(
             "TERMINAL_SSH_PERSISTENT", _tenv("TERMINAL_PERSISTENT_SHELL", "true"),
         ),
-        "local_persistent": _tenv_bool("TERMINAL_LOCAL_PERSISTENT", "true"),
+        "local_persistent": _tenv_bool("TERMINAL_LOCAL_PERSISTENT", "false"),
         # Container resources (MB); ignored for local/ssh.
         "container_cpu": container_cpu,
         "container_memory": container_memory,
@@ -1163,12 +1137,8 @@ def _resolve_command_cwd(
 
 
 from tools.terminal_sessions import (
-    _normalize_terminal_mode, _interactive_shell_command, _continue_background_session,
+    _normalize_terminal_mode, _continue_background_session,
 )
-
-
-
-
 
 
 def _error_json(error: str, *, exit_code: int = -1, status: Optional[str] = None, **extra) -> str:
@@ -1280,6 +1250,10 @@ class _ExecPlan:
     # Set when a foreground `cmd &` (the trailing `&` its only backgrounding) is run as
     # terminal(command="cmd", background=true) instead of being refused: the command to run.
     auto_background_command: Optional[str] = None
+    # [CN-fork] P-073/P-075: the mode this call runs under ("bash"/"pwsh"; None = the
+    # environment's own), and the shell `auto` picked on a two-shell host (the result names it).
+    shell_mode: Optional[str] = None
+    shell_notice: Optional[str] = None
 
 
 _PROMOTED_NOTE = (
@@ -1294,7 +1268,7 @@ def _plan_execution(
     command: Any, *, task_id: Optional[str], timeout: Optional[int],
     background: bool, _host_local: bool,
     interactive: bool = False, promote_on_timeout: bool = False,
-    wait_for_pattern: Optional[str] = None,
+    wait_for_pattern: Optional[str] = None, shell: Optional[str] = None,
 ) -> _ExecPlan:
     """Resolve backend, env-cache key, image, cwd and timeout for one call.
 
@@ -1400,6 +1374,7 @@ def _plan_execution(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
+                  **_resolve_shell_mode(shell, env_type, command).plan_fields(),
     )
 
 
@@ -1475,16 +1450,17 @@ def _yield_kwargs(command: str, **ctx) -> dict:
     return {"yield_handler": handler} if handler is not None else {}
 
 
-def _merge_result_metadata(result_json: str, **fields) -> str:
-    """[CN-fork] P-061: attach result metadata (elapsed_seconds, wait_matched, cwd,
-    original_path) to a finalized terminal result; anything None is skipped, and a
-    non-dict payload or an error envelope is returned unchanged."""
+def _merge_result_metadata(result_json: str, plan=None, **fields) -> str:
+    """[CN-fork] P-061/P-075: attach result metadata (elapsed_seconds, wait_matched, cwd,
+    original_path, and the shell `auto` picked) to a finalized terminal result; anything
+    None is skipped, and a non-dict payload or an error envelope is returned unchanged."""
     try:
         data = json.loads(result_json)
     except (TypeError, ValueError):
         return result_json
     if not isinstance(data, dict) or data.get("error"):
         return result_json
+    fields.update(_shell_result_fields(plan))
     for key, value in fields.items():
         if value is not None:
             data[key] = value
@@ -1497,14 +1473,12 @@ def _run_foreground(
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
     metered: bool = True,
     promote_on_timeout: bool = False, wait_for_pattern: Optional[str] = None,
-    token_kill: bool = True, max_lines: Optional[int] = None,
+    token_kill: bool = False, max_lines: Optional[int] = None,
     tool_call_id: Optional[str] = None,
 ) -> str:
-    """Execute in the foreground with retry on transient errors, then finalize. ``metered``
-    is False for Hermes' own control-plane commands (``_host_local``)."""
-    from hermes_cli.observability.shared_metrics_harness import record_terminal_outcome
     """Execute in the foreground with retry on transient errors, then finalize.
 
+    ``metered`` is False for Hermes' own control-plane commands (``_host_local``).
     [CN-fork] P-061: ``promote_on_timeout`` / ``wait_for_pattern`` (local backend)
     prepare an unregistered registry session up front and stream the live output
     into it, so a still-running process is ADOPTED at the timeout (or on the
@@ -1513,6 +1487,7 @@ def _run_foreground(
     live-output sink (P-054), and ``token_kill`` / ``max_lines`` drive the rtk
     post-processing pipeline (P-049).
     """
+    from hermes_cli.observability.shared_metrics_harness import record_terminal_outcome
     max_retries = 3
     env_type, eff, effective_timeout = plan.env_type, plan.effective_task_id, plan.effective_timeout
     started = time.monotonic()
@@ -1581,9 +1556,13 @@ def _run_foreground(
             # internal env.execute() consumers stay unbounded.
             execute_kwargs = dict(
                 timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
-                **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
-                                task_id=task_id, session_key=session_key),
-            )
+                  **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+                                  task_id=task_id, session_key=session_key),
+              )
+            # [CN-fork] P-073: the per-call shell mode reaches the local
+            # backend only; other backends have no host shell to switch.
+            if plan.shell_mode and env_type == "local":
+                execute_kwargs["shell_mode"] = plan.shell_mode
             # [CN-fork] P-061/P-054: live-output hooks (registry warm-up + the
             # tool_call_id-keyed desktop output sink).
             if adopt_session is not None:
@@ -1674,9 +1653,10 @@ def _run_foreground(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
+        workspace_root=str(plan.config.get("cwd") or plan.cwd or ""),
     )
     return _merge_result_metadata(
-        finalized,
+        finalized, plan=plan,
         elapsed_seconds=round(time.monotonic() - started, 2),
         wait_matched=(bool(result.get("pattern_matched")) if wait_for_pattern else None),
         original_path=(post_result.original_path if post_result else None),
@@ -1700,7 +1680,8 @@ def _pre_exec_block(
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
+    then the dangerous-workdir check, then the self-repo guard (local only),
+    then the argument precheck (a command that cannot work as written).
     """
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
@@ -1718,6 +1699,13 @@ def _pre_exec_block(
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
+    # Argument precheck (P-095): refuse commands that are broken before the shell runs them and
+    # name the corrected form, instead of spending a round trip on a predictable failure.
+    from tools.terminal_precheck import precheck_command
+    problem = precheck_command(command, workdir=workdir, cwd=cwd, env_type=env_type)
+    if problem:
+        logger.info("Terminal command precheck rejected: %s", _safe_command_preview(command))
+        raise _Rejected(_error_json(problem, status="error"))
 
 
 _PTY_DISABLED_REASON = (
@@ -1764,7 +1752,7 @@ def terminal_tool(
     _completion_output_chars: int = 0,
     heartbeat: int = 0,
     persist_on_release: bool = False,
-    token_kill: bool = True,
+    token_kill: Optional[bool] = None,
     max_lines: Optional[int] = None,
     tool_call_id: Optional[str] = None,
     mode: Optional[str] = None,
@@ -1773,6 +1761,7 @@ def terminal_tool(
     wait_for_pattern: Optional[str] = None,
     inactivity_timeout: Optional[int] = None,
     process_id: Optional[str] = None,
+    shell: Optional[str] = None,
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
@@ -1820,12 +1809,13 @@ def terminal_tool(
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     plan = None
     try:
+        token_kill = token_kill_config_enabled() if token_kill is None else token_kill
         # [CN-fork] P-061: kimi-style mode aliases + interactive sessions.
         if mode:
             background, interactive = _normalize_terminal_mode(mode, interactive, background)
         # Interactive mode may omit `command` — default to a persistent shell.
         if command is None and interactive:
-            command = _interactive_shell_command()
+            command = _interactive_shell_command(shell)
         if interactive:
             # Persistent shell/REPL: force background + PTY so stdin stays open
             # for later continuation (terminal(command=..., process_id=<session_id>)).
@@ -1846,7 +1836,7 @@ def terminal_tool(
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
             interactive=interactive, promote_on_timeout=promote_on_timeout,
-            wait_for_pattern=wait_for_pattern,
+            wait_for_pattern=wait_for_pattern, shell=shell,
         )
         auto_bg = getattr(plan, "auto_background_command", None)
         if auto_bg is not None:
@@ -1925,13 +1915,14 @@ def terminal_tool(
                     heartbeat_seconds=heartbeat,
                     persist_on_release=persist_on_release,
                     auto_backgrounded=auto_bg is not None and plan.promoted_from_foreground_timeout is None,
+                    shell_mode=plan.shell_mode,
                 )
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
                 # [CN-fork] P-058: report the background session's working directory
                 # (the shell's resolved cwd) so later calls don't have to re-prefix `cd`.
                 return _metered(None if _host_local else plan, _merge_result_metadata(
-                    result, cwd=_resolve_command_cwd(
+                    result, plan=plan, cwd=_resolve_command_cwd(
                         workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
                     ),
                 ))
@@ -1965,92 +1956,6 @@ def check_terminal_requirements() -> bool:
 
 
 from tools.registry import registry
-
-TERMINAL_SCHEMA = {
-    "name": "terminal",
-    "description": TERMINAL_TOOL_DESCRIPTION,
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "command": {
-                "type": "string",
-                "description": "The shell command to execute. Optional when mode='interactive' (defaults to a persistent shell session)."
-            },
-            # --- [CN-fork] P-061: mode / interactive / session continuation ---
-            "mode": {
-                "type": "string",
-                "enum": ["run", "execute", "foreground", "background", "interactive"],
-                "description": "Execution mode: 'run'/'execute'/'foreground' (default, blocks until done), 'background' (== background=true, returns a session_id), 'interactive' (start a persistent shell/REPL session you continue later via process_id). Overrides `background` when set."
-            },
-            "interactive": {
-                "type": "boolean",
-                "description": "Start a persistent interactive shell/REPL (local backend, PTY). Equivalent to mode='interactive'. Continue it later with terminal(command=..., process_id=<session_id>).",
-                "default": False
-            },
-            "process_id": {
-                "type": "string",
-                "description": "Continue an existing background process (session_id from terminal background or process(action='list')): send `command` to its stdin and wait for its NEW output (kimi-style session continuation). Requires the process to accept stdin (PTY/pipe)."
-            },
-            "background": {
-                "type": "boolean",
-                "description": "Only for commands that must keep running after this call returns; returns a session_id.",
-                "default": False
-            },
-            "timeout": {
-                "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
-                "minimum": 1
-            },
-            "workdir": {
-                "type": "string",
-                "description": "Absolute working directory for this command only."
-            },
-            # --- [CN-fork] P-061: foreground timeout / pattern promotion ---
-            "promote_on_timeout": {
-                "type": "boolean",
-                "description": "Foreground only (local backend): if the command exceeds `timeout`, DON'T kill it — keep it running and return a background session_id you can poll/wait/log/kill. Long work is never lost. Also enables wait_for_pattern early-return.",
-                "default": False
-            },
-            "wait_for_pattern": {
-                "type": "string",
-                "description": "Regex. With promote_on_timeout=true (foreground): return as soon as it appears in output; the process keeps running as a background session. With process_id (continuation): wait for new output matching this regex. Use for server-readiness signals instead of polling."
-            },
-            "inactivity_timeout": {
-                "type": "integer",
-                "description": "Seconds of output silence before a wait returns early with partial output (process_id continuation waits; default 120 when wait_for_pattern is set).",
-                "minimum": 1
-            },
-            "pty": {
-                "type": "boolean",
-                "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
-                "default": False
-            },
-            "notify": {
-                "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons.",
-                "anyOf": [
-                    {"type": "boolean"},
-                    {"type": "array", "items": {"type": "string"}}
-                ]
-            },
-            "heartbeat": {
-                "type": "integer",
-                "minimum": 0,
-                "default": 0,
-                "description": "With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off.",
-            },
-            "persist_on_release": {
-                "type": "boolean",
-                "default": False,
-                "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."
-            }
-            # Legacy aliases (unadvertised, still accepted): notify_on_complete
-            # (bool) and watch_patterns (list). notify=true|[...] maps onto
-            # them in the dispatch wrapper; explicit notify wins on conflict.
-        },
-        "required": ["command"]
-    }
-}
-
 
 def _handle_terminal(args, **kw):
     from agent.terminal_approval_batch import validate_prepared_terminal
@@ -2132,14 +2037,35 @@ def _handle_terminal(args, **kw):
         watch_patterns=watch_patterns,
         heartbeat=heartbeat,
         persist_on_release=persist_on_release,
-        token_kill=args.get("token_kill", True),
+        token_kill=args.get("token_kill"),
         max_lines=args.get("max_lines"),
         tool_call_id=kw.get("tool_call_id"),
         promote_on_timeout=args.get("promote_on_timeout", False),
         wait_for_pattern=args.get("wait_for_pattern"),
         inactivity_timeout=args.get("inactivity_timeout"),
         process_id=args.get("process_id"),
+        shell=args.get("shell"),
     )
+
+
+# [CN-fork] P-090: parameters that only matter in a long-lived interactive session; stripped
+# from the one-shot schema (still accepted through compat_args in _handle_terminal).
+_ONESHOT_STRIPPED_TERMINAL_PARAMS = frozenset({
+    "mode", "interactive", "process_id", "promote_on_timeout", "wait_for_pattern",
+    "inactivity_timeout", "pty", "notify", "heartbeat", "persist_on_release",
+})
+
+
+def oneshot_terminal_function(function: dict[str, Any]) -> dict[str, Any]:
+    """A built ``terminal`` definition minus daemon/PTY/interactive params, for a one-shot
+    session (agent/oneshot_footprint.py). Keeps the 5 core coding properties: command,
+    shell, workdir, timeout, background. The handler still accepts the stripped arguments."""
+    params = function.get("parameters") or {}
+    properties = params.get("properties") or {}
+    kept = {k: v for k, v in properties.items() if k not in _ONESHOT_STRIPPED_TERMINAL_PARAMS}
+    description = function.get("description") or ""
+    description = description.replace(" pty/notify/heartbeat/persist_on_release need background=true.", "")
+    return {**function, "description": description, "parameters": {**params, "properties": kept}}
 
 
 registry.register(
@@ -2153,5 +2079,11 @@ registry.register(
     # [CN-fork] P-058: the description follows the shell the terminal will run in.
     dynamic_schema_overrides=_build_dynamic_terminal_description,
     # ``code`` is the wrong-tool guard (points at execute_code); the other two are the legacy notify interface.
-    compat_args=("code", "notify_on_complete", "watch_patterns", "token_kill", "max_lines"),
+    compat_args=(
+        "code", "notify_on_complete", "watch_patterns", "token_kill", "max_lines",
+        # [CN-fork] P-090: long-lived/daemon params stripped from the one-shot schema
+        # but always accepted (oneshot_terminal_function / _handle_terminal).
+        "mode", "interactive", "process_id", "promote_on_timeout", "wait_for_pattern",
+        "inactivity_timeout", "pty", "notify", "heartbeat", "persist_on_release",
+    ),
 )

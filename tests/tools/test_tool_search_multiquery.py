@@ -446,7 +446,9 @@ class TestBatchedDescribe:
         assert "terminal" in result["not_found"]
         assert "errors" not in result
 
-    def test_registered_direct_surface_name_keeps_exact_error(self):
+    def test_registered_desktop_surface_tool_is_second_class(self):
+        """GUI/desktop-surface tools are second-class now (no 'never defer' exemption):
+        tool_describe returns their schema and marks them second-class."""
         from tools.tool_search import ToolSearchConfig, dispatch_tool_describe
 
         name = "mq_desktop_direct_action"
@@ -457,7 +459,7 @@ class TestBatchedDescribe:
             config=ToolSearchConfig.from_raw({}),
         ))
 
-        assert result["errors"][name]
+        assert result["tools"][name]["tier"] == "second_class"
         assert name not in result.get("not_found", [])
 
     def test_registry_lookup_failure_is_not_found(self, monkeypatch):
@@ -531,8 +533,9 @@ class TestConfigAndSchema:
 
         schemas = {s["function"]["name"]: s["function"] for s in bridge_tool_schemas(3)}
         search_params = schemas["tool_search"]["parameters"]
-        assert search_params["required"] == ["queries"]
+        assert search_params["required"] == []
         assert search_params["properties"]["queries"]["type"] == "array"
+        assert search_params["properties"]["exact_name"]["type"] == "string"
         describe_params = schemas["tool_describe"]["parameters"]
         assert describe_params["required"] == ["names"]
         assert describe_params["properties"]["names"]["type"] == "array"

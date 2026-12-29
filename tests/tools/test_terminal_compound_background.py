@@ -19,6 +19,10 @@ import pytest
 
 from tools.terminal_tool_sudo import _rewrite_compound_background as rewrite
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 class TestRewrites:
     """Commands that trigger the subshell-wait bug MUST be rewritten."""
@@ -185,7 +189,7 @@ class TestRewriteIsValidBash:
     def test_rewrite_parses(self, command):
         rewritten = rewrite(command)
         result = subprocess.run(
-            ["bash", "-n", "-c", rewritten],
+            [_BASH, "-n", "-c", rewritten],
             capture_output=True,
             text=True,
             check=False,
@@ -198,7 +202,7 @@ class TestRewriteIsValidBash:
         # End-to-end: the command after the backgrounded compound must run.
         rewritten = rewrite("echo first && true & echo SECOND_RAN")
         result = subprocess.run(
-            ["bash", "-c", rewritten], capture_output=True, text=True,
+            [_BASH, "-c", rewritten], capture_output=True, text=True,
             check=False,
         )
         assert result.returncode == 0

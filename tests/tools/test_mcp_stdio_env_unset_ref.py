@@ -1,15 +1,24 @@
 """Stdio MCP launch env: an env entry rendered from one unset ``${VAR}`` counts as absent."""
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
+
+from tests.windows_child_env import windows_home_env
 
 USER_ENV = {"OPT_DIR": "${OPT_DIR}", "OPT_ENV": "${env:OPT_ENV}", "EMPTY": "${EMPTY}", "SET_DIR": "${SET_DIR}",
             "PARTIAL": "${OPT_DIR}/bin", "PLAIN": "x", "XDG_CONFIG_HOME": "${OPT_CONFIG_HOME}",
             "TERM": "${OPT_TERM}", "RESOLVED_LITERAL": "${ACTUAL_LITERAL}"}
 PARENT = {"PATH": "/usr/bin:/bin", "TERM": "parent-term", "XDG_CONFIG_HOME": "/parent/config", "SET_DIR": "/opt/set",
           "EMPTY": "", "ACTUAL_LITERAL": "${STILL_UNSET}"}
+if os.name == "nt":
+ # A real parent always carries the Windows home block; without USERPROFILE,
+ # Path.home() raises.
+ PARENT.update(windows_home_env(Path(tempfile.gettempdir()) / "hermes-mcp-env"))
 
 
 def _rendered():

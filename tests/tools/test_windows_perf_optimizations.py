@@ -387,7 +387,7 @@ class TestMarkAsTemporary:
         assert we.mark_as_temporary(str(p)) is False
         assert we.set_file_temporary(str(p), False) is False
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Win32 attribute API")
+    @pytest.mark.platforms("windows")
     def test_mark_and_clear_live(self, tmp_path):
         """On Windows the temporary bit can be set and cleared, preserving the
         file's other attributes and its contents."""

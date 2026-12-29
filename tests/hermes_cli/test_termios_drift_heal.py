@@ -18,11 +18,14 @@ import sys
 
 import pytest
 
-if sys.platform == "win32":  # pragma: no cover
-    pytest.skip("termios drift healing is POSIX-only", allow_module_level=True)
+# The healer drives a real pty, so this module is POSIX-only: the marker (not a module-level
+# `pytest.skip`) is what the OS-lane selector reads, and the POSIX imports stay conditional so the
+# file is still importable (and collectable) on Windows.
+pytestmark = pytest.mark.platforms("posix")
 
-import termios
-import tty as _tty
+if sys.platform != "win32":
+    import termios
+    import tty as _tty
 
 from cli import _heal_cooked_mode_drift
 

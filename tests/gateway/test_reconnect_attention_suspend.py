@@ -38,7 +38,7 @@ def _set_threshold(monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(gateway_run, "_reconnect_attention_after_secs", lambda: seconds)
 
 
-def _install_clock(monkeypatch, clock: "_Clock") -> None:
+def _install_clock(monkeypatch, clock: _Clock) -> None:
     """The reconnect lanes read this clock; the event loop keeps the real one."""
     for module in (run_adapters, run_adapters_recovery):
         monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock))

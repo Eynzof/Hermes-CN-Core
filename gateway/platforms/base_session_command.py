@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 # Command guard -> the guard it replaced (kept while anything still refers to it), and the commands
 # still in flight. A refusal hands the session to the nearest earlier command still in flight, which
 # settles it itself, else to the owner's guard under the finished ones: never to a settled command's.
-_replaced_guard: "weakref.WeakKeyDictionary[asyncio.Event, asyncio.Event | None]" = weakref.WeakKeyDictionary()
-_in_flight: "weakref.WeakSet[asyncio.Event]" = weakref.WeakSet()
+_replaced_guard: weakref.WeakKeyDictionary[asyncio.Event, asyncio.Event | None] = weakref.WeakKeyDictionary()
+_in_flight: weakref.WeakSet[asyncio.Event] = weakref.WeakSet()
 
 
 def guard_under_commands(guard):

@@ -26,6 +26,10 @@ from hermes_cli import update_cmd_fleet_verify as fleet_verify
 from hermes_cli import update_inventory, update_receipt
 from hermes_cli.update_inventory import RuntimeRecord, UpdatePlan
 
+from tests import shells
+
+_BASH = shells.bash()
+
 DASH_PID = 961386
 UNIT = "hermes-dashboard.service"
 CGROUP = f"/system.slice/{UNIT}"
@@ -340,7 +344,7 @@ def test_desktop_handoffs_add_the_gateway_hint_only_when_gateways_are_blamed(cap
     block = posix[posix.index('    GW_REASONS="$('):]
     block = block[:block.index("\n    fi\n") + len("\n    fi\n")]
     sh = f'OWED_HINT=hint\n{block}\nprintf %s "$OWED_HINT"'
-    posix_hint = subprocess.run(["bash", "-c", sh], env={**os.environ, "OUT": out}, capture_output=True,
+    posix_hint = subprocess.run([_BASH, "-c", sh], env={**os.environ, "OUT": out}, capture_output=True,
                                 text=True, encoding="utf-8", check=True).stdout == "hint"
     assert posix_hint is hinted
     ps = (scripts / "windows.ps1").read_text(encoding="utf-8")

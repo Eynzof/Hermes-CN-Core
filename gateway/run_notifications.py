@@ -1547,6 +1547,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             deliverable.append((evt, synth_text))
         if not deliverable:
             return True if acknowledged else None
+        # Turn-boundary ordered state block: awaiting_human/failed/review_failed first, then
+        # completed, then running; dedupe by delegation id (claims/watermarks unchanged).
+        from gateway.run_notifications_batch import order_pairs
+        deliverable = order_pairs(deliverable)
         if len(deliverable) == 1:
             evt, synth_text = deliverable[0]
             return await self._deliver_completion_notification(synth_text, evt)

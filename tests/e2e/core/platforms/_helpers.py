@@ -34,9 +34,13 @@ _TOKEN_RE = re.compile(r"\[in:([A-Za-z0-9_.-]+)\]")
 
 
 def real_user_home() -> Path:
-    import pwd
+    """The invoking user's home, on Windows too (``pwd`` is POSIX-only)."""
+    try:
+        import pwd
 
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, AttributeError, KeyError, OSError):
+        return Path.home().resolve()
 
 
 def hermetic_env(home: Path, extra: Optional[dict[str, str]] = None) -> dict[str, str]:

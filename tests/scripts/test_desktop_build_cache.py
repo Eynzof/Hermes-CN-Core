@@ -14,6 +14,10 @@ import pytest
 from scripts.ci.setup_toolchain import current_target
 from tests.ci.desktop_release_roles import gate
 
+from tests import shells
+
+_BASH = shells.bash()
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci/desktop_build_cache.py"
@@ -274,7 +278,7 @@ def test_composite_transports_only_and_uses_the_restore_key_for_save(tmp_path):
         env = {name: values[value] for name, value in describe_step["env"].items()}
         output.unlink(missing_ok=True)
         result = subprocess.run(
-            ["bash", "-e", "-c", describe_step["run"]], cwd=tmp_path,
+            [_BASH, "-e", "-c", describe_step["run"]], cwd=tmp_path,
             env={**os.environ, **env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux"},
             capture_output=True, text=True, encoding="utf-8", timeout=30,
             check=False,

@@ -54,6 +54,11 @@ if sys.platform == "win32":
         ]:
             del sys.modules[_name]
 
+try:
+    import telegram  # the real library, after the eviction above
+except ImportError:  # the messaging extra is not installed in this environment
+    pytest.skip("needs the real python-telegram-bot (messaging extra)", allow_module_level=True)
+
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.platforms("windows"),  # Windows-only live probe: CLOSE-WAIT reconnect behavior (#87057)

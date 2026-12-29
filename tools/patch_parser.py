@@ -14,10 +14,9 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 if TYPE_CHECKING:  # annotations only; the real import is per-call in apply_v4a_operations
-    from tools.file_operations_common import PatchResult
+    from tools.file_operations_common import PatchResult, summarize_unified_diff
 
-from tools.file_operations_common import PatchResult
-
+from tools.file_operations_common import PatchResult, summarize_unified_diff
 
 class OperationType(Enum):
     ADD = "add"
@@ -364,6 +363,7 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
             error="Patch validation failed (no files were modified):\n" + _bullets(errors))
     files: dict[str, list[str]] = {"created": [], "deleted": [], "modified": []}
     all_diffs: list[str] = []
+    changed_lines: list[str] = []
     notes: list[str] = []
     # V4A bypasses write_file's WriteResult plumbing: LSP diagnostics and lint propagate per file.
     lsp_blocks: list[str] = []
@@ -382,6 +382,13 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
         is_move = op.operation is OperationType.MOVE
         files[bucket].append(f"{op.file_path} -> {op.new_path}" if is_move else op.file_path)
         all_diffs.append(payload)
+        _range_summary, _ = summarize_unified_diff(payload)
+        if _range_summary:
+            changed_lines.append(f"{op.file_path}: {_range_summary}")
+        elif op.operation is OperationType.ADD:
+            changed_lines.append(f"{op.file_path}: new file")
+        elif op.operation is OperationType.DELETE:
+            changed_lines.append(f"{op.file_path}: deleted")
         if write:
             writes.append(write)
         notes.extend(op_notes)
@@ -395,6 +402,7 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
         error=("Apply phase failed (state may be inconsistent — run `git diff` to assess):\n"
                + _bullets(errors)) if errors else None,
         diff='\n'.join(all_diffs),
+        changed_lines=", ".join(changed_lines) or None,
         files_modified=files["modified"], files_created=files["created"], files_deleted=files["deleted"],
         lint=lint_results or None, lsp_diagnostics="\n\n".join(lsp_blocks) or None, _writes=writes,
         note="\n".join(dict.fromkeys(notes)) or None)

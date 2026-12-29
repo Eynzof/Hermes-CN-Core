@@ -17,7 +17,7 @@ import logging
 import math
 import os
 import sys
-from agent.re_compat import re
+lazy from agent.re_compat import re
 import threading
 import time
 import uuid
@@ -30,29 +30,29 @@ from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
-from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
-from agent.errors import EmptyStreamError
-from agent.chat_completion_local import _streams_llamacpp, stale_giveup
-from agent.chat_completion_headers import _chat_completion_capturing_headers
+lazy from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+lazy from agent.errors import EmptyStreamError
+lazy from agent.chat_completion_local import _streams_llamacpp, stale_giveup
+lazy from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
-from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fast_mode import effective_request_overrides
-from agent.turn_context import substitute_api_content
-from agent.gemini_native_adapter import is_native_gemini_base_url
+lazy from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
+lazy from agent.fast_mode import effective_request_overrides
+lazy from agent.turn_context import substitute_api_content
+lazy from agent.gemini_native_adapter import is_native_gemini_base_url
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
-from agent.model_metadata import is_local_endpoint
-from agent.process_transport import waits_like_local
-from agent.message_content import flatten_message_text
+lazy from agent.model_metadata import is_local_endpoint
+lazy from agent.process_transport import waits_like_local
+lazy from agent.message_content import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
-from agent.message_sanitization import (
+lazy from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, sanitize_outbound_kwargs, strip_images_for_rejecting_model,
 )
-from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
+lazy from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
-from agent.local_prompt_progress import prompt_progress, with_prompt_progress
-from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
-from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
+lazy from agent.local_prompt_progress import prompt_progress, with_prompt_progress
+lazy from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+lazy from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from tools.terminal_tool_lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 

@@ -156,7 +156,15 @@ def main(argv: list[str]) -> int:
             source = path.read_bytes()
             tree = ast.parse(source, filename=str(path))
         except (OSError, SyntaxError, ValueError) as exc:
-            errors.append(f"{relpath}: inventory/read/parse failed: {exc}")
+            # A SyntaxError on a tracked file usually means this guard is running on an interpreter
+            # older than the source targets: the tree contains PEP 810 ``lazy import`` (3.15), which
+            # ast.parse rejects below 3.15. Say so instead of reporting the file as broken.
+            hint = (
+                f" — the shipped tree targets Python 3.15 (`lazy import`); run this guard with "
+                f"3.15+ (this is {sys.version.split()[0]}, see .python-version)"
+                if isinstance(exc, SyntaxError) and sys.version_info < (3, 15) else ""
+            )
+            errors.append(f"{relpath}: inventory/read/parse failed: {exc}{hint}")
             continue
         offenders.extend(_import_sites(tree, relpath))
 

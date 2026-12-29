@@ -1093,8 +1093,8 @@ class TestOptionalSkillSourceBinaryAssets:
         bundle = src.fetch("official/mlops/models/neutts")
 
         assert bundle is not None
-        assert bundle.files[os.path.join("assets", "neutts-cli", "samples", "jo.wav")] == wav_bytes
-        assert bundle.files[os.path.join("assets", "neutts-cli", "samples", "jo.txt")] == b"hello\n"
+        assert bundle.files["assets/neutts-cli/samples/jo.wav"] == wav_bytes  # POSIX bundle keys
+        assert bundle.files["assets/neutts-cli/samples/jo.txt"] == b"hello\n"
         assert "assets/neutts-cli/src/neutts_cli/__pycache__/cli.cpython-312.pyc" not in bundle.files
 
     def test_fetch_rejects_sibling_directory_traversal(self, tmp_path):
@@ -2116,7 +2116,6 @@ class TestLoadHermesIndex:
         cache_file.write_text(json.dumps({"skills": [{"name": "stale"}]}))
         # Force the cache to look expired so the network path runs.
         old = time.time() - (HERMES_INDEX_TTL + 100)
-        import os
 
         os.utime(cache_file, (old, old))
 

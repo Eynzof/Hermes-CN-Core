@@ -22,7 +22,7 @@ import subprocess
 import warnings
 from typing import Any
 
-from agent import acp_client as _acp
+lazy from agent import acp_client as _acp
 from agent.acp_client import ACPClient
 
 _warned = False

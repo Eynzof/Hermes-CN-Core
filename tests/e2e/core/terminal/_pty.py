@@ -11,7 +11,6 @@ is a paste and inserts a newline); we wait until the typed text is echoed on scr
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import shutil
@@ -20,7 +19,6 @@ import sqlite3
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
@@ -168,6 +166,9 @@ class PtyHermes:
 
     @staticmethod
     def _set_winsize(fd: int, rows: int, cols: int) -> None:
+        import fcntl  # POSIX-only, imported here so this helper imports everywhere
+        import termios
+
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def _read_loop(self) -> None:
@@ -247,6 +248,7 @@ class PtyHermes:
         ICRNL, and a CR typed then would reach the app as a newline, not Enter."""
         fd = os.open(self.pts, os.O_RDWR | os.O_NOCTTY)
         try:
+            import termios
             iflag, _o, _c, lflag = termios.tcgetattr(fd)[:4]
         finally:
             os.close(fd)

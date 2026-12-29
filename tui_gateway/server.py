@@ -43,13 +43,19 @@ from hermes_cli.process_identity import release_process_group_once_empty, spawn_
 from tui_gateway.pet_sheet import _clone_pet_payload, _pet_row_frame_counts, _pet_sheet_revision, _pet_state_rows
 from utils import is_truthy_value
 from hermes_state_ids import new_session_id
-from tools.environments.local import hermes_subprocess_env
+# PEP 810: the local-environment backends (docker/ssh/sandbox shapers) are only needed once a
+# command actually spawns; deferring them keeps that graph out of this process's start.
+lazy from tools.environments.local import hermes_subprocess_env
 from tools.runtime_compat import hermes_cli_argv  # P-063: frozen-runtime-safe CLI argv
 from agent.fast_mode import STATIC_TIERS
-from agent.replay_cleanup import canonicalize_replay_history
+# Resolved bare by the rebound split modules (method_ctx.bind_module); deferred until a
+# transcript is canonicalised.
+lazy from agent.replay_cleanup import canonicalize_replay_history
 from agent.reasoning_effort import clamp_effort, route_supported_efforts
 from agent.voice_turn_route import session_runtime_view
-from agent.compaction_display import project_compaction_message_for_display
+# Only needed once a transcript is rendered; the split session_history module resolves it bare,
+# so the proxy in this namespace is the binding it picks up.
+lazy from agent.compaction_display import project_compaction_message_for_display
 from agent.skill_commands import describe_skill_invocation
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from tui_gateway import git_probe, stream_segments
@@ -57,7 +63,8 @@ from tui_gateway.checkpoints import (_load_checkpoints_enabled, _resolve_checkpo
                                      resolve_checkpoints_enabled as _resolve_checkpoints_enabled)
 from tui_gateway._env import env_float, env_int
 from tui_gateway.turn_marker import clear_turn_marker, marker_writer_state, read_turn_marker, record_turn_start
-from tui_gateway.contracts import registry as _contracts
+# ~166 ms of pydantic contract models, touched only when an event is validated.
+lazy from tui_gateway.contracts import registry as _contracts
 # User-facing copy shared with the split method modules (they close over this namespace).
 from tui_gateway.user_messages import (
     AGENT_BUILD_ABANDONED, AGENT_MISSING_FOR_TURN, AGENT_STILL_STARTING, agent_init_failed_message, busy_message,

@@ -76,7 +76,7 @@ def lz4_decompress(data: bytes) -> bytes:
     return gzip.decompress(data)
 
 
-def open_for_read(path: str) -> "tuple[bytes, str]":
+def open_for_read(path: str) -> tuple[bytes, str]:
     """Read a file, auto-detecting compression from the extension.
 
     Supports ``.zst`` (zstandard), ``.lz4`` (LZ4), ``.gz`` (gzip),

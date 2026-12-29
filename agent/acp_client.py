@@ -32,15 +32,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from agent.acp_openai_bridge import (
+lazy from agent.acp_openai_bridge import (
     completion_to_stream_chunks as _completion_to_stream_chunks,
     extract_tool_calls_from_text as _extract_tool_calls_from_text,
     render_tool_bridge_sections as _render_tool_bridge_sections,
 )
-from agent.file_safety import (
+lazy from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_write_approval_required)
-from agent.redact import redact_sensitive_text
-from agent.runtime_cwd import resolve_agent_cwd
+lazy from agent.redact import redact_sensitive_text
+lazy from agent.runtime_cwd import resolve_agent_cwd
 
 logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT_SECONDS = 900.0

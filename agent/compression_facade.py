@@ -11,7 +11,7 @@ import functools
 import logging
 import threading
 
-from agent.session_activity import ActivityProvenance
+lazy from agent.session_activity import ActivityProvenance
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")

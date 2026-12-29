@@ -68,30 +68,58 @@ MAX_SPILLED_STDOUT_BYTES = 5_000_000
 
 
 def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
-    """Cap stdout by bytes (40% head / 60% tail) with explicit truncation metadata: byte counts
-    ride alongside the textual marker because a client layer can miss or re-truncate it. The
-    omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun);
-    in a hosted scope it is spilled into *env*, the agent's own sandbox, never on this host."""
+    """Bound execute_code stdout through the shared envelope with explicit byte metadata.
+
+    Keeps the legacy ``stdout_bytes_*`` / ``stdout_spill_path`` fields; the inline
+    text is the same ``<persisted-output>`` envelope every oversized tool result uses.
+    """
+    import hashlib
+    from agent.model_metadata import CHARS_PER_TOKEN
+    from tools.tool_output_bound import bound_tool_output
+
     stdout_bytes = stdout_text.encode("utf-8", errors="replace")
     total = len(stdout_bytes)
-    captured = min(total, MAX_STDOUT_BYTES)
-    metadata: dict[str, Any] = {"stdout_truncated": total > captured, "stdout_bytes_captured": captured,
-                                "stdout_bytes_total": total, "stdout_bytes_omitted": total - captured}
-    if total <= MAX_STDOUT_BYTES:
-        return stdout_bytes.decode("utf-8", errors="replace"), metadata
-    head_bytes, tail_bytes = head_tail_split(MAX_STDOUT_BYTES)
-    text = (stdout_bytes[:head_bytes].decode("utf-8", errors="replace")
-            + truncation_notice(total - captured, total, unit="bytes")
-            + stdout_bytes[-tail_bytes:].decode("utf-8", errors="replace"))
-    metadata["warning"] = ("execute_code stdout was truncated; the script did run, but only "
-                           "the captured head/tail output is included. Re-run only with "
-                           "narrower output if the omitted data is required.")
-    spill_path = _spill_full_stdout(stdout_text, env)
-    if spill_path:
-        metadata["stdout_spill_path"] = spill_path
-        metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
-                               f"script did run. FULL output saved to {spill_path} — page it "
-                               f'with read_file(path="{spill_path}", offset=...) instead of re-running.')
+    try:
+        from agent.token_budget import load_token_budget
+        budget = load_token_budget(None)
+        max_tokens = min(budget.result_tokens if budget.result_tokens > 0 else 10**9,
+                         max(1, (int(MAX_STDOUT_BYTES) + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN)))
+    except Exception:  # health: allow BLE001 -- token budget unavailable; the MAX_STDOUT_BYTES cap applies
+        budget = None
+        max_tokens = max(1, (int(MAX_STDOUT_BYTES) + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN))
+    digest = hashlib.sha256(stdout_bytes).hexdigest()[:12]
+    try:
+        from hermes_constants import get_hermes_dir
+        spill_dir = get_hermes_dir("cache/exec", "exec_spill")
+    except Exception:  # health: allow BLE001 -- spill dir unavailable; the bound path spills through the default home
+        spill_dir = None
+    bounded = bound_tool_output(
+        stdout_text, tool_name="execute_code", tool_use_id=f"stdout-{digest}", env=env,
+        config=budget, threshold_override=max_tokens, spill_dir=spill_dir,
+    )
+    text = bounded.text
+    captured = min(total, len(text.encode("utf-8", errors="replace"))) if bounded.truncated else total
+    metadata: dict[str, Any] = {
+        "stdout_truncated": bounded.truncated,
+        "stdout_bytes_captured": captured,
+        "stdout_bytes_total": total,
+        "stdout_bytes_omitted": max(0, total - captured),
+    }
+    if bounded.truncated:
+        if bounded.spill_path:
+            metadata["stdout_spill_path"] = bounded.spill_path
+            metadata["full_output_path"] = bounded.spill_path
+            metadata["warning"] = (
+                "execute_code stdout was truncated (head/tail shown); the script did run. "
+                f"FULL output saved to {bounded.spill_path} — page it with "
+                f'read_file(path="{bounded.spill_path}", offset=...) instead of re-running.'
+            )
+        else:
+            metadata["warning"] = (
+                "execute_code stdout was truncated; the script did run, but only the "
+                "captured head/tail output is included. Re-run only with narrower output "
+                "if the omitted data is required."
+            )
     return text, metadata
 
 
@@ -161,9 +189,9 @@ _TOOL_STUBS = {
     "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = "replace", patch: str = None, cross_profile: bool = False',
         '"""Targeted find-and-replace (mode="replace") or V4A multi-file patches (mode="patch"). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
-    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None, interactive: bool = False, mode: str = None, process_id: str = None, wait_for_pattern: str = None, inactivity_timeout: int = None, promote_on_timeout: bool = False",
-                 '"""Run a shell command (foreground). Returns dict with "output" and "exit_code". interactive=True / mode="interactive" opens a persistent session; process_id continues one; wait_for_pattern (+ inactivity_timeout) waits for matching output; promote_on_timeout keeps an overrunning command alive as a background session."""',
-                 '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines, "interactive": interactive, "mode": mode, "process_id": process_id, "wait_for_pattern": wait_for_pattern, "inactivity_timeout": inactivity_timeout, "promote_on_timeout": promote_on_timeout}'),
+    "terminal": ("command: str, timeout: int = None, workdir: str = None, token_kill: bool = True, max_lines: int = None, interactive: bool = False, mode: str = None, process_id: str = None, wait_for_pattern: str = None, inactivity_timeout: int = None, promote_on_timeout: bool = False, shell: str = None",
+                                   '"""Run a shell command (foreground). Returns dict with "output" and "exit_code". shell="auto" (default) picks bash or PowerShell from the command; "bash"/"pwsh" force one. interactive=True / mode="interactive" opens a persistent session; process_id continues one; wait_for_pattern (+ inactivity_timeout) waits for matching output; promote_on_timeout keeps an overrunning command alive as a background session."""',
+                 '{"command": command, "timeout": timeout, "workdir": workdir, "token_kill": token_kill, "max_lines": max_lines, "interactive": interactive, "mode": mode, "process_id": process_id, "wait_for_pattern": wait_for_pattern, "inactivity_timeout": inactivity_timeout, "promote_on_timeout": promote_on_timeout, "shell": shell}'),
 }
 
 
@@ -215,15 +243,196 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
     return None
 
 
+# Default deny list for dynamically generated execute_code stubs (OD-5).
+DEFAULT_CODE_DENY_TOOLS = (
+    "clarify", "computer_use", "browser_*", "desktop_*", "kanban_*", "delegate_task",
+    "cronjob_manage", "skill_manage", "skills_list", "skill_view", "memory",
+    "todo_list", "session_search", "execute_code",
+)
+
+_TYPE_HINTS = {
+    "string": "str", "integer": "int", "number": "float", "boolean": "bool",
+    "array": "list", "object": "dict", "null": "None",
+}
+
+
+def _dynamic_stubs_enabled(config: Optional[dict] = None) -> bool:
+    cfg = config if isinstance(config, dict) else _load_config()
+    raw = cfg.get("dynamic_stubs", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"false", "0", "no", "off", "none", ""}
+    return bool(raw)
+
+
+def _deny_patterns(config: Optional[dict] = None) -> tuple[str, ...]:
+    cfg = config if isinstance(config, dict) else _load_config()
+    raw = cfg.get("deny_tools")
+    if isinstance(raw, (list, tuple, set)):
+        return tuple(str(x).strip() for x in raw if str(x).strip())
+    return DEFAULT_CODE_DENY_TOOLS
+
+
+def is_code_denied(tool_name: str, config: Optional[dict] = None) -> bool:
+    import fnmatch
+    if not tool_name:
+        return False
+    for pattern in _deny_patterns(config):
+        if tool_name == pattern or fnmatch.fnmatchcase(tool_name, pattern):
+            return True
+    return False
+
+
+def _resolve_code_tool_defs(enabled_toolsets=None, disabled_toolsets=None) -> list[dict[str, Any]]:
+    try:
+        import model_tools
+        return list(model_tools.get_tool_definitions(
+            enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or [])
+    except Exception:  # health: allow BLE001 -- live defs unavailable; the legacy static stubs are the fallback
+        return []
+
+
+def _schema_type_hint(spec: Any) -> str:
+    if not isinstance(spec, dict):
+        return "Any"
+    for key in ("anyOf", "oneOf"):
+        if isinstance(spec.get(key), list):
+            names = []
+            for item in spec[key]:
+                hint = _schema_type_hint(item)
+                if hint not in names:
+                    names.append(hint)
+            if names:
+                return " | ".join(names)
+    typ = spec.get("type")
+    if isinstance(typ, list):
+        rendered = [_TYPE_HINTS.get(str(t), "Any") for t in typ]
+        return " | ".join(dict.fromkeys(rendered)) or "Any"
+    if typ == "array":
+        inner = _schema_type_hint(spec.get("items")) if isinstance(spec.get("items"), dict) else "Any"
+        return f"list[{inner}]"
+    if isinstance(typ, str):
+        return _TYPE_HINTS.get(typ, "Any")
+    if spec.get("enum"):
+        return "str"
+    return "Any"
+
+
+def _python_default(value: Any) -> str:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return repr(value)
+    if isinstance(value, (list, tuple)) and len(value) <= 16 and all(
+            isinstance(x, (str, int, float, bool, type(None))) for x in value):
+        return repr(list(value))
+    return "None"
+
+
+def _dynamic_stub_source(tool_def: dict[str, Any]) -> Optional[str]:
+    import keyword
+    fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else tool_def
+    name = str(fn.get("name") or "")
+    if not name or not name.isidentifier() or keyword.iskeyword(name):
+        return None
+    params_schema = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+    props = params_schema.get("properties") if isinstance(params_schema.get("properties"), dict) else {}
+    required = {str(r) for r in (params_schema.get("required") or []) if isinstance(r, str)}
+    args: list[str] = []
+    pairs: list[str] = []
+    for idx, (pname, spec) in enumerate(props.items()):
+        var = pname if pname.isidentifier() and not keyword.iskeyword(pname) else f"arg_{idx}"
+        hint = _schema_type_hint(spec)
+        spec_dict = spec if isinstance(spec, dict) else {}
+        if pname in required:
+            if "default" in spec_dict:
+                args.append(f"{var}: {hint} = {_python_default(spec_dict['default'])}")
+            else:
+                args.append(f"{var}: {hint}")
+        else:
+            default = _python_default(spec_dict.get("default")) if "default" in spec_dict else "None"
+            args.append(f"{var}: {hint} = {default}")
+        if pname.isidentifier():
+            pairs.append(f"{pname!r}: {var}")
+        else:
+            pairs.append(f"{pname!r}: {var}")
+    description = " ".join(str(fn.get("description") or "").split())
+    try:
+        from tools.tool_search_catalog import _short_desc
+        description = _short_desc(description, max_chars=120)
+    except Exception:  # health: allow BLE001 -- short-desc helper optional; a plain slice is equivalent here
+        description = description[:120]
+    description = description.replace('"""', "'''")
+    args_expr = "{" + ", ".join(pairs) + "}"
+    doc = f'    """{description}"""\n' if description else '    """Call the Hermes tool."""\n'
+    return f"def {name}({', '.join(args)}):\n{doc}    return _call({name!r}, {args_expr})\n"
+
+
+def _dynamic_module_source(
+    base_tools: set[str], tool_defs: list[dict[str, Any]], activated: frozenset[str],
+    *, config: Optional[dict] = None,
+) -> str:
+    defs_by_name: dict[str, dict[str, Any]] = {}
+    for td in tool_defs:
+        fn = td.get("function") if isinstance(td, dict) and isinstance(td.get("function"), dict) else td
+        if isinstance(fn, dict) and fn.get("name"):
+            defs_by_name[str(fn["name"])] = td
+    exposed = set(base_tools)
+    for name in activated:
+        if name in exposed:
+            continue
+        if name in defs_by_name and not is_code_denied(name, config):
+            exposed.add(name)
+    blocks: list[str] = []
+    for name in sorted(exposed):
+        td = defs_by_name.get(name)
+        if td is not None:
+            block = _dynamic_stub_source(td)
+            if block is not None:
+                blocks.append(block)
+                continue
+        if name in _TOOL_STUBS:
+            sig, doc, args_expr = _TOOL_STUBS[name]
+            blocks.append(f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n")
+    return "".join(blocks)
+
+
 def generate_hermes_tools_module(enabled_tools: list[str],
-                                 transport: str = "uds") -> str:
-    """Source of the hermes_tools.py stub module for SANDBOX_ALLOWED_TOOLS ∩ *enabled_tools*.
+                                 transport: str = "uds", *,
+                                 tool_defs: Optional[list[dict[str, Any]]] = None,
+                                 activated: Optional[frozenset] = None,
+                                 config: Optional[dict] = None) -> str:
+    """Source of the hermes_tools.py stub module.
+
+    Legacy/static mode (dynamic_stubs false or no live defs): SANDBOX_ALLOWED_TOOLS ∩
+    enabled_tools with the fixed _TOOL_STUBS. Dynamic mode: one-line typed signatures
+    generated from the live session tool definitions for base tools + activated deferred
+    tools (minus code_execution.deny_tools).
     ``transport``: ``"uds"`` (local socket client) or ``"file"`` (file RPC, remote backends)."""
     header = _FILE_TRANSPORT_HEADER if transport == "file" else _UDS_TRANSPORT_HEADER
-    return header + "\n".join(
-        f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n"
-        for name, (sig, doc, args_expr) in sorted(_TOOL_STUBS.items()) if name in set(enabled_tools)
-    )
+    if not _dynamic_stubs_enabled(config) or not tool_defs:
+        return header + "\n".join(
+            f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n"
+            for name, (sig, doc, args_expr) in sorted(_TOOL_STUBS.items()) if name in set(enabled_tools)
+        )
+    return header + _dynamic_module_source(
+        set(enabled_tools), tool_defs, frozenset(activated or ()), config=config)
+
+
+def _exposed_sandbox_tools(base_tools: frozenset, tool_defs: list[dict[str, Any]],
+                           activated: frozenset, *, config: Optional[dict] = None) -> frozenset:
+    """Base sandbox tools + activated deferred tools (minus the deny list)."""
+    if not _dynamic_stubs_enabled(config):
+        return base_tools
+    defs_names = set()
+    for td in tool_defs:
+        fn = td.get("function") if isinstance(td, dict) and isinstance(td.get("function"), dict) else td
+        if isinstance(fn, dict) and fn.get("name"):
+            defs_names.add(str(fn["name"]))
+    exposed = set(base_tools)
+    for name in activated:
+        if name not in exposed and name in defs_names and not is_code_denied(name, config):
+            exposed.add(name)
+    return frozenset(exposed)
 
 
 # ---- Shared helpers section (embedded in both transport headers) ----------
@@ -580,11 +789,16 @@ def _remote_result(status: str, raw_stdout: str, exec_start: float, fields: dict
     """Common remote reply shape: status, cleaned output, *fields*, duration, optional kernel
     info, then truncation metadata (key order is part of the result contract)."""
     stdout_text, stdout_metadata = _clean_output(raw_stdout, env)
+    duration = round(time.monotonic() - exec_start, 2)
     result: dict[str, Any] = {"status": status, "output": stdout_text, **fields,
-                              "duration_seconds": round(time.monotonic() - exec_start, 2)}
+                              "duration_seconds": duration}
     if kernel is not None:
         result["kernel"] = kernel
     result.update(stdout_metadata)
+    result.setdefault("stdout", result["output"])
+    if "tool_calls_made" in result:
+        result.setdefault("tool_calls", result["tool_calls_made"])
+    result.setdefault("duration_ms", round(duration * 1000))
     return result
 
 
@@ -631,7 +845,8 @@ def _sandbox_tools_for(enabled_tools: Optional[list[str]]) -> frozenset:
 def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
                          sandbox_tools: frozenset, *, timeout: int, max_tool_calls: int,
                          exec_start: float, session_id: Optional[str] = None,
-                         turn_id: Optional[str] = None, conversation_id: Optional[str] = None) -> str:
+                         turn_id: Optional[str] = None, conversation_id: Optional[str] = None,
+                         stub_source: Optional[str] = None) -> str:
     """Per-call script ship: stage hermes_tools.py + script.py in a fresh remote sandbox dir,
     serve file-RPC from a polling thread, run, clean up."""
     sandbox_dir = f"{_env_temp_dir(env)}/hermes_exec_{uuid.uuid4().hex[:12]}"
@@ -645,7 +860,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
                          "remote sandbox setup", timeout=10)
         rpc_token = secrets.token_urlsafe(32)
         _ship_file_to_remote(env, f"{sandbox_dir}/hermes_tools.py",
-                             generate_hermes_tools_module(list(sandbox_tools), transport="file"))
+                             stub_source or generate_hermes_tools_module(list(sandbox_tools), transport="file"))
         _ship_file_to_remote(env, f"{sandbox_dir}/script.py", code)
         # Wrapped so the thread inherits the turn's approval context + callbacks
         # (tools.thread_context) — else sandbox RPC tool calls lose approval routing.
@@ -696,7 +911,9 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
 
 def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[list[str]],
                     reset: bool = False, session_id: Optional[str] = None,
-                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None) -> str:
+                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None, *,
+                    sandbox_tools_override: Optional[frozenset] = None,
+                    stub_source: Optional[str] = None) -> str:
     """Run code on the remote terminal backend: the owner's persistent remote session kernel
     (tools/code_kernel_remote.py) first, else the per-call script ship — the fail-open route when
     a kernel cannot be spawned and the only route for hosts that cannot sustain a background process."""
@@ -704,7 +921,8 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     from tools.terminal_tool_lifecycle import _call_in_flight
     _cfg = _load_config()
     timeout, max_tool_calls = _cfg.get("timeout", DEFAULT_TIMEOUT), _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
-    sandbox_tools, effective_task_id = _sandbox_tools_for(enabled_tools), task_id or "default"
+    sandbox_tools = sandbox_tools_override if sandbox_tools_override is not None else _sandbox_tools_for(enabled_tools)
+    effective_task_id = task_id or "default"
     env, env_type = _get_or_create_env(effective_task_id)
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
@@ -727,6 +945,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
                     max_tool_calls=max_tool_calls, reset=bool(reset),
                     idle_exit=int(_cfg.get("kernel_idle_timeout", 1800)),
                     session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                    stub_source=stub_source,
                 )
             except Exception:
                 logger.warning("remote session-kernel path failed; falling back to per-call", exc_info=True)
@@ -738,7 +957,8 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
             return _remote_failure(exc, exec_start, 0)
         return _run_remote_per_call(env, env_type, code, effective_task_id, sandbox_tools,
                                     timeout=timeout, max_tool_calls=max_tool_calls, exec_start=exec_start,
-                                    session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
+                                    session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                                    stub_source=stub_source)
 
 
 # ---- Main entry point ----
@@ -752,6 +972,8 @@ def execute_code(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
 ) -> str:
     """Run Python in the session's persistent kernel (local) or on the remote terminal backend,
     with RPC access to a subset of Hermes tools; returns the JSON result string. "Sandbox" means
@@ -817,25 +1039,38 @@ def execute_code(
         clear_current_thread_interrupt()
     from hermes_cli.observability.shared_metrics_loop import record_execution_backend
     from tools.environments.sandbox_scope import hosted_scope
+    _cfg = _load_config()
+    _base_tools = _sandbox_tools_for(enabled_tools)
+    _live_defs = _resolve_code_tool_defs(enabled_toolsets, disabled_toolsets)
+    _session_key = session_id or task_id or ""
+    try:
+        from agent.tool_search_activation import activated_names
+        _activated = frozenset(activated_names(_session_key)) if _session_key else frozenset()
+    except Exception:  # health: allow BLE001 -- activation state is optional; no activated tools = base stubs
+        _activated = frozenset()
+    _exposed_tools = _exposed_sandbox_tools(_base_tools, _live_defs, _activated, config=_cfg)
+    _stub_source = generate_hermes_tools_module(
+        list(_base_tools), tool_defs=_live_defs, activated=_activated, config=_cfg)
     # A hosted agent's code runs only in its sandbox, never in a kernel on this host.
     if env_type != "local" or hosted_scope() is not None:
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
-            conversation_id=conversation_id))
+            conversation_id=conversation_id, sandbox_tools_override=_exposed_tools,
+            stub_source=_stub_source))
     from tools.interrupt import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
     from tools.code_kernel import execute_in_session_kernel
-    _cfg = _load_config()
     _mode = _get_execution_mode()
     return record_execution_backend("code", "local", execute_in_session_kernel(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
         child_cwd=_resolve_child_cwd(_mode, "", task_id=task_id or ""),
-        sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
+        sandbox_tools=frozenset(_exposed_tools),
         timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
         max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
         reset=bool(reset), is_interrupted=_is_interrupted,
         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+        stub_source=_stub_source,
     ))
 
 
@@ -898,20 +1133,15 @@ def _get_execution_mode() -> str:
 
 # Per-tool documentation lines for the execute_code description, in canonical display order.
 _TOOL_DOC_LINES = [
-    ("web_search", "  web_search(query: str, limit: int = 5)\n"
-     " Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
-    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None)\n"
-     " Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
-     " No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
-    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n"
-     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}"),
-    ("write_file", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
-    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n"
-     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}"),
-    ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)"),
-    ("terminal", "  terminal(command: str, timeout=None, workdir=None)\n"
-     "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
+    ("web_search", '  web_search(query, limit=5)'),
+    ("web_extract", '  web_extract(urls, char_limit=None)'),
+    ("read_file", '  read_file(path, offset=1, limit=2000)  # 1-indexed; returns {"content", "total_lines"}'),
+    ("write_file", '  write_file(path, content)  # overwrites the whole file; read_file it first'),
+    ("search_files", '  search_files(pattern, target="content", path=".", file_glob=None, limit=50)'),
+    ("patch", '  patch(path, old_string, new_string, replace_all=False)'),
+    ("terminal", '  terminal(command, timeout=None, workdir=None)  # foreground only, no background/pty'),
 ]
+
 
 
 def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
@@ -942,24 +1172,24 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     # Session kernels are always on (kernel_mode retired in #96787): persistence is part of the tool's one
     # description, not a bolt-on paragraph behind a dead conditional.
     description = (
-        "Run Python that calls Hermes tools programmatically. Use when you "
-        "need 3+ tool calls with logic between them: filtering/reducing "
-        "large outputs before they enter context, branching, or loops "
-        "(N pages/files, retry on failure). Use normal tool calls for "
-        "single calls, results you must reason over in full, or anything needing user interaction.\n\n"
-        "Calls run in a persistent session kernel: variables, imports, and "
-        "loaded data survive across execute_code calls, so build on earlier "
-        "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"
-        "Available via `from hermes_tools import ...` (each returns a dict):\n\n"
+        "Run Python that calls Hermes tools in a loop. Use when you need 3+ tool calls "
+        "with logic between them: filter or reduce large outputs before they enter "
+        "context, branch, or iterate (N pages/files, retry on failure). Use normal tool "
+        "calls for single calls, results you must read in full, or anything needing user interaction.\n\n"
+        "Calls share a persistent kernel: variables, imports and loaded data survive across "
+        "execute_code calls; a timed-out or interrupted call loses that state.\n\n"
+        "Available via `from hermes_tools import ...` — arguments follow the tool of the "
+        "same name, each returns a dict:\n\n"
         f"{tool_lines}\n\n"
-        "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
-        "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
+        "Limits: 5-minute timeout, 50 tool calls per call. Stdout over 50KB shows head/tail "
+        "inline; the full text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
-        "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
-        "json_parse(text) — tolerant "
-        "json.loads for terminal() output; shell_quote(s) — shlex.quote for "
-        "dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
+        "Also importable: `from hermes_tools import json_parse, shell_quote, retry` — "
+        "json_parse(text) is a tolerant json.loads for terminal() output; shell_quote(s) is "
+        "shlex.quote for dynamic shell args; retry(fn, max_attempts=3, delay=2) is "
+        "exponential backoff."
     )
+
     return {
         "name": "execute_code",
         "description": description,
@@ -995,7 +1225,9 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     return execute_code(code=code or "", task_id=kwargs.get("task_id"),
                         enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
                         session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
-                        conversation_id=kwargs.get("conversation_id"))
+                        conversation_id=kwargs.get("conversation_id"),
+                        enabled_toolsets=kwargs.get("enabled_toolsets"),
+                        disabled_toolsets=kwargs.get("disabled_toolsets"))
 
 
 registry.register(

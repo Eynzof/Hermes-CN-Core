@@ -3,6 +3,7 @@ file and ``${VAR}`` references expand, as for every other runtime reader (hermes
 loaders). A raw read would launch Chromium on a literal ``${HOME}/...`` dir under HERMES_HOME, or ignore
 an administrator's pinned profile and flags."""
 
+import os
 import textwrap
 
 import pytest
@@ -52,7 +53,10 @@ def test_user_data_dir_and_chromium_args_expand_env_references(homes, tmp_path, 
           user_data_dir: ${FIXTURE_PROFILE_ROOT}/chrome-profile
           chromium_args: ["--lang=${FIXTURE_LANG}"]
         """)
-    assert user_data_dir() == str(tmp_path / "profiles" / "chrome-profile")
+    # The config value spells the suffix with '/'; the host keeps it verbatim.
+    assert os.path.normpath(user_data_dir()) == os.path.normpath(
+        str(tmp_path / "profiles" / "chrome-profile")
+    )
     assert chromium_args() == ["--lang=de"]
 
 

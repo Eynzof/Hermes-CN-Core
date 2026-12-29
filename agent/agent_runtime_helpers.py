@@ -16,34 +16,34 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli.timeouts import get_provider_request_timeout
-from agent.message_sanitization import (
+lazy from agent.message_sanitization import (
     _FULL_ARGS_LOG_BOUND, coalesce_tool_call_id, coerce_tool_name, tool_call_id_variants, tool_result_id_variants
 )
-from agent.message_metadata import (
+lazy from agent.message_metadata import (
     TOOL_CALL_UIDS, merge_tool_call_uids, per_occurrence_tool_call_uids, record_absorbed_message)
 # Dependency-free leaf primitives. The pre-call sanitizer MUST NOT reach these through
 # ``_ra()`` (that made the first sanitize call in a process pay the whole ``run_agent``
 # import cascade — 44.28% of a profiled run, see agent/message_utils.py).
-from agent.message_utils import (
+lazy from agent.message_utils import (
     STUB_RESULT_CONTENT, VALID_API_ROLES, get_tool_call_id, get_tool_call_name,
     is_empty_content_droppable,
 )
-from agent.cache_bounds import publish_lru
-from agent.prompt_builder import STEER_DISPLAY_KIND, steer_user_row
-from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
+lazy from agent.cache_bounds import publish_lru
+lazy from agent.prompt_builder import STEER_DISPLAY_KIND, steer_user_row
+lazy from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from agent.route_verdicts import ROUTE_VERDICT_FIELDS, reset_route_verdicts, reset_route_verdicts_if_moved
 from agent.think_scrubber import THINK_TAG_NAMES
-from agent.trajectory import convert_scratchpad_to_think
-from agent.credential_pool import (
+lazy from agent.trajectory import convert_scratchpad_to_think
+lazy from agent.credential_pool import (
     STATUS_EXHAUSTED, _parse_absolute_timestamp, credential_pool_entry_serves_endpoint,
     credential_pool_matches_provider,
 )
 from agent.error_classifier import FailoverReason
-from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
-from agent.message_metadata import MERGED_TURN_PREFIX
-from agent.turn_context import drop_stale_api_content
-from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
-from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
+lazy from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
+lazy from agent.message_metadata import MERGED_TURN_PREFIX
+lazy from agent.turn_context import drop_stale_api_content
+lazy from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
+lazy from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 logger = logging.getLogger(__name__)
 

@@ -2,9 +2,16 @@
 line-length = 88
 indent-width = 4
 
-# The oldest Python we support (requires-python): quote-stripping (UP037) and every other
-# version-gated fix must stay valid where annotations are evaluated eagerly (< 3.14).
-target-version = "py311"
+# The shipped source targets 3.15 (PEP 810 `lazy import`, PEP 649 annotations) even though
+# requires-python keeps a 3.11 floor for the update path: an install on 3.11-3.14 must still be
+# able to run `hermes update`, which imports the NEW tree's updater closure on the OLD
+# interpreter. That closure is the exception, not the rule: files in it are listed under
+# [lint.per-file-ignores] below, and scripts/ci/check_lazy_import_floor.py fails CI if a lazy
+# import ever appears inside it.
+target-version = "py315"
+# Untracked local skill checkout (python-memory-optimizer/): its scripts are shared upstream
+# documentation, not product code, so they are never linted or formatted here.
+extend-exclude = ["python-memory-optimizer"]
 
 [format]
 # Like Black, use double quotes for strings.
@@ -479,6 +486,52 @@ select = [
 "skills/**" = ["PLW1514"]
 "optional-skills/**" = ["PLW1514"]
 "plugins/**" = ["PLW1514"]
+
+
+# UP037 (quote removal) is unsafe inside the old-updater parse floor: those files still RUN on
+# Python 3.11-3.14 during `hermes update`, where annotations are evaluated eagerly and a quoted
+# forward reference is load-bearing (the 3.15 PEP 649 rewrite never happens there). The list is
+# generated from scripts/ci/check_lazy_import_floor.py --print-closure; when the guard's closure
+# gains a file with quoted annotations, add it here and to the guard's contract test.
+"agent/auxiliary_client.py" = ["UP037"]
+"agent/context_engine.py" = ["UP037"]
+"agent/redact.py" = ["UP037"]
+"agent/redact_headers.py" = ["UP037"]
+"agent/redact_prefixes.py" = ["UP037"]
+"agent/redact_spaced_cfg.py" = ["UP037"]
+"gateway/config.py" = ["UP037"]
+"gateway/delivery.py" = ["UP037"]
+"gateway/platforms/base.py" = ["UP037"]
+"gateway/platforms/base_delivery_ledger.py" = ["UP037"]
+"gateway/platforms/event.py" = ["UP037"]
+"gateway/platforms/helpers.py" = ["UP037"]
+"gateway/platforms/session_model.py" = ["UP037"]
+"gateway/run.py" = ["UP037"]
+"gateway/session.py" = ["UP037"]
+"gateway/session_worker_construct.py" = ["UP037"]
+"gateway/turn_lease.py" = ["UP037"]
+"hermes_cli/banner.py" = ["UP037"]
+"hermes_state.py" = ["UP037"]
+"hermes_state_readpool.py" = ["UP037"]
+"hermes_state_search.py" = ["UP037"]
+"tools/environments/base.py" = ["UP037"]
+"tools/environments/base_output.py" = ["UP037"]
+"tools/environments/local.py" = ["UP037"]
+"tools/environments/local_gitbash_probe.py" = ["UP037"]
+"tools/skills_sync.py" = ["UP037"]
+# Not in the parse-floor closure, but the same rule applies: these annotations are self/forward
+# references inside a class body or a conditional definition, so the quotes are what makes them
+# resolvable (and ruff's F821 in the code-health ratchet flags the unquoted form).
+"cron/jobs.py" = ["UP037"]
+"gateway/platforms/webhook.py" = ["UP037"]
+"hermes_sqlite.py" = ["UP037"]
+"plugins/platforms/telegram/telegram_held_inbound.py" = ["UP037"]
+"plugins/platforms/telegram/telegram_replacement.py" = ["UP037"]
+"tests/agent/test_codex_app_server_thread_resume.py" = ["UP037"]
+"tests/fakes/fake_ha_server.py" = ["UP037"]
+"tests/gateway/test_feishu.py" = ["UP037"]
+"tests/gateway/test_interim_commentary_without_deltas.py" = ["UP037"]
+"tools/swarm_scheduler.py" = ["UP037"]
 
 [lint.mccabe]
 max-complexity = 20

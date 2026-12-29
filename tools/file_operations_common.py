@@ -65,6 +65,8 @@ class PatchResult:
     """Result from patching a file."""
     success: bool = False
     diff: str = ""
+    # Compact changed line-range summary, e.g. "L42-L58 (+4/-2)" (see summarize_unified_diff).
+    changed_lines: Optional[str] = None
     files_modified: list[str] = field(default_factory=list)
     files_created: list[str] = field(default_factory=list)
     files_deleted: list[str] = field(default_factory=list)
@@ -81,7 +83,7 @@ class PatchResult:
 
     # Emission order is part of the output contract.
     _DICT_FIELDS: ClassVar[tuple] = (
-        "diff", "files_modified", "files_created", "files_deleted",
+        "diff", "changed_lines", "files_modified", "files_created", "files_deleted",
         "lint", "lsp_diagnostics", "error",
     )
 
@@ -274,6 +276,21 @@ def _normalize_line_endings(text: str, target: str) -> str:
     return text
 
 
+def prepare_line_ending_match(content: str, old_string: str,
+                              new_string: str) -> tuple[str, str, Optional[str]]:
+    """The text a patch matches on, its new text, and the file's own line ending.
+
+    Models send bare-LF old/new strings (read_file shows the CR stripped), so on a CRLF
+    file an exact anchor could only ever match through a similarity strategy — which
+    picks the wrong span. Match on LF-normalized text and put the file's own ending back
+    on the result; a CR-bearing old_string is the caller being explicit and keeps its
+    bytes."""
+    file_ending = _detect_line_ending(content)
+    if file_ending == "\r\n" and "\r" not in old_string:
+        return content.replace("\r\n", "\n"), new_string.replace("\r\n", "\n"), file_ending
+    return content, new_string, file_ending
+
+
 # UTF-8 BOM (EF BB BF == U+FEFF), prepended by some Windows editors. Stripped on
 # read so the model never sees a phantom first character (and patch's first-line
 # match works), restored on write when the on-disk file had one.
@@ -298,9 +315,71 @@ def _has_bom(text: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 DEFAULT_READ_OFFSET = 1
-DEFAULT_READ_LIMIT = 2000
+# Default slice for a bare read_file(path): enough for a function/file head without
+# pulling 2,000 lines (~100K chars). Callers can still ask limit=2000 (schema maximum).
+DEFAULT_READ_LIMIT = 400
 DEFAULT_SEARCH_OFFSET = 0
 DEFAULT_SEARCH_LIMIT = 50
+# Hard cap on search_files context lines (a context=25/40 query exploded to 7,000+ chars).
+MAX_SEARCH_CONTEXT = 5
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def summarize_unified_diff(
+    diff: str, *, max_context_lines: int = 2, max_chars: int = 400,
+) -> tuple[str, str]:
+    """Compact (changed-line summary, bounded boundary snippet) for a unified diff.
+
+    Summary example: ``"L42-L58 (+4/-2), L120-L125 (+1/-1)"``. The snippet carries each
+    hunk header, its changed lines and up to *max_context_lines* boundary context lines,
+    capped at *max_chars*. Pure string work — no I/O, never raises on malformed input."""
+    if not diff:
+        return "", ""
+    lines = diff.splitlines()
+    summaries: list[str] = []
+    snippet_lines: list[str] = []
+    i = 0
+    while i < len(lines):
+        m = _HUNK_HEADER_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        new_start = int(m.group(3))
+        new_count = int(m.group(4) or 1)
+        j = i + 1
+        added = removed = 0
+        body: list[str] = []
+        while j < len(lines) and not lines[j].startswith(("@@ ", "--- ", "+++ ", "diff --git ")):
+            ln = lines[j]
+            if ln.startswith("+"):
+                added += 1
+            elif ln.startswith("-"):
+                removed += 1
+            body.append(ln)
+            j += 1
+        rng = f"L{new_start}" if new_count <= 1 else f"L{new_start}-L{new_start + new_count - 1}"
+        summaries.append(f"{rng} (+{added}/-{removed})")
+        if sum(len(s) + 1 for s in snippet_lines) < max_chars:
+            leading: list[str] = []
+            for ln in body[:max_context_lines]:
+                if not ln.startswith(" "):
+                    break
+                leading.append(ln)
+            trailing: list[str] = []
+            for ln in reversed(body[len(leading):][-max_context_lines:]):
+                if not ln.startswith(" "):
+                    break
+                trailing.append(ln)
+            snippet_lines.append(lines[i])
+            snippet_lines.extend(leading)
+            snippet_lines.extend(ln for ln in body if ln.startswith(("+", "-")))
+            snippet_lines.extend(reversed(trailing))
+        i = j
+    snippet = "\n".join(snippet_lines)
+    if len(snippet) > max_chars:
+        snippet = snippet[:max_chars].rstrip() + "…"
+    return ", ".join(summaries), snippet
 
 
 def _coerce_int(value: Any, default: int) -> int:

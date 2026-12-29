@@ -157,6 +157,8 @@ def test_blank_line_heredoc_finishes_end_to_end():
     # re-split every _CMDPOS whitespace run (400 lines ~1.4 s, cubic beyond that), and every other
     # rule that may start at any newline rescans the rest of the run from each one (quadratic:
     # 24000 lines ~20 s, indented ~107 s). The sizes stay under the parser limit on purpose.
+    # The bound is the tripwire for those regressions, not a benchmark: the linear scan takes
+    # ~1 s on a dev box and a shared four-worker runner is several times slower.
     _run_bounded('''
 import time
 from tools.approval_detection import detect_dangerous_command
@@ -166,7 +168,7 @@ for run in ("\\n" * 24000, "\\n    " * 24000):
     command = "cat <<EOF > notes.txt" + run + "\\nEOF"
     started = time.perf_counter()
     assert detect_dangerous_command(command) == (False, None, None)
-    assert time.perf_counter() - started < 3.0
+    assert time.perf_counter() - started < 8.0
 ''', timeout=60)
 
 

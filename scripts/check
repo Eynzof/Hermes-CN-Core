@@ -28,11 +28,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-# Before the engine imports: they need 3.11 (tomllib), and an older python3 first on PATH would
-# otherwise die in a traceback on every hooked commit or push.
-if sys.version_info < (3, 11):
-    print(f"scripts/check needs Python 3.11+, this is {'.'.join(map(str, sys.version_info[:3]))};"
-          " run it with the repo's virtualenv (.venv/bin/python scripts/check)", file=sys.stderr)
+# Before the engine imports: they need tomllib (3.11), and several guards parse the tree with
+# this interpreter — the shipped source is 3.15 (`lazy import`, see ruff.toml), so anything older
+# reports every lazy file as a syntax error. Fail once, with the fix, instead of that noise.
+if sys.version_info < (3, 15):
+    print(f"scripts/check needs Python 3.15+: the shipped source uses PEP 810 `lazy import`, and the"
+          f" guards that parse it run with this interpreter ({'.'.join(map(str, sys.version_info[:3]))})."
+          "  Run `just check` (scripts/hermes-python honours .python-version), or recreate .venv"
+          " from .python-version and re-run.", file=sys.stderr)
     raise SystemExit(2)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -50,7 +53,7 @@ _HOOK_HEAD = f"""#!/usr/bin/env bash
 """ + r"""repo="$(git rev-parse --show-toplevel)" || exit 1
 git_dir="$(git rev-parse --absolute-git-dir)" || exit 1
 # The repo's virtualenv first (this worktree's, then the main checkout's): a bare python3 on
-# PATH may predate the 3.11 that scripts/check needs.
+# PATH may predate the 3.15 that scripts/check needs.
 common="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
 py=
 for root in "$repo" "$common"; do
@@ -117,6 +120,8 @@ _GUARDS = {
     "line-endings": ["scripts/ci/check_line_endings.py"],
     "dockerfile-downloads": ["scripts/ci/check_dockerfile_downloads.py"],
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
+    "lazy-floor": ["scripts/ci/check_lazy_import_floor.py"],
+    "host-skips": ["scripts/ci/check_host_platform_skips.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet

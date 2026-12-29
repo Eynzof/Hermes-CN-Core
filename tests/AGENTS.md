@@ -122,15 +122,63 @@ conftest's per-test host skips do the actual gating. A test gated with
 `@pytest.mark.skipif(sys.platform != "win32")` therefore runs on no host at
 all, silently — it is never imported by the lane that would run it, and the
 full-suite lanes skip it. `skipif(sys.platform == "win32")` becomes
-`platforms("posix")`; a non-host condition (`os.geteuid() == 0`) stays a
-separate `skipif` beside the marker. A misspelt spec is a collection error,
-not a skip. Don't stack a module-level `pytestmark =
+  `platforms("posix")`; a non-host condition (`os.geteuid() == 0`) stays a
+  separate `skipif` beside the marker. A misspelt spec is a collection error,
+  not a skip. `scripts/ci/check_host_platform_skips.py` enforces this as a
+  ratchet (`python scripts/check --only host-skips`): the marks that predate it
+  are listed in `tests/fixtures/host_skipif_baseline.json` and may only go down;
+  a file that gains one fails. Don't stack a module-level `pytestmark =
 platforms(...)` on a file whose tests carry their own host marker — the
 conftest hard-rejects tests carrying two `platforms()` markers (a test
 skipped on every host, reported green everywhere).
 Equally, don't `pytest.skip()` the non-host rows of a `@parametrize` over
 platforms — split it into one marked test per OS, or only the host's row ever
 executes.
+
+## Windows / POSIX portability pitfalls
+
+A test that passes on Linux can fail on Windows for reasons that have nothing to do with the
+code under test. Check these before reaching for a host marker:
+
+* `stat.S_IMODE(...) == 0o600` is a POSIX contract — `chmod` on Windows only flips the
+  read-only bit. Guard the assertion with `os.name == "posix"` rather than skipping the file
+  (the rest of the test still runs).
+* Environment names are case-insensitive on Windows and `os.environ` reports the case they
+  were created with (`OP_SESSION_demo` arrives as `OP_SESSION_DEMO`). Compare case-insensitively.
+* An open SQLite handle blocks `unlink` (`PermissionError: [WinError 32]`) and fails the
+  `TemporaryDirectory` teardown long after the test body passed. Close every `SessionDB` a
+  test creates; POSIX tolerates removing the file out from under the connection.
+* Never hard-code `/home/<user>` — use `Path.home()` or a `tmp_path` home.
+* Git config treats `\` as an escape, so a raw Windows path written into an included config
+  file is a fatal `bad config line`: write `path.as_posix()`.
+* `working_dir="/"` is drive-relative on Windows; use `Path(...).anchor`.
+* A Windows shell need not keep `cwd` between terminal-tool calls, and git-bash prints
+  `/c/...` (or its `/tmp` mount) instead of `C:\...`; compare a path tail
+  (`Path(...).parts[-3:]`), not an absolute string.
+* A bare `"bash"` argv is not PATH-resolved on Windows: `CreateProcess` searches `System32`
+  before PATH, so it runs the WSL launcher (`C:\Windows\System32\bash.exe`) even when PATH
+  names Git for Windows — the script then sees `/mnt/c/...` instead of `C:\...`. Use
+  `tests.shells.bash()` (the PATH-resolved absolute path) for any shell a test spawns.
+* Chain-of-process tests: a child that itself spawns grandchildren needs `HOME` **and** the
+  Windows home block (`USERPROFILE`, `HOMEDRIVE`/`HOMEPATH`, `APPDATA`, `LOCALAPPDATA`) plus
+  the loader names (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, ...). `tests/windows_child_env.py`
+  builds that (`child_env_allowlist(names, home=...)`); do not hand-roll the allowlist.
+* A fake `threading.Thread` must forward `args`/`kwargs`: patching `module.threading.Thread`
+  patches the global module, so CPython's `Popen._readerthread` (`args=(fh, buffer)`) goes
+  through it too. Use `tests/immediate_thread.py::ImmediateThread`, never a local class.
+* Write a fixture that a test reads back byte-for-byte with `newline=""` (git writes CRLF
+  when `core.autocrlf` is set — set `core.autocrlf=false` in the fixture repo), and never
+  assert `\r\n`.
+* Never use a POSIX absolute literal as a root the product must accept: `Path("/repo")`,
+  `"/"` and `"/tmp/..."` are drive-relative on Windows — use `tmp_path`,
+  `Path(tempfile.gettempdir())` or `Path(...).anchor`.
+* A `clear=True` env wipe also drops `SystemRoot`, and on Windows `ssl.SSLContext()` then
+  fails with `[SSL] unknown error (0xa080024)` (no system certificate store). Keep the loader
+  names with `tests/windows_child_env.py::windows_loader_env()`.
+* The suite never uses the host's own HTTP proxy: `tests/conftest.py` pins
+  `urllib.request.getproxies` (and the `httpx`/`requests` bindings of it) to the *environment*
+  resolver, because a VPN client on `127.0.0.1` would tunnel a request past the DNS fence and
+  resolve the host on the proxy's side. A test that wants a proxy sets `HTTP(S)_PROXY` itself.
 
 ## Don't write change-detector tests
 

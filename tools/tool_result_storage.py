@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 
+from agent.model_metadata import CHARS_PER_TOKEN
 from tools.budget_config import DEFAULT_PREVIEW_SIZE_CHARS, BudgetConfig, DEFAULT_BUDGET
 
 logger = logging.getLogger(__name__)
@@ -204,10 +205,10 @@ def _write_to_spillover(content: str, filename: str):
     """
     data = content.encode("utf-8", errors="replace")
     try:
-        spill_dir = get_spillover_dir()
-        spill_dir.mkdir(parents=True, exist_ok=True)
+        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
+        spill_dir = ensure_spill_dir(get_spillover_dir(), private=True)
         path = spill_dir / filename
-        path.write_bytes(data)
+        write_text_exclusive(path, content, private=True, overwrite=True, errors="replace")
         persisted_size = os.stat(path).st_size
     except OSError as exc:
         logger.warning("Spillover write failed for %s: %s", filename, exc)
@@ -425,44 +426,23 @@ def extract_persisted_path(content: str) -> str | None:
 def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, env=None,
                               config: BudgetConfig = DEFAULT_BUDGET,
                               threshold: float | None = None) -> str:
-    """Layer 2: persist an oversized result, return preview + path. ``threshold`` overrides
-    ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no write
-    location succeeds."""
+    """Layer 2: bound an oversized result through the single envelope pipeline.
+
+    ``threshold`` (characters, legacy) overrides ``config.resolve_threshold(tool_name)``.
+    """
+    from tools.tool_output_bound import bound_tool_output
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
-    if threshold == float("inf") or len(content) <= threshold:
+    if threshold == float("inf"):
         return content
-    # The size decision above stays on the raw inline result (that is what cost context); the file
-    # and the preview carry the pageable text inside an MCP envelope (#90426).
-    persisted_content = _pageable_text(content)
-    filename = _safe_result_filename(tool_use_id)
-    preview, has_more = generate_preview(persisted_content, max_chars=config.preview_size)
-
-    def _persisted(path: str, host_suffix: str = "") -> str:
-        logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
-                    tool_name, tool_use_id, len(persisted_content), path, host_suffix)
-        return _build_persisted_message(preview, has_more, len(persisted_content), path)
-
-    if (hosted_path := _persist_hosted(persisted_content, tool_use_id, env)) is not None:
-        return _persisted(hosted_path) if hosted_path else _inline_truncated(preview, tool_name, content)
-    # Always persist host-side first: cache/spillover is the single canonical home.
-    host_path = _write_to_spillover(persisted_content, filename)
-    host_side = _is_host_side_env(env)
-    if host_side and host_path is not None:
-        return _persisted(host_path)
-    if not host_side:
-        # Remote backend: reference the mounted/synced path when the sandbox can actually read
-        # it, else write into the sandbox temp dir (containers without the spillover mount).
-        visible = _sandbox_visible_spillover_path(host_path, env) if host_path else None
-        if visible is not None:
-            return _persisted(visible, f" [host: {host_path}]")
-        remote_path = f"{_resolve_storage_dir(env)}/{filename}"
-        try:
-            if _write_to_sandbox(persisted_content, remote_path, env):
-                return _persisted(remote_path)
-        except Exception as exc:
-            logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
-    return _inline_truncated(preview, tool_name, content)
+    if threshold > 0 and len(content) <= threshold:
+        return content
+    tokens_override = 0 if threshold <= 0 else max(1, math.ceil(threshold / CHARS_PER_TOKEN))
+    bounded = bound_tool_output(
+        content, tool_name=tool_name, tool_use_id=tool_use_id, env=env,
+        config=config, threshold_override=tokens_override,
+    )
+    return bounded.text
 
 
 def _inline_truncated(preview: str, tool_name: str, content: str) -> str:
@@ -507,50 +487,8 @@ def _content_text_size(content) -> int:
     return len(content or "")
 
 
-def _spill_largest_text_part(parts: list, tool_use_id: str, env, config: BudgetConfig) -> tuple[list, int]:
-    """Persist the largest non-persisted text part of a multimodal list; ``(new parts, chars saved)``."""
-    texts = [(i, p["text"]) for i, p in enumerate(parts) if isinstance(p, dict) and p.get("type") == "text"
-             and isinstance(p.get("text"), str) and PERSISTED_OUTPUT_TAG not in p["text"]]
-    if not texts:
-        return parts, 0
-    idx, text = max(texts, key=lambda t: len(t[1]))
-    replacement = maybe_persist_tool_result(content=text, tool_name=_BUDGET_TOOL_NAME,
-                                            tool_use_id=f"{tool_use_id}_part{idx}", env=env, config=config, threshold=0)
-    if replacement == text:
-        return parts, 0
-    return [*parts[:idx], {**parts[idx], "text": replacement}, *parts[idx + 1:]], len(text) - len(replacement)
-
-
 def enforce_turn_budget(tool_messages: list[dict], env=None,
                         config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
-    """Layer 3: persist the largest non-persisted results first until the turn's aggregate is
-    under budget. Mutates the list in-place and returns it. A multimodal result (part list) counts its
-    text characters and spills its largest text part; its images stay inline."""
-    sizes = [_content_text_size(msg.get("content", "")) for msg in tool_messages]
-    total_size = sum(sizes)
-    candidates = [(i, size) for i, size in enumerate(sizes)
-                  if isinstance(tool_messages[i].get("content"), list)
-                  or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", "")]
-    if total_size <= config.turn_budget:
-        return tool_messages
-    for idx, size in sorted(candidates, key=lambda x: x[1], reverse=True):
-        if total_size <= config.turn_budget:
-            break
-        content = tool_messages[idx]["content"]
-        tool_use_id = tool_messages[idx].get("tool_call_id", f"budget_{idx}")
-        if isinstance(content, list):
-            parts, saved = _spill_largest_text_part(content, tool_use_id, env, config)
-            if saved:
-                total_size -= saved
-                tool_messages[idx]["content"] = parts
-                logger.info("Budget enforcement: persisted a text part of tool result %s (%d chars)", tool_use_id, saved)
-            continue
-        replacement = maybe_persist_tool_result(
-            content=content, tool_name=_BUDGET_TOOL_NAME, tool_use_id=tool_use_id,
-            env=env, config=config, threshold=0)
-        if replacement != content:
-            total_size += len(replacement) - size
-            tool_messages[idx]["content"] = replacement
-            logger.info("Budget enforcement: persisted tool result %s (%d chars)",
-                        tool_use_id, size)
-    return tool_messages
+    """Layer 3: bound the turn's aggregate tool-result text through the one pipeline."""
+    from tools.tool_output_bound import bound_tool_messages
+    return bound_tool_messages(tool_messages, env=env, config=config)

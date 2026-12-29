@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from agent.agent_runtime_helpers import _ra
-from agent.model_metadata import query_ollama_num_ctx
-from agent.process_transport import is_local_server
+lazy from agent.agent_runtime_helpers import _ra
+lazy from agent.model_metadata import query_ollama_num_ctx
+lazy from agent.process_transport import is_local_server
 
 
 def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):

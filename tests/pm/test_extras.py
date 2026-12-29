@@ -97,10 +97,9 @@ def test_local_voice_engines_are_unavailable_on_python315(extra, monkeypatch, sy
     monkeypatch.setattr(extras, "_importable", lambda _: False)
     environment = {**default_environment(), "python_version": "3.15", "python_full_version": "3.15.0"}
     assert not extras.extra_supported(extra, environment=environment)
-    if sys.version_info >= (3, 15):
-        with pytest.raises(pm.InstallError, match="Python 3.15"):
-            extras.ensure_import(extra)
-        assert synced == []
+    with pytest.raises(pm.InstallError, match="Python 3.15"):
+        extras.ensure_import(extra)
+    assert synced == []
 
 
 def test_faster_whisper_targets_are_gated(monkeypatch):

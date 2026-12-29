@@ -1099,6 +1099,34 @@ class Just(BinaryPackage):
 
 
 @register
+class Rtk(BinaryPackage):
+    """The RTK token-kill command wrapper. Optional: `hermes pm install rtk` only."""
+    name = "rtk"
+    optional = True
+    binary_rel = {"win32": "rtk.exe", "posix": "rtk"}
+    # Published assets per target; every other target is a declared gap.
+    _ASSETS = {
+        "win32-x64": "rtk-x86_64-pc-windows-msvc.zip",
+        "darwin-x64": "rtk-x86_64-apple-darwin.tar.gz",
+        "darwin-arm64": "rtk-aarch64-apple-darwin.tar.gz",
+        "linux-x64": "rtk-x86_64-unknown-linux-musl.tar.gz",
+        "linux-arm64": "rtk-aarch64-unknown-linux-gnu.tar.gz",
+    }
+    gaps = {target: "rtk publishes no build for this target"
+            for target in ALL_TARGETS if target not in (
+                "win32-x64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64")}
+
+    def fetch_url(self, version: str, target: str) -> str:
+        asset = self._ASSETS.get(target)
+        if asset is None:
+            raise InstallError(self.name, f"rtk publishes no build for {target}")
+        return f"https://github.com/rtk-ai/rtk/releases/download/v{version}/{asset}"
+
+    def latest_versions(self, target: str, locked=None) -> list[str]:
+        return github_release_tags("rtk-ai/rtk")
+
+
+@register
 class CuaDriver(BinaryPackage):
     name = "cua-driver"
     optional = True

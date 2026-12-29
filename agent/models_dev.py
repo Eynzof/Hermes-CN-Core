@@ -759,7 +759,7 @@ def _extract_context(entry: dict[str, Any]) -> Optional[int]:
     return _extract_limit(entry, "context")
 
 
-def prewarm_models_dev_async() -> Optional["threading.Thread"]:
+def prewarm_models_dev_async() -> Optional[threading.Thread]:
     """Refresh the models.dev cache in a background daemon thread.
 
     Hot paths read the registry non-blocking (``allow_network=False``), so

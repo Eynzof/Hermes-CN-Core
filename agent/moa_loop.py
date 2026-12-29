@@ -20,12 +20,12 @@ from dataclasses import KW_ONLY, dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
-from agent.auxiliary_client import call_llm
-from agent.message_content import flatten_message_text
-from agent.message_metadata import DATA_USE
-from agent.moa_alternation import destination_key, is_role_alternation_rejection, merge_same_role_messages
-from agent.transports import get_transport
-from agent.usage_pricing import CanonicalUsage
+lazy from agent.auxiliary_client import call_llm
+lazy from agent.message_content import flatten_message_text
+lazy from agent.message_metadata import DATA_USE
+lazy from agent.moa_alternation import destination_key, is_role_alternation_rejection, merge_same_role_messages
+lazy from agent.transports import get_transport
+lazy from agent.usage_pricing import CanonicalUsage
 
 logger = logging.getLogger(__name__)
 

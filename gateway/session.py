@@ -1210,6 +1210,11 @@ class SessionStore(
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
                 return None
+            try:
+                from agent.tool_search_activation import reset_session_activation
+                reset_session_activation(old_entry.session_id)
+            except Exception:  # health: allow BLE001, S110 -- activation state is per-process; a failed reset must not block the new session
+                pass
             now = _now()
             session_id = _new_session_id(now)
             if old_entry.origin and old_entry.origin.platform == Platform.LOCAL:

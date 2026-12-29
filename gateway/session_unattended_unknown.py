@@ -41,7 +41,7 @@ def _unattended_unknown(rows):
 def settle_recovered_unattended(db, epoch) -> int:
     """Boot recovery, right after ``recover_session_inputs`` fenced lost turns ``unknown`` and before
     any FIFO is scheduled: settle every unattended one. Synchronous; runs off the owner loop."""
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    from agent.i18n import t
     from gateway.session_ingress_media import release_admission_media
     from gateway.session_results import close_discarded_turn
     from hermes_state_runtime import RuntimeStoreError, _row, resolve_unknown_session_input
@@ -53,7 +53,8 @@ def settle_recovered_unattended(db, epoch) -> int:
         try:
             resolve_unknown_session_input(
                 db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
-                _terminal_write=lambda conn, lost: close_discarded_turn(db, conn, lost, AUTOMATION_INTERRUPTED_NOTICE))
+                _terminal_write=lambda conn, lost: close_discarded_turn(
+                      db, conn, lost, t("gateway.errors.automation_interrupted_notice")))
         except RuntimeStoreError as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
@@ -70,14 +71,14 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     drain re-reads its FIFO instead of pausing; a person's ``unknown`` row still pauses it."""
     import asyncio
 
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    from agent.i18n import t
     from hermes_state_runtime import RuntimeStoreError, list_session_admissions
     rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
     settled = False
     for row in _unattended_unknown(rows):
         try:
             await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'],
-                                                     notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                                     notice=t("gateway.errors.automation_interrupted_notice"))
         except RuntimeStoreError as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue

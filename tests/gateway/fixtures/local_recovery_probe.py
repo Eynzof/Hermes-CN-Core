@@ -15,6 +15,7 @@ import time
 from websockets.asyncio.client import connect
 from tests.gateway.test_normal_runtime_boot import control
 from tests.waiting import async_wait_until
+from tests.windows_child_env import child_env_allowlist
 
 
 class Model(BaseHTTPRequestHandler):
@@ -46,13 +47,9 @@ class Model(BaseHTTPRequestHandler):
             pass
 
 
-# Windows children need the system environment (Winsock, temp, PATHEXT); POSIX uses the first three.
-CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT',
-                  'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')
-
-
-def child_env():
-    return {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
+def child_env(home=None):
+ """The child's env: the caller's allowlist plus the Windows loader/home block."""
+ return child_env_allowlist(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'), home=home)
 
 
 async def rpc(ws, method, **params):
@@ -123,8 +120,8 @@ def probe(tmp_path):
     cfg = {'gateway': {'multiplex_profiles': False}, 'model': {'provider': 'custom', 'default': 'old-default', 'base_url': url},
            'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
-    env = child_env()
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env = child_env(home=user)
+    env.update(HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
     sessions, params, pids, epochs = {}, {}, [], []
     def rows():

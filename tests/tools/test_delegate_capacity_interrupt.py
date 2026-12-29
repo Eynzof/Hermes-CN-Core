@@ -109,8 +109,12 @@ def _batch(parent, *children):
 def registry_state(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
+    # This file pins what a *capacity refusal* does (synchronous fallback with parent
+    # cancellation ownership). The admission queue (delegation.max_queued_children,
+    # default 20) is the newer path for that case; 0 keeps the refusal reachable.
     (tmp_path / "config.yaml").write_text(
-        "delegation:\n  max_concurrent_children: 1\n  worktree_isolation: false\n",
+        "delegation:\n  max_concurrent_children: 1\n  worktree_isolation: false\n"
+        "  max_queued_children: 0\n",
         encoding="utf-8",
     )
     async_delegation._reset_for_tests()
@@ -136,7 +140,7 @@ def test_rejected_background_child_stops_with_parent(
         # The model-facing batch width is legal under the configured limit.
         (tmp_path / "config.yaml").write_text(
             "delegation:\n  max_concurrent_children: 3\n  worktree_isolation: false\n"
-            "  independent_completions: true\n",
+            "  independent_completions: true\n  max_queued_children: 0\n",
             encoding="utf-8",
         )
         background_child, pending_child = _ControlledChild(), _ControlledChild()

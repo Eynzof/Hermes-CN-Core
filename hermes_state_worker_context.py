@@ -87,3 +87,12 @@ def worker_row_role(db, conn, session_id, payload):
     row = conn.execute('SELECT role FROM messages WHERE id=? AND session_id=? AND active=1',
                        (payload['row_id'], session_id)).fetchone()
     return {'value': row[0] if row else None}
+
+
+def worker_turn_count(db, conn, session_id, payload):
+    """``SessionDB.count_user_turns`` restricted to THIS transcript (the token ledger's turn count)."""
+    if payload:
+        raise RuntimeStoreError('invalid_params')
+    row = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=? "
+                       "AND role='user' AND COALESCE(active, 1) = 1", (session_id,)).fetchone()
+    return {'value': int(row[0] or 0) if row else 0}

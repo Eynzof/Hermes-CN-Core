@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
-from agent.compression_marker import elide
-from agent.verification_evidence import last_unattributed_run
+lazy from agent.compression_marker import elide
+lazy from agent.verification_evidence import last_unattributed_run
 
 
 _MAX_CHANGED_PATHS_IN_NUDGE = 8

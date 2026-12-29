@@ -104,7 +104,11 @@ try {
     # 1. Same path for both: refused, before any download.
     $r = Invoke-ResolvedPaths @('-HermesHome', $home1, '-InstallDir', $home1)
     Assert-True ($r.ExitCode -ne 0) 'same HermesHome and InstallDir is refused (non-zero exit)'
-    Assert-True ($r.All -match 'tool store would land inside the checkout') 'refusal names the tool-store cause'
+    # pwsh 7 formats an unhandled throw as a box with ``Line | ...`` gutters and wraps
+    # the message at the console width, splitting the phrase; drop the gutters and
+    # collapse whitespace before matching the text.
+    $flat = ($r.All -replace '\s*\|\s*', ' ') -replace '\s+', ' '
+    Assert-True ($flat -match 'tool store would land inside the checkout') 'refusal names the tool-store cause'
 
     # 2. HermesHome nested inside InstallDir: refused for the same reason.
     $r = Invoke-ResolvedPaths @('-HermesHome', $insideHome, '-InstallDir', $insideDir)

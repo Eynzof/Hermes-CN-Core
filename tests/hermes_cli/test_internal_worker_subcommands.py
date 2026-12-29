@@ -34,6 +34,7 @@ def subparsers():
 def test_hidden_internal_subcommands_registered(subparsers):
     choices = set(subparsers.choices.keys())
     for name in (
+        "__run-script",
         "__slash-worker",
         "__compute-host",
         "__gateway-restart-watch",
@@ -44,6 +45,7 @@ def test_hidden_internal_subcommands_registered(subparsers):
 
 def test_hidden_internal_subcommands_in_builtin_fast_path(hermes_main):
     for name in (
+        "__run-script",
         "__slash-worker",
         "__compute-host",
         "__gateway-restart-watch",
@@ -101,3 +103,26 @@ def test_update_gateway_helper_parses_remainder(subparsers):
     assert args.output_path == "/tmp/out.txt"
     assert args.exit_code_path == "/tmp/exit.txt"
     assert args.cmd == ["hermes", "update", "--gateway"]
+
+
+def test_run_script_subcommand_parses_script_and_remainder(subparsers):
+    p = subparsers.choices["__run-script"]
+    args = p.parse_args(["C:\\jobs\\hello.py", "--flag", "value"])
+    assert args.script == "C:\\jobs\\hello.py"
+    assert args.script_args == ["--flag", "value"]
+
+
+def test_run_script_subcommand_runs_the_script_as_main(subparsers, tmp_path):
+    script = tmp_path / "echo_args.py"
+    argv_dump = tmp_path / "argv.json"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(argv_dump)!r}).write_text(json.dumps([sys.argv[0], *sys.argv[1:]]), encoding='utf-8')\n"
+        "print('RAN_AS_MAIN' if __name__ == '__main__' else 'WRONG')\n",
+        encoding="utf-8",
+    )
+    args = subparsers.choices["__run-script"].parse_args([str(script), "one", "two"])
+    args.func(args)
+    import json
+    assert json.loads(argv_dump.read_text(encoding="utf-8")) == [str(script.resolve()), "one", "two"]

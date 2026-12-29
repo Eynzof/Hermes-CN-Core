@@ -82,35 +82,28 @@ def spill_if_oversized(
         return text
     if len(text) <= int(cfg.get("max_chars") or DEFAULT_MAX_CHARS):
         return text
+    from agent.model_metadata import CHARS_PER_TOKEN
+    from tools.budget_config import BudgetConfig
+    from tools.tool_output_bound import bound_tool_output
+
     head = int(cfg.get("preview_head") or 0)
     tail = int(cfg.get("preview_tail") or 0)
-
-    # A disk failure must never blow up the turn — fall through to a preview
-    # without a saved path.
-    saved_path: Optional[str] = None
+    max_chars = int(cfg.get("max_chars") or DEFAULT_MAX_CHARS)
+    budget = BudgetConfig(
+        result_tokens=max(1, (max_chars + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN)),
+        preview_head_tokens=max(0, (head + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN)) if head else 0,
+        preview_tail_tokens=max(0, (tail + int(CHARS_PER_TOKEN) - 1) // int(CHARS_PER_TOKEN)) if tail else 0,
+    )
+    spill_dir = _resolve_spill_dir(cfg.get("directory"), session_id)
     try:
-        spill_dir = _resolve_spill_dir(cfg.get("directory"), session_id)
-        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
-        # Hook context may embed raw secrets: private perms + exclusive,
-        # symlink-refusing create (the per-session dir is predictable).
-        ensure_spill_dir(spill_dir, private=True)
-        spill_path = spill_dir / f"{uuid.uuid4().hex}.txt"
-        # Trailing newline so tail readers don't report "missing newline".
-        write_text_exclusive(spill_path, text if text.endswith("\n") else text + "\n", private=True)
-        saved_path = str(spill_path)
+        bounded = bound_tool_output(
+            text, tool_name="hook_output", tool_use_id=uuid.uuid4().hex, config=budget,
+            threshold_override=0, source=source, spill_dir=spill_dir,
+        )
+        return bounded.text
     except Exception as exc:
         logger.warning("hook output spill failed: %s", exc)
-
-    total = len(text)
-    parts = [
-        f"[{source} output truncated — {total:,} chars; full content "
-        + (f"saved to {saved_path}]" if saved_path else "unavailable — spill write failed]"),
-    ]
-    if head > 0 and text[:head]:
-        parts.extend(["--- head ---", text[:head]])
-    if tail > 0 and total > head:
-        parts.extend(["--- tail ---", text[-tail:]])
-    return "\n".join(parts)
+        return text[:max_chars] + "\n[... output truncated ...]"
 
 
 __all__ = [

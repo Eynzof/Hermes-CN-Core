@@ -26,7 +26,7 @@ def _unlink_pty_markers(app: FastAPI) -> None:
 
 
 @asynccontextmanager
-async def standalone_lifespan(app: "FastAPI"):
+async def standalone_lifespan(app: FastAPI):
     from hermes_cli.web_server import (
         _eager_reconcile_own_session_db, _warm_gateway_module,
         _start_desktop_cron_ticker, _dashboard_selftest_loop,

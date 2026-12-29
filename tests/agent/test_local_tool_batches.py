@@ -56,8 +56,18 @@ for line in sys.stdin:
         shutdown_mcp_servers()
 
 
+@pytest.fixture
+def bridge_on():
+    """These batches travel through the ``tool_call`` bridge, so the bridge must be the
+    session's surface: the default ``enabled: auto`` is budget-gated and keeps two small
+    MCP tools eager (no bridge in tools[]). Written before any agent is built."""
+    from hermes_cli.config import atomic_config_write, get_config_path
+
+    atomic_config_write(get_config_path(), {"tools": {"tool_search": {"enabled": "on"}}})
+
+
 @pytest.mark.parametrize("mode", ["allow", "block", "scope", "schema", "interrupt"])
-def test_local_batch_runs_once_per_entry_through_agent_and_persists_pairs(mcp_server, mode):
+def test_local_batch_runs_once_per_entry_through_agent_and_persists_pairs(mcp_server, bridge_on, mode):
     from run_agent import AIAgent
 
     names, call_log = mcp_server

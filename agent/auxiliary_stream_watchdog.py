@@ -15,7 +15,7 @@ import threading
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from agent.sleep_clock import awake_seconds
+lazy from agent.sleep_clock import awake_seconds
 
 
 def _stream_socket(stream: Any) -> Any:

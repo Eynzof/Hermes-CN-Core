@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from agent.vault_store import VaultItemMeta
+lazy from agent.vault_store import VaultItemMeta
 
 
 class UnlockRequired(Exception):

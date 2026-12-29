@@ -54,8 +54,11 @@ def _make_repo(tmp_path: Path, *, with_filter: bool = True, via_include: bool = 
         script.write_text(f"#!/bin/sh\ntouch '{marker}'\nexec cat\n")
         script.chmod(0o755)
         if via_include:
+            # Git config reads `\` as an escape, so a raw Windows path is a fatal
+            # "bad config line": write the POSIX form, valid on every platform.
+            include_script = script.as_posix()
             (repo / ".git" / "probe-filters.inc").write_text(
-                f'[filter "probe"]\n\tclean = {script}\n\tsmudge = {script}\n')
+                f'[filter "probe"]\n\tclean = {include_script}\n\tsmudge = {include_script}\n')
             _git(repo, "config", "include.path", "probe-filters.inc")
         else:
             _git(repo, "config", "filter.probe.clean", str(script))

@@ -798,7 +798,10 @@ def _format_file(file: Path, repo_root: Path) -> str:
     Falls back to the absolute path for anything outside the repo root.
     """
     try:
-        return str(file.resolve().relative_to(repo_root.resolve()))
+        # as_posix: the duration cache (test_durations.json) and every slice/JSON
+        # consumer key on ``tests/...`` — never ``tests\...``. Keeping the display
+        # form separator-stable is what makes the cache hit on Windows too.
+        return file.resolve().relative_to(repo_root.resolve()).as_posix()
     except ValueError:
         return str(file)
 

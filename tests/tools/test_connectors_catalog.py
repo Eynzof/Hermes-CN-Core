@@ -118,8 +118,9 @@ def test_only_a_desktop_session_carries_the_tool():
     for platform in ("cli", "tui", "telegram", "cron", None):
         assert "manage_catalog" in toolsets.session_platform_tool_drops(platform), platform
     assert "manage_catalog" not in toolsets.session_platform_tool_drops("desktop")
-    # Behind tool_search by default, like the other desktop surface tools.
-    assert is_deferrable_tool_name("manage_catalog", frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"]))
+    # Behind tool_search by default, like the other desktop surface tools (the default
+    # tiering defers every second-class tool; ``defer`` is only the legacy override list).
+    assert is_deferrable_tool_name("manage_catalog")
 
 
 def _desktop_child_toolsets():

@@ -106,8 +106,25 @@ _monitor_lock = threading.Lock()
 _monitor_thread: Optional[threading.Thread] = None
 _monitor_stop = threading.Event()
 
-_LIVE_STATES = {"running", "stalling", "finalizing"}
+_QUEUED_STATE = "queued"
+_AWAITING_HUMAN_STATE = "awaiting_human"
+_LIVE_STATES = {"running", "stalling", "finalizing", _QUEUED_STATE, _AWAITING_HUMAN_STATE}
+# States that occupy a concurrency slot (awaiting_human releases its slot by default; queued never has one).
 _ACTIVE_STATES = ("running", "stalling")
+# States a runner's return (or a cancel path) can still finalize: an awaiting_human unit's worker
+# is alive and may return once the human task is done, while a queued one never started.
+_FINALIZABLE_STATES = (*_ACTIVE_STATES, _AWAITING_HUMAN_STATE, _QUEUED_STATE)
+_DEQUEUE_LOCK = threading.Lock()
+_DISPATCH_TS_LOCK = threading.Lock()
+_last_dispatched_at: float = 0.0
+_TERMINAL_STATES_SQL = "('running','finalizing','queued','awaiting_human')"
+
+
+def _occupies_slot(record: dict[str, Any]) -> bool:
+    status = record.get("status")
+    if status in _ACTIVE_STATES:
+        return True
+    return status == _AWAITING_HUMAN_STATE and not record.get("_release_slot_on_human_wait", True)
 # Routing origin persisted at dispatch so a restart-recovered completion can
 # reconstruct a full SessionSource (scope_id drives relay tenant egress).
 _ROUTING_KEYS = ("scope_id", "user_id", "user_name")
@@ -223,7 +240,8 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
         owner_started_at = None
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", *_ROUTING_KEYS)
+        for key in ("goal", "goals", "context", "toolsets", "role", "model", "user_words", "is_batch",
+                    "task_indexes", "task_transcripts", *_ROUTING_KEYS)
         if key in record}
     try:  # where the children's terminals started; lets recovery add a git-state hint
         task_payload["owner_cwd"] = os.getcwd()
@@ -235,10 +253,10 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
                 parent_session_id, state, dispatched_at, updated_at,
                 delivery_state, delivery_attempts, owner_pid,
                 owner_started_at, task_json, origin_session_id)
-               VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)""",
             (record["delegation_id"], record.get("session_key", ""), record.get("origin_ui_session_id", ""),
-             record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
-             json.dumps(task_payload), record.get("origin_session_id", "")))
+             record.get("parent_session_id"), record.get("status") or "running", record["dispatched_at"], now,
+             os.getpid(), owner_started_at, json.dumps(task_payload), record.get("origin_session_id", "")))
     _prune_durable_records()
 
 
@@ -251,20 +269,20 @@ def _prune_durable_records() -> None:
         conn.execute(
             "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep, (cutoff,))
         terminal_count = conn.execute(
-            "SELECT COUNT(*) FROM async_delegations WHERE state NOT IN ('running','finalizing')" + keep).fetchone()[0]
+            "SELECT COUNT(*) FROM async_delegations WHERE state NOT IN " + _TERMINAL_STATES_SQL + keep).fetchone()[0]
         if terminal_count > _MAX_RETAINED_COMPLETED:
             conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
                      SELECT delegation_id FROM async_delegations
-                     WHERE state NOT IN ('running','finalizing'){keep}
+                     WHERE state NOT IN {_TERMINAL_STATES_SQL}{keep}
                      ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
                               updated_at ASC LIMIT ?
                    )""", (terminal_count - _MAX_RETAINED_COMPLETED,))
-        pending_count = conn.execute("""SELECT COUNT(*) FROM async_delegations
-               WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'""").fetchone()[0]
+        pending_count = conn.execute(f"""SELECT COUNT(*) FROM async_delegations
+               WHERE state NOT IN {_TERMINAL_STATES_SQL} AND delivery_state='pending'""").fetchone()[0]
         if pending_count > _MAX_DURABLE_PENDING:
-            conn.execute("""DELETE FROM async_delegations WHERE delegation_id IN (
+            conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
                      SELECT delegation_id FROM async_delegations
-                     WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'
+                     WHERE state NOT IN {_TERMINAL_STATES_SQL} AND delivery_state='pending'
                      ORDER BY updated_at ASC LIMIT ?
                    )""", (pending_count - _MAX_DURABLE_PENDING,))
 
@@ -351,13 +369,19 @@ def recover_abandoned_delegations() -> int:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
                       parent_session_id, dispatched_at, owner_pid,
                       owner_started_at, task_json, origin_session_id, result_json, state
-               FROM async_delegations WHERE state IN ('running','finalizing')""").fetchall()
+               FROM async_delegations
+               WHERE state IN ('running','finalizing','awaiting_human','queued')""").fetchall()
         for row in rows:
             delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid, result_json, last_state = row
             if alive(pid, started):
                 continue
             task = json.loads(task_json or "{}")
-            error = "Delegation owner exited before recording a terminal result; outcome unknown."
+            if last_state == _QUEUED_STATE:
+                error = "Delegation owner exited while this unit was still queued; it never started."
+            elif last_state == _AWAITING_HUMAN_STATE:
+                error = "Delegation owner exited while this unit was awaiting human input; outcome unknown."
+            else:
+                error = "Delegation owner exited before recording a terminal result; outcome unknown."
             recovered_results = _recovered_results(task, result_json, error)
             if recovered_results:
                 done = sum(1 for r in recovered_results if r.get("status") != "unknown")
@@ -431,7 +455,7 @@ def restore_undelivered_completions(target_queue) -> int:
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
                FROM async_delegations
-               WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
+               WHERE state NOT IN ('running','queued','awaiting_human') AND delivery_state='pending' AND event_json IS NOT NULL
                ORDER BY completed_at, delegation_id""").fetchall()
         return _replay_pending(conn, rows, target_queue, now, startup=True)
 
@@ -585,7 +609,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
         rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
                       owner_pid, owner_started_at, delivery_attempts, updated_at
                FROM async_delegations
-               WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'
+               WHERE state NOT IN ('running','finalizing','queued','awaiting_human') AND delivery_state='pending'
                  AND event_json IS NOT NULL AND updated_at < ?
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
                ORDER BY completed_at, delegation_id""", (now - _ORPHAN_STALE_S, now - _CLAIM_LEASE_S)).fetchall()
@@ -847,7 +871,7 @@ def failed_delegations_for_session(
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute(
             f"""SELECT delegation_id, state, dispatched_at, completed_at, task_json, result_json FROM async_delegations
-                WHERE ({owner_sql}) AND state NOT IN ('running','finalizing') AND completed_at >= ?
+                WHERE ({owner_sql}) AND state NOT IN ('running','finalizing','queued','awaiting_human') AND completed_at >= ?
                 ORDER BY completed_at DESC LIMIT ?""",
             (*(val for _, val in selectors), cutoff, limit)).fetchall()
     failed: list[dict[str, Any]] = []
@@ -982,6 +1006,119 @@ def _dispatch(**kwargs) -> dict[str, Any]:
         return _dispatch_admitted(**kwargs)
 
 
+def _next_dispatched_at() -> float:
+    """Strictly increasing dispatch timestamp (FIFO ordering key for the durable queue)."""
+    global _last_dispatched_at
+    with _DISPATCH_TS_LOCK:
+        now = time.time()
+        if now <= _last_dispatched_at:
+            now = _last_dispatched_at + 1e-6
+        _last_dispatched_at = now
+        return now
+
+
+def _update_durable_state(delegation_id: str, state: str, *, only_from: Optional[tuple] = None) -> None:
+    """Best-effort state transition for a live row (queued -> running / awaiting_human)."""
+    if worker_ledger():
+        return
+    try:
+        sql = "UPDATE async_delegations SET state=?, updated_at=? WHERE delegation_id=?"
+        params: list[Any] = [state, time.time(), delegation_id]
+        if only_from:
+            sql += f" AND state IN ({','.join('?' for _ in only_from)})"
+            params.extend(only_from)
+        with _DB_LOCK, _transaction() as conn:
+            conn.execute(sql, tuple(params))
+    except Exception:
+        logger.debug("Async delegation %s: state update to %r failed", delegation_id, state, exc_info=True)
+
+
+def _max_pending_human_escalations() -> int:
+    try:
+        from tools.delegate_tool_config import _get_max_pending_human_escalations
+        return int(_get_max_pending_human_escalations())
+    except Exception:  # health: allow BLE001 -- the documented cap (5) is the fallback
+        return 5
+
+
+def mark_awaiting_human(delegation_id: str, *, reason: Optional[str] = None) -> bool:
+    """Pause a live unit on a human escalation: release its slot and dequeue the next queued unit."""
+    lease = None
+    home = None
+    with _records_lock:
+        rec = _records.get(delegation_id)
+        if rec is None or rec.get("status") not in (*_ACTIVE_STATES, _QUEUED_STATE, _AWAITING_HUMAN_STATE):
+            return False
+        if rec.get("status") == _AWAITING_HUMAN_STATE:
+            return True
+        rec["status"] = _AWAITING_HUMAN_STATE
+        if reason:
+            rec["awaiting_human_reason"] = str(reason)
+        home = rec.get("_home")
+        lease = rec.pop("_approval_lease", None)
+    if lease is not None:
+        try:
+            lease.release()
+        except Exception:  # health: allow BLE001, S110 -- best-effort release of a lease the worker may already hold out
+            pass
+    _update_durable_state(delegation_id, _AWAITING_HUMAN_STATE)
+    _dequeue_next(home)
+    return True
+
+
+def _dequeue_next(home: Optional[str] = None) -> int:
+    """Start the oldest queued unit(s) in *home* while slots are free (FIFO, bounded by caps)."""
+    target_home = home if home is not None else hermes_home_key(get_hermes_home())
+    launched = 0
+    with _DEQUEUE_LOCK:
+        while True:
+            with _records_lock:
+                cap = _max_pending_human_escalations()
+                pending = sum(1 for r in _records.values()
+                              if r.get("status") == _AWAITING_HUMAN_STATE and r.get("_home") == target_home)
+                if pending >= cap:
+                    break
+                active_slots = {r.get("slot_key") or r["delegation_id"]
+                                for r in _records.values() if _occupies_slot(r)}
+                candidates = sorted(
+                    (r for r in _records.values()
+                     if r.get("status") == _QUEUED_STATE and r.get("_home") == target_home),
+                    key=lambda r: (r.get("dispatched_at") or 0.0, str(r.get("delegation_id") or "")),
+                )
+                chosen = None
+                for rec in candidates:
+                    if any((field, rec.get(field)) in _refused_by for field in _FENCED_FIELDS):
+                        continue
+                    slot = rec.get("slot_key") or rec["delegation_id"]
+                    limit = int(rec.get("_max_async_children") or 1)
+                    if slot not in active_slots and len(active_slots) >= limit:
+                        continue
+                    rec["status"] = "running"
+                    active_slots.add(slot)
+                    chosen = rec
+                    break
+                if chosen is None:
+                    break
+                launch_fn = chosen.get("_launch_fn")
+                ctx = chosen.get("_context")
+                chosen_id = chosen["delegation_id"]
+            _update_durable_state(chosen_id, "running", only_from=(_QUEUED_STATE,))
+            try:
+                if launch_fn is not None and ctx is not None:
+                    err = ctx.run(launch_fn)
+                elif launch_fn is not None:
+                    err = launch_fn()
+                else:
+                    err = None
+            except Exception as exc:
+                logger.exception("Queued async delegation %s failed to launch", chosen_id)
+                err = {"error": f"{type(exc).__name__}: {exc}"}
+            if err is not None:
+                logger.error("Queued async delegation %s launch rejected: %s", chosen_id, err.get("error"))
+            launched += 1
+    return launched
+
+
 def _dispatch_admitted(
     *, delegation_id: str, goal: str, goals: Optional[list[str]], context: Optional[str],
     toolsets: Optional[list[str]], role: str, model: Optional[str], session_key: str,
@@ -990,11 +1127,14 @@ def _dispatch_admitted(
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
+    max_queued_children: int = 0, release_slot_on_human_wait: bool = True,
+    user_words: Optional[str] = None,
 ) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
-    and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
-    can't pile up unbounded background work. ``slot_key`` names the pool slot the unit occupies
+    and exceed the cap. At capacity, when ``max_queued_children > 0`` the unit enters a bounded
+    FIFO queue (state='queued') and is launched by :func:`_dequeue_next` when a slot frees;
+    otherwise the dispatch is rejected. ``slot_key`` names the pool slot the unit occupies
     (default: its own id); the units of one delegate_task call share the first unit's id so
     splitting a call into per-group completions never consumes more capacity than the call did."""
     worker_ledger()  # refuse unbound workers before publishing a live record
@@ -1002,10 +1142,11 @@ def _dispatch_admitted(
     label = " batch" if is_batch else ""
     classify = _batch_status if is_batch else (lambda r: r.get("status") or "completed")
     crash_result = _batch_crash if is_batch else _single_crash
-    dispatched_at = time.time()
+    dispatched_at = _next_dispatched_at()
     record: dict[str, Any] = {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
         "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role, "model": model,
+        **({"user_words": user_words} if user_words else {}),
         "session_key": session_key, "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id, "parent_session_id": parent_session_id,
         **_capture_routing_origin(),
@@ -1020,26 +1161,14 @@ def _dispatch_admitted(
         "_context": contextvars.copy_context(),
         # Stale-monitor bookkeeping (see _stale_monitor_loop).
         "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None,
-        "_home": hermes_home_key(get_hermes_home())}  # the profile that dispatched it (``active_count(home=...)``)
-    with _records_lock:
-        if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
-            return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
-        active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
-            return {"status": "rejected", "error": capacity_error}
-        _records[delegation_id] = record
-        live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
-    # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
-    # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
-    executor = _get_executor(max(max_async_children, live_units))
-
+        "_home": hermes_home_key(get_hermes_home()),  # the profile that dispatched it (``active_count(home=...)``)
+        "_max_async_children": int(max_async_children),
+        "_release_slot_on_human_wait": bool(release_slot_on_human_wait),
+    }
     from tools.approval_notify_lease import acquire, run as run_with_notify_lease
-    lease = acquire(session_key)
-    with _records_lock:
-        record["_approval_lease"] = lease
+    from hermes_cli.backend_retirement import retirement
 
-    def _worker() -> None:
+    def _worker(lease) -> None:
         result: dict[str, Any] = {}
         status = "error"
         with _records_lock:
@@ -1056,43 +1185,94 @@ def _dispatch_admitted(
         finally:
             _finalize(delegation_id, result, status)
 
-    from hermes_cli.backend_retirement import retirement
+    def _launch() -> Optional[dict[str, Any]]:
+        with _records_lock:
+            rec = _records.get(delegation_id)
+            if rec is None:
+                return {"status": "rejected", "error": "Async delegation record disappeared before start"}
+            live_units = sum(1 for r in _records.values()
+                             if r.get("status") in _ACTIVE_STATES or r.get("status") in ("finalizing", _AWAITING_HUMAN_STATE))
+        executor = _get_executor(max(max_async_children, live_units))
+        try:
+            lease = acquire(session_key)
+        except Exception as exc:  # health: allow BLE001 -- returned to the dispatcher as a rejection (pragma: no cover)
+            return {"status": "rejected", "error": f"Failed to acquire approval lease: {exc}"}
+        with _records_lock:
+            rec = _records.get(delegation_id)
+            if rec is None:
+                try:
+                    lease.release()
+                except Exception:  # health: allow BLE001, S110 -- best-effort release; the record is already gone
+                    pass
+                return {"status": "rejected", "error": "Async delegation record disappeared before start"}
+            rec["_approval_lease"] = lease
+        # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
+        # reservation too: the stall monitor may finalize its registry record before it really exits.
+        retirement.acquire()
+        try:
+            future = executor.submit(propagate_context_to_thread(lambda: _worker(lease)))
 
-    # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
-    # reservation too: the stall monitor may finalize its registry record before it really exits.
-    retirement.acquire()
-    try:
-        future = executor.submit(propagate_context_to_thread(_worker))
-        def worker_done(completed):
+            def worker_done(completed):
+                try:
+                    lease.release()
+                    if completed.cancelled():
+                        _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
+                finally:
+                    retirement.release()
+
+            future.add_done_callback(worker_done)
+        except Exception as exc:  # health: allow BLE001 -- returned as a rejection below (pragma: no cover)
+            retirement.release()
             try:
                 lease.release()
-                if completed.cancelled():
-                    _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
-            finally:
-                retirement.release()
+            except Exception:  # health: allow BLE001, S110 -- best-effort release on the failure path
+                pass
+            with _records_lock:
+                _records.pop(delegation_id, None)
+            if remote := worker_ledger():
+                remote.unscheduled(delegation_id)
+            else:
+                with _DB_LOCK, _transaction() as conn:
+                    conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
+            return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+        if progress_fn is not None:
+            _ensure_stale_monitor()
+        return None
 
-        future.add_done_callback(worker_done)
-    except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        retirement.release()
-        lease.release()
-        with _records_lock:
-            _records.pop(delegation_id, None)
-        if remote := worker_ledger():
-            remote.unscheduled(delegation_id)
-        else:
-            with _DB_LOCK, _transaction() as conn:
-                conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
-        return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
-    if progress_fn is not None:
-        _ensure_stale_monitor()
+    record["_launch_fn"] = _launch
+    queued = False
+    with _records_lock:
+        if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
+            return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
+        active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if _occupies_slot(r)}
+        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
+            if max_queued_children <= 0:
+                return {"status": "rejected", "error": capacity_error}
+            queued_now = [r for r in _records.values() if r.get("status") == _QUEUED_STATE]
+            if len(queued_now) >= max_queued_children:
+                return {"status": "rejected",
+                        "error": capacity_error + f" The FIFO queue is full ({max_queued_children} queued)."}
+            record["status"] = _QUEUED_STATE
+            queued = True
+        _records[delegation_id] = record
+    _persist_dispatch(record)
+    if queued:
+        logger.info("Queued async delegation%s %s (session_key=%s, queued=%d)",
+                    label, delegation_id, session_key or "<cli>", len(queued_now) + 1)
+        return {"status": "dispatched", "delegation_id": delegation_id, "queued": True}
+    ctx = record.get("_context") or contextvars.copy_context()
+    err = ctx.run(_launch)
+    if err is not None:
+        return err
     return {"status": "dispatched", "delegation_id": delegation_id}
-
 
 def dispatch_async_delegation(
     *, goal: str, context: Optional[str], toolsets: Optional[list[str]], role: str, model: Optional[str],
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, progress_fn: Optional[Callable[[], tuple]] = None,
+    max_queued_children: int = 0, release_slot_on_human_wait: bool = True,
+    user_words: Optional[str] = None,
 ) -> dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
@@ -1106,6 +1286,8 @@ def dispatch_async_delegation(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn,
+        max_queued_children=max_queued_children, release_slot_on_human_wait=release_slot_on_human_wait,
+        user_words=user_words,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or run this task synchronously (background=false). "
@@ -1124,6 +1306,8 @@ def dispatch_async_delegation_batch(
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
+    max_queued_children: int = 0, release_slot_on_human_wait: bool = True,
+    user_words: Optional[str] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -1142,6 +1326,8 @@ def dispatch_async_delegation_batch(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
         task_indexes=task_indexes, task_transcripts=task_transcripts,
+        max_queued_children=max_queued_children, release_slot_on_human_wait=release_slot_on_human_wait,
+        user_words=user_words,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
@@ -1164,16 +1350,23 @@ def _keep_finished_children(record: dict[str, Any], result: Any, status: str) ->
                                                       "error": result.get("error")} for i in indexes]}
 
 
-def _finalize(delegation_id: str, result: Any, status: str) -> None:
+def _finalize(delegation_id: str, result: Any, status: str, *, dequeue: bool = True,
+              only_from: Optional[tuple] = None) -> None:
     """Atomically claim terminal delivery, push the completion event, then mark ``status``.
     ``result`` is a dict or a callable receiving the record snapshot (stall path). The record
     stays active ("finalizing") until durable persistence and queue publication finish; otherwise
     process shutdown can kill this daemon worker after status flips but before SQLite commits.
-    A second call for the same id (late runner return after a forced stall) is a no-op."""
+    A second call for the same id (late runner return after a forced stall) is a no-op.
+    ``only_from`` restricts which live state may be finalized (the cancel path for a queued or
+    awaiting-human unit passes those two, so a unit that just started is never stolen);
+    ``dequeue=False`` skips the FIFO hand-off (nothing freed)."""
     with _records_lock:
         record = _records.get(delegation_id)
-        if record is None or record.get("status") not in _ACTIVE_STATES:
+        if record is None or record.get("status") not in _FINALIZABLE_STATES:
             return
+        if only_from is not None and record.get("status") not in only_from:
+            return
+        was_queued = record.get("status") == _QUEUED_STATE
         # Read before the status flips: the stall monitor stopped this unit (``_push_completion_event``).
         record["_stall_stopped"] = record.get("status") == "stalling"
         record["status"] = "finalizing"
@@ -1194,6 +1387,10 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
             _records[delegation_id].pop("_context", None)
             _records[delegation_id].pop("_finished_children", None)
         _prune_completed_locked()
+    # A slot just freed: start the oldest queued unit in the same profile scope. A unit that was
+    # still queued when it was cancelled never held a slot, so it starts nothing.
+    if dequeue and not was_queued:
+        _dequeue_next(snapshot.get("_home"))
 
 
 def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:
@@ -1287,7 +1484,7 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
     entry = redact_child_result(entry, force=False)
     with _records_lock:
         record = _records.get(delegation_id)
-        if record is None or record.get("status") not in _ACTIVE_STATES:
+        if record is None or record.get("status") not in (*_ACTIVE_STATES, _AWAITING_HUMAN_STATE):
             return
         snapshot = dict(record)
     try:
@@ -1498,6 +1695,22 @@ def list_async_delegations() -> list[dict[str, Any]]:
     return items
 
 
+def _cancel_waiting(records: list[dict[str, Any]], reason: str) -> int:
+    """Cancel queued / awaiting_human records that have no runner return to wait for (stop, session
+    end): finalize them as interrupted so no record is stranded live and no child keeps waiting."""
+    cancelled = 0
+    for record in records:
+        did = record.get("delegation_id")
+        if record.get("status") == _QUEUED_STATE:
+            error = f"Interrupted before start ({reason}): the delegation was still queued."
+        else:
+            error = f"Interrupted while awaiting human input ({reason})."
+        crash = _batch_crash if record.get("is_batch") else _single_crash
+        _finalize(did, crash(error, 0), "interrupted", only_from=(_QUEUED_STATE, _AWAITING_HUMAN_STATE))
+        cancelled += 1
+    return cancelled
+
+
 def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str, msg: str) -> int:
     """Call ``interrupt_fn`` on each record; log ``msg`` once; returns how many succeeded."""
     for record in targets:
@@ -1522,7 +1735,10 @@ def interrupt_all(reason: str = "shutdown", *, resumable: bool = False) -> int:
         note_gateway_shutdown()
     with _records_lock:
         targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES]
-    return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
+        waiting = [r for r in _records.values() if r.get("status") in (_QUEUED_STATE, _AWAITING_HUMAN_STATE)]
+    # Cancel queued/awaiting units first so the interrupts below cannot dequeue anything.
+    cancelled = _cancel_waiting(waiting, reason)
+    return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)") + cancelled
 
 
 def interrupt_for_session(
@@ -1531,6 +1747,9 @@ def interrupt_for_session(
     """Signal running async delegations owned by ONE ending session to stop (any
     selector matches, see ``_session_records``). Returns how many."""
     targets = _session_records(_ACTIVE_STATES, session_key, origin_ui_session_id, parent_session_id)
+    waiting = _session_records((_QUEUED_STATE, _AWAITING_HUMAN_STATE), session_key, origin_ui_session_id,
+                               parent_session_id)
+    cancelled = _cancel_waiting(waiting, reason)
     # Its children already waiting to resume must not wake up after the person stopped or closed it.
     from tools.delegate_tool_auto_resume import supersede_for_session
     try:
@@ -1539,7 +1758,7 @@ def interrupt_for_session(
     except Exception:  # health: allow BLE001 -- the interrupt itself must still run
         logger.warning("could not cancel automatic resumes for an ending session", exc_info=True)
     return _interrupt_records(
-        targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
+        targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)") + cancelled
 
 
 def refuse_for_session(token: Any, *, session_key: str = "", parent_session_ids=()) -> None:
@@ -1577,7 +1796,8 @@ def _unfence(token: Any) -> None:
 
 def _reset_for_tests() -> None:
     """Test-only: clear all state and tear down the executor + monitor."""
-    global _executor, _executor_max_workers, _monitor_thread
+    global _executor, _executor_max_workers, _monitor_thread, _last_dispatched_at
+    _last_dispatched_at = 0.0
     with _executor_lock:
         if _executor is not None:
             _executor.shutdown(wait=False)

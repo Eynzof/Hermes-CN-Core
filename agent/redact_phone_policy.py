@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from agent.redact import redact_for_egress, redact_sensitive_text
+lazy from agent.redact import redact_for_egress, redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 _WARNED: set[str] = set()

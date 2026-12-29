@@ -17,10 +17,10 @@ import weakref
 from contextlib import suppress
 from typing import Any, Callable, Optional
 
-from agent.auxiliary_client import call_llm
+lazy from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
-from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.message_content import flatten_message_text
+lazy from agent.delegation_context import is_dispatcher_owned_worker_context
+lazy from agent.message_content import flatten_message_text
 
 logger = logging.getLogger(__name__)
 

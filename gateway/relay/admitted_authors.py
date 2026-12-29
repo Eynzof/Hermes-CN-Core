@@ -18,7 +18,7 @@ _MAX = 4096
 # What an unadmitted sender's interaction may still run: the prompt answers, which the runner limits to
 # the requester, a listed approver or an admin (``approval_actor.may_answer``).
 _UNADMITTED_COMMANDS = frozenset({"approve", "deny"})
-_admitted: "OrderedDict[str, None]" = OrderedDict()
+_admitted: OrderedDict[str, None] = OrderedDict()
 
 
 def _relayed_discord(source: Any) -> bool:

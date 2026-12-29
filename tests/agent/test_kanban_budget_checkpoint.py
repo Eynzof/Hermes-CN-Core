@@ -29,6 +29,9 @@ def test_checkpoint_requires_opt_in_or_dispatcher_completion_scope(
         try:
             if scope == "no-completion-tool":
                 agent.valid_tool_names.discard("kanban_complete")
+                # The completion tool sits behind the tool-search bridge by default: dropping it
+                # from the session means removing it from the reachable (deferred) set too.
+                agent.deferred_tool_names = frozenset(agent.deferred_tool_names - {"kanban_complete"})
             for _ in range(3):
                 agent.iteration_budget.consume()
             messages = [{"role": "user", "content": "work"},

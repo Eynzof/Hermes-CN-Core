@@ -14,6 +14,7 @@ from contextlib import ExitStack
 import pytest
 from unittest.mock import MagicMock, patch
 
+from tests.windows_child_env import windows_loader_env
 from tools.environments.local_env_policy import _HERMES_PROVIDER_ENV_FORCE_PREFIX
 from tools.process_registry import (
     ProcessRegistry,
@@ -21,7 +22,6 @@ from tools.process_registry import (
     FINISHED_TTL_SECONDS,
     MAX_PROCESSES,
 )
-
 
 @pytest.fixture()
 def registry(monkeypatch):
@@ -927,7 +927,7 @@ class TestSpawnEnvSanitization:
             "USER": "tester",
             "USERPROFILE": "C:\\Users\\tester",  # Windows Path.home() reads USERPROFILE, not HOME
             "TELEGRAM_BOT_TOKEN": "bot-secret",
-            "FIRECRAWL_API_KEY": "fc-secret",
+            "FIRECRAWL_API_KEY": "fc-secret", **windows_loader_env(),
         }, clear=True), \
             patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
             patch("tools.process_registry._IS_WINDOWS", False), \

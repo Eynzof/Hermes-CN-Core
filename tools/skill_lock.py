@@ -108,7 +108,10 @@ def _record_path() -> str:
 
 
 def _inside(path: str, root: str) -> bool:
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+    # normcase: Windows compares paths case-insensitively, and a drive letter arrives in
+    # either case (`c:\...` from a shell, `C:\...` from realpath).
+    folded, folded_root = os.path.normcase(path), os.path.normcase(root)
+    return folded == folded_root or folded.startswith(folded_root.rstrip(os.sep) + os.sep)
 
 
 def skill_refusal(name: str) -> str:
@@ -139,7 +142,8 @@ def _hit(path: str, locked: list[tuple[str, str]], record: str, *, ancestor: str
     counts a directory ABOVE a locked skill (recursive deletes/moves); ``ancestor="skills"`` counts it
     only inside a skills root (a recursive copy or extraction there can merge into the skill)."""
     real = os.path.realpath(path)
-    if real == record or (ancestor == "any" and real != os.sep and _inside(record, real)):
+    if os.path.normcase(real) == os.path.normcase(record) or (
+            ancestor == "any" and real != os.sep and _inside(record, real)):
         return RECORD_REFUSAL
     for name, root in locked:
         if _inside(real, root):
@@ -207,8 +211,20 @@ def _unquoted_newlines_to_semicolons(command: str) -> str:
     return "".join(out)
 
 
+# A Windows path is escape soup to a POSIX tokenizer: `shlex(posix=True)` eats every backslash,
+# so `echo x > C:\\Users\\me\\skills\\ops\\SKILL.md` tokenizes to `C`, `:`, `UsersmeskillsopsSKILL.md`
+# and the guard matches a path that cannot exist. Rewrite the separators of path-shaped runs to
+# `/` first (`_expand` normalises them back); POSIX commands are untouched.
+_WINDOWS_PATH_RUN = re.compile(r"(?:[A-Za-z]:|\\\\)[^\"';|&<>()]*")
+
+
+def _windows_paths_to_posix(command: str) -> str:
+    return _WINDOWS_PATH_RUN.sub(lambda m: m.group(0).replace("\\", "/"), command)
+
+
 def _tokens(command: str) -> list[str]:
-    lexer = shlex.shlex(_unquoted_newlines_to_semicolons(command), posix=True, punctuation_chars=";&|<>()")
+    lexer = shlex.shlex(_unquoted_newlines_to_semicolons(_windows_paths_to_posix(command)),
+                        posix=True, punctuation_chars=";&|<>()")
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
@@ -418,13 +434,18 @@ def _code_refusal(code: str, locked, record, cwd: str = "") -> str | None:
     if cwd and (reason := _hit(cwd, locked, record)):
         return reason
     home, hermes_home = os.path.expanduser("~"), str(get_hermes_home())
+    # Separator-normalised copies: the code body may spell a Windows path with `\\` or `/`
+    # (a `python -c` payload keeps whichever the caller wrote).
     text = code.replace("$HERMES_HOME", hermes_home).replace("~", home)
+    flat = text.replace("\\", "/")
     skills_root = os.path.realpath(_skill_usage()._skills_dir())
     if ".usage.json" in text:
         return RECORD_REFUSAL
     for name, root in locked:
         rel = os.path.relpath(root, skills_root) if skills_root and _inside(root, skills_root) else ""
-        if root in text or (rel and f"skills/{rel}" in text) or f"skills/{os.path.basename(root)}" in text:
+        rel = rel.replace(os.sep, "/")
+        root = root.replace(os.sep, "/")
+        if root in flat or (rel and f"skills/{rel}" in flat) or f"skills/{os.path.basename(root)}" in flat:
             return skill_refusal(name)
     return None
 

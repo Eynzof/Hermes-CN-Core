@@ -21,6 +21,9 @@ from pathlib import Path
 
 import pytest
 
+from tests import shells
+
+_BASH = shells.bash()
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -36,7 +39,7 @@ def _shell_path(path: Path) -> str:
         return str(path)
     probe = subprocess.run(
         [
-            "bash",
+            _BASH,
             "-c",
             'p="$1"; if command -v cygpath >/dev/null 2>&1; then cygpath -u "$p"; '
             'elif command -v wslpath >/dev/null 2>&1; then wslpath -u "$p"; '

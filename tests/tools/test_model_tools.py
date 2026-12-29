@@ -40,7 +40,7 @@ class TestHandleFunctionCall:
             patch("hermes_cli.plugins.has_hook", return_value=True),
             patch("hermes_cli.plugins.invoke_hook") as mock_invoke_hook,
         ):
-            handle_function_call("web_search", {"q": "test"}, task_id="t1")
+            handle_function_call("web_search", {"q": "test"}, task_id="t1", enabled_tools=["web_search"])
 
         kwargs_by_hook = {
             c.args[0]: c.kwargs for c in mock_invoke_hook.call_args_list
@@ -117,6 +117,7 @@ class TestHandleFunctionCall:
                 task_id="task-1",
                 tool_call_id="tool-1",
                 session_id="session-1",
+                enabled_tools=["web_search"],
             )
         )
 
@@ -151,6 +152,7 @@ class TestHandleFunctionCall:
                 {"q": "test"},
                 task_id="task-1",
                 session_id="session-1",
+                enabled_tools=["web_search"],
                 tool_call_id="tool-1",
             )
         )
@@ -256,7 +258,7 @@ class TestPreToolCallBlocking:
         monkeypatch.setattr("tools.file_tools_read_tracking.notify_other_tool_call",
                             lambda task_id: notifications.append(task_id))
 
-        result = orjson.loads(handle_function_call("web_search", {"q": "test"}, task_id="t1"))
+        result = orjson.loads(handle_function_call("web_search", {"q": "test"}, task_id="t1", enabled_tools=["web_search"]))
         assert result == {"error": "Blocked"}
         assert notifications == []
 
@@ -577,3 +579,42 @@ def test_tool_defs_cache_key_sees_config_replacement_with_pinned_mtime(tmp_path)
         shutil.copy2(other, cfg)
         os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns))
         assert _tool_defs_cache_key(None, None, False) != before
+
+
+# =========================================================================
+# Tool-search second-class gate: declared vs bridged sessions (model_tools)
+# =========================================================================
+def test_model_tools_deferred_gate_skipped_for_eager_declared_tool():
+    """An eager session sends the schema inline (the name is in ``enabled_tools``),
+    so the second-class gate must not refuse the call there."""
+    with patch("model_tools.get_tool_definitions", return_value=[]), \
+         patch("model_tools.registry.dispatch", return_value='{"ok": true}') as disp:
+        out = handle_function_call("web_search", {"q": "x"}, task_id="t",
+                                   enabled_tools=["read_file", "web_search"])
+    assert json.loads(out) == {"ok": True}
+    assert disp.call_args.args[0] == "web_search"
+
+
+def test_model_tools_deferred_gate_applies_when_bridge_is_active():
+    """The bridge (tool_search/tool_call/tool_describe) in the session's tools[] means
+    deferred names are not declared inline: a direct call gets the self-correcting gate."""
+    with patch("model_tools.get_tool_definitions", return_value=[]), \
+         patch("model_tools.registry.dispatch", return_value='{"ok": true}') as disp:
+        out = handle_function_call(
+            "web_search", {"q": "x"}, task_id="t",
+            enabled_tools=["read_file", "tool_search", "tool_describe", "tool_call"])
+    data = json.loads(out)
+    assert "Call tool_search first" in data.get("error", "")
+    assert not disp.called
+
+
+def test_model_tools_hidden_tool_refused_before_dispatch():
+    from hermes_cli.config import atomic_config_write, get_config_path
+
+    atomic_config_write(get_config_path(), {"tools": {"tool_search": {"hidden": ["web_search"]}}})
+    with patch("model_tools.get_tool_definitions", return_value=[]), \
+         patch("model_tools.registry.dispatch", return_value='{"ok": true}') as disp:
+        out = handle_function_call("web_search", {"q": "x"}, task_id="t")
+    data = json.loads(out)
+    assert "hidden in this session" in data.get("error", "")
+    assert not disp.called

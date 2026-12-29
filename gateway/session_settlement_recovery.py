@@ -144,8 +144,8 @@ def owner_stop_notice(captured, outcome, row=None):
     if notice is not None and row is not None:
         from gateway.session_unattended_unknown import is_unattended
         if is_unattended(row):
-            from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
-            return AUTOMATION_INTERRUPTED_NOTICE
+            from agent.i18n import t
+            return t("gateway.errors.automation_interrupted_notice")
     return notice
 
 

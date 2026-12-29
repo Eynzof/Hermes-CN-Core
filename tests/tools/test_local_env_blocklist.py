@@ -14,6 +14,15 @@ from tests.tools._child_env_fixtures import child_env, observe_child, observe_te
 from tools.environments import local
 from tools.environments import local_pythonpath as pp
 from tools.environments.local_env_policy import _HERMES_PROVIDER_ENV_BLOCKLIST
+# Windows resolves Path.home() from these, not from HOME; a clear=True env without them
+# makes get_hermes_home() raise. Keep the host's values in every scrubbed seed.
+_HOST_HOME_ENV = {
+ name: os.environ[name] for name in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                                     "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC")
+ if name in os.environ
+}
+
+
 from unittest.mock import MagicMock
 
 
@@ -906,6 +915,7 @@ class TestNativeEnvironmentContracts:
             "HOME": "/home/user",
             "PYTHONPATH": os.pathsep.join([venv_sp, "/home/user/my-lib"]),
         }
+        seed.update(_HOST_HOME_ENV)
         with patch.dict(os.environ, seed, clear=True):
             if builder == "_make_run_env":
                 result = local_mod._make_run_env({})
@@ -1328,6 +1338,7 @@ class TestPythonhomeSanitized:
             "HOME": "/home/user",
             "PYTHONHOME": "/opt/hermes-venv",
         }
+        seed.update(_HOST_HOME_ENV)
         with patch.dict(os.environ, seed, clear=True):
             if builder == "_make_run_env":
                 result = local_mod._make_run_env({})

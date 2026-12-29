@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
 
-def mentions_other_participants(adapter: "TelegramAdapter", message: "Message") -> bool:
+def mentions_other_participants(adapter: TelegramAdapter, message: Message) -> bool:
     """True when a ``mention``/``text_mention`` entity names someone other than this bot."""
     return any(
         _is_other_participant(adapter, text, entity)
@@ -21,7 +21,7 @@ def mentions_other_participants(adapter: "TelegramAdapter", message: "Message") 
     )
 
 
-def _mention_entities(adapter: "TelegramAdapter", message: "Message"):
+def _mention_entities(adapter: TelegramAdapter, message: Message):
     """``(source_text, entity)`` for every ``mention``/``text_mention`` in the text, caption or rich blocks."""
     for source_text, entities in adapter._entity_sources(message):
         for entity in entities:
@@ -29,7 +29,7 @@ def _mention_entities(adapter: "TelegramAdapter", message: "Message"):
                 yield source_text, entity
 
 
-def _is_other_participant(adapter: "TelegramAdapter", source_text: str, entity) -> bool:
+def _is_other_participant(adapter: TelegramAdapter, source_text: str, entity) -> bool:
     if adapter._entity_type(entity) == "text_mention":
         user = getattr(entity, "user", None)
         bot_id = getattr(adapter._bot, "id", None) if adapter._bot else None
@@ -38,7 +38,7 @@ def _is_other_participant(adapter: "TelegramAdapter", source_text: str, entity) 
     return bool(handle) and handle != adapter._current_bot_username()
 
 
-def starts_with_other_participant_mention(adapter: "TelegramAdapter", message: "Message") -> bool:
+def starts_with_other_participant_mention(adapter: TelegramAdapter, message: Message) -> bool:
     return any(
         getattr(entity, "offset", None) == len(text) - len(text.lstrip())
         and _is_other_participant(adapter, text, entity)
@@ -46,7 +46,7 @@ def starts_with_other_participant_mention(adapter: "TelegramAdapter", message: "
     )
 
 
-def _quoted_reply(message: "Message") -> Optional["Message"]:
+def _quoted_reply(message: Message) -> Optional[Message]:
     """The message this one replies to, or None. In a forum topic Telegram also sets ``reply_to_message``
     to the topic's root on every plain message; that anchor is not a reply to a person."""
     replied = getattr(message, "reply_to_message", None)
@@ -56,7 +56,7 @@ def _quoted_reply(message: "Message") -> Optional["Message"]:
     return replied
 
 
-def group_reply_expected(adapter: "TelegramAdapter", message: "Message", chat_type: str) -> Optional[bool]:
+def group_reply_expected(adapter: TelegramAdapter, message: Message, chat_type: str) -> Optional[bool]:
     """Whether an admitted message needs a reply; None keeps the visible silence fallback."""
     if chat_type != "group":
         return True if chat_type == "dm" else None
@@ -84,7 +84,7 @@ def group_reply_expected(adapter: "TelegramAdapter", message: "Message", chat_ty
     return None if "?" in text or spoken else False
 
 
-def group_trigger_text(adapter: "TelegramAdapter", message: "Message", text: Optional[str]) -> Optional[str]:
+def group_trigger_text(adapter: TelegramAdapter, message: Message, text: Optional[str]) -> Optional[str]:
     """Strip our own handle only when we are the sole addressee. With other participants named,
     ``@research_bot , @ops_bot are you both listening?`` must not reach us as ``, @ops_bot …``."""
     if adapter._is_group_chat(message) and mentions_other_participants(adapter, message):
@@ -93,7 +93,7 @@ def group_trigger_text(adapter: "TelegramAdapter", message: "Message", text: Opt
 
 
 def group_identity_prompt(
-    adapter: "TelegramAdapter", message: "Message", channel_prompt: Optional[str],
+    adapter: TelegramAdapter, message: Message, channel_prompt: Optional[str],
 ) -> Optional[str]:
     """Session-stable identity line so the model can read retained @mentions as itself or not."""
     if not adapter._is_group_chat(message) or not getattr(adapter, "_bot", None):

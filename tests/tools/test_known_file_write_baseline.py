@@ -299,10 +299,19 @@ def test_write_landing_before_the_patch_read_gives_no_baseline(tmp_path, task, m
 def test_paged_read_carries_only_when_every_page_was_read(tmp_path, task):
     content = "".join(f"line {i}\n" for i in range(1, 2501))
     complete, missing = tmp_path / "complete.txt", tmp_path / "missing.txt"
+    first_page = {}
     for p in (complete, missing):
         p.write_text(content)
-        assert _read(p, task).get("truncated")
-    _read(complete, task, offset=2001)
+        first_page[p] = _read(p, task)
+        assert first_page[p].get("truncated")
+    # Follow the page hint to the last page: a page's extent is the read bound's, not a
+    # fixed 2000 lines, so the continuation offset comes from the hint. The first page's
+    # result is the one already served (a repeat single-page read is a dedup stub).
+    import re
+
+    page = first_page[complete]
+    while page.get("truncated"):
+        page = _read(complete, task, offset=int(re.search(r"offset=(\d+)", page["hint"]).group(1)))
 
     for p in (complete, missing):
         _replace(p, task, "line 1\n", "LINE 1\n")

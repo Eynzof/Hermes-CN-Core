@@ -1875,7 +1875,7 @@ def _word_may_run_curl_or_wget(word: str) -> bool:
     return not unquoted.startswith("-") and not _ENV_ASSIGNMENT_RE.fullmatch(word) and ("$" in word or "`" in word)
 
 
-def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeRemoteToShellMatcher") -> bool:
+def _quoted_text_is_executed(variant: str, pattern_re: re.Pattern[str] | _PipeRemoteToShellMatcher) -> bool:
     """Whether a launcher (ssh, cmd /c, iex, a shell carrier, pwsh) at command position runs the quoted
     delete as code: the delete must sit in that launcher's own command, or be piped into a PowerShell
     reading stdin (`echo "..." | pwsh -`). A launcher word elsewhere (`echo ssh "..."`, `pwsh -v &&

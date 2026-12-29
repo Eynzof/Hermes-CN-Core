@@ -94,7 +94,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         return self._msg_id
 
     @staticmethod
-    def _new_session() -> "aiohttp.ClientSession":
+    def _new_session() -> aiohttp.ClientSession:
         return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=gateway_trust_env())
 
     # -- Connection lifecycle -----------------------------------------------

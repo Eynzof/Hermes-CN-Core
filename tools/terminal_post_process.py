@@ -4,10 +4,9 @@ This module receives raw subprocess output and applies a chain of
 transformations to reduce token consumption and improve readability:
 
 1. ANSI escape stripping + line ending normalization (``\\r\\n`` → ``\\n``)
-2. Deduplication of repeated output lines
-3. Line-based truncation (head + tail with fold marker)
-4. Oversized output export to file
-5. Session output block assembly (YAML-like metadata block)
+2. Optional deduplication of repeated output lines (RTK opt-in; default off)
+3. Optional line-based truncation (head + tail with fold marker)
+4. Session output block assembly (YAML-like metadata block)
 
 Usage::
 
@@ -40,9 +39,6 @@ from tools.tool_output_limits import get_max_bytes
 
 _DEFAULT_DEDUP_THRESHOLD = 3
 """How many times a line/block must repeat before dedup kicks in."""
-
-_DEFAULT_EXPORT_CHARS = 4096
-"""Output chars threshold above which output is exported to a file."""
 
 
 # ---------------------------------------------------------------------------
@@ -361,41 +357,7 @@ def _has_residual_ansi(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Stage 6: Oversized output export
-# ---------------------------------------------------------------------------
-
-
-def _maybe_export_output_async(
-    output: str,
-    output_limit: int = _DEFAULT_EXPORT_CHARS,
-) -> tuple[str, str | None]:
-    """Export oversized output to a session file.
-
-    If ``output`` exceeds ``output_limit`` chars, writes it to
-    ``~/.hermes/sessions/<uuid>/<name>.txt`` and returns a replacement message.
-
-    Returns ``(output, None)`` when under the limit.
-    """
-    if len(output) <= output_limit:
-        return output, None
-
-    try:
-        tmp_dir = _get_session_temp_dir()
-        export_path = tmp_dir / "terminal_output_exported.txt"
-        export_path.write_text(output, encoding="utf-8")
-
-        replacement = (
-            f"[Output too large ({len(output)} chars), "
-            f"exported to file: {export_path}]"
-        )
-        return replacement, str(export_path)
-    except OSError:
-        # If we can't export, just return truncated output
-        return output[:output_limit] + "\n[... output truncated ...]", None
-
-
-# ---------------------------------------------------------------------------
-# Stage 7: Session output block assembly
+# Stage 4: Session output block assembly
 # ---------------------------------------------------------------------------
 
 

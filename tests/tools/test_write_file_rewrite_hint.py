@@ -12,12 +12,23 @@ def _big(n_lines=800):
     return "\n".join(f"line {i}: " + "x" * 40 for i in range(n_lines)) + "\n"  # ~40k chars
 
 
+def _read_every_page(path, task_id="t"):
+    """Read *path* to the last page (a large file is paged, and write_file needs every page)."""
+    import re
+
+    page = json.loads(read_file_tool(str(path), task_id=task_id))
+    while page.get("truncated"):
+        page = json.loads(read_file_tool(str(path), task_id=task_id,
+                                         offset=int(re.search(r"offset=(\d+)", page["hint"]).group(1))))
+    return page
+
+
 def test_rewrite_of_a_large_file_with_few_changes_gets_a_patch_hint(tmp_path):
     f = tmp_path / "mod.py"
     old = _big()
     f.write_text(old, encoding="utf-8")
     new = old.replace("line 400:", "line 400 (edited):").replace("line 401:", "line 401 (edited):")
-    assert "error" not in json.loads(read_file_tool(str(f), task_id="t"))  # the read→rewrite pattern the hint targets
+    assert "error" not in _read_every_page(f)  # the read→rewrite pattern the hint targets
     r = json.loads(write_file_tool(str(f), new, task_id="t"))
     assert r.get("error") is None and f.read_text(encoding="utf-8") == new  # the write still happens
     assert r.get("hint")  # wording is free to change; presence is the contract

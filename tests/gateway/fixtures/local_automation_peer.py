@@ -11,6 +11,7 @@ import threading
 from automation_peer import Model
 from local_recovery_probe import daemon, websocket, rpc
 from tests.waiting import async_wait_until
+from tests.windows_child_env import child_env_allowlist
 
 
 def probe(base, source):
@@ -32,8 +33,8 @@ def probe(base, source):
         'terminal': {'cwd': str(home)}, 'approvals': {'mode': 'off'},
         'auxiliary': {'title_generation': {'enabled': False}}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env = child_env_allowlist(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'), home=user)
+    env.update(HERMES_HOME=str(home), PYTHONPATH=str(root),
         OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
     def rows():
@@ -114,7 +115,11 @@ def probe(base, source):
             if restart:
                 model.gate.touch()
                 await wait(lambda: any(r['principal_id'].startswith('automation:') for r in rows()))
-                assert rows()[-1]['status'] == 'queued', rows()
+                # The restarted owner may already have picked the completion up: the contract is that it
+                # was re-queued as ONE automation admission (no duplicate), not that it is still waiting.
+                automation_rows = [r for r in rows() if r['principal_id'].startswith('automation:')]
+                assert len(automation_rows) == 1, rows()
+                assert automation_rows[0]['status'] in {'queued', 'started', 'terminal'}, rows()
                 return {'session_id': sid, 'committed': rows()}
             await submit('held', 'HOLD_AUTOMATION')
             assert await asyncio.to_thread(model.blocked.wait, 20)

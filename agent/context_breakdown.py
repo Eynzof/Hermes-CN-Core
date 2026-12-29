@@ -11,7 +11,7 @@ import orjson
 from agent.re_compat import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from agent.i18n import t
+lazy from agent.i18n import t
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
 _SUBAGENT_TOOL_NAMES = frozenset({"delegate_task"})

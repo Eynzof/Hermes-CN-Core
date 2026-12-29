@@ -470,6 +470,7 @@ class TestCreateProfile:
             server.shutdown()
             server.server_close()
 
+    @pytest.mark.platforms("posix")  # os.mkfifo: a FIFO has no Windows equivalent
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="special files need a POSIX filesystem")
     def test_clone_all_skips_special_files(self, profile_env):
         # A live source profile holds special files copytree cannot copy (e.g. a suffixless

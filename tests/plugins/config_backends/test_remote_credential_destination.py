@@ -106,7 +106,12 @@ def captured(monkeypatch):
         sent.append(req)
         return _Resp()
 
-    monkeypatch.setattr(destination._OPENER, "open", open_)
+    class _RecordingOpener:
+        open = staticmethod(open_)
+
+    # The credentialed opener is built on first use (its HTTPS handler builds a TLS context),
+    # so stand one in for the whole module global instead of patching an attribute of None.
+    monkeypatch.setattr(destination, "_OPENER", _RecordingOpener())
     return sent
 
 

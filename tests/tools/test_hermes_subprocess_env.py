@@ -12,10 +12,13 @@ full credential environment. Two tiers:
 """
 
 import os
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from tools.environments.local import hermes_subprocess_env
 from tools.environments.local_env_policy import _ALWAYS_STRIP_KEYS, _HERMES_PROVIDER_ENV_FORCE_PREFIX
+from tests.windows_child_env import windows_home_env
 
 
 _TIER1_SAMPLE = {
@@ -33,11 +36,15 @@ _PROVIDER_SAMPLE = {
 }
 
 _SAFE_SAMPLE = {
-    "PATH": "/usr/bin:/bin",
-    "HOME": "/home/user",
-    "USER": "testuser",
-    "MY_APP_VAR": "keep-me",
+ "PATH": "/usr/bin:/bin",
+ "HOME": "/home/user",
+ "USER": "testuser",
+ "MY_APP_VAR": "keep-me",
 }
+if os.name == "nt":
+ # Windows resolves ~ from USERPROFILE/HOMEDRIVE+HOMEPATH, never HOME: a POSIX-shaped
+ # sample makes Path.home() (and so get_hermes_home) raise inside the product.
+ _SAFE_SAMPLE.update(windows_home_env(Path(tempfile.gettempdir()) / "hermes-subprocess-env"))
 
 
 def _build(extra=None, *, inherit_credentials=False):

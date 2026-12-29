@@ -494,7 +494,9 @@ class TestSpillover:
             threshold=30_000,
         )
         assert "could not be saved" in result
-        assert PERSISTED_OUTPUT_TAG not in result
+        assert "spill_status=unavailable" in result
+        assert PERSISTED_OUTPUT_TAG in result
+        assert extract_persisted_path(result) is None
 
     def test_cleanup_spillover_cache_removes_old_keeps_new(self):
         import os
@@ -687,7 +689,7 @@ class TestMcpEnvelopeSpillover:
         spill_file = get_spillover_dir() / "tc_mcp_text.txt"
         assert spill_file.read_text(encoding="utf-8") == markdown
         # read_file offset/limit is only usable if the preview is the text too.
-        preview = result.split("Preview (first", 1)[1]
+        preview = result.split("--- head", 1)[1]
         assert "# Research guide" in preview
         assert "\\n" not in preview
 
@@ -735,7 +737,7 @@ class TestMcpEnvelopeSpillover:
             content=json.dumps(payload, ensure_ascii=False), tool_name="skill_view",
             tool_use_id="tc_skill_layout", env=None, threshold=30_000)
 
-        preview = result.split("Preview (first", 1)[1]
+        preview = result.split("--- head", 1)[1]
         assert body[:1_000] in preview
         assert '"name": "big-skill"' in preview
         spill = (get_spillover_dir() / "tc_skill_layout.txt").read_text(encoding="utf-8")
@@ -756,7 +758,7 @@ class TestMcpEnvelopeSpillover:
             content=content, tool_name="terminal", tool_use_id="tc_terminal_note",
             env=None, threshold=30_000)
 
-        preview = result.split("Preview (first", 1)[1]
+        preview = result.split("--- head", 1)[1]
         assert note in preview
         assert '"exit_code": 2' in preview
 

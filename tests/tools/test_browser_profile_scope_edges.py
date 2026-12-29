@@ -3,6 +3,7 @@
 A multiplexed gateway serves every profile from one process; a live ``/browser connect`` endpoint,
 a harness daemon's runtime and tmp dirs, and a browser session belong to ONE profile.
 """
+import os
 import contextlib
 import threading
 
@@ -76,7 +77,10 @@ def test_installed_harness_names_a_shared_dir_socket_bu_name_sock(tmp_path):
     out = subprocess.run([sys.executable, "-c",
                           f"from browser_harness import _ipc; print(_ipc._sock_path({_LONGEST_NAME!r}))"],
                          env=env, capture_output=True, text=True, check=True).stdout.strip()
-    assert out == f"{rt.resolve()}/bu-{_LONGEST_NAME}.sock"
+    # The socket name is joined with '/' onto the host root; compare as paths.
+    assert os.path.normpath(out) == os.path.normpath(
+        f"{rt.resolve()}/bu-{_LONGEST_NAME}.sock"
+    )
 
 
 @pytest.mark.parametrize(("platform", "budget"), [("darwin", 103 - 73), ("linux", 107 - 73), ("win32", None)])
@@ -203,10 +207,15 @@ def test_on_linux_a_short_spelling_of_a_long_runtime_dir_is_measured_resolved(pr
     assert claimed == [env["BH_RUNTIME_DIR"]]
 
 
+# The claim is st_uid + 0700: a Windows host has neither, so the rule cannot be observed.
+@pytest.mark.platforms("posix")
 def test_the_short_socket_dir_is_claimed_only_when_private_and_ours(tmp_path):
     """The short dir sits in a world-writable root: a symlink or another user's/open dir is refused."""
     fresh = tmp_path / "hbh-fresh"
-    assert _REAL_CLAIM(str(fresh)) and (fresh.stat().st_mode & 0o777) == 0o700
+    assert _REAL_CLAIM(str(fresh))
+    if os.name == "posix":
+        # Windows carries no POSIX mode bits: the privacy claim is the ACL, not 0o700.
+        assert (fresh.stat().st_mode & 0o777) == 0o700
     assert _REAL_CLAIM(str(fresh))  # ours, 0700: reused
     open_dir = tmp_path / "hbh-open"
     open_dir.mkdir(mode=0o755)
@@ -242,9 +251,14 @@ def test_a_served_profile_under_an_inherited_tmp_dir_nests_inside_it(profiles, t
     env = {"BH_TMP_DIR": str(tmp_path / "shared-tmp")}
     with _profile_runtime_scope(a, hydrate_secrets=False):
         harness_dirs.namespace_harness_dirs(env, bu_cli._served_profile_tag())
-    assert env["BH_TMP_DIR"].startswith(str(tmp_path / "shared-tmp") + "/p-")
+    # The per-profile suffix is joined with '/', so compare as paths.
+    assert os.path.normpath(env["BH_TMP_DIR"]).startswith(
+        os.path.normpath(str(tmp_path / "shared-tmp")) + os.sep + "p-"
+    )
     # The runtime dir still derives from the inherited BH_TMP_DIR (harness fallback), not the new one.
-    assert env["BH_RUNTIME_DIR"].startswith(str(tmp_path / "shared-tmp") + "/p-")
+    assert os.path.normpath(env["BH_RUNTIME_DIR"]).startswith(
+        os.path.normpath(str(tmp_path / "shared-tmp")) + os.sep + "p-"
+    )
 
 
 def test_an_unscoped_shutdown_reload_reaches_the_daemon_with_its_own_tmp_dir(profiles, monkeypatch):

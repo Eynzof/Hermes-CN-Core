@@ -11,6 +11,9 @@ import pytest
 
 from hermes_cli.container_boot import reconcile_profile_gateways
 
+# The foreground-gateway gate is driven through a FIFO (os.mkfifo): a POSIX primitive.
+pytestmark = pytest.mark.platforms("posix")
+
 
 @pytest.mark.parametrize("flag", ["--no-supervise", "--no-supervis"])
 def test_sticky_standalone_profile_foreground_run_is_served_once(tmp_path, monkeypatch, flag):

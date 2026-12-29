@@ -46,8 +46,13 @@ _READY_RE = re.compile(r"HERMES_DASHBOARD_READY port=(\d+)")
 
 
 def real_user_home() -> Path:
-    import pwd
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()  # windows-footgun: ok — Linux-only suite, never reached on Windows
+    """The invoking user's home, on Windows too (``pwd`` is POSIX-only)."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, AttributeError, KeyError, OSError):
+        return Path.home().resolve()
 
 
 def poll(pred: Callable[[], Any], timeout: float, what: str, interval: float = 0.05) -> Any:

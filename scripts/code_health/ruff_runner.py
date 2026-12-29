@@ -73,14 +73,19 @@ def resolve_ruff(repo: Path) -> list[str]:
 
 
 def run_ruff(ruff: list[str], root: Path, paths: list[str]) -> dict[str, RuffFile]:
-    """Ruff over ``paths`` (relative to ``root``), keyed by the same relative path."""
+    """Ruff over ``paths`` (relative to ``root``), keyed by the same relative path.
+
+    Measured at py315: the shipped source uses PEP 810 ``lazy import`` outside the updater parse
+    floor (ruff.toml target-version). The closure that must stay 3.11-parseable is enforced by
+    scripts/ci/check_lazy_import_floor.py, so measuring here at 3.15 cannot hide a 3.11 syntax error.
+    """
     results: dict[str, RuffFile] = {p: RuffFile() for p in paths}
     select = ",".join(("C901", *RUFF_CODES))
     for start in range(0, len(paths), _CHUNK):
         chunk = paths[start : start + _CHUNK]
         proc = subprocess.run(
             [*ruff, "check", "--isolated", "--ignore-noqa", "--no-cache", "--preview",
-             "--target-version", "py311", "--select", select,
+             "--target-version", "py315", "--select", select,
              "--config", "lint.mccabe.max-complexity=0",
              "--output-format", "json", "--exit-zero", *chunk],
             cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=600,

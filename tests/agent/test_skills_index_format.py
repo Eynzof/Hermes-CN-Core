@@ -1,4 +1,8 @@
-"""Shape of the <available_skills> index rows (single-skill categories, headers, clipped descriptions)."""
+"""Shape of the <available_skills> index rows (single-skill categories, headers, clipped descriptions).
+
+The default catalog renderer shows each description up to ``skills.catalog_desc_max_chars``
+(1024) instead of the legacy 60-char clip; word-boundary clipping and the legacy render are
+still pinned here."""
 import re
 
 import pytest
@@ -6,8 +10,11 @@ import pytest
 from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
 from agent.skill_utils import SKILL_PROMPT_DESC_LIMIT, clip_skill_description
 from agent.skills_index_delta import index_entries
+from agent.skills_index_budget import CatalogConfig
 
-LONG = "Use when cutting, publishing, or abandoning a hermes-agent release and its notes."
+SENTENCE = "Use when cutting, publishing, or abandoning a hermes-agent release and its notes."
+# Over the default catalog_desc_max_chars (1024): the budgeted row still clips at a word boundary.
+LONG = " ".join([SENTENCE] * 18)
 
 
 @pytest.fixture(autouse=True)
@@ -42,11 +49,27 @@ def test_index_rows_carry_each_name_once_and_never_a_half_word(monkeypatch, tmp_
     release = next(line for line in lines if "hermes-release" in line)
     assert release.startswith("  - hermes-release: ")
     shown = release.split(": ", 1)[1]
-    assert len(shown) <= SKILL_PROMPT_DESC_LIMIT and shown.endswith("...")
+    assert len(shown) <= 1024 and shown.endswith("...")
     kept = shown[:-3]
-    assert LONG.startswith(kept) and LONG[len(kept)] in " ,"  # cut lands between words
+    assert LONG.startswith(kept) and LONG[len(kept)] == " "  # cut lands between words
     # The turn-delta parser reads flattened rows like nested ones.
     assert set(index_entries(prompt)) == {"ascii-art", "pixel-art", "computer-use", "hermes-release"}
+
+
+def test_legacy_render_keeps_the_60_char_row_clip(monkeypatch, tmp_path):
+    """catalog_max_tokens: 0 restores the pre-budget render with the 60-char clipped rows."""
+    from agent import skills_index_budget as budget
+    monkeypatch.setattr(budget, "load_budget_config", lambda *_a, **_k: CatalogConfig(2.0, 0, 1024, False))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills = tmp_path / "skills"
+    _skill(skills, "github/hermes-release", SENTENCE)
+
+    prompt = build_skills_system_prompt()
+    release = next(line for line in prompt.splitlines() if "hermes-release" in line)
+    shown = release.split(": ", 1)[1]
+    assert len(shown) <= SKILL_PROMPT_DESC_LIMIT and shown.endswith("...")
+    kept = shown[:-3]
+    assert SENTENCE.startswith(kept) and SENTENCE[len(kept)] in " ,"
 
 
 @pytest.mark.parametrize("sep", ["\t", "\u00a0"], ids=["tab", "nbsp"])

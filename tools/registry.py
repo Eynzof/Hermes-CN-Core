@@ -561,6 +561,9 @@ class ToolEntry:
     # Required arguments whose absence the handler answers with its own guidance; the generic
     # refusal leaves those to it.
     self_checked_args: frozenset = frozenset()
+    # Explicit tier declaration: None = let tools.tool_search_policy decide (the central
+    # first-class whitelist + config), True/False = the tool author pins the tier.
+    first_class: Optional[bool] = None
 
 
 class _PluginOverridePolicy:
@@ -1295,7 +1298,8 @@ class ToolRegistry:
         description: str = "", emoji: str = "", max_result_size_chars: float | None = None,
         dynamic_schema_overrides: Callable | None = None, override: bool = False,
         scope: Optional[str] = None, execution_timeout: float | None = None,
-        compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = ()):
+        compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
+        first_class: Optional[bool] = None):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -1361,7 +1365,7 @@ class ToolRegistry:
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
-                self_checked_args=frozenset(self_checked_args),
+                self_checked_args=frozenset(self_checked_args), first_class=first_class,
                 registration_generation=self._generation + 1)
             # Availability is derived per-tool (_toolset_has_exposable_tools), so this map no
             # longer gates a toolset; it still feeds get_toolset_requirements ->

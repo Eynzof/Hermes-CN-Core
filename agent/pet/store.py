@@ -13,7 +13,7 @@ import io
 import itertools
 import orjson
 import logging
-from agent.re_compat import re
+lazy from agent.re_compat import re
 import shutil
 import zipfile
 from dataclasses import dataclass

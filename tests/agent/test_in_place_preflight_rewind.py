@@ -74,7 +74,7 @@ def test_turn_start_compaction_hides_no_summarized_turn(session, surface):
     cli = SimpleNamespace(conversation_history=[])
     for n in range(1, 14):
         _turn(db, agent, cli, surface, n, 5_000)
-    _turn(db, agent, cli, surface, 14, 200_000)  # real usage over the threshold: the next turn compacts first
+    _turn(db, agent, cli, surface, 14, 250_000)  # usage over the 0.92 hard line (235,520 of 256K): next turn compacts first
     shown = _replies_displayed(db)
     assert {f"A{n}" for n in range(1, 15)} <= shown
 

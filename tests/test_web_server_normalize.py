@@ -75,3 +75,32 @@ def test_drops_image_failed_analysis():
     """Failed image analysis metadata must be dropped."""
     marker = "[The user attached an image but analysis failed.]\n[You can examine it with vision_analyze using image_url: /tmp/img.png]"
     assert _normalize_message_content(marker) is None
+
+
+# ── CN fork P-088 / P-102 ─────────────────────────────────────────────────────
+_MARKER = (
+    "[System: The active model for this chat has changed to gpt-5 via provider openai. "
+    "From this point forward, use this runtime metadata when answering questions "
+    "about what model/provider is active.]"
+)
+
+
+def test_list_content_drops_a_marker_only_text_part():
+    """A multimodal list whose only text part is a marker drops that part."""
+    assert _normalize_message_content(
+        [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": _MARKER}]
+    ) == [{"type": "image_url", "image_url": {"url": "x"}}]
+
+
+def test_list_content_loses_marker_only_rows():
+    assert _normalize_message_content([{"type": "text", "text": _MARKER}]) is None
+
+
+def test_list_content_preserves_normal_text():
+    parts = [{"type": "text", "text": "hello there"}]
+    assert _normalize_message_content(parts) == parts
+
+
+def test_merged_marker_and_ask_keeps_the_ask():
+    """P-088: the alternation repair merged marker + ask into one row."""
+    assert _normalize_message_content(f"{_MARKER}\n\nwhat is 2+2?") == "what is 2+2?"

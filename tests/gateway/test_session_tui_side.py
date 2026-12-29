@@ -70,14 +70,22 @@ class DelegatingModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        last = (body.get('messages') or [{}])[-1]
-        message = {'role': 'assistant', 'content': 'CHILD_DONE'}
-        if last.get('role') == 'tool':
-            message['content'] = 'JOINED' if 'CHILD_DONE' in str(last.get('content')) else 'DETACHED'
+        messages = body.get('messages') or [{}]
+        last = messages[-1]
+        first_user = next((str(m.get('content') or '') for m in messages if m.get('role') == 'user'), '')
+        if 'CHILD_GOAL' in first_user:
+            # The child's brief now quotes the parent's verbatim user words, so the goal — not the
+            # words the turn started from — is what names the child.
+            message = {'role': 'assistant', 'content': 'CHILD_DONE'}
+        elif last.get('role') == 'tool':
+            message = {'role': 'assistant',
+                       'content': 'JOINED' if 'CHILD_DONE' in str(last.get('content')) else 'DETACHED'}
         elif 'DELEGATE_BG' in str(last.get('content')):
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{
                 'id': 'bg-delegate', 'type': 'function', 'function': {
                     'name': 'delegate_task', 'arguments': json.dumps({'goal': 'CHILD_GOAL', 'background': True})}}]}
+        else:
+            message = {'role': 'assistant', 'content': 'PARENT_ACK'}
         finish = 'tool_calls' if message.get('tool_calls') else 'stop'
         payload = json.dumps({'id': 'bg', 'choices': [{'index': 0, 'message': message, 'finish_reason': finish}],
                               'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}).encode()

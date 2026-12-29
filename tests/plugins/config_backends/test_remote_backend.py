@@ -6,6 +6,7 @@ refused client-side (nothing sent), the poller keeps the in-memory document thro
 migrations run in memory only, and the managed config.yaml is ignored.
 """
 from __future__ import annotations
+from tests.plugins.config_backends import child_env_allowlist
 
 import argparse
 import json
@@ -499,6 +500,9 @@ _BACKEND_FLIP_SOURCE = {"command": {"enabled": True, "override_existing": True,
                                     "command": "printf 'HERMES_CONFIG_BACKEND=file\\n'"}}
 
 
+# The subject is the `secrets.command` provider, which runs its helper through
+# /bin/sh and, by design, resolves no value on Windows (agent/secret_sources/command.py).
+@pytest.mark.platforms("posix")
 def test_secret_source_cannot_switch_remote_mode_off_at_boot(plane, monkeypatch):
     """D32 through the REAL startup path and a real command source: a source that writes
     HERMES_CONFIG_BACKEND=file must not disarm remote mode (and with it the protected-name check)
@@ -743,6 +747,9 @@ def test_dashboard_unexpected_config_failure_stays_opaque(plane):
 
 # --- review round 2 regressions -----------------------------------------------------------
 
+# The subject is the `secrets.command` provider, which runs its helper through
+# /bin/sh and, by design, resolves no value on Windows (agent/secret_sources/command.py).
+@pytest.mark.platforms("posix")
 def test_refused_source_plane_url_is_never_visible_to_a_concurrent_request(plane, monkeypatch):
     """D32 credential boundary: a real command source supplies HERMES_CONFIG_REMOTE_URL pointing
     at another plane. A poll scheduled right after the sources ran (before the refusal) must still
@@ -784,6 +791,9 @@ def test_refused_source_plane_url_is_never_visible_to_a_concurrent_request(plane
         assert os.environ["HERMES_CONFIG_REMOTE_URL"] == plane.url
 
 
+# The subject is the `secrets.command` provider, which runs its helper through
+# /bin/sh and, by design, resolves no value on Windows (agent/secret_sources/command.py).
+@pytest.mark.platforms("posix")
 def test_file_mode_publishes_permitted_source_values(monkeypatch, tmp_path):
     """Staging must not lose ordinary secrets: permitted names are published after the check."""
     import os
@@ -1389,6 +1399,9 @@ def _routed_profile(profile_plane, source_env_line):
     return named
 
 
+# The subject is the `secrets.command` provider, which runs its helper through
+# /bin/sh and, by design, resolves no value on Windows (agent/secret_sources/command.py).
+@pytest.mark.platforms("posix")
 def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profile_plane, monkeypatch):
     """Round 4 #2: a routed profile's remote secrets: source supplies HERMES_PORTAL_BASE_URL (where
     auth.json's refresh token is sent). Refused before any snapshot, ownership or scope publication;
@@ -1418,6 +1431,9 @@ def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profil
     assert env_loader.hydrate_profile_secret_sources(named) == {"SYNTHETIC_KEY": "routed-ok"}
 
 
+# The subject is the `secrets.command` provider, which runs its helper through
+# /bin/sh and, by design, resolves no value on Windows (agent/secret_sources/command.py).
+@pytest.mark.platforms("posix")
 def test_file_mode_routed_hydration_drops_only_the_selector(monkeypatch, tmp_path, capsys):
     """Control: under the file backend a routed source may not switch the backend either, but its
     other values (a Portal URL included: file mode has no plane credential) still hydrate."""
@@ -1578,7 +1594,9 @@ def _fresh_interpreter_boot(tmp_path, env, project_env):
             "from hermes_cli.config_backend import get_config_backend\n"
             "from hermes_cli.config import load_config\n"
             "print('RESULT=' + json.dumps([get_config_backend().name, load_config()['display']['personality']]))\n")
-    child = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "SYSTEMROOT")}
+    # home= from the caller's HOME: Windows resolves ~ (and so the default Hermes root that
+    # decides whether this is a profile home) from USERPROFILE, never HOME.
+    child = child_env_allowlist(home=env.get("HOME"))
     child.update(env, PYTHONPATH=str(Path(__file__).resolve().parents[3]))
     return subprocess.run([sys.executable, "-c", code], env=child, capture_output=True, text=True,
                           timeout=120, stdin=subprocess.DEVNULL, cwd=str(tmp_path), check=False)

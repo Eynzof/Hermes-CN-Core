@@ -325,8 +325,13 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     """Toolsets that exist because of the CLIENT (off ``_HERMES_CORE_TOOLS``; this is the one gate).
     ``platform`` is the SESSION's source, never a process env var: the desktop may drive a URL/cloud
     backend where ``HERMES_DESKTOP`` is unset (AGENTS.md surface rule)."""
-    from toolsets import CLIENT_SURFACE_TOOLSETS
-    return set(CLIENT_SURFACE_TOOLSETS) if platform == "desktop" else {"project"}
+    from toolsets import CLIENT_SURFACE_TOOLSETS, desktop_ui_tools_enabled
+    if platform != "desktop":
+        return {"project"}
+    surface = set(CLIENT_SURFACE_TOOLSETS)
+    if not desktop_ui_tools_enabled():  # CN fork (P-079): desktop_ui is opt-in
+        surface.discard("desktop_ui")
+    return surface
 
 
 def _with_session_toolsets(selection, platform: str) -> list[str]:
@@ -690,6 +695,22 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    from agent.onboarding_session import builds_onboarding
+    if builds_onboarding(agent):
+        # Onboarding's scripted prompts call setup_beat/set_theme/gui_tour/desktop_preview
+        # and skill_view/web_extract directly; pre-activate this guided session's
+        # second-class tools so the search-first gate does not block the first-run script.
+        try:
+            import model_tools
+            from agent.tool_search_activation import activate
+            from tools.tool_search import scoped_deferrable_names
+            scoped = scoped_deferrable_names(model_tools.get_tool_definitions(
+                enabled_toolsets=getattr(agent, 'enabled_toolsets', None),
+                disabled_toolsets=getattr(agent, 'disabled_toolsets', None),
+                quiet_mode=True, skip_tool_search_assembly=True) or [])
+            activate(agent.session_id, sorted(scoped))
+        except Exception:
+            logger.debug('onboarding tool activation prewarm failed', exc_info=True)
     if fallback_notice:
         # Emitted once on the first successful reply via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice

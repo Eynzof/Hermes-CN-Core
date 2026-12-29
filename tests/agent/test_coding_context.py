@@ -350,3 +350,54 @@ class TestDetection:
     def test_bare_dir_is_not_coding(self, tmp_path):
         cfg = {"agent": {"coding_context": "auto"}}
         assert cc.is_coding_context(platform="cli", cwd=tmp_path, config=cfg) is False
+
+
+class TestStandaloneCodeWorkspace:
+    """A non-git, manifest-less code folder (e.g. ClassEval: solution.py + smoke_check.py)."""
+
+    @staticmethod
+    def _cfg(mode="auto"):
+        return {"agent": {"coding_context": mode}}
+
+    def test_standalone_code_dir_is_coding(self, tmp_path):
+        (tmp_path / "solution.py").write_text("class ExpressionCalculator:\n    pass\n")
+        (tmp_path / "smoke_check.py").write_text("print('ok')\n")
+        assert cc.is_coding_context(platform="cli", cwd=tmp_path, config=self._cfg()) is True
+
+    def test_prose_only_dir_stays_general(self, tmp_path):
+        (tmp_path / "notes.md").write_text("# prose only\n")
+        assert cc.is_coding_context(platform="cli", cwd=tmp_path, config=self._cfg()) is False
+
+    def test_home_with_stray_py_stays_general(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "stray.py").write_text("x = 1\n")
+        monkeypatch.setattr(cc, "_home", lambda: home.resolve())
+        assert cc.is_coding_context(platform="cli", cwd=home, config=self._cfg()) is False
+
+    def test_system_temp_root_itself_stays_general(self, tmp_path, monkeypatch):
+        temp_root = tmp_path / "tmp_root"
+        temp_root.mkdir()
+        (temp_root / "solution.py").write_text("x = 1\n")
+        monkeypatch.setattr(cc.tempfile, "gettempdir", lambda: str(temp_root))
+        assert cc.is_coding_context(platform="cli", cwd=temp_root, config=self._cfg()) is False
+
+    def test_task_folder_under_temp_is_coding(self, tmp_path, monkeypatch):
+        temp_root = tmp_path / "tmp_root"
+        workspace = temp_root / "task-123"
+        workspace.mkdir(parents=True)
+        (workspace / "solution.py").write_text("x = 1\n")
+        monkeypatch.setattr(cc.tempfile, "gettempdir", lambda: str(temp_root))
+        assert cc.is_coding_context(platform="cli", cwd=workspace, config=self._cfg()) is True
+
+    def test_guidance_carries_stateful_invariant_and_stdlib_rules(self):
+        guidance = cc.CODING_AGENT_GUIDANCE
+        assert cc._TODO_SENTENCE in guidance
+        assert "standard library parsers/utilities" in guidance
+        assert "urllib.parse" in guidance
+        assert "assert observable internal state invariants" in guidance
+        assert "repeated and interleaved calls" in guidance
+        # The old persistent-shell advice is gone.
+        assert "Terminal state persists across calls" not in guidance
+        assert "export setup vars once" not in guidance
+        assert "workdir=..." in guidance

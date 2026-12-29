@@ -217,6 +217,8 @@ async def test_start_gateway_replace_aborts_when_force_killed_pid_still_alive(
     assert released_locks is False
 
 
+@pytest.mark.platforms("posix")  # replace = SIGTERM to the old pid + a peer-cred control socket
+# (Windows cannot verify the bootstrap peer, so the control listener never comes up).
 @pytest.mark.asyncio
 async def test_start_gateway_replace_writes_takeover_marker_before_sigterm(
     monkeypatch, tmp_path

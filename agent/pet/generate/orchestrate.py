@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from agent.pet.generate import atlas, imagegen, prompts
+lazy from agent.pet.generate import atlas, imagegen, prompts
 from agent.pet.generate.imagegen import GenerationError, SpriteProvider
 
 logger = logging.getLogger(__name__)

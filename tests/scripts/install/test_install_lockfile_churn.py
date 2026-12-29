@@ -19,6 +19,10 @@ from pathlib import Path
 
 import pytest
 
+from tests import shells
+
+_BASH = shells.bash()
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "scripts" / "install.ps1"
@@ -84,7 +88,7 @@ def test_install_sh_discards_runtime_lockfile_churn_before_stash(
         "run\n"
     )
     res = subprocess.run(
-        ["bash", "-c", script], check=False, cwd=repo, capture_output=True, text=True
+        [_BASH, "-c", script], check=False, cwd=repo, capture_output=True, text=True
     )
 
     assert res.returncode == 0, res.stderr
@@ -119,13 +123,13 @@ def test_install_sh_keeps_root_lockfile_for_dirty_workspace_manifest(
 
     (repo / "apps" / "desktop" / "package.json").write_text('{"dependencies":{"electron":"41"}}\n')
     (repo / "package-lock.json").write_text('{"lock":"workspace-bump"}\n')
-    subprocess.run(["bash", "-c", script], cwd=repo, check=True, capture_output=True)
+    subprocess.run([_BASH, "-c", script], cwd=repo, check=True, capture_output=True)
     assert (repo / "package-lock.json").read_text() == '{"lock":"workspace-bump"}\n'
 
     _git(repo, "checkout", "--", ".")
     (repo / "vendor" / "foo" / "package.json").write_text('{"dependencies":{"x":"1"}}\n')
     (repo / "package-lock.json").write_text('{"lock":"churn"}\n')
-    subprocess.run(["bash", "-c", script], cwd=repo, check=True, capture_output=True)
+    subprocess.run([_BASH, "-c", script], cwd=repo, check=True, capture_output=True)
     assert (repo / "package-lock.json").read_text() == '{"lock":"old"}\n'
 
 

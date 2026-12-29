@@ -296,3 +296,29 @@ def test_dirty_worktree_is_refused(fork):
     assert result.returncode == 2
     assert "not clean" in result.stderr
     assert not (fork_repo / "agent" / "new_module.py").exists()
+
+def test_a_path_the_checkout_ignores_is_left_unstaged(fork):
+    """Staging must survive an ignored path.
+
+    Upstream deletes files the fork never tracked because its .gitignore covers
+    them (``web/public/fonts/`` is synced from an npm package). Naming such a path
+    in ``git add`` fails the whole batch, which aborted a full sync after the merge
+    had already been written; ``stage`` filters them out instead.
+    """
+    fork_repo, _upstream = fork
+    (fork_repo / ".gitignore").write_text(".cache/\nweb/public/fonts/\n", encoding="utf-8")
+    ignored = fork_repo / "web" / "public" / "fonts" / "Rules.woff2"
+    ignored.parent.mkdir(parents=True, exist_ok=True)
+    ignored.write_bytes(b"local copy\n")
+    _commit(fork_repo, {".gitignore": ".cache/\nweb/public/fonts/\n"}, "ignore the synced fonts")
+
+    (fork_repo / "agent" / "core.py").write_text("def run():\n    return 7\n", encoding="utf-8")
+    outcome = git_merge.Outcome()
+    outcome.added.append("web/public/fonts/Rules.woff2")
+    outcome.updated.append("agent/core.py")
+    git_merge.stage(fork_repo, outcome)
+
+    assert ignored.read_bytes() == b"local copy\n"
+    # the ignored path stays out of the index, the tracked one is staged
+    assert _git(fork_repo, "status", "--porcelain", "--", "web/public/fonts") == ""
+    assert _git(fork_repo, "status", "--porcelain", "--", "agent/core.py").startswith("M ")

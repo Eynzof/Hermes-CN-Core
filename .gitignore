@@ -310,7 +310,10 @@ infographic/
 infographics/
 infograficos/
 infografico/
-build/
+# Root-level build output only: a bare `build/` also swallowed upstream's
+# scripts/build/*.py sources, so `git add` refused every one of them on an
+# upstream sync (scripts/build is a source tree here, not an output dir).
+/build/
 
 # Windows system cache (never track)
 %SystemDrive%/
@@ -329,6 +332,8 @@ reports/
 # Bundle/build scratch roots (scripts/bundles/, scripts/build/frontend-common.mjs)
 .build/
 .cache/
+# Local benchmark output (scripts/bench_startup.py, tests/performance baselines); never shipped.
+/.benchmarks/
 
 # PM lockfile advisory lock; kept in place so waiting writers share its inode
 /pm/.lock.json.lock

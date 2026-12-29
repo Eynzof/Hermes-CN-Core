@@ -20,6 +20,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests import shells
+
+_BASH = shells.bash()
+
 POSIX_SH = Path(__file__).resolve().parent.parent.parent.parent / "scripts" / "desktop-update" / "posix.sh"
 
 # NOT linux_only: unlike the symlink-matrix file, these cases only exercise
@@ -76,7 +80,7 @@ def _gate(install_root: Path, relaunch_target: Path, tmp_path: Path) -> str:
         # BSD readlink lacks -m; prepend a shim so the gate logic itself runs.
         env["PATH"] = f"{_readlink_shim_dir(tmp_path)}{os.pathsep}{env['PATH']}"
     out = subprocess.run(
-        ["bash", str(POSIX_SH), "--self-test-gate", "--install-root", str(install_root),
+        [_BASH, str(POSIX_SH), "--self-test-gate", "--install-root", str(install_root),
          "--relaunch-target", str(relaunch_target)],
         capture_output=True, text=True, check=True, env=env,
     )

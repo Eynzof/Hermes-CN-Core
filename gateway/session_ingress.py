@@ -313,7 +313,7 @@ def row_turn_author(policy, row):
 
 def _captured_result(result, captured):
     return {'result': result, 'usage': captured.get('usage', {}),
-            **{key: captured[key] for key in ('session_usage', 'turn_usage') if key in captured}}
+            **{key: captured[key] for key in ('session_usage', 'turn_usage', 'voice_usage_route') if key in captured}}
 
 
 async def execute_admission(authority, ref, row):

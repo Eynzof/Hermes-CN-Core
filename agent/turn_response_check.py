@@ -19,7 +19,7 @@ from agent.prompt_cache_lifecycle import start_prompt_cache_warming
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
-from agent.turn_usage import record_response_usage
+from agent.turn_usage import record_invalid_response_usage, record_response_usage
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -131,9 +131,11 @@ def check_api_response(
         logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
 
     response_invalid, error_details = validate_response_shape(agent, response)
-    # One fold per provider response, before a retry, refusal or continuation can
-    # switch routes or leave this attempt. Malformed replies count only with usage.
-    if not response_invalid or getattr(response, "usage", None):
+    # Recovery can change the route. Charge this attempt first, but only an
+    # accepted response can report context pressure or protocol capabilities.
+    if response_invalid:
+        record_invalid_response_usage(agent, response)
+    else:
         _usage_outcome = record_response_usage(
             agent, response, messages=messages, api_call_count=api_call_count,
             api_duration=api_duration, compression_attempts=compression_attempts,

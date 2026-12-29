@@ -708,8 +708,9 @@ def _accepted_turn(result):
             raise ValueError('unexpected managed route refusal')
         accepted = mismatch_result(claim.route, claim.expected)
     captured = {'result': accepted, 'usage': usage}
-    if 'turn_usage' in accepted:
-        captured['turn_usage'] = accepted.pop('turn_usage')
+    for key in ('turn_usage', 'voice_usage_route'):
+        if key in accepted:
+            captured[key] = accepted.pop(key)
     return captured
 
 

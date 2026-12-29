@@ -146,6 +146,24 @@ def test_worker_failed_without_finalizer_uses_only_its_private_turn_counters():
             _accepted_turn({**wire, 'turn_usage': invalid})
 
 
+def test_worker_voice_usage_survives_restoring_the_claimed_chat_route():
+    from agent.managed_worker import result_frame
+    from gateway.session_managed_worker import _accepted_turn
+    from gateway.session_usage import turn_usage_fields
+
+    voice = {"model": "spoken", "provider": "voice-service"}
+    main = {"model": "chat", "provider": "main-service"}
+    wire = result_frame(dict(final_response="ok", executed_route=main, voice_usage_route=voice,
+                             turn_usage={"calls": 1, "total": 14}))
+    captured = _accepted_turn(wire)
+    assert captured["result"]["executed_route"] == main
+    assert "voice_usage_route" not in captured["result"]
+    assert turn_usage_fields(captured)["turn_usage"] == {"calls": 1, "total": 14, **voice}
+    for malformed in ({"model": 5}, {"provider": " "}, {"turn_id": "foreign"}):
+        with pytest.raises(ValueError, match="invalid_worker_result"):
+            _accepted_turn({**wire, "voice_usage_route": malformed})
+
+
 @pytest.mark.parametrize(('reports', 'total'), [([None], None), ([0], 0), ([5], 5), ([120, 80], 200)])
 def test_provider_usage_is_independent_of_cache_warming_and_missing_data(tmp_path, monkeypatch, reports, total):
     """Cache keep-alives affect the status bar. Only the main reply prices this admission."""

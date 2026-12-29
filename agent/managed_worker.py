@@ -36,7 +36,7 @@ RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partia
                  'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens', 'turn_usage',
                  'failure_retryable', 'failure_resets_at', 'auth_kind', 'billing_block', 'free_tier', 'free_plan_limit', 'usage_window_message',
                  'refused_turn_boundary_row_id', 'pending_steer',
-                 'reason_code', 'executed_route', 'fallback_from')  # [CN-fork] P-209: bounded route fields.
+                 'reason_code', 'executed_route', 'fallback_from', 'voice_usage_route')  # Bounded route fields.
 # Person-authored text kept whole (``MAX_FRAME`` bounds the frame): a cut leftover /steer is a lost one.
 _WHOLE_TEXT = ('final_response', 'pending_steer')
 # The structured fields and their allowed keys: ``billing_block`` (``agent/billing_links.BillingBlock``
@@ -45,6 +45,7 @@ _WHOLE_TEXT = ('final_response', 'pending_steer')
 # ``agent.error_surface.build_error_surface_from_result`` reads for the owner's error card.
 BILLING_FIELDS = ('provider', 'provider_label', 'model', 'billing_url', 'is_nous', 'message', 'unverified')
 STRUCTURED_FIELDS = {'turn_usage': ('input', 'output', 'total', 'cache_read', 'cache_write', 'reasoning', 'calls'),
+                     'voice_usage_route': ('provider', 'model'),
                      'executed_route': ('model', 'provider', 'base_url', 'api_mode'),
                      'fallback_from': ('model', 'provider'), 'billing_block': BILLING_FIELDS, 'free_tier': ('kind', 'message'),
                      'free_plan_limit': ('org_id', 'billing_url')}
@@ -59,6 +60,8 @@ def _structured(key, value):
         return False
     if key == 'turn_usage':
         return all(type(n) is int and n >= 0 for n in value.values()) and value.get('calls', 0) > 0
+    if key == 'voice_usage_route':
+        return bool(value) and all(isinstance(v, str) and v.strip() and _scalar(v) for v in value.values())
     return all(map(_scalar, value.values()))
 
 
@@ -502,14 +505,17 @@ def execute(frame, channel, controls_in=None):
             from gateway.session_usage import capture_turn_usage
             captured = {}
             with capture_turn_usage(agent, captured):
-                result = run_worker_turns(agent, frame, history)
+                result = dict(run_worker_turns(agent, frame, history))
             turn_done.set()
             # Failed turns may lack even the session ledger. Capture before retiring the serving agent.
-            result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None), **result}
+            for key in ('provider', 'model'):
+                if not result.get(key):
+                    result[key] = getattr(agent, key, None)
             result['_turn_input_tokens'] = captured['usage']['input_tokens']
             result['_turn_output_tokens'] = captured['usage']['output_tokens']
-            if 'turn_usage' in captured:
-                result['turn_usage'] = captured['turn_usage']
+            for key in ('turn_usage', 'voice_usage_route'):
+                if key in captured:
+                    result[key] = captured[key]
             retire_agent(agent)
             agent = None
             # The auto-title thread bills through this store from a daemon thread; a title landing

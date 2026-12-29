@@ -147,8 +147,12 @@ def capture_turn_usage(agent, captured):
             captured["usage"] = {"input_tokens": prompt, "output_tokens": output, "total_tokens": prompt + output}
             if calls := delta.pop("api_calls", 0):
                 turn = {key.removesuffix("_tokens"): value for key, value in delta.items()}
-                serving = {key: getattr(agent, key, None) for key in ("provider", "model")}
-                captured["turn_usage"] = {**turn, "calls": calls, **_serving_route(serving)}
+                serving = _serving_route({"provider": totals.provider or getattr(agent, "provider", None),
+                                          "model": totals.model or getattr(agent, "model", None)})
+                captured["turn_usage"] = {**turn, "calls": calls, **serving}
+                if totals.task == "voice_chat" and serving:
+                    # The claim describes the session runtime once the auxiliary route unwinds.
+                    captured["voice_usage_route"] = serving
 
 
 def _serving_route(source: dict) -> dict:
@@ -164,7 +168,8 @@ def turn_usage_fields(captured: dict | None) -> dict:
     if turn := captured.get("turn_usage"):
         result = captured.get("result") or {}
         route = _serving_route(result.get("executed_route") or {})
-        fields["turn_usage"] = {**_serving_route(result), **turn, **route}
+        voice = _serving_route(captured.get("voice_usage_route") or {})
+        fields["turn_usage"] = {**_serving_route(result), **turn, **route, **voice}
     return fields
 
 

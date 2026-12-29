@@ -27,8 +27,9 @@ def assignment(tmp_path, monkeypatch, *, finite=True, unattended=False, yolo=Fal
     return _bootstrap(authority, ref, row, policy, scope), (authority, ref, row, policy, scope)
 
 
-@pytest.mark.parametrize('finite, unattended', [(False, False), (True, False), (True, True)])
-def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monkeypatch, finite, unattended):
+@pytest.mark.parametrize('finite, unattended, null_route', [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True)])
+def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monkeypatch, finite, unattended, null_route):
     from agent import managed_worker as worker
     from gateway.session_finite import finite_turn_required, unattended_turn
     from hermes_scope import Fence, current_scope
@@ -47,6 +48,7 @@ def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monk
         def __init__(self, **kwargs):
             self.kwargs = kwargs
             self.platform = kwargs.get('platform')
+            self.model, self.provider = ('fixture', 'custom') if null_route else ('default', 'selected')
             self._anthropic_prompt_cache_policy = lambda: (True, True)
             _init_prompt_cache_config(self)
             cache_ttls.append(self._cache_ttl)
@@ -72,7 +74,8 @@ def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monk
             self.session_api_calls += 1
             return {'final_response': 'budget summary', 'completed': False, 'partial': True,
                     'turn_exit_reason': 'max_iterations_reached(1/1)', 'prompt_tokens': 107,
-                    'completion_tokens': 23, 'estimated_cost_usd': .02, 'model': 'fixture', 'provider': 'custom',
+                    'completion_tokens': 23, 'estimated_cost_usd': .02,
+                    'model': '' if null_route else 'fixture', 'provider': None if null_route else 'custom',
                     'messages': [{'role': 'assistant', 'content': 'large history'}]}
 
     class Store:

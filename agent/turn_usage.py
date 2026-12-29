@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
 from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, normalize_usage, with_served_service_tier
+from hermes_constants import PARTIAL_STREAM_STUB_ID
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -30,6 +31,9 @@ class ResponseTotals:
     agent_id: int
     calls: int = 0
     usage: CanonicalUsage | None = None
+    provider: str | None = None
+    model: str | None = None
+    task: str | None = None
 
 
 _response_totals: ContextVar[ResponseTotals | None] = ContextVar("response_totals", default=None)
@@ -50,6 +54,10 @@ def note_response_usage(agent: Any, usage: CanonicalUsage | None) -> None:
     totals = _response_totals.get()
     if totals is not None and totals.agent_id == id(agent):
         totals.calls += 1
+        # A voice route is restored before run_conversation returns to the owner.
+        totals.provider = getattr(agent, "provider", None)
+        totals.model = getattr(agent, "model", None)
+        totals.task = getattr(agent, "_turn_route_task", None)
         if usage is not None:
             totals.usage = usage if totals.usage is None else totals.usage + usage
 
@@ -172,13 +180,49 @@ def with_write_tier(usage: Any, tier: str | None) -> Any:
     return replace(usage, cache_write_by_ttl=(("1h", usage.cache_write_tokens),))
 
 
+def _normalized_usage(agent: Any, response: Any) -> CanonicalUsage:
+    return with_served_service_tier(
+        normalize_usage(response.usage, provider=agent.provider, api_mode=agent.api_mode), response)
+
+
+def _add_response_tokens(agent: Any, usage: CanonicalUsage) -> None:
+    from agent.prompt_cache_lifecycle import session_totals_lock
+    with session_totals_lock(agent):  # a keep-alive reply landing now adds to these too
+        add_session_usage(agent, usage, prompt_tokens=usage.prompt_tokens,
+                          completion_tokens=usage.output_tokens, total_tokens=usage.total_tokens)
+
+
+def record_invalid_response_usage(agent: Any, response: Any) -> None:
+    """A rejected reply can be billed, but never supplies a usable context reading."""
+    if not getattr(response, "usage", None):
+        return
+    usage = _normalized_usage(agent, response)
+    if usage.total_tokens <= 0:
+        return
+    agent.session_api_calls += 1
+    note_response_usage(agent, usage)
+    _add_response_tokens(agent, usage)
+    _charge_usage(agent, usage, aggregator_usage=usage, moa_client=getattr(agent, "client", None))
+
+
+def _observe_missing_usage(compressor: Any) -> None:
+    if getattr(compressor, "awaiting_real_usage_after_compression", False):
+        # No usage -> cannot adjudicate the prior compaction; consume the
+        # pending verdict so later readings aren't charged to it and
+        # preflight deferral isn't latched indefinitely.
+        compressor.update_from_response({})
+    _note_usage_less = getattr(compressor, "note_usage_less_response", None)
+    if callable(_note_usage_less):
+        _note_usage_less()
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
-    and the API-call log line (see module docstring). No-usage responses only
-    consume a pending compaction verdict. Returns the loop-visible outcome."""
+    and the API-call log line. Only a completed response without usage consumes
+    a pending compaction verdict. Returns the loop-visible outcome."""
     rearmed = False
     compressor = agent.context_compressor
     # Count every completed provider attempt, including providers that omit usage.
@@ -187,22 +231,17 @@ def record_response_usage(
     agent.session_api_calls += 1
     if not (hasattr(response, 'usage') and response.usage):
         note_response_usage(agent, None)
-        if getattr(compressor, "awaiting_real_usage_after_compression", False):
-            # No usage -> cannot adjudicate the prior compaction; consume the
-            # pending verdict so later readings aren't charged to it and
-            # preflight deferral isn't latched indefinitely.
-            compressor.update_from_response({})
-        _note_usage_less = getattr(compressor, "note_usage_less_response", None)
-        if callable(_note_usage_less):
-            _note_usage_less()
+        # A dropped stream says nothing about the provider's usage support.
+        # Its continuation still needs the pending post-compaction reading.
+        if getattr(response, "id", None) != PARTIAL_STREAM_STUB_ID:
+            _observe_missing_usage(compressor)
         logger.info(
             "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable",
             agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
         )
         return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
 
-    canonical_usage = with_served_service_tier(
-        normalize_usage(response.usage, provider=agent.provider, api_mode=agent.api_mode), response)
+    canonical_usage = _normalized_usage(agent, response)
     # Aggregator-only usage kept for pricing: advisor tokens are priced at each advisor's
     # OWN model rate and added as dollars below.
     aggregator_usage = canonical_usage
@@ -282,11 +321,7 @@ def record_response_usage(
         compressor._context_probed = False
         compressor._context_probe_persistable = False
 
-    from agent.prompt_cache_lifecycle import session_totals_lock
-
-    with session_totals_lock(agent):  # a keep-alive reply landing now adds to these too
-        add_session_usage(agent, canonical_usage, prompt_tokens=prompt_tokens,
-                          completion_tokens=completion_tokens, total_tokens=total_tokens)
+    _add_response_tokens(agent, canonical_usage)
     # Rolling history for status-bar averages (last 10).
     with suppress(Exception):
         hist = getattr(agent, "_api_latency_history", None)
@@ -322,31 +357,59 @@ def record_response_usage(
             from agent.nous_wire import maybe_switch_wire_after_first_response
             maybe_switch_wire_after_first_response(agent, response, agent.session_api_calls)
 
-    # MoA: agent.model/provider are the virtual preset/"moa" with no pricing entry, silently
-    # dropping aggregator spend. Price at the REAL model/provider from the aggregator slot.
-    _agg_cost_model, _agg_cost_provider, _agg_cost_base_url = agent.model, agent.provider, agent.base_url
-    _agg_slot = getattr(_moa_client, "last_aggregator_slot", None) if _moa_client is not None else None
-    if _agg_slot and _agg_slot.get("model"):
-        _agg_cost_model = _agg_slot["model"]
-        _agg_cost_provider = _agg_slot.get("provider") or agent.provider
-        _agg_cost_base_url = _agg_slot.get("base_url") or agent.base_url
     from agent.prompt_cache_clock import record_cache_response, response_upstream
     from agent.prompt_cache_lifecycle.warmer import fold_reply
     # Under the warmer's lock: a keep-alive of this request renews its attempt before, or folds after.
     _cache_event = fold_reply(agent, lambda: record_cache_response(
         agent, aggregator_usage, model=agent.model, provider=agent.provider, base_url=agent.base_url,
         api_mode=agent.api_mode, upstream=response_upstream(response)))
+    _charge_usage(agent, canonical_usage, aggregator_usage=aggregator_usage, cache_event=_cache_event,
+                  moa_client=_moa_client, advisor_cost=_moa_ref_cost)
+
+    if agent.verbose_logging:
+        logging.debug(f"Token usage: prompt={usage_dict['prompt_tokens']:,}, completion={usage_dict['completion_tokens']:,}, total={usage_dict['total_tokens']:,}")
+
+    # Report cache stats for any provider that returns ``prompt_tokens_details.cached_tokens``,
+    # not only when we inject cache_control markers.
+    cached = canonical_usage.cache_read_tokens
+    written = canonical_usage.cache_write_tokens
+    prompt = usage_dict["prompt_tokens"]
+    if (cached or written) and not agent.quiet_mode:
+        hit_pct = (cached / prompt * 100) if prompt > 0 else 0
+        agent._vprint(
+            f"{agent.log_prefix}   💾 Cache: "
+            f"{cached:,}/{prompt:,} tokens "
+            f"({hit_pct:.0f}% hit, {written:,} written)"
+        )
+    return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
+
+
+def _charge_usage(
+    agent: Any, canonical_usage: CanonicalUsage, *, aggregator_usage: CanonicalUsage,
+    cache_event: Any = None, moa_client: Any = None, advisor_cost: Any = None,
+) -> None:
+    """Price and queue one provider charge independently of context and cache state."""
+    from agent.prompt_cache_lifecycle import session_totals_lock
+
+    # MoA: agent.model/provider are the virtual preset/"moa" with no pricing entry, silently
+    # dropping aggregator spend. Price at the REAL model/provider from the aggregator slot.
+    _agg_cost_model, _agg_cost_provider, _agg_cost_base_url = agent.model, agent.provider, agent.base_url
+    _agg_slot = getattr(moa_client, "last_aggregator_slot", None) if moa_client is not None else None
+    if _agg_slot and _agg_slot.get("model"):
+        _agg_cost_model = _agg_slot["model"]
+        _agg_cost_provider = _agg_slot.get("provider") or agent.provider
+        _agg_cost_base_url = _agg_slot.get("base_url") or agent.base_url
     cost_result = estimate_usage_cost(
-        _agg_cost_model, _with_declared_write_tier(aggregator_usage, _cache_event), provider=_agg_cost_provider,
+        _agg_cost_model, _with_declared_write_tier(aggregator_usage, cache_event), provider=_agg_cost_provider,
         base_url=_agg_cost_base_url, api_key=getattr(agent, "api_key", ""),
     )
     # Cost delta = aggregator + MoA advisor cost (already priced per-advisor at each
     # advisor's own model rate), so state.db's estimated_cost_usd matches the folded
     # token counts.
     _cost_delta = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
-    if _moa_ref_cost is not None:
+    if advisor_cost is not None:
         try:
-            _moa_cost = float(_moa_ref_cost)
+            _moa_cost = float(advisor_cost)
         except (TypeError, ValueError):  # pragma: no cover - defensive
             _moa_cost = None
         if _moa_cost is not None:
@@ -384,27 +447,10 @@ def record_response_usage(
                 model=agent.model,
                 api_call_count=1,
                 task=getattr(agent, "_turn_route_task", "") or "",
-                **cache_clock_column(_cache_event),
+                **cache_clock_column(cache_event),
             )
-        except Exception as e:  # silent loss here undercounts analytics
+        except Exception:  # silent loss here undercounts analytics
             logger.debug(
-                "Token persistence failed (session=%s, tokens=%d): %s",
-                agent.session_id, total_tokens, e,
+                "Token persistence failed (session=%s, tokens=%d)",
+                agent.session_id, canonical_usage.total_tokens, exc_info=True,
             )
-
-    if agent.verbose_logging:
-        logging.debug(f"Token usage: prompt={usage_dict['prompt_tokens']:,}, completion={usage_dict['completion_tokens']:,}, total={usage_dict['total_tokens']:,}")
-
-    # Report cache stats for any provider that returns ``prompt_tokens_details.cached_tokens``,
-    # not only when we inject cache_control markers.
-    cached = canonical_usage.cache_read_tokens
-    written = canonical_usage.cache_write_tokens
-    prompt = usage_dict["prompt_tokens"]
-    if (cached or written) and not agent.quiet_mode:
-        hit_pct = (cached / prompt * 100) if prompt > 0 else 0
-        agent._vprint(
-            f"{agent.log_prefix}   💾 Cache: "
-            f"{cached:,}/{prompt:,} tokens "
-            f"({hit_pct:.0f}% hit, {written:,} written)"
-        )
-    return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)

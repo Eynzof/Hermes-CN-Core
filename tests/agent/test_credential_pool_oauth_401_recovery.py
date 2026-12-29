@@ -314,6 +314,7 @@ def test_a_truncated_reply_ends_the_episode_before_its_continuation(endpoint, fa
         truncated_tool_call_retries=0, retry_count=0, compression_attempts=0))
     child = _DelegatedChild(CredentialPool("anthropic", [_row("claude-3")]), "claude-3")
     child.quiet_mode, child.verbose_logging = True, False
+    child.context_compressor, child.session_api_calls = None, 0
     assert _on_401(child) == (True, False)
     assert _on_401(child) == (True, False)
     unused = dict.fromkeys((
@@ -326,6 +327,7 @@ def test_a_truncated_reply_ends_the_episode_before_its_continuation(endpoint, fa
     verdict = trc.check_api_response(child, response=object(), api_start_time=time.time(), **unused)
 
     assert verdict.action == "continue"
+    assert child.session_api_calls == 1  # The accepted fragment omitted token counts.
     assert _on_401(child) == (True, False)
     assert endpoint.posts == ["claude-3-rt-0", "claude-3-rt-1", "claude-3-rt-2"]
 

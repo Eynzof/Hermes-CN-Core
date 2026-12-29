@@ -136,6 +136,24 @@ def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(mo
         db.close()
 
 
+@pytest.mark.asyncio
+async def test_forwarded_completion_keeps_the_turn_bill_without_the_owner_envelope():
+    from gateway.session_settlement_recovery import completion_payload
+    from tui_gateway import owner_forward
+
+    bill = {"input": 0, "cache_read": 100, "output": 10, "total": 110, "calls": 1}
+    payload = completion_payload({"admission_id": "a"}, {"outcome": "completed"}, "ok",
+                                 {"turn_id": "t", "turn_usage": bill})
+    client = SimpleNamespace(events=asyncio.Queue())
+    client.events.put_nowait({"params": {"type": "message.complete", "admission_id": "a", "payload": payload}})
+    client.events.put_nowait(EOFError())  # A dropped completion must fail this assertion promptly.
+    emitted = []
+    relay = owner_forward._Relay("ui", {}, "key", None, None, "hello", lambda *args: emitted.append(args))
+    await relay._relay(client, "a")
+    assert emitted == [("message.complete", "ui", {"text": "ok", "status": "complete",
+                                                  "turn_id": "t", "turn_usage": bill})]
+
+
 def test_outcome_unknown_work_is_still_refused_and_never_forwarded(monkeypatch, tmp_path):
     """Only Discard resolves an ``unknown`` admission: a prompt is never queued past it."""
     db = open_persistence(profile_scope(home=tmp_path))

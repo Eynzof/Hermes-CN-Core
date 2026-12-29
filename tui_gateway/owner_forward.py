@@ -114,6 +114,11 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
     if contract is None or contract.payload is None or not isinstance(payload, dict):
         return None
     shaped = {key: value for key, value in payload.items() if key in contract.payload.model_fields}
+    if event_type == "message.complete":
+        # The relay already matched the admission. Legacy clients use text and
+        # status for the reply, and turn_id to associate usage with the stream.
+        for key in ("admission_id", "content", "outcome"):
+            shaped.pop(key, None)
     from pydantic import ValidationError
     try:
         contract.payload.model_validate(shaped)

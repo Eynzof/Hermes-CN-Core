@@ -362,14 +362,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             return None
         authority, session_id, _ = self._approval_owner
 
-        def delta(text, attempt):
+        def delta(text, observer):
             delivered = False
             if self._ctx._run_still_current():
                 if text:
                     try:
                         live = authority.sessions.get(session_id)
                         if live is not None and live.event_stream.has_subscribers():
-                            self._publish_execution("message.delta", {"text": text, "attempt": attempt})
+                            if self._publish_execution("message.delta", {"text": text, "attempt": observer.attempt}):
+                                observer.mark_projected()
                     except Exception:
                         logger.debug("IM observer unavailable", exc_info=True)
                 if consumer is not None and consumer.stream_deltas_enabled:

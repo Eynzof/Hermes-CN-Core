@@ -137,12 +137,13 @@ def test_reconcile_clears_live_home_even_if_the_whole_platform_block_was_removed
     assert live.enabled and live.home_channel is None
 
 
+@pytest.mark.parametrize("key", ["qqbot", "QqBoT"])
 @pytest.mark.parametrize("target", ["null", "{platform: qqbot, chat_id: chosen}"])
-def test_explicit_yaml_home_wins_over_stale_legacy_env(qq, tmp_path, monkeypatch, target):
+def test_explicit_yaml_home_wins_over_stale_legacy_env(qq, tmp_path, monkeypatch, target, key):
     from gateway.config import load_gateway_config
 
     (tmp_path / "config.yaml").write_text(
-        f"platforms:\n  qqbot:\n    enabled: true\n    home_channel: {target}\n", encoding="utf-8")
+        f"platforms:\n  {key}:\n    enabled: true\n    home_channel: {target}\n", encoding="utf-8")
     entry = platform_registry.get("qqbot")
     monkeypatch.setattr(entry, "env_enablement_fn", lambda: {"home_channel": {"chat_id": "stale"}})
     monkeypatch.setattr("gateway.config_env._configured_plugin_entries", lambda config: [entry])

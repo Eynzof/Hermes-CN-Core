@@ -62,17 +62,39 @@ class ObservedStreamCallback:
         self.callback = callback
         self.attempt = 1
         self.started = False
+        self._projected = False
+        self._committed = False
+
+    def mark_projected(self) -> None:
+        # The observer can receive a delta even when the adapter declines it.
+        self._projected = self.started = True
+
+    def commit(self) -> None:
+        """The next response appends to the current segment, including any leading newline."""
+        self._committed = True
 
     def reset(self) -> None:
-        # Both the request loop and the provider can reset before the next visible token.
-        if self.started:
+        # Both request preparation and the provider claim a fresh writer. Only an
+        # abandoned, published prefix needs replacing, and only once per retry.
+        if self._projected and not self._committed:
             self.attempt += 1
             self.started = False
+        self._projected = self._committed = False
 
     def __call__(self, text: str | None) -> None:
-        if text:
+        if text is None:
+            # The tool boundary follows successful persistence, even when duplicate
+            # commentary suppressed the interim message.
+            self.commit()
+        self.callback(text, self)
+        if text:  # Successful return means the IM sink accepted the delta.
             self.started = True
-        self.callback(text, self.attempt)
+
+
+def commit_observed_stream(agent) -> None:
+    callback = getattr(agent, "stream_delta_callback", None)
+    if isinstance(callback, ObservedStreamCallback):
+        callback.commit()
 
 
 def _first_text_delta(agent) -> bool:
@@ -350,6 +372,7 @@ class StreamDeliveryMixin:
         different final summary."""
         if not isinstance(assistant_msg, dict):
             return
+        commit_observed_stream(self)
         commentary_parts = self._extract_codex_interim_visible_parts(assistant_msg)
         # Dedup within this message and against earlier deliveries, first occurrence wins.
         pending: dict[str, str] = {}

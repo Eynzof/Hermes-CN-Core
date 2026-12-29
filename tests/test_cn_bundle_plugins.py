@@ -135,7 +135,7 @@ def test_release_workflow_bundles_before_freezing_and_smokes_the_result():
 
 
 def test_cn_im_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
-    """[CN-fork] P-184 / P-185 / P-189: mirror patches stay in sync and bundled env schemas carry probe keys."""
+    """[CN-fork] P-184 / P-185 / P-189 / P-214: mirror patches stay in sync and bundled env schemas carry probe keys."""
     import shutil
     import subprocess
 
@@ -147,7 +147,7 @@ def test_cn_im_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
 
     vendor = _script("cn_vendor_plugins")
     entries = {e["name"]: e for e in vendor._entries()}
-    for name in ("dingtalk", "wecom", "qqbot", "weixin"):
+    for name in ("dingtalk", "wecom", "qqbot", "weixin", "yuanbao"):
         patches = sorted((ROOT / "cn_plugin_mirror" / "patches" / name).glob("*.patch"))
         assert patches, f"missing patches for {name}"
         scratch = tmp_path / f"patch-check-{name}"

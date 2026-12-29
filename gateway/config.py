@@ -1016,9 +1016,10 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
     config = GatewayConfig.from_dict(data)
     # A YAML home (including explicit null) outranks all plugin env hooks. Keep reading
     # legacy env-only installs that have never selected a target in the profile document.
-    blocks = _coerce_dict(data.get("platforms"))
+    blocks = _coerce_dict(_coerce_dict(data).get("platforms"))
+    by_platform = {platform_value(key): _coerce_dict(block) for key, block in blocks.items()}
     homes = {p: cfg.home_channel for p, cfg in config.platforms.items()
-             if "home_channel" in _coerce_dict(blocks.get(p.value))}
+             if "home_channel" in by_platform.get(p.value, {})}
     _apply_env_overrides(config)
     for platform, home in homes.items():
         if platform in config.platforms:

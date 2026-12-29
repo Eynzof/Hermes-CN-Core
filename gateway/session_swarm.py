@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 
 from agent.swarm_mode import (
     SwarmLevel, SwarmMode, SwarmTrigger, default_swarm_level, normalize_swarm_level, parse_swarm_command,
@@ -9,38 +10,66 @@ from agent.swarm_mode import (
 from hermes_state_runtime import RuntimeStoreError
 
 
+def _mode(state):
+    return (state.conversation.swarm_mode or state.conversation.swarm_default) if state is not None else None
+
+
 def session_swarm_level(state, policy, agent=None):
-    override = getattr(state.conversation, 'swarm_mode', None) if state is not None else None
-    mode = override or getattr(agent, 'swarm_mode', None)
+    mode = _mode(state) or getattr(agent, 'swarm_mode', None)
     if isinstance(mode, SwarmMode):
         return mode.level_name()
     return default_swarm_level(policy.config()) if policy is not None else 'off'
 
 
-def _set_override(runner, route, level, *, task=False, authority=None, live=None):
-    # Replacing a one-shot while the old turn exits must not clear a new manual choice.
-    mode = SwarmMode(level, SwarmTrigger.TASK if task else SwarmTrigger.MANUAL)
-    runner._session_state(route).conversation.swarm_mode = mode
-    if live is not None:
-        from gateway.session_contract import SessionRef
-        sid = live.source.chat_id
+def _publish_level(authority, sid, live, mode, *, default=False):
+    from gateway.session_contract import SessionRef
+
+    # Serialize with the turn-end callback. A delayed off must never follow a newer choice.
+    with live.event_stream.lock:
+        conversation = authority.runner._session_state(live.route).conversation
+        if default:
+            if conversation.swarm_mode is not None:
+                return
+            conversation.swarm_default = mode
+        else:
+            conversation.swarm_mode = mode
         agent = authority.agent(SessionRef(authority.profile_id, sid))
         if agent is not None:
             agent.swarm_mode = mode
+            agent._swarm_mode_changed = None
         live.event_stream.publish(sid, {'swarm_mode': mode.level_name()}, event_type='session.info')
 
 
-def bind_turn_swarm(runner, ctx, agent):
-    """A rebuild must keep the override. A conversation reset drops it with ConversationState."""
+def bind_turn_swarm(runner, ctx, agent, owner):
+    """Keep the mode across agent rebuilds and notify the exact local session on task exit."""
+    from gateway.config import Platform
+
+    agent._swarm_mode_changed = None
     peek = getattr(runner, '_peek_session_state', None)
     state = peek(ctx.session_key) if peek else None
     if state is None:
         return
-    mode = state.conversation.swarm_mode
-    if mode is None:
-        # Reusing an agent after a conversation boundary also clears the previous pin.
-        mode = SwarmMode(SwarmLevel(default_swarm_level(ctx.user_config or {})))
-    agent.swarm_mode = mode
+    live = None
+    if owner is not None and ctx.source.platform == Platform.LOCAL:
+        authority, sid, _generation = owner
+        live = authority.sessions.get(sid)
+    with live.event_stream.lock if live is not None else nullcontext():
+        mode = _mode(state) or SwarmMode(SwarmLevel(default_swarm_level(ctx.user_config or {})))
+        agent.swarm_mode = mode
+        if live is None or not mode.should_auto_exit:
+            return
+        route = ctx.session_key
+
+        def settled():
+            with live.event_stream.lock:
+                if agent._swarm_mode_changed is not settled:
+                    return
+                agent._swarm_mode_changed = None
+                if (authority.sessions.get(sid) is live and live.route == route and peek(route) is state
+                        and state.conversation.swarm_mode is mode and not mode.is_active):
+                    live.event_stream.publish(sid, {'swarm_mode': 'off'}, event_type='session.info')
+
+        agent._swarm_mode_changed = settled
 
 
 def swarm_command(runner, event, source, route):
@@ -59,7 +88,11 @@ def swarm_command(runner, event, source, route):
         if live is None or live.source is not source or live.route != route:
             raise RuntimeStoreError('permission_denied')
     if level is not None:
-        _set_override(runner, route, level, task=bool(prompt), authority=authority, live=live)
+        mode = SwarmMode(level, SwarmTrigger.TASK if prompt else SwarmTrigger.MANUAL)
+        if live is None:
+            runner._session_state(route).conversation.swarm_mode = mode
+        else:
+            _publish_level(authority, source.chat_id, live, mode)
     if prompt:
         # Local clients submit the send directive with their own durable input id.
         event.text = prompt
@@ -94,11 +127,14 @@ async def set_swarm_config(connection, ref, params):
             cfg['swarm']['default_mode'] = level
             return None, {'swarm.default_mode'}
         await asyncio.to_thread(_write_profile_config, connection, write)
+        for sid, live in list(authority.sessions.items()):
+            if live.source is not None and not live.detached:
+                _publish_level(authority, sid, live, SwarmMode(SwarmLevel(level)), default=True)
     else:
         from gateway.session_local import authorize_local_source
         authority.authorize(connection.actor, ref, 'session:control')
         live = authority.sessions[ref.session_id]
         if live.source is None or not authorize_local_source(authority.runner, live.source):
             raise RuntimeStoreError('permission_denied')
-        _set_override(authority.runner, live.route, SwarmLevel(level), authority=authority, live=live)
+        _publish_level(authority, ref.session_id, live, SwarmMode(SwarmLevel(level)))
     return {'key': 'swarm_mode', 'value': level, 'scope': scope}

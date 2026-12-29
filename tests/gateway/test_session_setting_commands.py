@@ -51,8 +51,22 @@ def _run(tmp_path, steps, extra_config=None, *, toolsets=None):
                     out[label] = reply['result']
                     sid = out[label]['session_id']
                     continue
+                if method == 'events':
+                    meta = (await rpc(ws, 'session.events.since', session_id=sid))['result']
+                    replay = (await rpc(ws, 'session.events.since', session_id=sid, last_sequence=0,
+                                        replay_epoch=meta['replay_epoch']))['result']
+                    assert not replay['snapshot_required']
+                    out[label] = replay['events']
+                    continue
                 if method == 'turn':
                     await rpc(ws, 'prompt.submit', session_id=sid, input_id=label, text=params['text'])
+                    if 'during' in params:
+                        try:
+                            assert await asyncio.to_thread(peer.blocked.wait, 20)
+                            change = await rpc(ws, 'config.set', session_id=sid, **params['during'])
+                            assert 'result' in change, change
+                        finally:
+                            peer.release.set()
                     deadline = time.monotonic() + 45
                     while True:
                         snap = (await rpc(ws, 'session.resume', session_id=sid))['result']
@@ -219,3 +233,38 @@ def test_swarm_native_session_before_and_after_one_shot(tmp_path):
     assert '0 worker slots' in out['default wave']['messages'][-1]['content']
     assert 'up to 5' in out['manual wave']['messages'][-1]['content']
     assert out['still pinned']['value'] == 'swarm'
+
+
+def _swarm_events(events):
+    # Inspect the explicit level deltas. A best-effort inventory snapshot at settlement
+    # must not mask a missing callback or a stale reset after a manual switch.
+    return [e['payload']['swarm_mode'] for e in events if e['type'] == 'session.info'
+            and set(e['payload']) == {'swarm_mode'}]
+
+
+def test_swarm_native_events_on_exit_and_mid_turn_manual_switch(tmp_path):
+    out, _, _ = _run(tmp_path, [
+        _exec('once', '/swarm FirstWave'), ('armed', 'events', {}),
+        _turn('single', 'FirstWave'), ('settled', 'events', {}),
+        _exec('again', '/swarm BLOCK_STARTED'),
+        ('running', 'turn', {'text': 'BLOCK_STARTED', 'during': {'key': 'swarm_mode', 'value': 'zerg'}}),
+        ('changed', 'events', {}), _get('after', 'swarm_mode'),
+    ])
+    assert _swarm_events(out['armed']) == ['swarm']
+    assert _swarm_events(out['settled']) == ['swarm', 'off']
+    assert _swarm_events(out['changed']) == ['swarm', 'off', 'swarm', 'zerg']
+    assert out['after']['value'] == 'zerg'
+
+
+def test_swarm_native_global_broadcast_follows_only_unpinned_sessions(tmp_path):
+    out, _, _ = _run(tmp_path, [
+        _set('set', 'swarm_mode', 'zerg', scope='global'), _get('lazy', 'swarm_mode'),
+        _turn('first', 'FirstWave'), _set('reset', 'swarm_mode', 'off', scope='global'),
+        _turn('next', 'NextWave'), _get('reset mode', 'swarm_mode'),
+        _set('manual', 'swarm_mode', 'swarm'), _set('default', 'swarm_mode', 'zerg', scope='global'),
+        ('updates', 'events', {}), _get('kept', 'swarm_mode'),
+    ], toolsets=['delegation'])
+    assert _swarm_events(out['updates']) == ['zerg', 'off', 'swarm']
+    assert out['lazy']['value'] == 'zerg' and '0 worker slots' in out['first']['messages'][-1]['content']
+    assert out['reset mode']['value'] == 'off' and '[swarm_mode]' not in out['next']['messages'][-1]['content']
+    assert out['kept']['value'] == 'swarm'

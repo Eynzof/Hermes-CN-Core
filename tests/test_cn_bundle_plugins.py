@@ -152,10 +152,13 @@ def test_cn_im_patches_apply_cleanly_and_export_probe_keys(bundled, tmp_path):
         assert patches, f"missing patches for {name}"
         scratch = tmp_path / f"patch-check-{name}"
         shutil.copytree(vendor._tree(entries[name]), scratch, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        original = {file.relative_to(scratch): file.read_bytes() for file in (scratch / name).rglob("*") if file.is_file()}
         for patch in reversed(patches):
             subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=scratch, check=True)
         for patch in patches:
             subprocess.run(["git", "apply", str(patch)], cwd=scratch, check=True)
+        replayed = {file.relative_to(scratch): file.read_bytes() for file in (scratch / name).rglob("*") if file.is_file()}
+        assert replayed == original, f"{name} patch replay changed the shipped bytes"
 
     for name in ("dingtalk", "wecom", "qqbot"):
         manifest = yaml.safe_load((bundled / "platforms" / name / "plugin.yaml").read_text(encoding="utf-8"))

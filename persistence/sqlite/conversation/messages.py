@@ -55,7 +55,7 @@ from ._store.tool_preview import get_display_message
 from ._store.transcript_paging import get_messages_page
 from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
 from ._errors import refusals
-from ._store import stored_reads, timeline
+from ._store import client_kinds, stored_reads, timeline
 
 __all__ = ["SQLiteMessageRepository"]
 
@@ -532,6 +532,16 @@ class SQLiteMessageRepository:
 
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
         return self.read_transcript_page(session_id, request).rows
+
+    def message_client_kinds(self, ids: Sequence[MessageId]) -> dict[MessageId, str]:
+        holder = self._store.holder()
+        with _refusals(holder):
+            return client_kinds.message_client_kinds(holder, ids)
+
+    def session_client_kinds(self, ids: Sequence[SessionId]) -> dict[SessionId, tuple[str, str]]:
+        holder = self._store.holder()
+        with _refusals(holder):
+            return client_kinds.session_client_kinds(holder, ids)
 
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:
         holder = self._store.holder()

@@ -37,14 +37,15 @@ def clear_aux_credentials_on_route_change(entry: dict, provider: Any, base_url: 
     return True
 
 
-_CARRIED_CREDENTIAL_FIELDS = ("api_key", "api", "key_env", "api_key_env", "api_mode")
+_CARRIED_CREDENTIAL_FIELDS = ("api_key", "api", "key_env", "api_key_env")
 
 
 def _url(value: Any) -> str:
     return str(value or "").strip().rstrip("/")
 
 
-def drop_carried_route_state(old: Any, new: Any, config: dict) -> None:
+def drop_carried_route_state(old: Any, new: Any, config: dict, *, submitted: Any = None,
+                             keep_credentials: bool = False) -> None:
     """Guard for whole-document writers (``PUT /api/config``) that merge a form over the disk block.
     The form re-sends or omits the block's base_url/key fields, so a provider change keeps the old
     route's base_url and credentials, and the runtime hands them to the new provider (#141832).
@@ -58,6 +59,12 @@ def drop_carried_route_state(old: Any, new: Any, config: dict) -> None:
         return
     old_route = _route_of(old.get("provider"), old.get("base_url"))
     if old_route == _route_of(new.get("provider"), new.get("base_url")):
+        return
+    # A protocol can be deliberately re-selected, even with the identical value. Only
+    # the original PUT block proves intent: denormalizing a scalar model copies disk fields.
+    if not isinstance(submitted, dict) or "api_mode" not in submitted:
+        new.pop("api_mode", None)
+    if keep_credentials:
         return
     base_url = _url(new.get("base_url"))
     # Same URL identity as _route_of, or a re-spelt old URL escapes the carried check with its key.

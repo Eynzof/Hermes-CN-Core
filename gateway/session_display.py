@@ -9,6 +9,7 @@ was admitted, and bound to that admission's own event, never to a later turn on 
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from gateway.session_surface import surface_client_metadata
 from persistence.core.errors import AuthorityRefusal
 
 HIDDEN = 'hidden'
@@ -75,11 +76,11 @@ def submission_turn_scope(admission_id, submission_id):
 
 
 def admission_submission(event):
-    """``{'submission_id': ...}`` for the admission ``event`` executes, ``{}`` for any other event."""
+    """Only the admitted event may inherit its submission id and client kind."""
     bound = _submission_turn.get()
     if bound is None or event is None or getattr(event, 'message_id', None) != bound[0]:
         return {}
-    return {'submission_id': bound[1]}
+    return {'submission_id': bound[1], **surface_client_metadata()}
 
 
 def admission_display(event):
@@ -95,6 +96,8 @@ def worker_display_kwargs():
     """``run_conversation`` persistence kwargs of the managed child's single admitted turn."""
     bound = _display_turn.get()
     committed = bound[1] if bound is not None else {}
+    metadata = surface_client_metadata()
+    if committed.get('title_preview'):
+        metadata['title_preview'] = committed['title_preview']
     return {**({'persist_user_display_kind': HIDDEN} if committed.get('kind') == HIDDEN else {}),
-            **({'persist_user_display_metadata': {'title_preview': committed['title_preview']}}
-               if committed.get('title_preview') else {})}
+            **({'persist_user_display_metadata': metadata} if metadata else {})}

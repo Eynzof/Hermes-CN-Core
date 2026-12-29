@@ -324,3 +324,36 @@ def test_dashboard_config_form_same_origin_provider_switch_drops_key(home):
     _put_config(form)
 
     assert _resolved_vision()[3] is None
+
+
+def test_put_config_preserves_scalar_model_on_unrelated_save(home):
+    from hermes_cli.config import read_raw_config
+
+    (home / "config.yaml").write_text("model: example-model\n", encoding="utf-8")
+    with patch("hermes_cli.web_routers.config_env._sync_gateway_compression_config") as sync:
+        _put_config({"memory": {"memory_char_limit": 3000}})
+        sync.assert_not_called()
+        assert read_raw_config()["model"] == "example-model"
+        _put_config({"model": {"default": "example-model", "context_length": 16384}})
+        sync.assert_called_once_with(home.resolve())
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_put_config_route_change_keeps_only_explicit_mode_per_block(home, explicit):
+    from hermes_cli.config import read_raw_config
+
+    mode = "chat_completions"
+    old = {"provider": "custom", "base_url": "https://a.example/v1",
+           "api_key": OLD_SECRET, "key_env": "OLD_ENDPOINT_KEY", "api_mode": mode}
+    seed = {"model": dict(old), "delegation": dict(old),
+            "auxiliary": {"review": dict(old), "vision": dict(old)}}
+    (home / "config.yaml").write_text(yaml.safe_dump(seed), encoding="utf-8")
+    change = {"provider": "openai", **({"api_mode": mode} if explicit else {})}
+    _put_config({"model": dict(change), "delegation": dict(change),
+                 "auxiliary": {"review": dict(change), "vision": {"provider": "openai"}}})
+    saved = read_raw_config()
+    for block in (saved["auxiliary"]["review"], saved["model"], saved["delegation"]):
+        assert block["provider"] == "openai"
+        assert block.get("api_mode") == (mode if explicit else None)
+        assert not any(block.get(key) for key in ("api_key", "key_env", "base_url"))
+    assert not saved["auxiliary"]["vision"].get("api_mode")

@@ -252,6 +252,55 @@ class TestCnWebServerEndpoints:
         assert resp.status_code == 200
         assert resp.json()["data_url"].startswith(f"data:{mime_type};base64,")
 
+    def test_get_media_selects_upload_home_and_rejects_traversal(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        home = tmp_path / ".hermes"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        work = home / "profiles" / "work"
+        for root in (home, work):
+            folder = root / "uploads" / "thread"
+            folder.mkdir(parents=True)
+            (root / "config.yaml").write_text("{}", encoding="utf-8")
+            (folder / "photo.png").write_bytes(b"png")
+
+        def read(root, profile=None, path="uploads/thread/photo.png"):
+            params = {"path": str(root / path)}
+            if profile:
+                params["profile"] = profile
+            return self.client.get("/api/media", params=params)
+
+        assert read(home).json()["data_url"] == "data:image/png;base64,cG5n"
+        assert read(work, "work").status_code == 200
+        assert read(work).status_code == read(home, "work").status_code == 403
+        assert read(work, "../work").status_code == 400
+        assert read(work, "missing").status_code == 404
+        assert read(work, "work", "uploads/thread/../thread/photo.png").status_code in (400, 403)
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        assert read(work).status_code == read(home, "work").status_code == 403
+
+    @pytest.mark.parametrize("redirect", ["profiles", "profiles/work", "profiles/work/uploads",
+                                          "profiles/work/uploads/thread"])
+    def test_media_profile_redirect_is_never_followed(self, monkeypatch, tmp_path, redirect):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        home = tmp_path / ".hermes"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        link = home / redirect
+        link.parent.mkdir(parents=True)
+        destination = tmp_path / "elsewhere"
+        destination.mkdir()
+        _create_test_directory_link(link, destination)
+        try:
+            work = home / "profiles" / "work"
+            folder = work / "uploads" / "thread"
+            folder.mkdir(parents=True, exist_ok=True)
+            (work / "config.yaml").write_text("{}", encoding="utf-8")
+            image = folder / "photo.png"
+            image.write_bytes(b"private")
+            response = self.client.get("/api/media", params={"path": str(image), "profile": "work"})
+            assert response.status_code == 403
+        finally:
+            _remove_test_directory_link(link)
+
     def test_get_media_serves_safe_video_outside_roots_in_default_mode(
         self, tmp_path, monkeypatch, _media_delivery_base
     ):

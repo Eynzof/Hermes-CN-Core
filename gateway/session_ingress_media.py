@@ -150,15 +150,16 @@ def sniff_image_mime(data):
 
 
 def admit_attachments(attachments, *, admitted=None):
-    """Wire ``attachments: [{path, mime}]`` -> committed payload fields (``{}`` when absent).
+    """Wire ``attachments: [{path, mime}]`` -> committed payload fields (``{}`` when absent or empty).
 
     ``admitted()`` returns the durable admission already holding this request's identity (or
     ``None``): a lost-ACK retry whose disposable staging file is gone reconciles against it."""
-    if attachments is None:
+    if attachments is None or attachments == []:
         return {}
-    if (not isinstance(attachments, list) or not attachments or len(attachments) > _ATTACHMENT_LIMIT
+    if (not isinstance(attachments, list) or len(attachments) > _ATTACHMENT_LIMIT
             or any(not isinstance(item, dict) or set(item) != {'path', 'mime'}
-                   or not isinstance(item['path'], str) or item['mime'] not in _ATTACHMENT_MIMES
+                   or not isinstance(item['path'], str) or not isinstance(item['mime'], str)
+                   or item['mime'] not in _ATTACHMENT_MIMES
                    for item in attachments)):
         raise AuthorityRefusal('invalid_params')
     from gateway.platforms.base import get_image_cache_dir

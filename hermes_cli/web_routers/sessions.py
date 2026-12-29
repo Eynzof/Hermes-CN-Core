@@ -43,7 +43,7 @@ from hermes_cli.web_routers._common import (
     CORRUPT_STORE_DETAIL, client_error, config_scoped_to_thread, corrupt_store_as_status, corrupt_store_status,
     log as _log, destructive_profile, http_failure, is_transient_store_error,
 )
-from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
+from persistence.conversation.messages import DISPLAY_CLIENT_KINDS, TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
@@ -300,6 +300,41 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
 
 # ``le=100`` on limit: an unbounded limit lets one request drag every session
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
+def _project_session_clients(store, sessions: list[dict]) -> None:
+    chains = [row.get("_lineage_ids") or [row["id"]] for row in sessions]
+    ids = list(dict.fromkeys(sid for chain in chains for sid in chain))
+    if not ids:
+        return
+    origins = store.messages.session_client_kinds(ids)
+    for row, chain in zip(sessions, chains):
+        known = [origins[sid] for sid in chain if sid in origins]
+        if known:
+            row["initiated_client_kind"] = known[0][0]
+            row["last_client_kind"] = known[-1][1]
+
+
+def _project_message_clients(store, rows: list[dict]) -> None:
+    # Today's messages need no extra DB read. Promote only the allowlisted marker
+    # and avoid echoing malformed metadata imported from older clients.
+    missing = {}
+    for row in rows:
+        metadata = row.get("display_metadata")
+        marker = None
+        if isinstance(metadata, dict) and "client_kind" in metadata:
+            row["display_metadata"] = metadata.copy()
+            marker = row["display_metadata"].pop("client_kind")
+        if row.get("role") != "user":
+            continue
+        kind = DISPLAY_CLIENT_KINDS.get(marker) if isinstance(marker, str) else None
+        if kind:
+            row["client_kind"] = kind
+        elif row.get("platform_message_id"):
+            missing[row["id"]] = row
+    if missing:
+        for key, kind in store.messages.message_client_kinds(list(missing)).items():
+            missing[key]["client_kind"] = kind
+
+
 @list_router.get("/api/sessions")
 def get_sessions(
     request: Request,
@@ -312,6 +347,8 @@ def get_sessions(
     ``order=recent`` sorts by latest activity across the compression chain, so
     a long-running chat stays on page one after it auto-compresses onto a fresh
     id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+    Optional ``initiated_client_kind`` and ``last_client_kind`` name the first and last
+    known user origins in transcript order (mobile, desktop, web or cli).
     """
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
@@ -347,6 +384,7 @@ def get_sessions(
                 compact_rows=not full,
                 include_pinned=True,
                 **scope)
+            _project_session_clients(store, sessions)
             total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
@@ -1187,6 +1225,9 @@ async def get_session_messages(
     request: Request = None,
     response: Response = None,
 ):
+    """User rows may include a self-declared ``client_kind`` (mobile, desktop, web or cli).
+    It is a display label only and is omitted when unknown.
+    """
     _validate_tail_query(
         order=order, offset=offset, tail=tail,
         before_cursor=before_cursor, before_id=before_id, min_turns=min_turns,
@@ -1240,7 +1281,7 @@ async def get_session_messages(
         etag = None
         if rev is not None and total_count is not None:
             query_sig = (
-                serving_profile, view.value, _limit, offset, latest_page,
+                "client-kind-v1", serving_profile, view.value, _limit, offset, latest_page,
                 before_cursor, before_id, min_turns, max_bytes,
                 inline_images, tool_preview_chars, include_failed_turns,
             )
@@ -1277,6 +1318,7 @@ async def get_session_messages(
                     view=view,
                     lineage_root=_lineage_root_id(rev, read_sid),
                 )
+        _project_message_clients(store, rows)
         _label_open_turn(store, rows, (sid, read_sid), open_turn or _open_turn(sid, read_sid))
         failures = None
         if include_failed_turns and failed_rows is not None:

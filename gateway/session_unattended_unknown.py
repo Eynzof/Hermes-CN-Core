@@ -44,7 +44,7 @@ def settle_recovered_unattended(store, epoch) -> int:
     any FIFO is scheduled: settle every unattended one and warn about each person's lost turn,
     which stays a barrier even when no route or adapter recovers to show its pause notice.
     Synchronous; runs off the owner loop. *store* is the profile's storage interface handle."""
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    from agent.i18n import t
     from gateway.session_ingress_media import release_admission_media
     from persistence.core.errors import AuthorityRefusal
     records = store.admissions.list_unknown()
@@ -60,7 +60,7 @@ def settle_recovered_unattended(store, epoch) -> int:
     for row in unattended:
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
-                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                             generation=row['generation'], notice=t("gateway.errors.automation_interrupted_notice"))
         except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
@@ -77,7 +77,7 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     drain re-reads its FIFO instead of pausing; a person's ``unknown`` row still pauses it."""
     import asyncio
 
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    from agent.i18n import t
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import AuthorityRefusal
     rows = await asyncio.to_thread(authority_persistence(authority).admissions.list, session_id=ref.session_id)
@@ -85,7 +85,7 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     for row in _unattended_unknown(rows):
         try:
             await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'],
-                                                     notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                                     notice=t("gateway.errors.automation_interrupted_notice"))
         except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue

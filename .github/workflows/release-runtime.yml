@@ -1268,6 +1268,7 @@ jobs:
             dist/**/*.json
           fail_on_unmatched_files: true
           draft: true
+          generate_release_notes: true
           make_latest: "false"
           prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
         if: startsWith(github.ref, 'refs/tags/runtime-v')
@@ -1282,4 +1283,4 @@ jobs:
         run: |
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$EXPECTED_SHA"
           gh release create "$TAG" --draft --latest=false --verify-tag --title "$TAG" \
-            --notes "Four-platform runtime build from $EXPECTED_SHA." dist/*/*.zip dist/*/*.json
+            --generate-notes --notes "Four-platform runtime build from $EXPECTED_SHA." dist/*/*.zip dist/*/*.json

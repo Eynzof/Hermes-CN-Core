@@ -224,6 +224,36 @@ def _relay_disabled_platform_ids(scoped: bool) -> frozenset[str]:
         return frozenset()
 
 
+def _current_platform_record(runtime: dict, platform_id: str, liveness) -> dict:
+    """A running gateway may retain platform records written by its predecessor.
+    Older plugins omit writer stamps, so reject contradictions, not missing stamps."""
+    from gateway.status_served import local_liveness_pid
+
+    rows = runtime.get("platforms")
+    row = rows.get(platform_id) if isinstance(rows, dict) else None
+    if not liveness.running or not isinstance(row, dict):
+        return {}
+    pid = local_liveness_pid(liveness)
+    if pid is not None and runtime.get("pid", pid) != pid:
+        return {}
+    if row.get("writer_pid") not in (None, runtime.get("pid", pid)):
+        return {}
+    if row.get("writer_start_time") not in (None, runtime.get("start_time")):
+        return {}
+    return row
+
+
+def _live_plugin_state(platform_id: str, state, scoped: bool, relay_disabled: frozenset[str]) -> bool:
+    """A plugin can connect before the dashboard discovers it (#471). Keep an
+    explicit off switch and never transfer a launch bot's state to a satellite."""
+    if scoped or platform_id in relay_disabled or state not in ("connected", "connecting", "retrying", "error"):
+        return False
+    from gateway.config import _coerce_bool
+    from gateway.config_loader import platform_blocks
+    block = platform_blocks(get_hermes_home(), also=frozenset({platform_id})).get(platform_id, {})
+    return "enabled" not in block or _coerce_bool(block["enabled"], False)
+
+
 def _messaging_platform_payload(
     entry: dict[str, Any], env_on_disk: dict[str, str], runtime: dict | None,
     scoped: bool = False, profile_home: Optional[Path] = None, source_keys: Collection[str] = (),
@@ -231,27 +261,19 @@ def _messaging_platform_payload(
 ) -> dict[str, Any]:
     platform_id = entry["id"]
     rt = runtime if isinstance(runtime, dict) else {}
-    runtime_platforms = rt.get("platforms")
-    runtime_platform = runtime_platforms.get(platform_id, {}) if isinstance(runtime_platforms, dict) else {}
-    if not isinstance(runtime_platform, dict):
-        runtime_platform = {}
     # Same shared liveness ladder /api/status uses, so the sidebar strip and the
     # Channels page can never disagree on one page load. profile_home is passed when
     # scoped to a named profile: gateway/status readers resolve process-level paths
     # and do NOT follow the HERMES_HOME contextvar override, so without it messaging
     # silently reports another profile's gateway.
-    gateway_running = resolve_gateway_liveness(
+    liveness = resolve_gateway_liveness(
         profile_dir=profile_home, runtime=runtime,
         health_probe=_probe_gateway_health if _GATEWAY_HEALTH_URL else None,
         pid_probe=get_running_pid_cached, runtime_reader=read_runtime_status,
         runtime_pid_probe=get_runtime_status_running_pid,
-    ).running
-    if not gateway_running:
-        # gateway_state.json outlives its writer and keeps per-platform entries across
-        # restarts, so a stopped gateway that once ran WITHOUT credentials still says
-        # "fatal / No bot token configured" after the user saved a token. Only a live
-        # process's verdict describes the current config; a dead one's is history.
-        runtime_platform = {}
+    )
+    gateway_running = liveness.running
+    runtime_platform = _current_platform_record(rt, platform_id, liveness)
 
     def env_value(key: str) -> str:
         # Profile-scoped: judge only the profile's own .env — the dashboard process's
@@ -278,7 +300,10 @@ def _messaging_platform_payload(
         runtime_platform = {}  # the default's Relay is not this profile's channel: none of its errors either
 
     state = runtime_platform.get("state")
-    if not enabled:
+    if not (enabled and configured) and _live_plugin_state(platform_id, state, scoped, relay_disabled):
+        enabled = True
+        configured = configured or state == "connected"
+    elif not enabled:
         state = "disabled"
     elif not configured:
         state = "not_configured"
@@ -329,7 +354,7 @@ def _messaging_platform_payload(
     return payload
 
 
-def _platform_payloads(scoped_dir: Optional[Path], entries) -> list[dict[str, Any]]:
+def _platform_payloads(scoped_dir: Optional[Path], entries, *, include_live: bool = False) -> list[dict[str, Any]]:
     """Payloads for ``entries``; call inside ``_profile_scope`` (load_env honors the
     HERMES_HOME contextvar; the gateway status readers do not, hence the explicit path)."""
     env_on_disk = load_env()
@@ -349,10 +374,21 @@ def _platform_payloads(scoped_dir: Optional[Path], entries) -> list[dict[str, An
     source_keys = frozenset(key for key, value in source_values.items() if str(value).strip())
     relay_disabled = _relay_disabled_platform_ids(scoped)
     relay_view = _relay_channel_view(own_home)
-    return [_messaging_platform_payload(entry, env_on_disk, runtime, scoped=scoped, profile_home=scoped_dir,
-                                        source_keys=source_keys, relay_disabled=relay_disabled,
-                                        relay_view=relay_view)
-            for entry in entries]
+    def payload(entry):
+        return _messaging_platform_payload(entry, env_on_disk, runtime, scoped=scoped, profile_home=scoped_dir,
+                                           source_keys=source_keys, relay_disabled=relay_disabled, relay_view=relay_view)
+
+    rows = [payload(entry) for entry in entries]
+    if include_live and not scoped and isinstance(runtime, dict) and isinstance(runtime.get("platforms"), dict):
+        from hermes_cli.left_core_migration import LEFT_CORE
+        from hermes_cli.web_server_messaging import _build_catalog_entry
+        missing = runtime["platforms"].keys() - {row["id"] for row in rows}
+        for feature in LEFT_CORE:
+            if feature.platform in missing:
+                row = payload({**_build_catalog_entry(feature.platform), "name": feature.label})
+                if row["state"] in ("connected", "connecting", "retrying", "error"):
+                    rows.append(row)
+    return rows
 
 
 def _relay_channel_view(home: Path) -> tuple[frozenset[str], bool]:
@@ -1036,7 +1072,7 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                 "signature": signature,
                 "env_path": str(get_env_path()),
                 "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
-                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
+                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog(), include_live=True),
             }
         # Catalog platforms this profile can add: picking one installs it (POST below). [CN-fork] P-121: this may
         # download the catalog, so it runs after the process-wide lock is released. P-125: never when frozen.

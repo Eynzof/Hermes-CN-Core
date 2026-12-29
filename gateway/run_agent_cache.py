@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 from contextlib import nullcontext, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -737,7 +738,7 @@ class GatewayAgentCacheMixin:
         self, context, redact_pii: bool, session_key: Optional[str], *, internal: bool = False,
     ) -> str:
         """Session-context prompt pinned per session: key hit → pinned bytes reused VERBATIM (immune
-        to renderer nondeterminism); key miss → re-render and re-pin (rename, topic edit, /sethome).
+        to renderer nondeterminism); key miss → re-render and re-pin (rename, topic edit).
 
         ``internal`` events (kanban wakes, delegation completions, watch notifications) carry a
         source rebuilt from the persisted origin, without chat_name/user_name/message_id. Rendering
@@ -755,7 +756,10 @@ class GatewayAgentCacheMixin:
             _eph_pin = None
         if internal and _eph_pin is not None:
             return _eph_pin[1]
-        _eph_key = self._ephemeral_change_key(context, redact_pii)
+        # Delivery switches immediately. Home is a snapshot in an already-sent system
+        # prompt, so compare all other render inputs and render the real context on a miss.
+        pin_context = replace(context, home_channels={}) if context.home_channels else context
+        _eph_key = self._ephemeral_change_key(pin_context, redact_pii)
         if _eph_pin is not None and _eph_pin[0] == _eph_key:
             return _eph_pin[1]
         text = build_session_context_prompt(context, redact_pii=redact_pii)

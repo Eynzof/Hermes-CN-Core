@@ -71,6 +71,7 @@ async def test_routed_sethome_removes_only_home_aliases_without_enabling_shared_
         await runner._handle_set_home_command(MessageEvent(text="/sethome", source=source("new")))
     assert (home / ".env").read_text(encoding="utf-8") == keep
     block = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))["platforms"]["qqbot"]
+    assert block["home_channel"]["source"] == "explicit"
     assert block["home_channel"]["chat_id"] == "new" and not block.get("enabled")
     assert runner._profile_configs["research"].get_home_channel(qq).chat_id == "new"
 
@@ -90,6 +91,8 @@ async def test_authorized_first_dm_claims_only_its_runtime_profile_once(routed, 
     await runner._hmwa_first_contact_notes(source("later"), [], [])
     saved = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
     assert saved["platforms"]["qqbot"]["home_channel"] == target.to_dict()
+    assert saved["platforms"]["qqbot"]["home_channel"]["source"] == "auto_first_dm"
+    assert HomeChannel.from_dict(target.to_dict()).source == "auto_first_dm"
     assert saved["onboarding"]["seen"]
     assert not (home / ".env").read_text(encoding="utf-8").strip()
     runner._deliver_platform_notice.assert_not_awaited()
@@ -209,3 +212,48 @@ async def test_owned_secondary_adapter_retains_socket_and_observes_rescans_and_s
     assert runner._profile_configs["research"].get_home_channel(qq).chat_id == "manual"
     assert adapter.config.home_channel.chat_id == "manual"
     adapter.disconnect.assert_not_awaited()
+
+
+def test_home_change_updates_delivery_but_preserves_active_prompt_until_next_conversation():
+    from gateway.session import build_session_context
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    tg = Platform.TELEGRAM
+    settings = PlatformConfig(enabled=True, token="bot-token")
+    runner.config = GatewayConfig(platforms={tg: settings})
+    msg = SessionSource(platform=tg, chat_id="101", user_id="111")
+
+    def prompt(key, redact=False):
+        return runner._pinned_session_context_prompt(build_session_context(msg, runner.config), redact, key)
+
+    before = prompt("ongoing")
+    chosen = HomeChannel(tg, "222", "selected-room", source="explicit")
+    publish_runner_owned_settings({tg: settings}, {tg: PlatformConfig(home_channel=chosen)})
+    assert runner.config.get_home_channel(tg) is chosen
+    assert prompt("ongoing") is before
+    after = prompt("new")
+    assert "selected-room" in after
+    publish_runner_owned_settings({tg: settings}, {})
+    assert runner.config.get_home_channel(tg) is None
+    assert prompt("new") is after
+    assert "selected-room" not in prompt("fresh")
+    assert "selected-room" not in prompt("new", redact=True)
+    msg.chat_name = "renamed"
+    assert "renamed" in prompt("ongoing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_selecting_home_does_not_write_an_enable_switch_for_a_live_bot(routed, qq, automatic):
+    runner, home, source = routed
+    msg = source("target")
+    msg._identity = RoutingIdentity("research", "research", home, home)
+    live = PlatformConfig(enabled=True)
+    runner._profile_configs["research"].platforms[qq] = live
+    if automatic:
+        await runner._hmwa_first_contact_notes(msg, [], [])
+    else:
+        await runner._handle_set_home_command(MessageEvent(text="/sethome", source=msg))
+    saved = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    assert set(saved["platforms"]["qqbot"]) == {"home_channel"}
+    assert live.enabled and live.home_channel.chat_id == "target"

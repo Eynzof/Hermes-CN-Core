@@ -842,7 +842,7 @@ class GatewayTurnPrepareMixin:
             _redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
 
         # The context prompt render is pinned per session, keyed by a hash of the renderer inputs, so
-        # the system prompt cannot drift turn-over-turn; a miss (thread rename, /sethome) re-renders.
+        # the system prompt cannot drift turn-over-turn; a thread rename re-renders, a Home edit does not.
         # A LOCAL session (CLI one-shot, ACP, cron run-now, TUI attach) is the operator's own machine:
         # the messaging block ("Source: Local", connected platforms, cron delivery targets) was never
         # part of the classic in-process prompt, and the TUI gateway still builds that prompt in-process.

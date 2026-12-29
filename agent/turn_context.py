@@ -1484,7 +1484,7 @@ def build_api_messages(
                 )
                 if _composed is not None:
                     api_msg["content"] = _composed
-            # [CN-fork] P-059: collect the ephemeral system reminders (compact reminder)
+            # [CN-fork] P-059: collect the ephemeral system reminders
             # for THIS API call and append them to the current-turn user row COPY only.
             # ``messages`` keeps its bytes and the cached prefix above this row is
             # untouched, so the prompt-cache invariant holds. Providers throttle
@@ -1498,10 +1498,11 @@ def build_api_messages(
                     _reminder_injections.append(f"[{_reminder.type}] {_reminder.content}")
             if _reminder_injections:
                 _reminder_base = api_msg.get("content", "")
+                _suffix = "\n\n".join(_reminder_injections)
                 if isinstance(_reminder_base, str):
-                    api_msg["content"] = (
-                        _reminder_base + "\n\n" + "\n\n".join(_reminder_injections)
-                    )
+                    api_msg["content"] = _reminder_base + "\n\n" + _suffix
+                elif isinstance(_reminder_base, list):
+                    api_msg["content"] = [*_reminder_base, {"type": "text", "text": _suffix}]
         elif (
             isinstance(_api_content, str) and _api_content
             and msg.get("role") in ("user", "assistant")

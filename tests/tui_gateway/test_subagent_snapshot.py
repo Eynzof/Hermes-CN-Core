@@ -323,3 +323,28 @@ def test_list_surfaces_failed_delegations_that_outlived_the_live_roster(runtime)
     assert snapshot["subagents"] == []
     assert [(d["delegation_id"], d["goal"], d["status"]) for d in snapshot["delegations"]] == [
         ("d-mine", "d-mine goal", "error")]
+
+
+def test_interrupt_all_isolates_owners_and_counts_only_successful_requests(runtime):
+    from tools.delegate_tool_child_run import _register_child
+
+    _server, owner, transport, call = runtime
+    assert call("subagent.interrupt_all")["result"] == {"interrupted": 0, "total": 0, "subagent_ids": []}
+    stopped = []
+
+    def stop(name):
+        if name == "failed":
+            raise RuntimeError("gone")
+        stopped.append(name)
+
+    for name, record in (("one", owner), ("failed", owner), ("two", owner), ("retired", dict(owner))):
+        child = SimpleNamespace(_subagent_id=name, _delegate_depth=1, model="test",
+                                hard_interrupt=lambda message, n=name: stop(n))
+        _register_child(child, None, name, owner_session_id="ui-owner",
+                        owner_transport=transport, owner_session_record=record)
+    assert call("subagent.interrupt_all", via=SimpleNamespace(write=lambda _: True))["error"]["code"] == 4001
+    assert call("subagent.interrupt_all", session_id="missing")["error"]["code"] == 4001
+    assert not stopped
+    result = call("subagent.interrupt_all")["result"]
+    assert result == {"interrupted": 2, "total": 3, "subagent_ids": ["one", "two"]}
+    assert stopped == ["one", "two"]

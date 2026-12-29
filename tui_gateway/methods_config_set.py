@@ -82,11 +82,14 @@ def _emit_session_info(sid: str, session: dict) -> None:
     agent = session.get("agent")
     if agent is not None:
         _emit("session.info", sid, _session_info(agent, session))
+    elif "swarm_mode" in session:
+        _emit("session.info", sid, _fallback_session_info(session))
 
 
 def _emit_all_session_info() -> None:
     for sid, sess in list(_sessions.items()):
-        _emit_session_info(sid, sess)
+        with _session_profile_runtime_scope(sess, hydrate_secrets=False):
+            _emit_session_info(sid, sess)
 
 
 def _word(value) -> str:
@@ -343,6 +346,38 @@ def _set_approval_mode(rid, params, key, value, session):
     return _set_word(rid, params, "approvals.mode", value, session)  # legacy alias reports the real key
 
 
+def _set_session_swarm(sid, session, level, *, task=False):
+    with _sessions_lock:
+        session["swarm_mode"] = level
+        if task:
+            session["swarm_task"] = object()
+        else:
+            session.pop("swarm_task", None)
+        if (agent := session.get("agent")) is not None:
+            _apply_session_swarm(sid, session, agent)
+    _emit_session_info(sid, session)
+
+
+@_cfgset_guarded
+def _set_swarm_mode(rid, params, key, value, session):
+    from agent.swarm_mode import normalize_swarm_level
+
+    level = normalize_swarm_level(value)
+    scope = _word(params.get("scope") or "session")
+    if level is None or scope not in ("session", "global"):
+        return _err(rid, 4002, "Expected off, swarm or zerg and session or global scope")
+    if params.get("session_id") and not _swarm_session_matches(params, session):
+        return _err(rid, 4001, "session not found")
+    if scope == "global":
+        _write_config_key("swarm.default_mode", level)
+        _emit_all_session_info()
+    elif session is None:
+        return _err(rid, 4001, "session not found")
+    else:
+        _set_session_swarm(params["session_id"], session, level)
+    return _kv(rid, "swarm_mode", level, scope=scope)
+
+
 @_cfgset_guarded
 def _set_yolo(rid, params, key, value, session):
     # scope="session" (default; Shift+Tab) toggles ONLY this session's flag; scope="global"
@@ -573,6 +608,7 @@ def _set_daybreak(rid, params, key, value, session):
 _CONFIG_SETTERS = {
     "model": _set_model, "fast": _set_fast, "busy": _set_busy, "verbose": _set_verbose, "focus": _set_focus,
     "approval_mode": _set_approval_mode, "approvals.mode": _set_word, "yolo": _set_yolo,
+    "swarm_mode": _set_swarm_mode, "swarm": _set_swarm_mode,
     "reasoning": _set_reasoning, "details_mode": _set_word, "thinking_mode": _set_word,
     "density": _set_toggle, "battery": _set_toggle, "timestamps": _set_toggle, "theme": _set_word,
     "statusbar": _set_toggle, "mouse": _set_toggle, "indicator": _set_word, "voice.voice_chat_mode": _set_word,
@@ -583,7 +619,7 @@ _CONFIG_SETTERS = {
 # agent.* for every surface, the process env every later child inherits). A non-empty session_id this
 # backend no longer holds (reaped / re-minted) is a stale session, not "no session": it answers 4001 so
 # the client resumes, never the global write. An explicit scope="global" is still honoured.
-_SESSION_SCOPED_KEYS = frozenset({"model", "fast", "yolo", "reasoning"})
+_SESSION_SCOPED_KEYS = frozenset({"model", "fast", "yolo", "reasoning", "swarm_mode", "swarm"})
 
 
 @method("config.set")

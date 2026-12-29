@@ -17,7 +17,7 @@ import pytest
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
 
 
-def _run(tmp_path, steps, extra_config=None):
+def _run(tmp_path, steps, extra_config=None, *, toolsets=None):
     """``steps``: list of (label, method, params) run in order on one local session; returns
     ({label: result-or-error}, home)."""
     root = Path(__file__).resolve().parents[2]
@@ -42,10 +42,15 @@ def _run(tmp_path, steps, extra_config=None):
 
     async def probe(desc):
         async with websocket(home, desc) as ws:
-            created = await rpc(ws, 'session.create', request_id='settings', source='cli', toolsets=[], cwd=str(work))
+            created = await rpc(ws, 'session.create', request_id='settings', source='cli', toolsets=toolsets or [], cwd=str(work))
             sid = created['result']['session_id']
             out['sid'] = sid
             for label, method, params in steps:
+                if method == 'session.create':
+                    reply = await rpc(ws, method, request_id=label, source='cli', toolsets=toolsets or [], cwd=str(work))
+                    out[label] = reply['result']
+                    sid = out[label]['session_id']
+                    continue
                 if method == 'turn':
                     await rpc(ws, 'prompt.submit', session_id=sid, input_id=label, text=params['text'])
                     deadline = time.monotonic() + 45
@@ -62,8 +67,10 @@ def _run(tmp_path, steps, extra_config=None):
                     reply = await rpc(ws, method, session_id=sid, **params)
                 except TimeoutError:
                     raise AssertionError(f'{method} {params!r} did not answer within the rpc bound') from None
+                if 'error' in reply:
+                    out[label + ' code'] = reply['error']['code']
                 result = reply.get('result')
-                out[label] = ((result.get('output') if method == 'slash.exec' else result)
+                out[label] = ((result.get('output', result) if method == 'slash.exec' else result)
                               if result is not None else 'ERR:' + reply.get('error', {}).get('message', ''))
     try:
         with daemon(root, home, env, barrier=False) as (proc, desc):
@@ -184,3 +191,31 @@ def test_config_set_serves_the_settings_desktop_and_ink_write_through_the_same_h
     assert out['zap off']['value'] == '0' and saved['approvals']['mode'] == 'manual', out
     assert saved['display']['in_app_tips'] is False and saved['voice']['voice_chat_mode'] == 'gpt-live'
     assert out['bad engine'] == 'ERR:invalid_params', out['bad engine']
+
+
+def test_swarm_native_session_before_and_after_one_shot(tmp_path):
+    out, home, _ = _run(tmp_path, [
+        _get('initial', 'swarm_mode'), _set('unknown', 'swarm_mode', 'maybe'), _set('pin', 'swarm', 'on'),
+        ('pinned', 'session.info', {}), _exec('status', '/zerg'),
+        _exec('once', '/zerg CheckCase'), _get('armed', 'swarm_mode'),
+        _turn('wave', 'CheckCase'), _get('done', 'swarm_mode'),
+        ('after', 'session.resume', {}), _exec('zerg', '/swarm zerg'), _exec('off', '/zerg off'),
+        _set('global', 'swarm_mode', 'zerg', scope='global'), _get('kept', 'swarm_mode'),
+        ('new', 'session.create', {}), _get('default', 'swarm_mode'), _turn('default wave', 'DefaultWave'),
+        _exec('manual', '/swarm on'), _turn('manual wave', 'ManualWave'), _get('still pinned', 'swarm_mode'),
+    ], toolsets=['delegation'])
+    assert out['initial']['value'] == 'off' and out['unknown code'] == 4002
+    assert out['pin'] == {'key': 'swarm_mode', 'value': 'swarm', 'scope': 'session'}
+    assert out['pinned']['swarm_mode'] == 'swarm' and 'swarm' in out['status']
+    assert out['once']['type'] == 'send' and out['once']['message'] == 'CheckCase'
+    assert out['armed']['value'] == 'zerg'
+    user = next(m for m in reversed(out['wave']['messages']) if m['role'] == 'user')
+    assert '[swarm_mode]' in user['content'] and '0 worker slots' in user['content']
+    assert out['done']['value'] == out['after']['info']['swarm_mode'] == 'off'
+    assert 'zerg' in out['zerg'] and 'off' in out['off']
+    assert out['global']['scope'] == 'global' and out['kept']['value'] == 'off'
+    assert _yaml(home)['swarm']['default_mode'] == 'zerg'
+    assert out['new']['info']['swarm_mode'] == out['default']['value'] == 'zerg'
+    assert '0 worker slots' in out['default wave']['messages'][-1]['content']
+    assert 'up to 5' in out['manual wave']['messages'][-1]['content']
+    assert out['still pinned']['value'] == 'swarm'

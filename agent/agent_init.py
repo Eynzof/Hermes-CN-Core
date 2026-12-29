@@ -1378,23 +1378,8 @@ def _apply_agent_section(agent, _agent_cfg):
     except (TypeError, ValueError):
         agent._auto_recovery_cycles = 5
 
-    # System-reminder provider configuration
-    # Read from config.yaml if available, otherwise use defaults.
-    try:
-        _cr_cfg = (
-            _agent_cfg.get("compact_reminder", {})
-            if isinstance(_agent_cfg, dict)
-            else {}
-        )
-    except Exception:
-        _cr_cfg = {}
-    if not isinstance(_cr_cfg, dict):
-        _cr_cfg = {}
-    agent.compact_reminder_enabled = str(_cr_cfg.get("enabled", True)).lower() in {
-        "true",
-        "1",
-        "yes",
-    }
+    _cr_cfg = _cfg_dict(_agent_cfg, "compact_reminder")
+    agent.compact_reminder_enabled = _cfg_flag(_cr_cfg, "enabled", True)
     agent.compact_reminder_threshold = float(_cr_cfg.get("threshold", 0.70))
     agent.compact_reminder_cooldown_steps = int(_cr_cfg.get("cooldown_steps", 5))
 
@@ -1408,9 +1393,18 @@ def _apply_agent_section(agent, _agent_cfg):
     # provider would be a second, unreachable queue. The fork's ``steer.enabled`` /
     # ``steer.max_length`` config keys only gated that provider (they were never
     # documented in cli-config.yaml.example) and are gone with it.
+    from agent.delegation_context import is_delegated_child_context
     from agent.reminder_registry import ReminderRegistry
+    from agent.swarm_mode import SwarmLevel, SwarmMode, default_swarm_level
+    from agent.swarm_reminder import SwarmReminderProvider
 
     agent._reminder_registry = ReminderRegistry()
+    agent.swarm_mode = None
+    # delegate_task stamps _delegate_depth after construction, inside this child scope.
+    if getattr(agent, "_delegate_depth", 0) == 0 and not is_delegated_child_context():
+        agent._reminder_registry.register_system_provider(SwarmReminderProvider())
+        # Pin even the off default so a later global save cannot change this session's status.
+        agent.swarm_mode = SwarmMode(SwarmLevel(default_swarm_level(_agent_cfg)))
     if agent.compact_reminder_enabled:
         from agent.compact_reminder import CompactReminderProvider
 

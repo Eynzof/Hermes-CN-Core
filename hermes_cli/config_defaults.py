@@ -2700,13 +2700,13 @@ DEFAULT_CONFIG = {
         "region": "global",
     },
     "swarm": {
+        "default_mode": "off",
         "enabled": True,
         "max_subagents": 128,
         "initial_burst": 5,
         "throttle_interval_ms": 700,
         "max_concurrency": 3,
-        "retry_base_ms": 3000,
-        "recovery_ms": 180000,
+        "retry_base_ms": 3000, "recovery_ms": 180000,
         "subagent_type": "coder",
     },
     # Managed llama.cpp runtime (docs: user-guide/local-models): official binaries, one supervised

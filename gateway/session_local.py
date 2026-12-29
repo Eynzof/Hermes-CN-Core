@@ -474,6 +474,8 @@ def local_session_info(authority, ref):
             **({'edit_approval_policy': policy.edit_approval_policy} if policy and policy.source == 'acp' else {})}
     peek = getattr(authority.runner, '_peek_session_state', None)
     state = peek(live.route) if peek is not None else None
+    from gateway.session_swarm import session_swarm_level
+    info['swarm_mode'] = session_swarm_level(state, policy, agent)
     override = state.conversation.reasoning_override if state is not None else None  # a typed /reasoning
     if agent is None and policy is None and live.source is not None and live.source.platform != Platform.LOCAL:
         # A messaging chat not built yet: what its next turn resolves (its /model and /reasoning picks

@@ -4147,6 +4147,24 @@
       }
     },
     {
+      "name": "subagent.interrupt_all",
+      "summary": "Hard-interrupt owned live children. Return the targeted count and successfully signalled IDs.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SubagentInterruptAllResult"
+        }
+      }
+    },
+    {
       "name": "subagent.list",
       "summary": "Live children owned by this session (other sessions' children never leak).",
       "params": [
@@ -10458,6 +10476,11 @@
             "default": null,
             "title": "Unknown Toolsets"
           },
+          "swarm_mode": {
+            "default": "off",
+            "title": "Swarm Mode",
+            "type": "string"
+          },
           "usage": {
             "anyOf": [
               {
@@ -11330,6 +11353,11 @@
             ],
             "default": null,
             "title": "Unknown Toolsets"
+          },
+          "swarm_mode": {
+            "default": "off",
+            "title": "Swarm Mode",
+            "type": "string"
           },
           "usage": {
             "anyOf": [
@@ -38801,6 +38829,11 @@
             "title": "Yolo",
             "type": "boolean"
           },
+          "swarm_mode": {
+            "default": "off",
+            "title": "Swarm Mode",
+            "type": "string"
+          },
           "approval_mode": {
             "default": "manual",
             "title": "Approval Mode",
@@ -39808,6 +39841,11 @@
             "default": false,
             "title": "Yolo",
             "type": "boolean"
+          },
+          "swarm_mode": {
+            "default": "off",
+            "title": "Swarm Mode",
+            "type": "string"
           },
           "approval_mode": {
             "default": "manual",
@@ -44992,6 +45030,33 @@
           "subagent_id"
         ],
         "title": "SubagentIdParams",
+        "type": "object"
+      },
+      "SubagentInterruptAllResult": {
+        "additionalProperties": false,
+        "properties": {
+          "interrupted": {
+            "title": "Interrupted",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "subagent_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Subagent Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "interrupted",
+          "total",
+          "subagent_ids"
+        ],
+        "title": "SubagentInterruptAllResult",
         "type": "object"
       },
       "SubagentInterruptResult": {

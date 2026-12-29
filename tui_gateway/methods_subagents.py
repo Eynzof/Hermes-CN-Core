@@ -184,6 +184,17 @@ def _(rid, params):
     return _ok(rid, {"found": found, "subagent_id": subagent_id})
 
 
+@method("subagent.interrupt_all")
+def _(rid, params):
+    from agent.interrupt_compat import interrupt_owned_subagents
+
+    session_id = _str_param(params, "session_id")
+    transport, owner = _current_session_steer_authority(session_id)
+    if transport is None or owner is None:
+        return _err(rid, 4001, "session not found or not owned by this transport")
+    return _ok(rid, interrupt_owned_subagents(_owned_subagent_records(session_id, transport, owner)))
+
+
 @method("subagent.tail")
 def _(rid, params):
     session_id = _str_param(params, "session_id")

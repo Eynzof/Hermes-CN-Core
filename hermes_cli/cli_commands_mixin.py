@@ -1428,66 +1428,34 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
         thread.start()
 
     def _handle_swarm_command(self, cmd: str):
-        """Handle /swarm [on|off|<prompt>] — toggle swarm mode.
-
-        - ``/swarm on`` — enable swarm mode (persists across turns).
-        - ``/swarm off`` — disable swarm mode.
-        - ``/swarm <prompt>`` — enable swarm mode for a single task turn.
-        """
-        from cli import _DIM, _RST, _cprint
+        """Local CLI fallback. Gateway-backed sessions use gateway_setting_commands."""
+        from agent.swarm_mode import SwarmTrigger, parse_swarm_command
+        from cli import _cprint
 
         parts = cmd.strip().split(maxsplit=1)
-        arg = parts[1].strip().lower() if len(parts) > 1 else ""
-
-        # Initialize agent if needed (mirrors the pattern in chat() at cli.py:12131-12147)
+        name = "zerg" if parts[0].lstrip("/").lower() == "zerg" else "swarm"
+        level, prompt = parse_swarm_command(name, parts[1] if len(parts) > 1 else "")
         if self.agent is None:
             if not self._ensure_runtime_credentials():
-                _cprint("  (>_<) Failed to resolve runtime credentials. Check your API configuration.")
+                _cprint("  Failed to resolve runtime credentials. Check your API configuration.")
                 return
-            turn_route = self._resolve_turn_agent_config("")
-            _cprint(f"{_DIM}Initializing agent...{_RST}")
-            if not self._init_agent(
-                model_override=turn_route["model"],
-                runtime_override=turn_route["runtime"],
-                request_overrides=turn_route.get("request_overrides"),
-            ):
-                _cprint("  (>_<) Agent initialization failed.")
+            route = self._resolve_turn_agent_config("")
+            if not self._init_agent(model_override=route["model"], runtime_override=route["runtime"],
+                                    request_overrides=route.get("request_overrides")):
+                _cprint("  Agent initialization failed.")
                 return
 
-        # Ensure the agent has swarm_mode initialized
         if not hasattr(self.agent, "_init_swarm_mode"):
-            _cprint("  (>_<) Swarm mode requires an active agent session.")
+            _cprint("  Swarm mode requires an active gateway session.")
             return
+        mode = self.agent._init_swarm_mode()
+        if level is not None:
+            mode.set_level(level, SwarmTrigger.TASK if prompt else SwarmTrigger.MANUAL)
+        if prompt:
+            self._pending_agent_seed = prompt
+        _cprint(f"  Swarm mode: {mode.level_name()} ({mode.trigger_name()})")
 
-        swarm = self.agent._init_swarm_mode()
-
-        if arg == "on":
-            from agent.swarm_mode import SwarmTrigger
-            swarm.enter(SwarmTrigger.MANUAL)
-            _cprint("  🐝 Swarm mode enabled. Use agent_swarm to spawn parallel subagents.")
-            _cprint("  Use /swarm off to disable.")
-
-        elif arg == "off":
-            swarm.exit()
-            _cprint("  🐝 Swarm mode disabled.")
-
-        elif arg:
-            # /swarm <prompt> — task mode, auto-exits after one turn
-            from agent.swarm_mode import SwarmTrigger
-            swarm.enter(SwarmTrigger.TASK)
-            _cprint(f"  🐝 Swarm mode active for: {arg[:60]}{'...' if len(arg) > 60 else ''}")
-            _cprint("  The model will decompose this into parallel subagents.")
-            # Set pending seed so the text falls through to the agent
-            self._pending_agent_seed = arg
-
-        else:
-            # Toggle: show current status
-            if swarm.is_active:
-                _cprint(f"  🐝 Swarm mode is ON (trigger: {swarm.trigger_name()})")
-                _cprint("  Use /swarm off to disable.")
-            else:
-                _cprint("  🐝 Swarm mode is OFF.")
-                _cprint("  Usage: /swarm on | off | <prompt>")
+    _handle_zerg_command = _handle_swarm_command
 
     def _side_worker(self, produce, *, name, fail_label, header_lines, title_suffix, empty_note,
                      bell=False, on_done=None, console=None) -> threading.Thread:

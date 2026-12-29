@@ -629,6 +629,44 @@ def _startup_system_prompt(cfg: dict, task_id: str) -> str:
     return system_prompt
 
 
+def _session_swarm_level(session: dict) -> str:
+    from agent.swarm_mode import SwarmMode, default_swarm_level
+
+    if "swarm_mode" in session:
+        return session["swarm_mode"]
+    mode = getattr(session.get("agent"), "swarm_mode", None)
+    if isinstance(mode, SwarmMode):
+        return mode.level_name()
+    with _session_profile_runtime_scope(session, hydrate_secrets=False):
+        return default_swarm_level(_load_cfg())
+
+
+def _apply_session_swarm(sid, session, agent):
+    from contextvars import copy_context
+    from agent.swarm_mode import SwarmLevel, SwarmTrigger
+
+    if "swarm_mode" not in session:
+        return
+    mode = agent._init_swarm_mode()
+    task = session.get("swarm_task")
+    # RPC workers are reused across sessions. Bind the plugin mirror only in the turn.
+    copy_context().run(mode.set_level, SwarmLevel(session["swarm_mode"]),
+                       SwarmTrigger.TASK if task else SwarmTrigger.MANUAL)
+
+    def settled():
+        with _sessions_lock:
+            if (_sessions.get(sid) is not session or session.get("agent") is not agent
+                    or session.get("swarm_task") is not task or mode.is_active):
+                return
+            session.pop("swarm_task")
+            session["swarm_mode"] = "off"
+            agent._swarm_mode_changed = None
+        with _session_profile_runtime_scope(session, hydrate_secrets=False):
+            _emit_session_info(sid, session)
+
+    agent._swarm_mode_changed = settled if task else None
+
+
 def _make_agent(
     sid: str, key: str, session_id: str | None = None, session_db=None,
     model_override: dict | str | None = None, provider_override: str | None = None,
@@ -687,6 +725,8 @@ def _make_agent(
         # The resolved provider's request body (a custom entry's extra_body), as the CLI/cron/gateway pass it.
         request_overrides=runtime.get("request_overrides"),
         prefill_messages=_load_prefill_messages() or None, **_agent_cbs(sid))
+    if session is not None:
+        _apply_session_swarm(sid, session, agent)
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)

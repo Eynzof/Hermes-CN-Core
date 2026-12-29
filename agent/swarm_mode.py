@@ -1,113 +1,124 @@
-"""Swarm mode state tracker for the AgentSwarm system.
+"""Session-owned swarm dispatch preferences. The context variable is only a plugin mirror."""
+from __future__ import annotations
 
-Thread-safe via ``contextvars`` (matching the ``tools/approval.py`` pattern).
-"""
-
+from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from typing import Optional
+from pathlib import Path
 
 
 class SwarmTrigger(Enum):
-    """How swarm mode was entered."""
+    MANUAL = "manual"
+    TASK = "task"
+    TOOL = "tool"
 
-    MANUAL = "manual"  # /swarm on — persists across turns
-    TASK = "task"      # /swarm <prompt> — auto-exits after one turn
-    TOOL = "tool"      # agent_swarm tool call — auto-exits after the turn
+
+class SwarmLevel(Enum):
+    OFF = "off"
+    SWARM = "swarm"
+    ZERG = "zerg"
+
+
+def normalize_swarm_level(raw) -> str | None:
+    if isinstance(raw, SwarmLevel):
+        return raw.value
+    return {"off": "off", "0": "off", "false": "off", "swarm": "swarm",
+            "1": "swarm", "true": "swarm", "on": "swarm", "zerg": "zerg"}.get(str(raw).strip().lower())
+
+
+def default_swarm_level(config: dict) -> str:
+    section = config.get("swarm")
+    return (normalize_swarm_level(section.get("default_mode")) if isinstance(section, dict) else None) or "off"
+
+
+def parse_swarm_command(name: str, arg: str) -> tuple[SwarmLevel | None, str]:
+    """A missing level is a status query. Match whole switches only, preserving prompt case."""
+    prompt = arg.strip()
+    word = prompt.lower()
+    if word in ("", "status"):
+        return None, ""
+    if word == "off":
+        return SwarmLevel.OFF, ""
+    if name == "swarm" and word in ("swarm", "zerg"):
+        return SwarmLevel(word), ""
+    return SwarmLevel(name), "" if word == "on" else prompt
 
 
 class SwarmMode:
-    """Per-agent swarm mode tracker.
+    """One instance per conversation, including when its next turn runs on a different thread."""
 
-    Thread-safe via ``ContextVar`` so concurrent subagents each see their
-    parent's swarm state correctly without cross-talk.
+    _active_trigger: ContextVar[SwarmTrigger | None] = ContextVar("swarm_trigger", default=None)
+    _owner: ContextVar[SwarmMode | None] = ContextVar("swarm_owner", default=None)
 
-    Usage::
+    def __init__(self, level: SwarmLevel = SwarmLevel.OFF, trigger: SwarmTrigger = SwarmTrigger.MANUAL):
+        self._level = SwarmLevel(level)
+        self._trigger = trigger if self.is_active else None
 
-        mode = SwarmMode()
-        mode.enter(SwarmTrigger.MANUAL)
-        assert mode.is_active
-        mode.exit()
-        assert not mode.is_active
-    """
+    def enter(self, trigger: SwarmTrigger, level: SwarmLevel = SwarmLevel.SWARM) -> None:
+        # A repeated enter keeps its original lifetime (legacy nested-enter contract).
+        self.set_level(level, self._trigger or trigger)
 
-    _active_trigger: ContextVar[Optional[SwarmTrigger]] = ContextVar(
-        "swarm_trigger", default=None
-    )
-
-    # ── lifecycle ──────────────────────────────────────────────────────
-
-    def enter(self, trigger: SwarmTrigger) -> None:
-        """Enter swarm mode with the given *trigger*.
-
-        If already in swarm mode this is a no-op (nested mode is not
-        supported).
-        """
-        if self._active_trigger.get() is not None:
-            return
-        self._active_trigger.set(trigger)
+    def set_level(self, level: SwarmLevel, trigger: SwarmTrigger = SwarmTrigger.MANUAL) -> None:
+        self._level = SwarmLevel(level)
+        self._trigger = trigger if self.is_active else None
+        if self.is_active or self._owner.get() is self:
+            self._owner.set(self if self.is_active else None)
+            self._active_trigger.set(self._trigger)
 
     def exit(self) -> None:
-        """Exit swarm mode.  Safe to call when not active."""
-        trigger = self._active_trigger.get()
-        self._active_trigger.set(None)
-        if trigger is not None and trigger != SwarmTrigger.TOOL:
-            self._inject_exit_reminder()
+        self.set_level(SwarmLevel.OFF)
 
-    # ── queries ────────────────────────────────────────────────────────
+    @property
+    def level(self) -> SwarmLevel:
+        return self._level
 
     @property
     def is_active(self) -> bool:
-        """True when swarm mode is currently active."""
-        return self._active_trigger.get() is not None
+        return self._level != SwarmLevel.OFF
 
     @property
-    def trigger(self) -> Optional[SwarmTrigger]:
-        """The trigger that activated swarm mode, or ``None``."""
-        return self._active_trigger.get()
+    def trigger(self) -> SwarmTrigger | None:
+        return self._trigger
 
     @property
     def should_auto_exit(self) -> bool:
-        """True when the mode should be exited at end of the current turn."""
-        t = self._active_trigger.get()
-        return t in (SwarmTrigger.TASK, SwarmTrigger.TOOL)
+        return self._trigger in (SwarmTrigger.TASK, SwarmTrigger.TOOL)
 
-    # ── reminder injection ────────────────────────────────────────────
-
-    def _inject_enter_reminder(self) -> None:
-        """Instruct the model to use agent_swarm for parallel execution.
-
-        The reminder text is loaded from the bundled markdown file.
-        This should be injected as a system-style user message so the
-        model sees the swarm-mode guidance on every turn while active.
-        """
-        try:
-            import os
-            _here = os.path.dirname(__file__)
-            _path = os.path.join(_here, "swarm-mode-enter-reminder.md")
-            if os.path.exists(_path):
-                with open(_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                    return f.read().strip()
-        except Exception:
-            pass
-        return None
-
-    def _inject_exit_reminder(self) -> None:
-        """Instruct the model to return to standard operation."""
-        try:
-            import os
-            _here = os.path.dirname(__file__)
-            _path = os.path.join(_here, "swarm-mode-exit-reminder.md")
-            if os.path.exists(_path):
-                with open(_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                    return f.read().strip()
-        except Exception:
-            pass
-        return None
-
-    # ── convenience helpers ────────────────────────────────────────────
+    def level_name(self) -> str:
+        return self._level.value
 
     def trigger_name(self) -> str:
-        """Human-readable name of the current trigger (or 'inactive')."""
-        t = self._active_trigger.get()
-        return t.value if t else "inactive"
+        return self._trigger.value if self._trigger else "inactive"
+
+    # Legacy template accessors. Only the reminder registry injects guidance.
+    def _inject_enter_reminder(self) -> str | None:
+        return _legacy_reminder("enter")
+
+    def _inject_exit_reminder(self) -> str | None:
+        return _legacy_reminder("exit")
+
+
+def _legacy_reminder(action: str) -> str | None:
+    try:
+        path = Path(__file__).with_name(f"swarm-mode-{action}-reminder.md")
+        return path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return None
+
+
+@contextmanager
+def swarm_turn_context(agent):
+    """Bind even an inactive agent: worker threads and nested turns may inherit another session."""
+    mode = getattr(agent, "swarm_mode", None) if not getattr(agent, "_delegate_depth", 0) else None
+    owner = SwarmMode._owner.set(mode)
+    trigger = SwarmMode._active_trigger.set(mode.trigger if mode else None)
+    try:
+        yield
+    finally:
+        SwarmMode._active_trigger.reset(trigger)
+        SwarmMode._owner.reset(owner)
+        # A task armed on this very thread may have exited while the mirror was rebound.
+        if mode is not None and SwarmMode._owner.get() is mode:
+            SwarmMode._active_trigger.set(mode.trigger)
+            if not mode.is_active:
+                SwarmMode._owner.set(None)

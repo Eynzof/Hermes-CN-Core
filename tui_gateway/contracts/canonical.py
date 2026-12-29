@@ -174,6 +174,7 @@ class SessionInventoryFields(Result):
     # Classic CLI surface (``source: cli``) only: main's startup lines under the banner (Rich markup).
     tool_availability_warnings: list[str] | None = None
     unknown_toolsets: list[str] | None = None  # main's "Unknown toolsets" warning, judged by the gateway
+    swarm_mode: str = "off"
     # The resident agent's status-bar usage (``gateway/session_usage.py::snapshot_usage``); absent agentless.
     usage: Usage | None = None
 

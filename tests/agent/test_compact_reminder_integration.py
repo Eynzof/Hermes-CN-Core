@@ -15,7 +15,7 @@ sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 import run_agent
 
-def _patch_bootstrap(monkeypatch):
+def _patch_bootstrap(monkeypatch, tool_name="t"):
     """Stub the tool registry where production reads it: ``agent/agent_init.py`` resolves these
     through ``model_tools.*``. The fork's ``run_agent`` lazy re-export shim is gone (upstream
     reverted the plugin-compat block), so patching ``run_agent`` no longer lands anywhere."""
@@ -23,7 +23,7 @@ def _patch_bootstrap(monkeypatch):
 
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kwargs: [{
         "type": "function",
-        "function": {"name": "t", "description": "t", "parameters": {"type": "object", "properties": {}}},
+        "function": {"name": tool_name, "description": "t", "parameters": {"type": "object", "properties": {}}},
     }])
     monkeypatch.setattr(model_tools, "check_toolset_requirements", dict)
 
@@ -39,8 +39,9 @@ def _make_agent(
     compact_reminder_cooldown_steps=2,
     response_fn=None,
     capture=None,
+    tool_name="t",
 ):
-    _patch_bootstrap(monkeypatch)
+    _patch_bootstrap(monkeypatch, tool_name)
     monkeypatch.setattr(
         "agent.auxiliary_client.resolve_provider_client",
         lambda *a, **kw: (_FakeOpenAIClient(), "test-model"),
@@ -211,3 +212,50 @@ class TestCompactionNotification:
         )
         assert verdict.messages is compacted, "compaction result was not adopted"
         assert notified == [agent], "on_context_compacted was not fired after the compaction"
+
+
+def test_single_task_swarm_only_changes_current_wire_user(monkeypatch):
+    from agent.swarm_mode import SwarmLevel, SwarmTrigger
+
+    captured = []
+    agent = _make_agent(monkeypatch, capture=captured, tool_name="delegate_task")
+    first = agent.run_conversation("before")
+    prefix = copy.deepcopy(first["messages"])
+    mode = agent._init_swarm_mode()
+    mode.set_level(SwarmLevel.ZERG, SwarmTrigger.TASK)
+    second = agent.run_conversation("do it", conversation_history=first["messages"])
+    assert not mode.is_active
+    agent.run_conversation("after", conversation_history=second["messages"])
+    assert len(captured) == 3
+    assert "[swarm_mode]" in str(captured[1]["messages"][-1]["content"])
+    assert "[swarm_mode]" not in str(captured[1]["messages"][:-1])
+    assert "[swarm_mode]" not in str((captured[0], captured[2], second["messages"]))
+    assert first["messages"] == prefix
+    for call in captured[1:]:
+        assert call["messages"][0] == captured[0]["messages"][0]
+        assert call.get("tools") == captured[0].get("tools")
+
+
+def test_multimodal_swarm_does_not_append_to_stored_blocks(monkeypatch):
+    from agent.swarm_mode import SwarmTrigger
+
+    captured = []
+    agent = _make_agent(monkeypatch, capture=captured, tool_name="delegate_task")
+    agent._init_swarm_mode().enter(SwarmTrigger.TASK)
+    blocks = [{"type": "text", "text": "Check these files"},
+              {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    result = agent.run_conversation(blocks)
+    assert "[swarm_mode]" in str(captured[0]["messages"][-1]["content"])
+    assert "[swarm_mode]" not in str((blocks, result["messages"]))
+
+
+def test_delegated_child_created_before_depth_stamp_skips_swarm(monkeypatch):
+    from agent.delegation_context import delegated_child_context
+    from agent.swarm_mode import SwarmLevel, SwarmMode
+
+    captured = []
+    with delegated_child_context():
+        agent = _make_agent(monkeypatch, capture=captured, tool_name="delegate_task")
+        agent.swarm_mode = SwarmMode(SwarmLevel.ZERG)
+        agent.run_conversation("Inspect")
+    assert "[swarm_mode]" not in str(captured[0])

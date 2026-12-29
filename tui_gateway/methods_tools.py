@@ -977,7 +977,24 @@ def _cmd_skills(rid, params, session, name, arg):
     return _run_pending_review(rid, "skills", arg, session, unknown=_SKILLS_USAGE)
 
 
+def _cmd_swarm(rid, params, session, name, arg):
+    from agent.swarm_mode import parse_swarm_command
+
+    if not _swarm_session_matches(params, session):
+        return _err(rid, 4001, "session not found")
+    level, prompt = parse_swarm_command(name, arg or "")
+    if prompt and (busy := _busy_error(rid, session, name)):
+        return busy
+    with _session_profile_runtime_scope(session):
+        if level is not None:
+            _set_session_swarm(params["session_id"], session, level.value, task=bool(prompt))
+        if prompt:
+            return _ok(rid, {"type": "send", "message": prompt})
+        return _exec_out(rid, f"Swarm mode: {_session_swarm_level(session)}")
+
+
 _SLASH_BUILTINS = {
+    "swarm": _cmd_swarm, "zerg": _cmd_swarm,
     "queue": _cmd_queue, "q": _cmd_queue, "learn": _cmd_learn, "plan": _cmd_plan, "init": _cmd_init,
     "moa": _cmd_moa, "focus": _cmd_focus, "retry": _cmd_retry, "steer": _cmd_steer, "goal": _cmd_goal,
     "loop": _cmd_loop, "undo": _cmd_undo, "snapshot": _cmd_snapshot, "snap": _cmd_snapshot,
@@ -1004,30 +1021,6 @@ def _(rid, params: dict) -> dict:
     return _err(rid, 4018, f"not a quick/plugin/bundle/skill command: {name}")
 
 
-def _slash_worker_for(rid, sid: str, session: dict):
-    """(worker, None) — the session's slash worker, spawned on first use — or (None, 5030 error)."""
-    if worker := session.get("slash_worker"):
-        return worker, None
-    # slash.exec runs on the RPC pool: two concurrent commands could both see slash_worker=None
-    # and each fork a full MCP-fleet worker (the loser leaks). Serialize first-use spawn.
-    with _sessions_lock:
-        spawn_lock = session.setdefault("_slash_spawn_lock", threading.Lock())
-    with spawn_lock:
-        if worker := session.get("slash_worker"):
-            return worker, None
-        agent = session.get("agent")
-        try:
-            worker = _SlashWorker(
-                session["session_key"], getattr(agent, "model", _resolve_model()),
-                profile_home=session.get("profile_home"), provider=getattr(agent, "provider", None) or None,
-                base_url=getattr(agent, "base_url", None) or None)
-            _attach_worker(sid, session, worker)
-        except Exception as e:
-            logger.warning("slash worker start failed for %s", sid, exc_info=True)
-            return None, _err(rid, 5030, f"slash worker start failed: {e}")
-    return worker, None
-
-
 @method("slash.exec")
 def _(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
@@ -1052,7 +1045,8 @@ def _(rid, params: dict) -> dict:
     with _session_home_scope(session):  # a secondary-only bundle must route too (#110695)
         target = base if base in _PENDING_INPUT_COMMANDS else _bundle_key_for(base)
     if target is not None:
-        return _methods["command.dispatch"](rid, {"name": target.lstrip("/"), "arg": arg, "session_id": sid})
+        return _methods["command.dispatch"](rid, {"name": target.lstrip("/"), "arg": arg, "session_id": sid,
+                                                  "profile": params.get("profile")})
     # Recognized skills keep the 4018 gate so clients command.dispatch. A scan
     # exception must not fail open into the worker: return the dispatch payload
     # (or a hard error) here, or the loading banner swallows the prompt.

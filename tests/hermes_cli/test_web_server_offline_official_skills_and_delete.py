@@ -934,3 +934,212 @@ class TestR2SecurityAndIsolationRegressions:
         assert resp.status_code == 200, resp.text
         assert resp.json()["ok"] is True
         assert block_all_network == []
+
+
+class TestR3ReviewRegressions:
+    """Red-first regression suite for R3 review findings (1 P1 + 3 P2)."""
+
+    def test_r3_p1_yaml_inline_comment_quoted_and_long_display_name_pin_and_ambiguity(
+        self, client, isolated_profiles, synthetic_optional_catalog
+    ):
+        from tools.skills_tool_plugin import MAX_NAME_LENGTH
+
+        skills_dir = isolated_profiles["default"] / "skills"
+
+        # Case A: inline YAML comment in frontmatter name ("name: team-notes # UI label").
+        team_dir = skills_dir / "custom-cat" / "team-dir"
+        team_dir.mkdir(parents=True)
+        (team_dir / "SKILL.md").write_text(
+            "---\nname: team-notes # UI label\ndescription: notes with inline comment\n---\n\n# Notes\n",
+            encoding="utf-8",
+        )
+        (skills_dir / ".usage.json").write_text(
+            json.dumps({"team-notes": {"created_by": "agent", "pinned": True}}) + "\n",
+            encoding="utf-8",
+        )
+
+        listed = {row["name"] for row in client.get("/api/skills", params={"profile": "default"}).json()}
+        assert "team-notes" in listed
+
+        for alias in ("custom-cat/team-dir", "team-dir", "team-notes"):
+            resp = client.delete("/api/skills", params={"name": alias, "profile": "default"})
+            assert resp.status_code == 409, f"pinned inline-comment alias {alias!r} -> {resp.status_code}: {resp.text}"
+        assert (team_dir / "SKILL.md").is_file()
+
+        # Case B: quoted YAML name with '#' inside quotes + trailing comment, and >64-char YAML name.
+        quoted_dir = skills_dir / "custom-cat" / "quoted-dir"
+        quoted_dir.mkdir(parents=True)
+        (quoted_dir / "SKILL.md").write_text(
+            '---\nname: "quoted #1" # trailing comment\ndescription: quoted\n---\n\n# Quoted\n',
+            encoding="utf-8",
+        )
+        long_raw = "very-long-skill-display-name-" + ("x" * 50)
+        long_trunc = long_raw[:MAX_NAME_LENGTH]
+        long_dir = skills_dir / "custom-cat" / "long-dir"
+        long_dir.mkdir(parents=True)
+        (long_dir / "SKILL.md").write_text(
+            f"---\nname: {long_raw} # comment\ndescription: long\n---\n\n# Long\n",
+            encoding="utf-8",
+        )
+        (skills_dir / ".usage.json").write_text(
+            json.dumps({
+                "team-notes": {"created_by": "agent", "pinned": True},
+                "quoted #1": {"created_by": "agent", "pinned": True},
+                long_trunc: {"created_by": "agent", "pinned": True},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        for alias in ("custom-cat/quoted-dir", "quoted-dir", "quoted #1"):
+            r = client.delete("/api/skills", params={"name": alias, "profile": "default"})
+            assert r.status_code == 409, f"quoted alias {alias!r} -> {r.status_code}: {r.text}"
+        for alias in ("custom-cat/long-dir", "long-dir", long_trunc):
+            r = client.delete("/api/skills", params={"name": alias, "profile": "default"})
+            assert r.status_code == 409, f"long alias {alias!r} -> {r.status_code}: {r.text}"
+        assert (quoted_dir / "SKILL.md").is_file()
+        assert (long_dir / "SKILL.md").is_file()
+
+        # Case C: hub skill + agent skill sharing YAML display name via inline comment -> bare DELETE must 409.
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        ).status_code == 200
+        colliding_agent = skills_dir / "custom-cat" / "alias-copy"
+        colliding_agent.mkdir(parents=True)
+        (colliding_agent / "SKILL.md").write_text(
+            "---\nname: local-sketch # UI label\ndescription: colliding agent copy\n---\n\n# Colliding\n",
+            encoding="utf-8",
+        )
+        amb = client.delete("/api/skills", params={"name": "local-sketch", "profile": "default"})
+        assert amb.status_code == 409, amb.text
+        assert (skills_dir / "creative" / "local-sketch" / "SKILL.md").is_file()
+        assert (colliding_agent / "SKILL.md").is_file()
+
+    @pytest.mark.require_symlinks
+    def test_r3_p2_1_official_get_rejects_redirected_state_and_category_target_dirs(
+        self, client, isolated_profiles, synthetic_optional_catalog, block_all_network
+    ):
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_alpha"]
+        worker_skills = worker_home / "skills"
+        worker_hub = worker_skills / ".hub"
+        worker_hub.mkdir(parents=True, exist_ok=True)
+        (default_home / "skills" / ".hub").mkdir(parents=True, exist_ok=True)
+
+        # Redirected state files/dirs inside skills/ & skills/.hub/ must reject GET /api/skills/hub/official.
+        default_lock = default_home / "skills" / ".hub" / "install.lock"
+        default_lock.write_text("", encoding="utf-8")
+        default_q = default_home / "skills" / ".hub" / "quarantine"
+        default_q.mkdir(exist_ok=True)
+        default_usage = default_home / "skills" / ".usage.json"
+        default_usage.write_text("{}\n", encoding="utf-8")
+        default_locks = default_home / "skills" / ".locks"
+        default_locks.mkdir(exist_ok=True)
+        default_cat = default_home / "skills" / "creative"
+        default_cat.mkdir(parents=True, exist_ok=True)
+        default_target = default_cat / "local-sketch"
+        default_target.mkdir(parents=True, exist_ok=True)
+
+        redirect_cases = [
+            (worker_hub / "install.lock", default_lock, False),
+            (worker_hub / "quarantine", default_q, True),
+            (worker_skills / ".usage.json", default_usage, False),
+            (worker_skills / ".locks", default_locks, True),
+            (worker_skills / "creative", default_cat, True),
+        ]
+        for link_path, target_path, is_dir in redirect_cases:
+            link_path.symlink_to(target_path, target_is_directory=is_dir)
+            try:
+                resp = client.get("/api/skills/hub/official", params={"profile": "worker_alpha"})
+                assert resp.status_code == 400, f"redirect {link_path.name} -> {resp.status_code}: {resp.text}"
+            finally:
+                link_path.unlink()
+
+        # Also check redirected target skill directory beneath a real category directory.
+        (worker_skills / "creative").mkdir(parents=True, exist_ok=True)
+        target_link = worker_skills / "creative" / "local-sketch"
+        target_link.symlink_to(default_target, target_is_directory=True)
+        try:
+            resp = client.get("/api/skills/hub/official", params={"profile": "worker_alpha"})
+            assert resp.status_code == 400, resp.text
+        finally:
+            target_link.unlink()
+
+        assert block_all_network == []
+
+    def test_r3_p2_2_get_skills_canonical_provenance_and_agent_delete_preserves_hub_usage(
+        self, client, isolated_profiles, synthetic_optional_catalog
+    ):
+        from tools.skills_hub import HubLockFile
+
+        default_skills = isolated_profiles["default"] / "skills"
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/mlops/training/nested-trainer", "profile": "default"},
+        ).status_code == 200
+
+        agent_dup = default_skills / "custom" / "nested-trainer"
+        agent_dup.mkdir(parents=True)
+        (agent_dup / "SKILL.md").write_text(
+            "---\nname: Nested Trainer Display\ndescription: colliding agent copy\n---\n\n# Local\n",
+            encoding="utf-8",
+        )
+        usage_file = default_skills / ".usage.json"
+        usage_file.write_text(
+            json.dumps({
+                "nested-trainer": {"created_by": "installed", "use_count": 7},
+                "custom/nested-trainer": {"created_by": "agent", "use_count": 2},
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        # GET /api/skills must classify hub vs agent by canonical path, not label both "agent".
+        rows = {row["name"]: row for row in client.get("/api/skills", params={"profile": "default"}).json()}
+        assert rows["mlops/training/nested-trainer"]["provenance"] == "hub"
+        assert rows["custom/nested-trainer"]["provenance"] == "agent"
+
+        # Deleting the colliding agent copy must keep the surviving hub copy's usage record intact.
+        r_del = client.delete("/api/skills", params={"name": "custom/nested-trainer", "profile": "default"})
+        assert r_del.status_code == 200, r_del.text
+        assert r_del.json()["provenance"] == "agent"
+        assert not agent_dup.exists()
+        assert (default_skills / "mlops" / "training" / "nested-trainer" / "SKILL.md").is_file()
+        assert HubLockFile(default_skills / ".hub" / "lock.json").get_installed("nested-trainer") is not None
+
+        remaining_usage = json.loads(usage_file.read_text(encoding="utf-8"))
+        assert "nested-trainer" in remaining_usage
+        assert remaining_usage["nested-trainer"]["use_count"] == 7
+        assert "custom/nested-trainer" not in remaining_usage
+
+    def test_r3_p2_3_delete_cleans_empty_hub_orphan_dir_but_refuses_non_empty_missing_skill_md(
+        self, client, isolated_profiles, synthetic_optional_catalog
+    ):
+        from tools.skills_hub import HubLockFile
+
+        default_skills = isolated_profiles["default"] / "skills"
+        assert client.post(
+            "/api/skills/hub/official/install",
+            json={"identifier": "official/creative/local-sketch", "profile": "default"},
+        ).status_code == 200
+
+        installed_dir = default_skills / "creative" / "local-sketch"
+        (installed_dir / "SKILL.md").unlink()
+        notes = installed_dir / "user-notes.md"
+        notes.write_text("User notes must stay.\n", encoding="utf-8")
+
+        # Non-empty hub dir missing SKILL.md -> 409, preserving user notes and lock entry.
+        for selector in ("local-sketch", "creative/local-sketch"):
+            r_dirty = client.delete("/api/skills", params={"name": selector, "profile": "default"})
+            assert r_dirty.status_code == 409, f"dirty orphan {selector!r} -> {r_dirty.status_code}: {r_dirty.text}"
+        assert notes.read_text(encoding="utf-8") == "User notes must stay.\n"
+        assert HubLockFile(default_skills / ".hub" / "lock.json").get_installed("local-sketch") is not None
+
+        # Once user removes remaining files (empty orphan hub dir) -> DELETE cleans dir + lock entry cleanly.
+        notes.unlink()
+        if (installed_dir / "references").exists():
+            shutil.rmtree(installed_dir / "references")
+        assert installed_dir.is_dir() and list(installed_dir.iterdir()) == []
+        r_clean = client.delete("/api/skills", params={"name": "local-sketch", "profile": "default"})
+        assert r_clean.status_code == 200, r_clean.text
+        assert r_clean.json()["provenance"] == "hub"
+        assert not installed_dir.exists()
+        assert HubLockFile(default_skills / ".hub" / "lock.json").get_installed("local-sketch") is None

@@ -154,13 +154,10 @@ _OFFLINE_OFFICIAL_ERROR_STATUS = {
     "upstream_stub": 422,
 }
 
-_PROFILE_HUB_READ_PATHS: tuple[tuple[str, ...], ...] = (
+_PROFILE_SKILLS_STATE_PATHS: tuple[tuple[str, ...], ...] = (
     ("skills",),
     ("skills", ".hub"),
     ("skills", ".hub", "lock.json"),
-)
-_PROFILE_SKILLS_STATE_PATHS: tuple[tuple[str, ...], ...] = (
-    *_PROFILE_HUB_READ_PATHS,
     ("skills", ".hub", "lock.json.lock"),
     ("skills", ".hub", "install.lock"),
     ("skills", ".hub", "quarantine"),
@@ -228,6 +225,45 @@ def _assert_safe_profile_skills_tree(
                 raise HTTPException(
                     status_code=400, detail=f"Could not verify skills path '{'/'.join(parts)}': {exc}"
                 ) from exc
+
+
+def _assert_safe_official_catalog_targets(profile_home: Path, catalog_rels: list[str]) -> None:
+    """Refuse redirected category or target dirs under ``skills/`` for lock entries and catalog skills."""
+    from tools.skills_hub import HubLockFile
+    from tools.skills_hub_install import _is_path_redirect, _resolve_lock_install_path
+
+    skills_dir = profile_home / "skills"
+    if not skills_dir.exists():
+        return
+    skills_root = skills_dir.resolve()
+    for entry in HubLockFile().list_installed():
+        entry_name = entry.get("name") or ""
+        if not entry_name:
+            continue
+        try:
+            _resolve_lock_install_path(entry.get("install_path") or "", entry_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    seen: set[Path] = set()
+    for rel in catalog_rels:
+        cur = skills_dir
+        for part in rel.split("/"):
+            if not part or part in (".", ".."):
+                continue
+            cur = cur / part
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if _is_path_redirect(cur):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Refusing redirected skills path '{rel}': symlink/junction is not allowed.",
+                )
+            if cur.exists() and not cur.resolve().is_relative_to(skills_root):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Refusing skills path '{rel}' escaping skills root.",
+                )
 
 
 def _assert_no_redirect_below(root: Path, target: Path, label: str) -> None:
@@ -473,11 +509,18 @@ async def list_official_skills(profile: Optional[str] = None, offline_only: bool
     def _run():
         from tools.skills_hub_official import OptionalSkillSource
 
+        catalog = OptionalSkillSource().list_local()
+        catalog_rels = [
+            (m.identifier or "").split("/", 1)[-1]
+            for m in catalog
+            if "/" in (m.identifier or "")
+        ]
         with _offline_profile_home_scope(profile) as effective_home:
-            _assert_safe_profile_skills_tree(effective_home, paths=_PROFILE_HUB_READ_PATHS)
+            _assert_safe_profile_skills_tree(effective_home)
+            _assert_safe_official_catalog_targets(effective_home, catalog_rels)
             installed = _installed_hub_identifiers(profile)
         out = []
-        for m in OptionalSkillSource().list_local():
+        for m in catalog:
             offline_available = m.trust_level == "builtin"
             if offline_only and not offline_available:
                 continue
@@ -723,6 +766,8 @@ async def get_skills(profile: Optional[str] = None):
             # regardless of label (commit 8c8fc6c1ec).
             bundled_names = _read_bundled_names()
             hub_names = _read_hub_installed_names()
+            hub_paths, hub_path_names = _hub_installed_resolved_paths()
+            unmapped_hub_names = hub_names - hub_path_names
             external_names = _external_skill_names() - bundled_names - hub_names
             locked_dirs, dir_by_name = _locked_index()
         for s in skills:
@@ -731,14 +776,41 @@ async def get_skills(profile: Optional[str] = None):
             s["required"] = required
             s["enabled"] = True if required else (s["name"] not in disabled)
             s["usage"] = activity_count(usage.get(s["name"], {}))
+            row_path: Optional[Path] = None
+            if s.get("source_path"):
+                with suppress(OSError):
+                    row_path = Path(s["source_path"]).resolve()
+            is_hub = (
+                (row_path in hub_paths or s["name"] in unmapped_hub_names)
+                if row_path is not None
+                else (s["name"] in hub_names)
+            )
             s["provenance"] = (
-                "hub" if s["name"] in hub_names
+                "hub" if is_hub
                 else "bundled" if s["name"] in bundled_names
                 else "external" if s["name"] in external_names
                 else "agent")
         return skills
 
     return await asyncio.to_thread(_run)
+
+
+def _hub_installed_resolved_paths() -> tuple[set[Path], set[str]]:
+    """Return ``(resolved_install_paths, lock_names_with_paths)`` from the active profile's ``HubLockFile``."""
+    from tools.skills_hub import HubLockFile
+    from tools.skills_hub_install import _resolve_lock_install_path
+
+    resolved_paths: set[Path] = set()
+    lock_names: set[str] = set()
+    with suppress(Exception):
+        for entry in HubLockFile().list_installed():
+            entry_name = entry.get("name") or ""
+            if not entry_name:
+                continue
+            with suppress(ValueError, OSError):
+                resolved_paths.add(_resolve_lock_install_path(entry.get("install_path") or "", entry_name))
+                lock_names.add(entry_name)
+    return resolved_paths, lock_names
 
 
 def _locked_index() -> tuple[set, dict]:
@@ -895,13 +967,38 @@ def _validate_delete_skill_name(raw_name: str) -> str:
     return skill_name
 
 
+def _read_catalog_skill_names(skill_md: Path, fallback: str) -> tuple[str, Optional[str]]:
+    """Parse ``SKILL.md`` frontmatter identically to ``GET /api/skills`` (YAML + ``MAX_NAME_LENGTH``).
+
+    Returns ``(catalog_name, raw_name_if_truncated)``.
+    """
+    from agent.skill_utils import parse_frontmatter
+    from tools.skills_tool_plugin import MAX_NAME_LENGTH, _read_skill_text
+
+    try:
+        frontmatter, _body = parse_frontmatter(_read_skill_text(skill_md)[:4000])
+    except OSError:
+        return fallback[:MAX_NAME_LENGTH], None
+    raw = frontmatter.get("name")
+    if isinstance(raw, str) and raw:
+        truncated = raw[:MAX_NAME_LENGTH]
+        return truncated, (raw if len(raw) > MAX_NAME_LENGTH else None)
+    if raw is not None and not isinstance(raw, (dict, list, bool)):
+        text = str(raw)
+        if text:
+            truncated = text[:MAX_NAME_LENGTH]
+            return truncated, (text if len(text) > MAX_NAME_LENGTH else None)
+    return fallback[:MAX_NAME_LENGTH], None
+
+
 def _index_hub_locks(skill_name: str):
-    """Return ``(hub_by_resolved_path, orphan_entries)`` for ``HubLockFile`` in the active profile."""
+    """Return ``(hub_by_resolved, orphan_entries, dirty_orphan_entries)`` for ``HubLockFile``."""
     from tools.skills_hub import HubLockFile
     from tools.skills_hub_install import _resolve_lock_install_path
 
     hub_by_resolved: dict[Path, tuple[str, dict]] = {}
-    orphan_entries: list[tuple[str, dict, str]] = []
+    orphan_entries: list[tuple[str, dict, str, Path]] = []
+    dirty_orphan_entries: list[tuple[str, dict, str, Path]] = []
     for entry in HubLockFile().list_installed():
         entry_name = entry.get("name") or ""
         if not entry_name:
@@ -913,18 +1010,19 @@ def _index_hub_locks(skill_name: str):
             if skill_name in (entry_name, entry_rel):
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             continue
-        if entry_path.exists():
+        if entry_path.is_dir() and (entry_path / "SKILL.md").is_file():
             hub_by_resolved[entry_path] = (entry_name, entry)
+        elif _is_absent_or_empty_dir(entry_path):
+            orphan_entries.append((entry_name, entry, entry_rel, entry_path))
         else:
-            orphan_entries.append((entry_name, entry, entry_rel))
-    return hub_by_resolved, orphan_entries
+            dirty_orphan_entries.append((entry_name, entry, entry_rel, entry_path))
+    return hub_by_resolved, orphan_entries, dirty_orphan_entries
 
 
 def _scan_delete_candidates(skill_name: str):
     """Scan local and external skill roots for targets matching *skill_name*."""
     from agent.skill_utils import get_all_skills_dirs, is_external_skill_path
     from tools.skill_manager_tool import _iter_skill_dirs, _skills_dir
-    from tools.skill_usage import read_skill_name
 
     local_root = _skills_dir().resolve()
     local_matches: dict[Path, tuple[Path, Path, str]] = {}
@@ -941,7 +1039,7 @@ def _scan_delete_candidates(skill_name: str):
             if explicit_path:
                 matched = is_local_root and rel_posix == skill_name
             else:
-                fm_name = read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name)
+                fm_name, _raw_full = _read_catalog_skill_names(skill_dir / "SKILL.md", fallback=skill_dir.name)
                 matched = skill_dir.name == skill_name or fm_name == skill_name
             if not matched:
                 continue
@@ -959,23 +1057,30 @@ def _resolve_delete_target(
     """Disambiguate *skill_name* across local agent, hub, and external roots.
 
     Returns ``(skill_dir, containing_root, rel_posix, lock_key, lock_entry)``.
-    Raises 409 when a bare selector matches multiple distinct local/hub skills.
+    Raises 409 when a bare selector matches multiple distinct local/hub skills
+    or points to a non-empty hub directory missing ``SKILL.md``.
     """
-    hub_by_resolved, orphan_entries = _index_hub_locks(skill_name)
+    hub_by_resolved, orphan_entries, dirty_orphan_entries = _index_hub_locks(skill_name)
     local_matches, external_matches = _scan_delete_candidates(skill_name)
-    orphan_matches = [
-        o for o in orphan_entries
-        if (o[2] == skill_name if "/" in skill_name else o[0] == skill_name)
-    ]
-    if len(local_matches) + len(orphan_matches) > 1:
+    explicit = "/" in skill_name
+    orphan_matches = [o for o in orphan_entries if (o[2] == skill_name if explicit else o[0] == skill_name)]
+    dirty_matches = [d for d in dirty_orphan_entries if (d[2] == skill_name if explicit else d[0] == skill_name)]
+    if len(local_matches) + len(orphan_matches) + len(dirty_matches) > 1:
         labels = sorted(
             [rel for _dir, _root, rel in local_matches.values()]
-            + [f"{rel or name} (hub)" for name, _entry, rel in orphan_matches]
+            + [f"{rel or name} (hub)" for name, _entry, rel, _path in (*orphan_matches, *dirty_matches)]
         )
         raise HTTPException(
             status_code=409,
             detail=f"Ambiguous skill name '{skill_name}' matches multiple skills ({', '.join(labels)}); "
                    "specify the full relative path.",
+        )
+    if len(dirty_matches) == 1:
+        entry_name, _entry, entry_rel, _entry_path = dirty_matches[0]
+        raise HTTPException(
+            status_code=409,
+            detail=f"Hub skill '{entry_name}' directory '{entry_rel or entry_name}' is missing SKILL.md "
+                   "but still contains files; refusing to delete user data.",
         )
     if len(local_matches) == 1:
         resolved, (skill_dir, root, rel_posix) = next(iter(local_matches.items()))
@@ -988,7 +1093,11 @@ def _resolve_delete_target(
             hub_hit[1] if hub_hit else None,
         )
     if len(orphan_matches) == 1:
-        entry_name, entry, entry_rel = orphan_matches[0]
+        entry_name, entry, entry_rel, entry_path = orphan_matches[0]
+        if entry_path.exists():
+            from tools.skills_hub import _skills_dir
+
+            return entry_path, _skills_dir().resolve(), entry_rel or entry_name, entry_name, entry
         return None, None, entry_rel or entry_name, entry_name, entry
     if external_matches:
         skill_dir, root = next(iter(external_matches.values()))
@@ -1004,8 +1113,6 @@ def _skill_policy_candidates(
     lock_entry: Optional[dict] = None,
 ) -> set[str]:
     """Every alias under which a skill may be recorded in required, bundled, or usage sidecars."""
-    from tools.skill_usage import read_skill_name
-
     candidates = {skill_name, Path(skill_name).name}
     if rel_posix:
         candidates.add(rel_posix)
@@ -1017,8 +1124,37 @@ def _skill_policy_candidates(
         candidates.add(skill_dir.name)
         skill_md = skill_dir / "SKILL.md"
         if skill_md.is_file():
-            candidates.add(read_skill_name(skill_md, fallback=skill_dir.name))
+            catalog_name, raw_full = _read_catalog_skill_names(skill_md, fallback=skill_dir.name)
+            candidates.add(catalog_name)
+            if raw_full:
+                candidates.add(raw_full)
     return {c for c in candidates if c}
+
+
+def _surviving_skill_usage_keys() -> set[str]:
+    """Usage keys still claimed by surviving local or hub-registered skills in the active profile."""
+    from tools.skill_manager_tool import _iter_skill_dirs, _skills_dir
+    from tools.skills_hub import HubLockFile
+
+    keys: set[str] = set()
+    with suppress(Exception):
+        for entry in HubLockFile().list_installed():
+            if entry_name := entry.get("name"):
+                keys.add(str(entry_name))
+            if entry_rel := entry.get("install_path"):
+                keys.add(str(entry_rel))
+    local_root = _skills_dir()
+    if local_root.exists():
+        for skill_dir in _iter_skill_dirs(local_root):
+            keys.add(skill_dir.name)
+            keys.add(skill_dir.relative_to(local_root).as_posix())
+            skill_md = skill_dir / "SKILL.md"
+            if skill_md.is_file():
+                catalog_name, raw_full = _read_catalog_skill_names(skill_md, fallback=skill_dir.name)
+                keys.add(catalog_name)
+                if raw_full:
+                    keys.add(raw_full)
+    return keys
 
 
 def _assert_skill_deletable(
@@ -1106,7 +1242,8 @@ def _delete_agent_skill_locked(skill_name: str, lock_target: str, profile_home: 
                 else 400
             )
             raise HTTPException(status_code=status, detail=err)
-        for key in candidates_to_forget:
+        surviving_keys = _surviving_skill_usage_keys()
+        for key in candidates_to_forget - surviving_keys:
             with suppress(Exception):
                 skill_usage.forget(key)
         return str(result.get("message") or f"Skill '{skill_name}' deleted.")

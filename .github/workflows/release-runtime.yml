@@ -806,7 +806,9 @@ jobs:
           internal = Path(sys.argv[1])
           # Built-in discovery also scans tools/*.py and parses their AST.
           # Importable bytecode alone leaves tools such as clarify invisible.
-          for category in ("plugins", "skills", "tools"):
+          # [CN-fork] P-215: stage optional-skills/ alongside skills/ so offline
+          # official optional skills ship in the frozen runtime payload.
+          for category in ("plugins", "skills", "optional-skills", "tools"):
               shutil.copytree(
                   category, internal / category, dirs_exist_ok=True,
                   ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", ".git"),
@@ -950,6 +952,7 @@ jobs:
           test -f "$internal/hermes_cli/web_dist/index.html" || { echo "::error::missing hermes_cli/web_dist/index.html" >&2; exit 1; }
           test -f "$internal/tools/computer_use_tool.py" || { echo "::error::missing tools/computer_use_tool.py" >&2; exit 1; }
           test -f "$internal/tools/computer_use/tool.py" || { echo "::error::missing tools/computer_use/tool.py" >&2; exit 1; }
+          test -d "$internal/optional-skills" || { echo "::error::missing optional-skills" >&2; exit 1; }
           for p in brave_free ddgs exa firecrawl parallel searxng xai; do
             for f in __init__.py provider.py plugin.yaml; do
               test -f "$internal/plugins/web/$p/$f" || { echo "::error::missing plugins/web/$p/$f" >&2; exit 1; }

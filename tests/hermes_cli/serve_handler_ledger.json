@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 406
+   "undecided": 408
   },
   "rpc": {
    "authority": 124,
@@ -46,6 +46,7 @@
   {"current_path": "hermes_cli.web_routers.oauth:disconnect_oauth_provider", "decision": "undecided", "handler": "DELETE /api/providers/oauth/{provider_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:delete_empty_sessions_endpoint", "decision": "undecided", "handler": "DELETE /api/sessions/empty", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:delete_session_endpoint", "decision": "undecided", "handler": "DELETE /api/sessions/{session_id}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.skills:delete_skill", "decision": "undecided", "handler": "DELETE /api/skills", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:delete_webhook", "decision": "undecided", "handler": "DELETE /api/webhooks/{name}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_server_dashboard:_PluginApiHotMount", "decision": "undecided", "handler": "DELETE GET HEAD OPTIONS PATCH POST PUT /api/plugins/{name}/{path:path}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.webapp_relay_proxy:relay_http", "decision": "undecided", "handler": "DELETE GET HEAD OPTIONS PATCH POST PUT /api/relay/{connection_id}/{path:path}", "kind": "http", "ref": ""},
@@ -373,6 +374,7 @@
   {"current_path": "hermes_cli.web_routers.ops:shutdown_dashboard", "decision": "undecided", "handler": "POST /api/shutdown", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:create_skill", "decision": "undecided", "handler": "POST /api/skills", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:install_skill_hub", "decision": "undecided", "handler": "POST /api/skills/hub/install", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.skills:install_official_skill_offline", "decision": "undecided", "handler": "POST /api/skills/hub/official/install", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:uninstall_skill_hub", "decision": "undecided", "handler": "POST /api/skills/hub/uninstall", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:update_skills_hub", "decision": "undecided", "handler": "POST /api/skills/hub/update", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.tools:grant_computer_use_permissions", "decision": "undecided", "handler": "POST /api/tools/computer-use/permissions/grant", "kind": "http", "ref": ""},

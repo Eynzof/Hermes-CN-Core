@@ -121,3 +121,33 @@ finally:
     safe_script.unlink(missing_ok=True)
     danger_script.unlink(missing_ok=True)
 print("Frozen cron lifecycle_guard script reader OK")
+
+# [CN-fork] P-215: optional-skills/ must ship frozen and list >=100 offline builtin skills with zero network.
+import socket
+from tools.skills_hub_official import OptionalSkillSource
+
+_saved_socket = (socket.create_connection, socket.getaddrinfo, socket.socket.connect)
+
+
+def _refuse_network(*_args, **_kwargs):
+    raise OSError("network request while enumerating frozen optional-skills")
+
+
+socket.create_connection = socket.getaddrinfo = _refuse_network  # ty: ignore[invalid-assignment]  -- deliberate offline stub, restored below
+socket.socket.connect = _refuse_network  # ty: ignore[invalid-assignment]
+try:
+    _opt_source = OptionalSkillSource()
+    if getattr(sys, "frozen", False) and (meipass := getattr(sys, "_MEIPASS", "")):
+        _expected_opt = (Path(meipass) / "optional-skills").resolve()
+        assert _opt_source._optional_dir.resolve() == _expected_opt, (
+            f"optional-skills dir mismatch: {_opt_source._optional_dir} != {_expected_opt}"
+        )
+    _local_optional = _opt_source.list_local()
+    _builtin_optional = [m for m in _local_optional if m.trust_level == "builtin"]
+    assert len(_local_optional) >= 100, f"expected >=100 local optional skills, got {len(_local_optional)}"
+    assert len(_builtin_optional) >= 100, (
+        f"expected >=100 offline builtin optional skills, got {len(_builtin_optional)}"
+    )
+finally:
+    socket.create_connection, socket.getaddrinfo, socket.socket.connect = _saved_socket
+print(f"Frozen optional skills OK (offline): {len(_local_optional)} total, {len(_builtin_optional)} builtin")

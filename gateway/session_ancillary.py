@@ -33,6 +33,7 @@ def handlers(connection):
         'file.attach': partial(attach_file, connection), 'tools.show': partial(show_tools, connection),
         'skills.reload': partial(reload_skills, connection),
         'subagent.continue': partial(subagent_continue, connection),
+        'subagent.interrupt_all': partial(interrupt_all, connection),
         **{name: partial(subagent_control, connection, steer=name == 'subagent.steer')
            for name in ('subagent.steer', 'subagent.interrupt')}}
 
@@ -86,21 +87,36 @@ def _continue_child(authority, live, ref, request):
             cwd=getattr(parent, 'session_cwd', None) or '')
 
 
+def _controlled_subagents(connection, ref, params):
+    """Use the same authority and resident owner snapshot for steer, stop and stop-all."""
+    authority = connection.authority
+    if ref.session_id not in authority.sessions:
+        raise AuthorityRefusal('not_found')
+    authorize(connection, ref, params, 'session:control')
+    live = authority.sessions[ref.session_id]
+    target = physical_target(authority, ref)  # reads storage: before the event lock
+    with live.event_stream.lock:
+        _require_current_route(authority, ref, target=target)
+        return _owner_objects(authority, ref)[1]
+
+
+async def interrupt_all(connection, ref, params):
+    from agent.interrupt_compat import interrupt_owned_subagents
+    if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
+        raise AuthorityRefusal('invalid_params')
+    records = _controlled_subagents(connection, ref, params)
+    return await asyncio.to_thread(interrupt_owned_subagents, records)
+
+
 async def subagent_control(connection, ref, params, *, steer):
-    """Desktop's per-child Steer / Stop: only a child of THIS session's live agent (the
-    ``subagent.list`` rule). The sidecar handler never held an authority session."""
+    """Steer or stop a child of this session's live agent."""
     fields = {'session_id', 'profile', 'subagent_id'} | ({'text'} if steer else set())
     if (set(params) - fields or not ref.session_id or any(not isinstance(params.get(k), str) or not params[k]
                                                            for k in fields - {'profile'})):
         raise AuthorityRefusal('invalid_params')
-    if ref.session_id not in connection.authority.sessions:
-        raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:control')
-    live, sub = connection.authority.sessions[ref.session_id], params['subagent_id']
-    target = physical_target(connection.authority, ref)  # reads storage: before the event lock
-    with live.event_stream.lock:
-        _require_current_route(connection.authority, ref, target=target)
-        child = next((r['agent'] for r in _owner_objects(connection.authority, ref)[1] if r.get('subagent_id') == sub), None)
+    records = _controlled_subagents(connection, ref, params)
+    sub = params['subagent_id']
+    child = next((r['agent'] for r in records if r.get('subagent_id') == sub), None)
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
         return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),

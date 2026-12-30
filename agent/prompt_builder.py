@@ -1200,7 +1200,7 @@ _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
 # duplicate-name resolution; v5 stores descriptions clipped at a word boundary; v6 adds ``description_long``
 # (unclipped normalized description for the budgeted catalog renderer). Older snapshots are rebuilt.
 # ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
-_SKILLS_SNAPSHOT_VERSION = 6
+_SKILLS_SNAPSHOT_VERSION = 7  # Keep explicit-only skills out of the default prompt index.
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1269,6 +1269,7 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
         "description": description, "description_long": _normalize_skill_description(frontmatter),
         "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
+        "manual_only": frontmatter.get("disable-model-invocation") is True,
         "requires_apps": _requires_apps_list(frontmatter),
     }
     return entry
@@ -1544,7 +1545,8 @@ def _build_skills_system_prompt_inner(
         rows += _scan_extra_root(root, iter_skill_index_files(root, "SKILL.md"), tier, "Error reading external skill %s: %s")
     resolved = resolve_skill_catalog([
         {**entry, "name": _entry_name(entry), "path": entry["root"] / entry["rel"],
-         "visible": ok and not hides(entry.get("skill_name") or "", entry.get("conditions") or {})}
+         "visible": ok and not entry.get("manual_only")
+         and not hides(entry.get("skill_name") or "", entry.get("conditions") or {})}
         for entry, ok in rows])
     visible_entries = [e for e in resolved
                        if e["visible"] and e["status"] != "shadowed" and not is_disabled_entry(e, disabled)]

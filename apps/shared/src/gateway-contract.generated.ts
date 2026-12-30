@@ -1058,6 +1058,7 @@ export interface SessionLiveInfo {
   service_tier?: string
   fast?: boolean
   yolo?: boolean
+  swarm_mode?: string
   approval_mode?: string
   tools?: Record<string, string[]>
   skills?: Record<string, string[]>
@@ -3212,6 +3213,11 @@ export interface SubagentInterruptResult {
   found: boolean
   subagent_id: string
 }
+export interface SubagentInterruptAllResult {
+  interrupted: number
+  total: number
+  subagent_ids: string[]
+}
 /** ``available`` is false while the child has no live transcript yet (or it was cleaned up). */
 export interface SubagentTailResult {
   subagent_id: string
@@ -3888,6 +3894,7 @@ export interface SessionCwdSetResult {
   service_tier?: string
   fast?: boolean
   yolo?: boolean
+  swarm_mode?: string
   approval_mode?: string
   tools?: Record<string, string[]>
   skills?: Record<string, string[]>
@@ -5428,6 +5435,7 @@ export interface CanonicalSessionInfo {
   tool_availability?: Record<string, unknown> | null
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
+  swarm_mode?: string
   usage?: Usage | null
   session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   source: string
@@ -5907,6 +5915,7 @@ export interface CanonicalSnapshotInfo {
   tool_availability?: Record<string, unknown> | null
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
+  swarm_mode?: string
   usage?: Usage | null
   session_surface_mode?: 'local' | 'live_im' | 'detached' | 'read_only' | null
   desktop_protocol: 'hermes-gateway-v1'
@@ -7709,6 +7718,8 @@ export interface RpcMethods {
   'subagent.continue': { params: SubagentContinueParams; result: SubagentContinueResult }
   /** Hard-interrupt one owned child; ``found`` is false when it already finished. */
   'subagent.interrupt': { params: SubagentIdParams; result: SubagentInterruptResult }
+  /** Hard-interrupt owned live children. Return the targeted count and successfully signalled IDs. */
+  'subagent.interrupt_all': { params: SessionParams; result: SubagentInterruptAllResult }
   /** Live children owned by this session (other sessions' children never leak). */
   'subagent.list': { params: SessionParams; result: SubagentListResult }
   /** Per-conversation counts of live delegated children and running background processes, limited to conversations stored in the named profile (launch profile when omitted). Needs no attached session. */
@@ -8023,6 +8034,7 @@ export const RPC_METHODS = [
   'spawn_tree.save',
   'subagent.continue',
   'subagent.interrupt',
+  'subagent.interrupt_all',
   'subagent.list',
   'subagent.roster',
   'subagent.steer',

@@ -330,7 +330,6 @@ class AIAgent(
         with gc_init_freeze():
             from agent.agent_init import init_agent
             init_agent(self, **init_kwargs)
-        self.swarm_mode = None  # [fork] CN swarm coordinator, created lazily by _init_swarm_mode()
 
     def _init_swarm_mode(self):
         """[fork] Lazy-init the CN swarm coordinator."""
@@ -1471,7 +1470,7 @@ class AIAgent(
         # unless the session's delegate_task is the joined variant (one-shot, delegation.gateway_mode inline).
         # An ORCHESTRATOR SUBAGENT (depth > 0) stays synchronous — it needs results in-turn and owns no gateway
         # session. The schema-level `background` param is intentionally ignored.
-        return _delegate_task(
+        result = _delegate_task(
             goal=function_args.get("goal"), context=function_args.get("context"),
             tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),
             max_iterations=function_args.get("max_iterations"), role=function_args.get("role"),
@@ -1479,6 +1478,12 @@ class AIAgent(
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
         )
+        mode = getattr(self, "swarm_mode", None)
+        if mode and mode.is_active and (function_args.get("action") or "spawn").strip().lower() in ("spawn", "continue"):
+            from agent.subagents.results import _looks_like_error_output
+            if not _looks_like_error_output(result):
+                self._swarm_delegated_this_turn = True
+        return result
 
     def _dispatch_agent_swarm(self, function_args: dict) -> str:
         """[fork] Single call site for agent_swarm dispatch (sequential, concurrent and inline paths)."""

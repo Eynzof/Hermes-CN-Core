@@ -1851,16 +1851,10 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
 
 
 def _init_reminder_registry(agent, _agent_cfg):
-    """[fork] compact_reminder config + system-reminder registry (CompactReminderProvider).
-
-    /steer itself now uses the official interrupt_control path, so only the
-    system provider is registered here; the steer_* attributes are kept for
-    config/UI compatibility.
-    """
-    _cr_cfg = _agent_cfg.get("compact_reminder", {}) if isinstance(_agent_cfg, dict) else {}
-    if not isinstance(_cr_cfg, dict):
-        _cr_cfg = {}
-    agent.compact_reminder_enabled = str(_cr_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
+    """Initialize turn-only system reminders. Steers use interrupt_control."""
+    config = _agent_cfg if isinstance(_agent_cfg, dict) else {}
+    _cr_cfg = _cfg_dict(config, "compact_reminder")
+    agent.compact_reminder_enabled = _cfg_flag(_cr_cfg, "enabled", True)
     try:
         agent.compact_reminder_threshold = float(_cr_cfg.get("threshold", 0.70))
     except (TypeError, ValueError):
@@ -1869,18 +1863,24 @@ def _init_reminder_registry(agent, _agent_cfg):
         agent.compact_reminder_cooldown_steps = int(_cr_cfg.get("cooldown_steps", 5))
     except (TypeError, ValueError):
         agent.compact_reminder_cooldown_steps = 5
-    _steer_cfg = _agent_cfg.get("steer", {}) if isinstance(_agent_cfg, dict) else {}
-    if not isinstance(_steer_cfg, dict):
-        _steer_cfg = {}
-    agent.steer_enabled = str(_steer_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
+    _steer_cfg = _cfg_dict(config, "steer")
+    agent.steer_enabled = _cfg_flag(_steer_cfg, "enabled", True)
     _steer_max_length = _steer_cfg.get("max_length", 4000)
     try:
         agent.steer_max_length = 0 if _steer_max_length is None else int(_steer_max_length)
     except (TypeError, ValueError):
         agent.steer_max_length = 4000
+    agent.swarm_mode = None
     try:
+        from agent.delegation_context import is_delegated_child_context
         from agent.reminder_registry import ReminderRegistry
+        from agent.swarm_mode import SwarmLevel, SwarmMode, default_swarm_level
+        from agent.swarm_reminder import SwarmReminderProvider
         agent._reminder_registry = ReminderRegistry()
+        # Child construction precedes the delegate depth stamp.
+        if not getattr(agent, "_delegate_depth", 0) and not is_delegated_child_context():
+            agent._reminder_registry.register_system_provider(SwarmReminderProvider())
+            agent.swarm_mode = SwarmMode(SwarmLevel(default_swarm_level(config)))
         if agent.compact_reminder_enabled:
             from agent.compact_reminder import CompactReminderProvider
             agent._reminder_registry.register_system_provider(

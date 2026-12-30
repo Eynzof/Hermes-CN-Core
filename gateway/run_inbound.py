@@ -995,6 +995,13 @@ class GatewayInboundMixin(
         _ack = t("gateway.learn.ack_described") if req else t("gateway.learn.ack_conversation")
         return await self._hm_rewrite_turn_to_prompt(event, source, "learn", _ack, lambda: build_learn_prompt(req))
 
+    async def _hm_cmd_swarm(self: GatewayRunner, event, source, _quick_key):
+        from gateway.session_swarm import swarm_command
+        async with self._async_profile_scope_for_source(source):
+            return swarm_command(self, event, source, _quick_key)
+
+    _hm_cmd_zerg = _hm_cmd_swarm
+
     async def _hm_cmd_plan(self, event, source, _quick_key):
         from agent.plan_prompt import build_plan_prompt
 
@@ -1075,7 +1082,7 @@ class GatewayInboundMixin(
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites, one-shot MoA), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "start", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa",
+        "new", "start", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa", "swarm", "zerg",
     })
 
     async def _hm_dispatch_canonical_command(

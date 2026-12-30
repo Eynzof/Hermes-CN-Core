@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import contextlib
 import threading
+from collections.abc import Callable
 
 from tui_gateway import user_device_sidecar
 
 from .method_ctx import HandlerRegistry, bind_module
+
+_session_swarm_setting: Callable[[dict], str | None]  # bound by method_ctx.bind_module
+_session_swarm_level: Callable[[dict], str]
 
 _registry = HandlerRegistry()
 
@@ -81,6 +85,8 @@ def _compute_host_turn_frame(
         "pending_model_switch": session.get("pending_model_switch"),
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
+        **({"swarm_mode": level, "swarm_task": bool(session.get("swarm_task"))}
+           if (level := _session_swarm_setting(session)) is not None else {}),
         "source": _session_source(session), "attached_images": attached_images,
         "auth_user_id": _session_auth_user_id(session),
         "queued_prompt_generation": queued_prompt_generation,
@@ -300,6 +306,9 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
 def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
+        # Only the child runs the reminder registry. A manual switch mid-turn cleared this marker.
+        if session.pop("swarm_task", None):
+            session["swarm_mode"] = "off"
         session["running"] = False
         session["last_active"] = time.time()
         _clear_inflight_turn(session)
@@ -312,11 +321,19 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})
+    # A manual switch in the parent can supersede the child's one-shot reset.
+    child_info = frame.get("session_info")
+    correct_swarm = False
+    if isinstance(child_info, dict) and "swarm_mode" in child_info:
+        level = _session_swarm_level(session)
+        if child_info["swarm_mode"] != level:
+            frame = {**frame, "session_info": {**child_info, "swarm_mode": level}}
+            correct_swarm = True
     _apply_compute_host_metadata_mirror(session, frame)
     # Settlement of a turn whose session was closed mid-flight: the real lease was held for it.
     _release_deferred_active_session_lease(session)
-    info = _compute_host_session_info(session)
-    if not frame.get("session_info_emitted"):
+    if correct_swarm or not frame.get("session_info_emitted"):
+        info = _compute_host_session_info(session)
         _emit("session.info", sid, info)
     _drain_queued_prompt(rid, sid, session)
 

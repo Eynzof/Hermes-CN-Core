@@ -8,7 +8,10 @@ from __future__ import annotations
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+
+if TYPE_CHECKING:
+    from agent.swarm_mode import SwarmMode
 
 # /fast stores "priority" or None (explicit normal), so key PRESENCE decides, not truthiness.
 _UNSET_TIER = object()
@@ -69,6 +72,8 @@ class ConversationState:
     model_override: Optional[dict[str, Any]] = None  # /model per-session override
     one_turn_restore: Optional[dict[str, Any]] = None  # /model --once snapshot
     reasoning_override: Optional[dict[str, Any]] = None  # /reasoning override
+    swarm_mode: SwarmMode | None = None  # /swarm and /zerg session pin, including explicit off
+    swarm_default: SwarmMode | None = None  # latest profile save after the launch policy was frozen
     service_tier_override: Any = _UNSET_TIER  # /fast: "priority" or None; _UNSET_TIER = absent
     # [CN-fork] P-209: a shared conversation key must retain each owner's own last good model.
     last_resolved_by_profile: dict[str, str] = field(default_factory=dict)

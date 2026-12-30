@@ -774,6 +774,16 @@ method("subagent.interrupt", params=SubagentIdParams, result=SubagentInterruptRe
        doc="Hard-interrupt one owned child; ``found`` is false when it already finished.")
 
 
+class SubagentInterruptAllResult(Result):
+    interrupted: int
+    total: int
+    subagent_ids: list[str]
+
+
+method("subagent.interrupt_all", params=SessionParams, result=SubagentInterruptAllResult,
+       doc="Hard-interrupt owned live children. Return the targeted count and successfully signalled IDs.")
+
+
 class SubagentTailResult(Result):
     """``available`` is false while the child has no live transcript yet (or it was cleaned up)."""
 

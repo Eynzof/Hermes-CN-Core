@@ -11,13 +11,14 @@ from pathlib import Path
 import signal
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
 
 
-def _run(tmp_path, steps, extra_config=None):
+def _run(tmp_path, steps, extra_config=None, *, toolsets=None):
     """``steps``: list of (label, method, params) run in order on one local session; returns
     ({label: result-or-error}, home)."""
     root = Path(__file__).resolve().parents[2]
@@ -42,12 +43,31 @@ def _run(tmp_path, steps, extra_config=None):
 
     async def probe(desc):
         async with websocket(home, desc) as ws:
-            created = await rpc(ws, 'session.create', request_id='settings', source='cli', toolsets=[], cwd=str(work))
+            created = await rpc(ws, 'session.create', request_id='settings', source='cli', toolsets=toolsets or [], cwd=str(work))
             sid = created['result']['session_id']
             out['sid'] = sid
             for label, method, params in steps:
+                if method == 'session.create':
+                    reply = await rpc(ws, method, request_id=label, source='cli', toolsets=toolsets or [], cwd=str(work))
+                    out[label] = reply['result']
+                    sid = out[label]['session_id']
+                    continue
+                if method == 'events':
+                    meta = (await rpc(ws, 'session.events.since', session_id=sid))['result']
+                    replay = (await rpc(ws, 'session.events.since', session_id=sid, last_sequence=0,
+                                        replay_epoch=meta['replay_epoch']))['result']
+                    assert not replay['snapshot_required']
+                    out[label] = replay['events']
+                    continue
                 if method == 'turn':
                     await rpc(ws, 'prompt.submit', session_id=sid, input_id=label, text=params['text'])
+                    if 'during' in params:
+                        try:
+                            assert await asyncio.to_thread(peer.blocked.wait, 20)
+                            change = await rpc(ws, 'config.set', session_id=sid, **params['during'])
+                            assert 'result' in change, change
+                        finally:
+                            peer.release.set()
                     deadline = time.monotonic() + 45
                     while True:
                         snap = (await rpc(ws, 'session.resume', session_id=sid))['result']
@@ -62,8 +82,10 @@ def _run(tmp_path, steps, extra_config=None):
                     reply = await rpc(ws, method, session_id=sid, **params)
                 except TimeoutError:
                     raise AssertionError(f'{method} {params!r} did not answer within the rpc bound') from None
+                if 'error' in reply:
+                    out[label + ' code'] = reply['error']['code']
                 result = reply.get('result')
-                out[label] = ((result.get('output') if method == 'slash.exec' else result)
+                out[label] = ((result.get('output', result) if method == 'slash.exec' else result)
                               if result is not None else 'ERR:' + reply.get('error', {}).get('message', ''))
     try:
         with daemon(root, home, env, barrier=False) as (proc, desc):
@@ -184,3 +206,124 @@ def test_config_set_serves_the_settings_desktop_and_ink_write_through_the_same_h
     assert out['zap off']['value'] == '0' and saved['approvals']['mode'] == 'manual', out
     assert saved['display']['in_app_tips'] is False and saved['voice']['voice_chat_mode'] == 'gpt-live'
     assert out['bad engine'] == 'ERR:invalid_params', out['bad engine']
+
+
+def test_swarm_turn_inherits_profile_for_a_model_only_session():
+    from agent.swarm_mode import SwarmMode
+    from gateway.session_swarm import bind_turn_swarm, session_swarm_level
+
+    config = {'swarm': {'default_mode': 'zerg'}}
+    conversation = SimpleNamespace(model_override={'model': 'session-model'})
+    state = SimpleNamespace(conversation=conversation)
+    runner = SimpleNamespace(_peek_session_state={'route': state}.get)
+    ctx = SimpleNamespace(session_key='route', user_config=config)
+    agent = SimpleNamespace()
+    policy = SimpleNamespace(config=lambda: config)
+
+    assert session_swarm_level(state, policy) == 'zerg'
+    bind_turn_swarm(runner, ctx, agent, owner=None)
+    assert agent.swarm_mode.level_name() == 'zerg'
+    assert conversation.model_override == {'model': 'session-model'}
+
+    conversation.swarm_mode = SwarmMode()
+    bind_turn_swarm(runner, ctx, agent, owner=None)
+    assert session_swarm_level(state, policy, agent) == agent.swarm_mode.level_name() == 'off'
+
+
+def test_swarm_task_does_not_publish_an_exit_after_the_session_pin_is_removed():
+    from agent.swarm_mode import SwarmLevel, SwarmMode, SwarmTrigger
+    from agent.swarm_reminder import SwarmReminderProvider
+    from gateway.config import Platform
+    from gateway.session_swarm import bind_turn_swarm
+
+    events = []
+    stream = SimpleNamespace(lock=threading.Lock(), publish=lambda *args, **kwargs: events.append(args))
+    live = SimpleNamespace(route='route', event_stream=stream)
+    authority = SimpleNamespace(sessions={'sid': live})
+    mode = SwarmMode(SwarmLevel.SWARM, SwarmTrigger.TASK)
+    state = SimpleNamespace(conversation=SimpleNamespace(swarm_mode=mode))
+    runner = SimpleNamespace(_peek_session_state={'route': state}.get)
+    ctx = SimpleNamespace(session_key='route', source=SimpleNamespace(platform=Platform.LOCAL))
+    agent = SimpleNamespace()
+    bind_turn_swarm(runner, ctx, agent, (authority, 'sid', 1))
+    del state.conversation.swarm_mode
+    SwarmReminderProvider().on_turn_end(agent)
+    assert not mode.is_active and not events
+
+
+def test_swarm_native_session_before_and_after_one_shot(tmp_path):
+    out, home, _ = _run(tmp_path, [
+        _get('initial', 'swarm_mode'), _set('unknown', 'swarm_mode', 'maybe'), _set('pin', 'swarm', 'on'),
+        ('pinned', 'session.info', {}), _exec('status', '/zerg'),
+        _exec('once', '/zerg CheckCase'), _get('armed', 'swarm_mode'),
+        _turn('wave', 'CheckCase'), _get('done', 'swarm_mode'),
+        ('after', 'session.resume', {}), _exec('zerg', '/swarm zerg'), _exec('off', '/zerg off'),
+        _set('global', 'swarm_mode', 'zerg', scope='global'), _get('kept', 'swarm_mode'),
+        ('new', 'session.create', {}), _get('default', 'swarm_mode'), _turn('default wave', 'DefaultWave'),
+        _exec('manual', '/swarm on'), _turn('manual wave', 'ManualWave'), _get('still pinned', 'swarm_mode'),
+    ], extra_config={'display': {'language': 'zh'}}, toolsets=['delegation'])
+    assert out['initial']['value'] == 'off' and out['unknown code'] == 4002
+    assert out['pin'] == {'key': 'swarm_mode', 'value': 'swarm', 'scope': 'session'}
+    assert out['pinned']['swarm_mode'] == 'swarm' and out['status'] == '蜂群模式：Swarm'
+    assert out['once']['type'] == 'send' and out['once']['message'] == 'CheckCase'
+    assert out['armed']['value'] == 'zerg'
+    user = next(m for m in reversed(out['wave']['messages']) if m['role'] == 'user')
+    assert '[swarm_mode]' in user['content'] and '0 worker slots' in user['content']
+    assert out['done']['value'] == out['after']['info']['swarm_mode'] == 'off'
+    assert out['zerg'] == '蜂群模式：Zerg' and out['off'] == '蜂群模式：已关闭'
+    assert out['global']['scope'] == 'global' and out['kept']['value'] == 'off'
+    assert _yaml(home)['swarm']['default_mode'] == 'zerg'
+    assert out['new']['info']['swarm_mode'] == out['default']['value'] == 'zerg'
+    assert '0 worker slots' in out['default wave']['messages'][-1]['content']
+    assert 'up to 5' in out['manual wave']['messages'][-1]['content']
+    assert out['still pinned']['value'] == 'swarm'
+
+
+def _swarm_events(events):
+    # Inspect the explicit level deltas. A best-effort inventory snapshot at settlement
+    # must not mask a missing callback or a stale reset after a manual switch.
+    return [e['payload']['swarm_mode'] for e in events if e['type'] == 'session.info'
+            and set(e['payload']) == {'swarm_mode'}]
+
+
+def test_swarm_native_events_on_exit_and_mid_turn_manual_switch(tmp_path):
+    out, _, _ = _run(tmp_path, [
+        _exec('once', '/swarm FirstWave'), ('armed', 'events', {}),
+        _turn('single', 'FirstWave'), ('settled', 'events', {}),
+        _exec('again', '/swarm BLOCK_STARTED'),
+        ('running', 'turn', {'text': 'BLOCK_STARTED', 'during': {'key': 'swarm_mode', 'value': 'zerg'}}),
+        ('changed', 'events', {}), _get('after', 'swarm_mode'),
+    ])
+    assert _swarm_events(out['armed']) == ['swarm']
+    assert _swarm_events(out['settled']) == ['swarm', 'off']
+    assert _swarm_events(out['changed']) == ['swarm', 'off', 'swarm', 'zerg']
+    assert out['after']['value'] == 'zerg'
+
+
+def test_swarm_native_global_broadcast_follows_only_unpinned_sessions(tmp_path):
+    out, _, _ = _run(tmp_path, [
+        _set('set', 'swarm_mode', 'zerg', scope='global'), _get('lazy', 'swarm_mode'),
+        _turn('first', 'FirstWave'), _set('reset', 'swarm_mode', 'off', scope='global'),
+        _turn('next', 'NextWave'), _get('reset mode', 'swarm_mode'),
+        _set('manual', 'swarm_mode', 'swarm'), _set('default', 'swarm_mode', 'zerg', scope='global'),
+        ('updates', 'events', {}), _get('kept', 'swarm_mode'),
+    ], toolsets=['delegation'])
+    assert _swarm_events(out['updates']) == ['zerg', 'off', 'swarm']
+    assert out['lazy']['value'] == 'zerg' and '0 worker slots' in out['first']['messages'][-1]['content']
+    assert out['reset mode']['value'] == 'off' and '[swarm_mode]' not in out['next']['messages'][-1]['content']
+    assert out['kept']['value'] == 'swarm'
+
+
+def test_swarm_catalog_and_alias_reach_the_native_session(tmp_path):
+    out, _, _ = _run(tmp_path, [
+        ('catalog', 'commands.catalog', {}), _exec('alias', '/sw on'), _get('setting', 'swarm_mode'),
+    ])
+    catalog = out['catalog']
+    names = {'/swarm', '/zerg'}
+    assert names <= {key for key, desc in catalog['pairs'] if desc}
+    assert names <= {key for category in catalog['categories'] for key, desc in category['pairs'] if desc}
+    assert catalog['canon']['/sw'] == '/swarm'
+    for command in (*names, '/sw'):
+        meta = catalog['commands'][command]
+        assert meta['argument_mode'] == 'mixed' and meta['slash_exec'] and meta['desktop'] is None
+    assert out['setting']['value'] == 'swarm'

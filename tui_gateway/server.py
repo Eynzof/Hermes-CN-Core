@@ -141,6 +141,7 @@ with contextlib.suppress(Exception):
 
 from tui_gateway.render import make_stream_renderer, render_diff, render_message
 
+_session_swarm_level: Callable[[dict], str]  # bound by method_ctx.bind_module
 _sessions: dict[str, dict] = {}
 _methods: dict[str, callable] = {}
 _db = None
@@ -1733,7 +1734,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "service_tier": service_tier,
         "fast": service_tier in STATIC_TIERS and _fast_tier_applies(agent, model, pending_provider or provider,
                                                                     route_known=not pending_provider, tier=service_tier),
-        "yolo": yolo, "approval_mode": approval_mode,
+        "yolo": yolo, "approval_mode": approval_mode, "swarm_mode": _session_swarm_level(sess or {"agent": agent}),
         "tools": dict(mirror.get("tools") or {}) if isinstance(mirror.get("tools"), dict) else {},
         "skills": dict(mirror.get("skills") or {}) if isinstance(mirror.get("skills"), dict) else {},
         "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd),
@@ -2164,11 +2165,10 @@ def _finish_reload(rid, params: dict, *, coalesced: bool) -> dict:
     return _ok(rid, {"status": "reloaded", "loaded_rev": _mcp_reload_loaded_rev, **({"coalesced": True} if coalesced else {})})
 
 
-# Commands that queue onto _pending_input in the CLI; the slash worker has no reader for that queue, so
-# slash.exec routes them to command.dispatch instead.
+# The slash worker never drains CLI pending input. Route these through command.dispatch.
 _PENDING_INPUT_COMMANDS: frozenset[str] = frozenset({
-    "retry", "queue", "q", "steer", "plan", "goal", "loop", "proactive", "moa", "undo", "learn",
-    "init", "compress", "compact",
+    "retry", "queue", "q", "steer", "plan", "goal", "loop", "proactive", "moa", "undo", "learn", "init",
+    "compress", "compact", "swarm", "sw", "zerg",
 })
 
 _WORKER_BLOCKED_COMMANDS: frozenset[str] = frozenset({"backup"})

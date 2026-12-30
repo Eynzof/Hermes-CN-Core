@@ -16,7 +16,9 @@ class _InvalidSwarmLevel(AuthorityRefusal):
 
 
 def _mode(state):
-    return (state.conversation.swarm_mode or state.conversation.swarm_default) if state is not None else None
+    # A session used only for model selection may have neither swarm field.
+    conversation = getattr(state, 'conversation', None)
+    return getattr(conversation, 'swarm_mode', None) or getattr(conversation, 'swarm_default', None)
 
 
 def session_swarm_level(state, policy, agent=None):
@@ -33,7 +35,7 @@ def _publish_level(authority, sid, live, mode, *, default=False):
     with live.event_stream.lock:
         conversation = authority.runner._session_state(live.route).conversation
         if default:
-            if conversation.swarm_mode is not None:
+            if getattr(conversation, 'swarm_mode', None) is not None:
                 return
             conversation.swarm_default = mode
         else:
@@ -107,7 +109,7 @@ def swarm_command(runner, event, source, route):
         event.text = prompt
         return False, None
     state = runner._peek_session_state(route)
-    if live is None and (state is None or state.conversation.swarm_mode is None):
+    if live is None and _mode(state) is None:
         from hermes_cli.config import load_config_readonly
         value = default_swarm_level(load_config_readonly())
     else:

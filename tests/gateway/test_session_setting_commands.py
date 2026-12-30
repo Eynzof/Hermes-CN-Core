@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -205,6 +206,28 @@ def test_config_set_serves_the_settings_desktop_and_ink_write_through_the_same_h
     assert out['zap off']['value'] == '0' and saved['approvals']['mode'] == 'manual', out
     assert saved['display']['in_app_tips'] is False and saved['voice']['voice_chat_mode'] == 'gpt-live'
     assert out['bad engine'] == 'ERR:invalid_params', out['bad engine']
+
+
+def test_swarm_turn_inherits_profile_for_a_model_only_session():
+    from agent.swarm_mode import SwarmMode
+    from gateway.session_swarm import bind_turn_swarm, session_swarm_level
+
+    config = {'swarm': {'default_mode': 'zerg'}}
+    conversation = SimpleNamespace(model_override={'model': 'session-model'})
+    state = SimpleNamespace(conversation=conversation)
+    runner = SimpleNamespace(_peek_session_state={'route': state}.get)
+    ctx = SimpleNamespace(session_key='route', user_config=config)
+    agent = SimpleNamespace()
+    policy = SimpleNamespace(config=lambda: config)
+
+    assert session_swarm_level(state, policy) == 'zerg'
+    bind_turn_swarm(runner, ctx, agent, owner=None)
+    assert agent.swarm_mode.level_name() == 'zerg'
+    assert conversation.model_override == {'model': 'session-model'}
+
+    conversation.swarm_mode = SwarmMode()
+    bind_turn_swarm(runner, ctx, agent, owner=None)
+    assert session_swarm_level(state, policy, agent) == agent.swarm_mode.level_name() == 'off'
 
 
 def test_swarm_native_session_before_and_after_one_shot(tmp_path):

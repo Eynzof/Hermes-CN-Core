@@ -133,7 +133,10 @@ def run_cli(repo, mode):
                 (token_dir / filename).write_text(value)
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("HERMES_") and not any(part in key for part in ("API_KEY", "TOKEN", "SECRET"))}
-        env.update(HOME=str(home), HERMES_HOME=str(home), PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1")
+        # Both CLI boots would otherwise start a detached default-plugin
+        # installer that can keep writing after subprocess.run returns.
+        env.update(HOME=str(home), HERMES_HOME=str(home), PYTHONPATH=str(repo),
+                   PYTHONDONTWRITEBYTECODE="1", HERMES_DISABLE_LAZY_INSTALLS="1")
         command = ["reauth", "fixture"] if mode == "preregistered" else ["login", "fixture", "--flow", "device"]
         argv = [sys.executable, "-m", "hermes_cli.main", "mcp", *command]
         if mode == "persistence":
@@ -161,6 +164,7 @@ main()
                                        cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
             refresh_output = refreshed.stdout + refreshed.stderr
         return {"mode": mode, "returncode": result.returncode, "output": result.stdout + result.stderr,
+                "plugin_install_requested": (home / "cache/default-plugins.rerun").exists(),
                 "token_persisted": token_path.exists(), "refresh_output": refresh_output, "wire": wire,
                 "state_preserved": all((home / "mcp-tokens" / k).read_text() == v for k, v in previous.items())}
 

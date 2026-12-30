@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import sys
 from typing import Callable
+
+
+def serve_early(argv: list[str]) -> int:
+    """Use the same parser and dispatch before the general CLI opens logs or maintains the home."""
+    with contextlib.redirect_stdout(sys.stderr):
+        from hermes_cli.mcp_config import mcp_command
+
+    parser = argparse.ArgumentParser(prog="hermes")
+    build_mcp_parser(parser.add_subparsers(dest="command"), cmd_mcp=mcp_command)
+    args = parser.parse_args(argv)
+    return args.func(args)
 
 
 def build_mcp_parser(subparsers, *, cmd_mcp: Callable) -> None:
@@ -17,6 +30,18 @@ def build_mcp_parser(subparsers, *, cmd_mcp: Callable) -> None:
         ),
     )
     mcp_sub = mcp_parser.add_subparsers(dest="mcp_action")
+
+    # main._apply_profile_override consumes --profile anywhere on the command line.
+    serve = mcp_sub.add_parser(
+        "serve", help="Expose this profile as a read-only stdio MCP server", allow_abbrev=False,
+        description="Serve Hermes over stdio. Select an existing profile with --profile NAME.",
+    )
+    access = serve.add_mutually_exclusive_group()
+    access.add_argument("--read-only", action="store_true", default=True, help="Only expose read tools (default)")
+    access.add_argument("--allow-ask", action="store_false", dest="read_only",
+                        help="Allow clients to run agent tasks as this profile")
+    serve.add_argument("--check", action="store_true", help="Print offline diagnostics as JSON and exit")
+    serve.add_argument("--name", default="hermes", help="MCP server name")
 
     mcp_add_p = mcp_sub.add_parser("add", help="Add an MCP server")
     mcp_add_p.add_argument("name", help="Server name (used as config key)")

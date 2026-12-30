@@ -1,10 +1,11 @@
 """Conversation-affinity request headers for session-aware relays and proxies.
 
-Two sources, one merge point:
+Session headers share one merge point:
 
 * ``x-opencode-session`` — OpenCode (opencode.ai Zen/Go relay) pins requests that share this
   value to the same upstream backend, which keeps its prompt cache warm across the turns of one
   conversation. Always sent to OpenCode targets.
+* ``CommandCode-Session-Id`` — required for Chat, Responses and Messages on CommandCode.
 * ``providers.<name>.session_affinity_header`` — an opt-in header NAME on a custom provider entry
   (default off). Session-aware proxies fronting a stateful backend (LiteLLM's ``x-litellm-session-id``,
   self-hosted Claude/OpenAI gateways) otherwise classify an agent-loop request whose last message is
@@ -24,10 +25,17 @@ Every request — main turn on any transport, auxiliary calls — goes through
 
 from __future__ import annotations
 
+import hashlib
+import re
 import uuid
+from collections.abc import Mapping
 from typing import Any, Optional
 
+from utils.urls import base_url_host_matches
+
 OPENCODE_SESSION_HEADER = "x-opencode-session"
+COMMANDCODE_SESSION_HEADER = "CommandCode-Session-Id"
+COMMANDCODE_PROVIDERS = frozenset({"commandcode", "commandcode-chat", "commandcode-anthropic", "commandcode-claude"})
 
 
 def opencode_transport(provider: Optional[str], model: Optional[str], base_url: Optional[str]) -> tuple[Optional[str], str]:
@@ -78,6 +86,17 @@ def is_opencode_target(provider: Optional[str], base_url: Optional[str]) -> bool
         return False
 
 
+def is_commandcode_target(provider: Optional[str], base_url: Optional[str]) -> bool:
+    """Recognize the two CommandCode profiles, their aliases and custom routes on this domain."""
+    name = str(provider or "").strip().lower()
+    if name in COMMANDCODE_PROVIDERS:
+        return True
+    try:
+        return base_url_host_matches(str(base_url or ""), "commandcode.ai")
+    except ValueError:  # malformed URL, e.g. an unmatched IPv6 bracket
+        return False
+
+
 def resolve_affinity_key(session_id: Optional[str] = None) -> str:
     """Return the normalized rotation-stable conversation affinity key ("" when unknown)."""
     try:
@@ -111,6 +130,67 @@ def opencode_session_headers(
     return {OPENCODE_SESSION_HEADER: key}
 
 
+def commandcode_session_headers(
+    provider: Optional[str], base_url: Optional[str], session_id: Optional[str] = None,
+) -> dict[str, str]:
+    """Keep a visible ASCII key as-is. Digest other scopes so rotation never splits a conversation."""
+    if not is_commandcode_target(provider, base_url):
+        return {}
+    key = resolve_affinity_key(session_id)
+    if not key:
+        key = f"oneshot-{uuid.uuid4().hex[:16]}"
+    elif not re.fullmatch(r"[!-~]{1,256}", key):
+        key = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return {COMMANDCODE_SESSION_HEADER: key}
+
+
+def _commandcode_key(headers: Any) -> Optional[str]:
+    if isinstance(headers, Mapping):
+        return next((k for k in headers if str(k).lower() == COMMANDCODE_SESSION_HEADER.lower()), None)
+    return None
+
+
+def _commandcode_default(generated: dict[str, str]) -> dict[str, str]:
+    # Messages and direct HTTP callers do not inherit model.default_headers. Only forward this field.
+    from agent.auxiliary_client import _apply_user_default_headers
+
+    headers = _apply_user_default_headers(None) or {}
+    pin = _commandcode_key(headers)
+    return {pin: headers[pin]} if pin else generated
+
+
+def commandcode_request_headers(base_url: str, headers: dict[str, str]) -> dict[str, str]:
+    """Apply CommandCode affinity to a direct inference POST outside the agent/auxiliary builders."""
+    generated = commandcode_session_headers(None, base_url)
+    if not generated or _commandcode_key(headers):
+        return headers
+    return {**headers, **_commandcode_default(generated)}
+
+
+def _merge_commandcode_header(
+    kwargs: dict[str, Any], generated: dict[str, str], client: Any, request_headers: Any, default_headers: Any,
+) -> None:
+    # Auxiliary Responses and Messages shims expose the SDK client through _real_client.
+    sdk = getattr(client, "_real_client", client)
+    defaults = getattr(sdk, "_custom_headers", None)
+    if defaults is None:
+        defaults = getattr(sdk, "default_headers", None)
+    default_key = _commandcode_key(defaults) or _commandcode_key(default_headers) or _commandcode_key(kwargs.get("default_headers"))
+    extra = dict(kwargs.get("extra_headers") or {})
+    key = _commandcode_key(extra)
+    override = _commandcode_key(request_headers)
+    if key or override:
+        # OpenAI merges dictionaries before constructing HTTP headers. Match its exact
+        # spelling or a mixed-case per-request override sends two session IDs.
+        value = extra.pop(key) if key else request_headers[override]
+        extra[default_key or key or override] = value
+    elif default_key:
+        return  # Already sent by the SDK, including named custom-provider extra_headers.
+    else:
+        extra.update(_commandcode_default(generated))
+    kwargs["extra_headers"] = extra
+
+
 def custom_provider_session_affinity_headers(
     base_url: Optional[str],
     session_id: Optional[str] = None,
@@ -133,14 +213,24 @@ def merge_session_affinity_headers(
     provider: Optional[str],
     base_url: Optional[str],
     session_id: Optional[str] = None,
+    *,
+    client: Any = None,
+    default_headers: Optional[dict[str, str]] = None,
+    request_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Merge the affinity header(s) into ``kwargs["extra_headers"]`` (in place).
 
     Existing per-request headers win, so a caller-pinned value is preserved.
-    Targets with neither source configured are left untouched.
+    CommandCode also honors client defaults and per-call overrides on the Messages wire.
     """
     headers = opencode_session_headers(provider, base_url, session_id)
     headers.update(custom_provider_session_affinity_headers(base_url, session_id))
+    commandcode = commandcode_session_headers(provider, base_url, session_id)
+    if commandcode:
+        # A custom session_affinity_header can name the same field. Apply its wire bounds once.
+        if duplicate := _commandcode_key(headers):
+            del headers[duplicate]
+        _merge_commandcode_header(kwargs, commandcode, client, request_headers, default_headers)
     if headers:
         existing = kwargs.get("extra_headers")
         merged = dict(existing) if isinstance(existing, dict) else {}

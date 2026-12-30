@@ -462,3 +462,9 @@ class TestCompressionNetSavingsGuard:
         assert sum(tc.count_turn_tokens(compressed)) == before
         tc._generate_summary.assert_not_called()
 
+
+
+def test_commandcode_raw_summary_has_a_session():
+    compressor = _make_compressor(CompressionConfig(base_url="https://api.commandcode.ai/provider/v1"))
+    _, kwargs = compressor._summary_request("summarize")
+    assert kwargs["extra_headers"]["CommandCode-Session-Id"].startswith("oneshot-")

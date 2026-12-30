@@ -15,6 +15,7 @@ import socket
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from agent.opencode_affinity import commandcode_request_headers
 from hermes_cli.colors import Colors, color
 from hermes_cli.version_info import hermes_user_agent
 from hermes_constants import OPENROUTER_MODELS_URL
@@ -268,6 +269,7 @@ def _anthropic_messages_probe(base: str, key: str):
     # tokens and the like); without them a protected gateway 403s doctor while chat works.
     from hermes_cli.config import get_custom_provider_extra_headers
     headers.update(get_custom_provider_extra_headers(base))
+    headers = commandcode_request_headers(base, headers)
     model = str(_model_cfg().get("default") or "").strip() or "claude-sonnet-4-5"
     body = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
     return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)

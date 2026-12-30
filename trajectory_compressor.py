@@ -31,6 +31,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 from rich.console import Console
 from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
 from agent.compression_marker import elide_middle
+from agent.opencode_affinity import commandcode_request_headers
 from agent.retry_utils import jittered_backoff
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli._startup_fast import project_root_str
@@ -429,8 +430,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         temperature = _effective_temperature_for_model(cfg.summarization_model, cfg.temperature, cfg.base_url)
         kwargs = {"model": cfg.summarization_model, "messages": [{"role": "user", "content": prompt}],
                   "max_tokens": cfg.summary_target_tokens * 2}
-        if not getattr(self, '_use_call_llm', False) and temperature is not None:
-            kwargs["temperature"] = temperature
+        if not getattr(self, '_use_call_llm', False):
+            if temperature is not None:
+                kwargs["temperature"] = temperature
+            if session := commandcode_request_headers(cfg.base_url, {}):
+                kwargs["extra_headers"] = session
         return temperature, kwargs
 
     def _finish_summary(self, response: Any) -> str:

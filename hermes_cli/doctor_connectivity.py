@@ -15,6 +15,7 @@ import socket
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from agent.opencode_affinity import commandcode_request_headers
 from hermes_cli.colors import Colors, color
 from hermes_cli.version_info import hermes_user_agent
 from hermes_constants import OPENROUTER_MODELS_URL
@@ -238,7 +239,10 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
         base, url, headers = _apikey_request(key, base_env, default_url)
         if base.rstrip("/").endswith("/anthropic"):
             # Anthropic-only gateway (no OpenAI-compat sibling, so no /models): probe the route the runtime uses.
-            r = _anthropic_messages_probe(base, key)
+            # The URL override identifies the profile even on a privately named relay.
+            provider = {"COMMANDCODE_ANTHROPIC_BASE_URL": "commandcode-anthropic",
+                        "COMMANDCODE_BASE_URL": "commandcode"}.get(base_env)
+            r = _anthropic_messages_probe(base, key, provider=provider)
             if _is_anthropic_error_400(r):  # still proves route + auth (#66756)
                 return _row(pname, "ok", label=label)
             if r.status_code == 403:
@@ -254,7 +258,7 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
     return _row(pname, "ok", label=label) if r.status_code == 200 else _row(pname, "warn", f"(HTTP {r.status_code})", label=label)
 
 
-def _anthropic_messages_probe(base: str, key: str):
+def _anthropic_messages_probe(base: str, key: str, *, provider: str | None = None):
     """POST ``<base>/v1/messages`` with ``max_tokens=1`` exactly as the Anthropic adapter would: same
     auth family (Bearer for Azure Foundry, else x-api-key) and the same ``api-version`` query. Azure
     Foundry's ``/anthropic`` route 404s on ``GET /models`` even when chat works (#66756)."""
@@ -268,6 +272,7 @@ def _anthropic_messages_probe(base: str, key: str):
     # tokens and the like); without them a protected gateway 403s doctor while chat works.
     from hermes_cli.config import get_custom_provider_extra_headers
     headers.update(get_custom_provider_extra_headers(base))
+    headers = commandcode_request_headers(base, headers, provider=provider)
     model = str(_model_cfg().get("default") or "").strip() or "claude-sonnet-4-5"
     body = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
     return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)

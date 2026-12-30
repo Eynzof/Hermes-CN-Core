@@ -38,6 +38,7 @@ from agent.chat_completion_wait_notice import format_elapsed_seconds as _format_
 from agent.status_output import emit_provider_status as _emit_provider_status, uses_provider_status_channel as _should_emit_provider_status
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
+from agent.opencode_affinity import is_commandcode_target, merge_session_affinity_headers
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
@@ -1478,21 +1479,18 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
 
 
 def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = None) -> dict:
-    """Build the keyword arguments dict for the active API mode.
+    """Apply conversation affinity after building the request for any transport."""
+    return _with_session_affinity(agent, _build_api_kwargs_for_mode(agent, api_messages, tools_for_api))
 
-    Wraps the per-api_mode builder so the conversation-affinity headers (OpenCode's
-    ``x-opencode-session``, a custom provider's opt-in ``session_affinity_header``) ride on
-    every request regardless of transport (chat_completions / codex_responses /
-    anthropic_messages). No-op for every other provider.
-    """
-    from agent.opencode_affinity import merge_session_affinity_headers
 
-    kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+def _with_session_affinity(agent, kwargs):
+    messages = getattr(agent, "api_mode", None) == "anthropic_messages"
+    base_url = getattr(agent, "_anthropic_base_url", None) if messages else None
     return merge_session_affinity_headers(
-        kwargs,
-        getattr(agent, "provider", None),
-        getattr(agent, "base_url", None),
-        getattr(agent, "session_id", None),
+        kwargs, getattr(agent, "provider", None), base_url or getattr(agent, "base_url", None),
+        getattr(agent, "session_id", None), client=getattr(agent, "_anthropic_client" if messages else "client", None),
+        default_headers=(getattr(agent, "_client_kwargs", None) or {}).get("default_headers") if not messages else None,
+        request_headers=(getattr(agent, "request_overrides", None) or {}).get("extra_headers"),
     )
 
 
@@ -2163,11 +2161,13 @@ def _codex_summary_attempt(agent, api_messages: list, api_request_id: str):
 
 def _anthropic_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
-        ant_kw = agent._get_transport().build_kwargs(
-            model=agent.model, messages=api_messages, tools=None, max_tokens=agent.max_tokens,
-            reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
-            preserve_dots=agent._anthropic_preserve_dots(), base_url=getattr(agent, "_anthropic_base_url", None))
+        base_url = getattr(agent, "_anthropic_base_url", None)
+        ant_kw = agent._get_transport().build_kwargs(model=agent.model, messages=api_messages, tools=None,
+            max_tokens=agent.max_tokens, reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
+            preserve_dots=agent._anthropic_preserve_dots(), base_url=base_url)
         ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages)
+        if is_commandcode_target(getattr(agent, "provider", None), base_url or getattr(agent, "base_url", None)):
+            ant_kw = _with_session_affinity(agent, ant_kw)
         response = _managed_summary_call(
             agent, api_request_id, ant_kw, agent._interruptible_api_call, retry_count=retry_count)
         return _summary_text(agent, response, strip_tool_prefix=agent._is_anthropic_oauth)

@@ -11,6 +11,7 @@ import asyncio
 import time
 import urllib.parse
 from fastapi import APIRouter
+from agent.opencode_affinity import commandcode_request_headers
 from hermes_cli.web_routers._common import (
     REDACTED_CREDENTIAL_WRITE_DETAIL, config_scoped_to_thread, http_failure,
     is_redacted_credential_preview, redacted_credential_preview, scoped_to_thread,
@@ -1249,6 +1250,7 @@ async def _probe_transport_route(client, base_url: str, mode: str, model: str, h
         payload = {"model": model, "input": "hi", "max_output_tokens": 16}
     else:
         payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
+    headers = commandcode_request_headers(base_url, headers)
     try:
         resp = await client.post(base_url + route, json=payload, headers=headers)
     except Exception:

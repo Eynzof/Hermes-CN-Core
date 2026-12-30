@@ -292,3 +292,12 @@ def test_a_judging_error_fails_the_entry_not_the_command(monkeypatch):
                         lambda response: (_ for _ in ()).throw(TypeError("odd body")))
     result = fc.check_entry_live({"provider": "local-oai", "model": "m"}, _ready())
     assert result.inference_ready is False and result.status.startswith("live_") and result.latency_ms is not None
+
+
+def test_commandcode_probe_respects_client_default(monkeypatch):
+    sent = []
+    client = _openai_client(lambda request: sent.append(request.headers) or _completion("m"), [])
+    client.base_url = "https://api.commandcode.ai/provider/v1"
+    _route_to(monkeypatch, client.with_options(default_headers={"commandcode-session-id": "configured"}))
+    fc.check_entry_live({"provider": "local-oai", "model": "m"}, _ready())
+    assert sent[0].get_list("CommandCode-Session-Id") == ["configured"]

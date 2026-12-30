@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+from persistence.conversation.messages import CONTENT_JSON_PREFIX, QUEUED_PROMPT_METADATA_KEY
 from persistence.sqlite._schema_ddl import (
     _BRANCH_CHILD_SQL, _RESET_CHILD_SQL, _non_continuation_child_sql, _sql_json_extract, _sql_literal,
 )
 from persistence.sqlite.conversation._store.rules import (
     AUTO_LOAD_SCAFFOLD_SQL_LIKE, EPOCH_MAX, EPOCH_MIN, SKILL_SCAFFOLD_SQL_LIKE,
 )
+from session_rules.previews import UI_IMAGE_START
 from session_rules.turns import (
     LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
@@ -130,6 +131,11 @@ _PREVIEW_RAW_SELECT = (
     f" THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW}) || '{SKILL_EXCERPT_JOINT}'"
     f" || SUBSTR({_PREVIEW_CONTENT_SQL}, -{_PREVIEW_SCAFFOLD_WINDOW})"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
+    # Descriptions can exceed both windows. Project one row at a time so a page
+    # never materializes a list of full image payloads. The JSON prefix starts with NUL.
+    f" WHEN INSTR(m.content, X'{CONTENT_JSON_PREFIX.encode().hex()}') = 1"
+    f" OR INSTR(m.content, {_sql_literal(UI_IMAGE_START)}) > 0"
+    " THEN hermes_preview_text(m.content)"
     f" WHEN {_PREVIEW_UI_WORKSPACE_SQL}"
     f" THEN SUBSTR({_sql_ltrim_whitespace(_PREVIEW_UI_WORKSPACE_REMAINDER_SQL)}, 1, {_PREVIEW_SCAFFOLD_WINDOW})"
     f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")

@@ -31,9 +31,12 @@ def _models_payload(*ids: str) -> dict:
     return {"object": "list", "data": [{"id": i} for i in ids]}
 
 
+def _stub_get(monkeypatch, getter):
+    monkeypatch.setattr(httpx.Client, "get", staticmethod(getter))
+
+
 def _call_models(monkeypatch, getter, **params) -> dict:
-    """Invoke the provider.models RPC with httpx.get patched to *getter*."""
-    monkeypatch.setattr(httpx, "get", getter)
+    _stub_get(monkeypatch, getter)
     req = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -47,9 +50,7 @@ def _call_models(monkeypatch, getter, **params) -> dict:
 
 def test_provider_models_returns_full_list(monkeypatch):
     ids = [f"qwen2.5-coder:{n}b" for n in range(8)]
-    monkeypatch.setattr(
-        httpx, "get", lambda url, **kw: _FakeResponse(200, _models_payload(*ids))
-    )
+    _stub_get(monkeypatch, lambda url, **kw: _FakeResponse(200, _models_payload(*ids)))
     result = _fetch_provider_model_ids("http://192.168.31.11:11434/v1", "key", 8.0)
 
     assert result["ok"] is True
@@ -111,7 +112,7 @@ def test_provider_models_sends_bearer_when_key_present(monkeypatch):
 
 
 def test_provider_models_requires_provider(monkeypatch):
-    monkeypatch.setattr(httpx, "get", lambda url, **kw: _FakeResponse(200))
+    _stub_get(monkeypatch, lambda url, **kw: _FakeResponse(200))
     resp = handle_request(
         {"jsonrpc": "2.0", "id": 1, "method": "provider.models", "params": {}}
     )
@@ -119,7 +120,7 @@ def test_provider_models_requires_provider(monkeypatch):
 
 
 def test_provider_models_requires_base_url_for_unknown_provider(monkeypatch):
-    monkeypatch.setattr(httpx, "get", lambda url, **kw: _FakeResponse(200))
+    _stub_get(monkeypatch, lambda url, **kw: _FakeResponse(200))
     resp = handle_request(
         {
             "jsonrpc": "2.0",
@@ -138,7 +139,7 @@ def test_auth_failure_is_terminal(monkeypatch):
         calls["n"] += 1
         return _FakeResponse(401)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    _stub_get(monkeypatch, fake_get)
     result = _fetch_provider_model_ids("http://example.com/v1", "bad", 5.0)
 
     assert result["ok"] is False
@@ -149,7 +150,7 @@ def test_auth_failure_is_terminal(monkeypatch):
 
 
 def test_all_404_reports_http_error(monkeypatch):
-    monkeypatch.setattr(httpx, "get", lambda url, **kw: _FakeResponse(404))
+    _stub_get(monkeypatch, lambda url, **kw: _FakeResponse(404))
     result = _fetch_provider_model_ids("http://example.com", "key", 5.0)
     assert result["ok"] is False
     assert result["error_kind"] == "http"
@@ -160,7 +161,7 @@ def test_timeout_is_reported(monkeypatch):
     def fake_get(url, **kw):
         raise httpx.TimeoutException("slow")
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    _stub_get(monkeypatch, fake_get)
     result = _fetch_provider_model_ids("http://example.com/v1", "key", 3.0)
     assert result["ok"] is False
     assert result["error_kind"] == "timeout"
@@ -170,9 +171,7 @@ def test_timeout_is_reported(monkeypatch):
 def test_probe_still_samples_five_and_counts_full(monkeypatch):
     """Regression: provider.probe keeps its truncated sample + full count."""
     ids = [f"model-{n}" for n in range(9)]
-    monkeypatch.setattr(
-        httpx, "get", lambda url, **kw: _FakeResponse(200, _models_payload(*ids))
-    )
+    _stub_get(monkeypatch, lambda url, **kw: _FakeResponse(200, _models_payload(*ids)))
     resp = handle_request(
         {
             "jsonrpc": "2.0",
@@ -228,7 +227,7 @@ def test_anthropic_mode_sends_native_auth_headers(monkeypatch):
         seen["headers"] = kw.get("headers")
         return _FakeResponse(200, _models_payload("claude-sonnet-5"))
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    _stub_get(monkeypatch, fake_get)
     result = _fetch_provider_model_ids(
         "https://www.packyapi.com", "sk-relay", 5.0, api_mode="anthropic_messages"
     )
@@ -248,7 +247,7 @@ def test_anthropic_mode_empty_key_sends_no_headers(monkeypatch):
         seen["headers"] = kw.get("headers")
         return _FakeResponse(200, _models_payload("m"))
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    _stub_get(monkeypatch, fake_get)
     result = _fetch_provider_model_ids(
         "https://relay.example", "", 5.0, api_mode="anthropic_messages"
     )
@@ -264,7 +263,7 @@ def test_probe_rpc_forwards_api_mode(monkeypatch):
         seen["headers"] = kw.get("headers")
         return _FakeResponse(200, _models_payload("claude-opus-4-8"))
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    _stub_get(monkeypatch, fake_get)
     resp = handle_request(
         {
             "jsonrpc": "2.0",
@@ -411,7 +410,7 @@ def test_zai_international_coding_plan_probe_uses_coding_root(monkeypatch):
         calls.append(url)
         return _FakeResponse(200, _models_payload("glm-5.4"))
 
-    monkeypatch.setattr(httpx, "get", get_models)
+    _stub_get(monkeypatch, get_models)
     resp = handle_request({"jsonrpc": "2.0", "id": 1, "method": "provider.probe",
                            "params": {"provider": "zai-coding-global"}})
     assert resp["result"]["ok"] is True

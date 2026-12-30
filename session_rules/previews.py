@@ -5,8 +5,22 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from persistence.conversation.messages import CONTENT_JSON_PREFIX
+from session_rules.turns import decode_content, flatten_message_text
+
 _UI_WORKSPACE_BLOCK_RE = re.compile(
     r"\[Hermes UI Workspace\][\s\S]*?\[/Hermes UI Workspace\]",
+)
+
+
+UI_IMAGE_START = "[Hermes UI Image]"
+# cli_stream_mixin and vision_message_prep optionally append a private lookup hint.
+# An interrupted description has no closing marker and owns the rest of the message.
+_UI_IMAGE_BLOCK_RE = re.compile(
+    re.escape(UI_IMAGE_START) + r"\s+name=(?P<name>[^\r\n]*?)(?=[\r\n]| description:|\Z)"
+    r".*?(?:\[/Hermes UI Image\]"
+    r"(?:\r?\n\[If you need a closer look, use vision_analyze with image_url: [^\r\n]*\])?|\Z)",
+    re.DOTALL,
 )
 
 
@@ -18,9 +32,44 @@ def strip_ui_workspace_blocks(text: Any) -> str:
     return _UI_WORKSPACE_BLOCK_RE.sub("", raw)
 
 
+def visible_preview_text(content: Any) -> str:
+    """Strip UI metadata before truncating. Never stringify an image part or its data URL."""
+    decoded = decode_content(content)
+    if isinstance(decoded, str) and decoded.startswith(CONTENT_JSON_PREFIX):
+        return ""  # malformed structured cell
+    if isinstance(decoded, str) and UI_IMAGE_START not in decoded:
+        return strip_ui_workspace_blocks(decoded)
+
+    parts = decoded if isinstance(decoded, list) else [decoded]
+    first_name = ""
+    fallback = ""
+
+    def remove_image(match: re.Match[str]) -> str:
+        nonlocal first_name
+        first_name = first_name or match["name"].strip() or "图片"
+        return ""
+
+    visible = []
+    for part in parts:
+        if isinstance(part, dict):
+            kind = part.get("type")
+            if kind in ("image", "image_url", "input_image"):
+                fallback = "图片"
+            if kind not in (None, "text", "input_text", "output_text"):
+                continue
+        text = strip_ui_workspace_blocks(flatten_message_text([part]))
+        if text.lstrip().startswith("data:image/"):
+            fallback = "图片"
+            continue
+        # A truncated block can consume only its own text part, never a later user part.
+        if body := _UI_IMAGE_BLOCK_RE.sub(remove_image, text).strip():
+            visible.append(body)
+    return "\n".join(visible) or first_name or fallback
+
+
 def format_message_preview(content: Any, *, max_chars: int = 80, ellipsis: str = "...") -> str:
-    """Strip injected UI workspace blocks, collapse whitespace, and truncate to ``max_chars``."""
-    text = " ".join(strip_ui_workspace_blocks(content).split()).strip()
+    """Strip injected UI blocks, collapse whitespace, and truncate to ``max_chars``."""
+    text = " ".join(visible_preview_text(content).split()).strip()
     if max_chars > 0 and len(text) > max_chars:
         return text[:max_chars] + ellipsis
     return text

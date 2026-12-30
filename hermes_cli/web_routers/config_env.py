@@ -11,6 +11,7 @@ import asyncio
 import time
 import urllib.parse
 from fastapi import APIRouter
+from agent.httpx_clients import build_httpx_client
 from agent.opencode_affinity import commandcode_request_headers
 from hermes_cli.web_routers._common import (
     REDACTED_CREDENTIAL_WRITE_DETAIL, config_scoped_to_thread, http_failure,
@@ -1262,13 +1263,12 @@ async def _probe_transport_route(client, base_url: str, mode: str, model: str, h
 
 
 def _endpoint_probe_client(url: str, timeout: float):
-    """httpx client for a user-entered endpoint probe. Local endpoints (loopback, LAN, Tailscale)
-    ignore ``HTTP(S)_PROXY``: httpx honours the env/system proxy but not its bypass list, so a
-    system proxy (Clash on Windows, corporate) answered the ``127.0.0.1`` probe with its own error
-    page and the GUI reported "advertised no models" while the CLI saw the model (#63472)."""
-    import httpx
-    from agent.model_metadata import is_local_endpoint
-    return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url))
+    """Leave the client unbound so the policy checks each actual URL, including /v1 alternates.
+
+    The endpoint argument is shared with the gateway connection probe. Binding it here
+    would select CLI env-only routing on unmanaged launches, losing OS proxy discovery.
+    """
+    return build_httpx_client(timeout=timeout, async_mode=True)
 
 
 @router.post("/api/providers/validate")
@@ -1281,7 +1281,6 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
     a warning rather than hard-blocking offline users).
     """
     _require_token(request)
-    import httpx
 
     key = (body.key or "").strip()
     value = (body.value or "").strip()
@@ -1327,7 +1326,7 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         headers[auth] = value
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+        async with _endpoint_probe_client(url, 10.0) as client:
             resp = await client.get(url, headers=headers)
     except Exception:
         return {"ok": False, "reachable": False, "message": "Could not reach the provider to verify the key."}

@@ -698,13 +698,13 @@ def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
     status = _session_live_status(sid, session)
     inflight = _inflight_snapshot(session)
     queued = _queued_prompt_snapshot(session)
-    from session_rules.previews import strip_ui_workspace_blocks
+    from session_rules.previews import format_message_preview
 
     def _live_preview(raw) -> str:
-        return " ".join(strip_ui_workspace_blocks(raw).split())[:160]
+        return format_message_preview(raw, max_chars=160, ellipsis="")
 
     preview = next((excerpt for msg in reversed(history)
-                    if (excerpt := _live_preview(_content_display_text(msg.get("content", msg.get("text", "")))))), "")
+                    if (excerpt := _live_preview(msg.get("content", msg.get("text", ""))))), "")
     if queued:
         preview = _live_preview(queued.get("user")) or preview
     elif inflight:

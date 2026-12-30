@@ -237,3 +237,47 @@ def test_unclosed_workspace_tag_prose_is_preserved(profile_home):
 
     row = _profile_row(_profiles_list(), "archivist")
     assert row["canonical_session"]["preview"] == "Mentioning [Hermes UI Workspace] without closing tag"
+
+
+_IMAGE = (
+    "[Hermes UI Image]\nname=rc1-icon.png\ndescription:\n"
+    "[User attached image: rc1-icon.png]\n" + "多行描述\n" * 200 + "[/Hermes UI Image]"
+)
+_SECOND_IMAGE = "[Hermes UI Image]\nname=second.png\ndescription:\nsecond image\n[/Hermes UI Image]"
+_LOOK_CLOSER = "\n[If you need a closer look, use vision_analyze with image_url: /tmp/rc1-icon.png]"
+_IMAGE_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("纯文字消息", "纯文字消息"),
+    (f"{_IMAGE}\n\nRC1 实际图片渲染", "RC1 实际图片渲染"),
+    (f"{_IMAGE}\n\n{_SECOND_IMAGE}\n\n对比两张图", "对比两张图"),
+    (f"{_IMAGE}\n\n{_SECOND_IMAGE}", "rc1-icon.png"),
+    (f"{WORKSPACE_HEADER}\n{_IMAGE}{_LOOK_CLOSER}\n\n带工作区", "带工作区"),
+    (_IMAGE[:75], "rc1-icon.png"),
+    (f"{_IMAGE}{_LOOK_CLOSER}", "rc1-icon.png"),
+    ([_IMAGE_PART, {"type": "text", "text": "中文分段正文"}], "中文分段正文"),
+    ([{"type": "text", "text": _IMAGE}, _IMAGE_PART, {"type": "input_text", "text": "比较图片"}], "比较图片"),
+    ([{"type": "text", "text": _IMAGE}, _IMAGE_PART], "rc1-icon.png"),
+    ([_IMAGE_PART], "图片"),
+    ([{"type": "text", "text": _IMAGE[:75]}, _IMAGE_PART, {"type": "text", "text": "后续正文"}], "后续正文"),
+], ids=["text", "long-description", "multi-image", "image-only", "workspace", "truncated", "cli-hint",
+        "image-first", "separate-text", "attachment-name", "part-only", "truncated-part"])
+def test_image_preview_in_session_list_and_live_history(profile_home, message, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hermes_cli.web_routers.sessions import list_router
+
+    with open_persistence(profile_scope(home=profile_home)) as store:
+        _add_session(store, "image-chat", messages=[{"role": "user", "content": message}])
+    app = FastAPI()
+    app.include_router(list_router)
+    with TestClient(app) as client:
+        response = client.get("/api/sessions")
+        assert response.status_code == 200
+        assert response.json()["sessions"][0]["preview"] == expected
+        assert "base64" not in response.text and "[Hermes UI Image]" not in response.text
+    with open_persistence(profile_scope(home=profile_home)) as store:
+        assert store.messages.read_transcript("image-chat")[0].content == message
+    live = {"session_key": "image-chat", "history": [{"role": "user", "content": message}]}
+    assert srv._session_live_item("image-chat", live)["preview"] == expected

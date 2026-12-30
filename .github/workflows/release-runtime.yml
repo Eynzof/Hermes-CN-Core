@@ -701,6 +701,7 @@ jobs:
             --copy-metadata starlette \
             --copy-metadata uvicorn \
             --copy-metadata pydantic \
+            --copy-metadata openai \
             --copy-metadata anthropic \
             --copy-metadata mcp \
             --copy-metadata socksio \

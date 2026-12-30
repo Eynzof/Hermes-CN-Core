@@ -552,6 +552,17 @@ class ModelCapabilities(Result):
     # The model's explicitly declared effort levels (config ``reasoning_efforts`` or the managed
     # catalog, ``agent.reasoning_effort.explicit_route_efforts``); absent = the full ladder.
     reasoning_efforts: list[str] | None = None
+    # The Desktop picker gets these only when inventory resolves model metadata.
+    supports_tools: bool = False
+    supports_vision: bool = False
+    supports_pdf: bool = False
+    supports_audio: bool = False
+    supports_video: bool = False
+    supports_reasoning: bool = False
+    supports_reasoning_control: bool = False
+    open_weights: bool = False
+    max_output_tokens: int = 0
+    model_family: str = ""
 
 
 class ProviderLimit(Result):

@@ -864,3 +864,52 @@ class TestScopeThroughTheStorageInterface:
         store = MagicMock()
         assert _agent_source(SimpleNamespace(platform="cli"), "sess-1", store, persistence=handle) == "telegram"
         assert store.method_calls == []
+
+
+@pytest.mark.parametrize(("platform", "prewritten"), [
+    ("gui", False), ("gui", True), ("desktop", False),
+], ids=["no-row", "gui-row", "in-process"])
+def test_desktop_commandcode_scope_survives_peer_stamp(db, platform, prewritten):
+    from agent.opencode_affinity import merge_session_affinity_headers
+    from gateway.config import Platform
+    from gateway.session import SessionSource, build_session_key
+    from persistence.authority.bindings import local_session_id
+
+    def three_turns(request_id):
+        sid = local_session_id("default", "owner", request_id)
+        key = build_session_key(SessionSource(platform=Platform.LOCAL, chat_id=sid, chat_type="dm"))
+        if prewritten:
+            seed_session(db, sid, "gui", session_key=key)
+        generated = []
+        for turn, expected_source in enumerate(("gui" if prewritten else None, "local", "local")):
+            row = db.sessions.get(sid)
+            assert (row.source if row else None) == expected_source
+            agent = _agent(sid, db, key)
+            agent.platform = platform
+            scope = declared_conversation_scope_safe(agent)
+            assert scope and scope == resolve_prompt_cache_scope(agent)
+            token = set_affinity_scope(scope)
+            try:
+                args = ("commandcode", "https://api.commandcode.ai/v1", sid)
+                generated.append(merge_session_affinity_headers({}, *args)["extra_headers"]["CommandCode-Session-Id"])
+                manual = {"commandcode-session-id": "explicit"}
+                assert merge_session_affinity_headers({"extra_headers": dict(manual)}, *args)["extra_headers"] == manual
+            finally:
+                reset_affinity_scope(token)
+            if turn == 0:
+                db.routing.record_session_peer(sid, source="local", session_key=key, chat_id=sid, chat_type="dm")
+        assert generated[0] == generated[1] == generated[2]
+        return generated[0]
+
+    assert three_turns("first") != three_turns("second")
+
+
+def test_desktop_commandcode_scope_preserves_other_sources(db):
+    # A remote host can use the same UI label. An adopted legacy row retains "desktop".
+    def scope(key, source):
+        seed_session(db, key + source, source, session_key=key)
+        return declared_conversation_scope(_agent(key + source, db, key))
+
+    assert scope(CHAT_KEY, "gui") != scope(CHAT_KEY, "local")
+    local = "agent:other:local:dm:adopted"
+    assert scope(local, "desktop") != scope(local, "local")

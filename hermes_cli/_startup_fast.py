@@ -207,7 +207,7 @@ def _read_openai_version_source(root: str) -> str | None:
 
 
 def read_openai_version() -> str | None:
-    """Read OpenAI SDK version without importing ``importlib.metadata``."""
+    """Keep source and hpkg installs on the fast path. Frozen bundles may contain only bytecode."""
     for base in sys.path:
         text = _read_openai_version_source(base or os.getcwd())
         if text is None:
@@ -215,6 +215,20 @@ def read_openai_version() -> str | None:
         version = _parse_openai_version_text(text)
         if version is not None:
             return version
+    from importlib import metadata
+
+    try:
+        if version := metadata.version("openai"):
+            return version
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        pass
+    if getattr(sys, "frozen", False) or getattr(sys, "_MEIPASS", None):
+        # Older PyInstaller builds did not copy the SDK's dist-info.
+        try:
+            from openai import __version__
+        except ImportError:
+            return None
+        return __version__
     return None
 
 

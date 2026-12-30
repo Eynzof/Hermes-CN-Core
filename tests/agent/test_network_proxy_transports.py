@@ -157,3 +157,66 @@ def test_model_metadata_ssl_cert_file_and_local_bypass(monkeypatch, tmp_path, ma
         url = f"https://127.0.0.1:{port}/v1/models"
         assert model_metadata_http.get(url, timeout=3).status_code == 200
         assert hits == [("/v1/models", None)] and not leaked
+
+
+def _provider_probe(method, base, monkeypatch):
+    from starlette.testclient import TestClient
+    from hermes_cli.web_routers import config_env
+    from hermes_cli.web_server import _SESSION_HEADER_NAME, _SESSION_TOKEN, app
+    from tui_gateway.server import handle_request
+
+    if method.startswith("provider."):
+        reply = handle_request({"jsonrpc": "2.0", "id": 1, "method": method,
+                                "params": {"provider": "custom", "base_url": base}})
+        return reply["result"]
+    if method == "validate":
+        monkeypatch.setitem(config_env._CREDENTIAL_PROBES, "OPENAI_API_KEY", (base + "/models", "bearer"))
+        body = {"key": "OPENAI_API_KEY", "value": "test-only"}
+    else:
+        body = {"name": "Demo", "model": "test", "base_url": base}
+    client = TestClient(app, headers={_SESSION_HEADER_NAME: _SESSION_TOKEN})
+    try:
+        return client.post("/api/providers/" + method, json=body).json()
+    finally:
+        client.close()
+
+
+_PROBES = ("provider.probe", "provider.models", "custom-endpoints/validate", "validate")
+
+
+@pytest.mark.parametrize("scheme", ["http", "https", "socks5"])
+@pytest.mark.parametrize("method", _PROBES)
+def test_managed_provider_probe_external(monkeypatch, tmp_path, scheme, method):
+    tls = _tls(tmp_path, monkeypatch) if scheme == "https" else None
+    if tls:
+        monkeypatch.setattr("certifi.where", lambda: str(tmp_path / "ca.pem"))
+    socks = scheme == "socks5"
+    with listener(socks=socks, tls=tls) as (port, hits):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"{scheme}://127.0.0.1:{port}")
+        result = _provider_probe(method, "http://origin.invalid/v1", monkeypatch)
+        assert result["ok"], (result, hits)
+        paths = ["/v1/models"]
+        if method == "custom-endpoints/validate":
+            paths.append("/v1/chat/completions")
+        if socks:
+            assert hits[::2] == [("SOCKS", b"origin.invalid")] * len(paths)
+            assert [path for path, _ in hits[1::2]] == paths
+        else:
+            assert [url for url, _ in hits] == ["http://origin.invalid" + path for path in paths]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https", "socks5"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_managed_provider_probe_loopback(monkeypatch, host, scheme):
+    if host == "localhost":
+        # Keep the URL intact while selecting the same address family as our listener.
+        resolve = socket.getaddrinfo
+        monkeypatch.setattr(socket, "getaddrinfo", lambda name, *a, **kw:
+                            resolve("127.0.0.1" if name in ("localhost", b"localhost") else name, *a, **kw))
+    with listener(reject_handshake=True) as (proxy, leaked), listener(ipv6=host == "[::1]") as (port, direct):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"{scheme}://127.0.0.1:{proxy}")
+        for method in _PROBES:
+            result = _provider_probe(method, f"http://{host}:{port}/v1", monkeypatch)
+            assert result["ok"], (method, result)
+        assert [path for path, _ in direct] == ["/v1/models"] * 3 + ["/v1/chat/completions", "/v1/models"]
+        assert not leaked

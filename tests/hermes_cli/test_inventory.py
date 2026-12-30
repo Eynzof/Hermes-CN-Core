@@ -936,3 +936,27 @@ def test_apply_limits_skips_window_plan_rows():
         inventory._apply_limits(rows)
     assert "limit" not in rows[0]
     assert rows[1]["limit"]["scope"] == "account"
+
+
+def test_model_options_wire_accepts_inventory_and_rejects_unknown_capabilities(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+    from agent.models_dev import ModelCapabilities
+    from tui_gateway.contracts.config_free_tier_control import ModelOptionsResult
+    from tui_gateway.contracts.registry import METHODS, check_result
+
+    metadata = ModelCapabilities(supports_tools=True, supports_vision=True, supports_reasoning=True,
+                                 supports_reasoning_control=True, supports_pdf=True, supports_audio=False,
+                                 supports_video=True, open_weights=True, model_family="demo", max_output_tokens=8192)
+    monkeypatch.setattr("agent.models_dev.get_model_capabilities", lambda *a, **kw: metadata)
+    rows = [{"slug": "custom:demo", "name": "Demo", "models": ["demo-model"]}]
+    _apply_capabilities(rows)
+    payload = {"providers": rows}
+    caps = rows[0]["capabilities"]["demo-model"]
+    validated = ModelOptionsResult.model_validate(payload)
+    assert validated.providers[0].capabilities["demo-model"].model_dump(exclude_unset=True) == caps
+    check_result(METHODS["model.options"], payload)
+    caps["unknown_capability"] = True
+    with pytest.raises(ValidationError) as err:
+        ModelOptionsResult.model_validate(payload)
+    assert [e["type"] for e in err.value.errors()] == ["extra_forbidden"]

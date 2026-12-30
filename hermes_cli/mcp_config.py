@@ -1604,6 +1604,7 @@ def cmd_mcp_disable(args):
 
 _MCP_USAGE = (
     "hermes mcp                                    Open interactive MCP server picker",
+    "hermes mcp serve [--profile NAME] [--read-only | --allow-ask] [--check] [--name NAME]  Serve over stdio",
     "hermes mcp add <name> <url>                   Add an HTTP server (--auth oauth for OAuth)",
     "hermes mcp add <name> -- <cmd> [args...]      Add a stdio server",
     "hermes mcp list [--json]                      List configured servers",
@@ -1626,6 +1627,10 @@ def _print_mcp_usage():
 def mcp_command(args):
     """Main dispatcher for ``hermes mcp`` subcommands."""
     action = getattr(args, "mcp_action", None)
+    if action == "serve":
+        from hermes_cli.mcp_serve import serve
+
+        return serve(args)
     if action == "login" and getattr(args, "all", False):
         return cmd_mcp_reauth(args)
     handler = {

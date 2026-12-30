@@ -177,7 +177,7 @@ def _(rid, params):
         if request.profile and not profile_matches_home(request.profile):
             return _err(rid, 4001, "profile_mismatch")
         # Hydrating the profile can block on external sources while this transport detaches.
-        if _current_session_steer_authority(request.session_id)[1] is not owner:
+        if _current_session_steer_authority(request.session_id)[1] is not owner or owner.get("_finalized"):
             return _err(rid, 4001, "session not found")
         token = _current_runtime_session_record.set(owner)
         try:

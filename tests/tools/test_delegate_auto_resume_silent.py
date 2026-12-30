@@ -401,7 +401,7 @@ def test_a_disabled_tick_with_nothing_owed_never_writes_the_store(tmp_path):
     assert _events(unit) == []
 
 
-def _manual_claim_then(tmp_path, cancel):
+def _manual_claim_then(tmp_path, cancel, *, busy=False):
     """The parent's own continue claims a promised child and *cancel* (or nothing) lands while it holds the claim;
     a disabled tick runs inside that window, then the continue is refused before anything ran and ticks follow
     (enabled ones only after a cancel: a cancelled child must not be resumed)."""
@@ -418,7 +418,12 @@ def _manual_claim_then(tmp_path, cancel):
         _turn_off()
     dispatched = []
     tick(_scheduler(parent, dispatched), capacity=3)
-    release(parent, sid, record)
+    if busy:
+        with patch("tools.delegate_tool_resumable._hand_back", side_effect=sqlite3.OperationalError("database is locked")):
+            release(parent, sid, record)
+        assert _db_rows(parent)[sid][0] == "claimed"
+    else:
+        release(parent, sid, record)
     _write(_db_path_for(parent), lambda c: c.execute("UPDATE resumable_subagents SET record_json=json_set("
                                                      "record_json, '$.next_attempt_at', 0) WHERE subagent_id=?", (sid,)))
     with patch("run_agent.AIAgent", side_effect=_AlwaysLimited()):
@@ -429,9 +434,29 @@ def _manual_claim_then(tmp_path, cancel):
     return dispatched, _db_rows(parent)[sid], _events(unit)
 
 
-def test_a_refused_manual_continue_hands_the_promise_back_and_it_reports_once(tmp_path):
-    dispatched, _row, events = _manual_claim_then(tmp_path, None)
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_refused_manual_continue_hands_the_promise_back_and_it_reports_once(tmp_path, busy):
+    dispatched, _row, events = _manual_claim_then(tmp_path, None, busy=busy)
     assert dispatched == [] and len(events) == 1, events
+
+
+def test_an_admitted_manual_continue_that_never_starts_restores_the_promise(tmp_path):
+    from tests.tools.test_delegate_continue import _completion
+    from tools.delegate_tool_continue import continue_subagent
+
+    _enable()
+    parent = _parent()
+    sid, _ = _silent_stop(tmp_path, parent)
+    assert _db_rows(parent)[sid][2]["auto_promised"] is True
+    with (
+        patch("run_agent.AIAgent", side_effect=_ScriptedModel()),
+        patch("tools.delegate_tool._lease_child_credential", side_effect=RuntimeError("pool gone")),
+    ):
+        out = json.loads(continue_subagent(sid, "next", parent, background=True, detached_only=True))
+        assert out["status"] == "dispatched"
+        _completion(out["delegation_id"])
+    state, _, record = _db_rows(parent)[sid]
+    assert state == "resumable" and record["auto_promised"] is True
 
 
 @pytest.mark.parametrize("cancel", [_slash_stop, _stop_claimed], ids=["slash-stop", "action-stop"])

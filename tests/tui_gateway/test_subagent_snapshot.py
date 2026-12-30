@@ -106,6 +106,26 @@ def test_queued_continue_cannot_follow_a_reused_ui_session_id(runtime, monkeypat
         assert replies.get(timeout=10)["error"]["code"] == 4001
 
 
+def test_continue_rechecks_finalization_after_profile_hydration(runtime, monkeypatch):
+    from contextlib import contextmanager
+    from queue import Queue
+
+    server, owner, transport, call = runtime
+    replies = Queue()
+    transport.write = replies.put
+    original = server._session_profile_runtime_scope
+
+    @contextmanager
+    def finalize_during_hydration(session):
+        with original(session):
+            owner["_finalized"] = True
+            yield
+
+    monkeypatch.setattr(server, "_session_profile_runtime_scope", finalize_during_hydration)
+    assert call("subagent.continue", subagent_id="finished", text="next") is None
+    assert replies.get(timeout=10)["error"]["code"] == 4001
+
+
 def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
     from run_agent import AIAgent
     from tools.delegate_tool_child_run import _register_child

@@ -133,13 +133,19 @@ async def test_foreign_session_and_same_named_parent_in_another_profile_are_indi
             db.close()
 
 
-async def test_running_child_recommends_steer(client):
+@pytest.mark.parametrize("alias", [False, pytest.param(True, marks=pytest.mark.platforms("posix"))])
+async def test_running_child_recommends_steer(client, tmp_path, alias):
     from tools.delegate_tool_child_run import _register_child
     from tools.delegate_tool_registry import _unregister_subagent
 
     child = SimpleNamespace(_subagent_id="active", _parent_session_id=client.parent.session_id)
-    _register_child(child, client.parent, "working", owner_session_id=client.sid,
-                    owner_transport=client.owner["transport"], owner_session_record=client.owner)
+    home = client.home
+    if alias:
+        home = tmp_path / "linked-profile"
+        home.symlink_to(client.home, target_is_directory=True)
+    with SessionDB(db_path=home / "state.db") as db:
+        _register_child(child, _parent(db=db), "working", owner_session_id=client.sid,
+                        owner_transport=client.owner["transport"], owner_session_record=client.owner)
     try:
         reply = await client.call(session_id=client.sid, subagent_id="active", text="next")
         result = reply["result"]
@@ -161,9 +167,16 @@ async def test_bad_params_cold_sessions_and_foreign_selectors_fail_closed(client
     for override in [dict(session_id="cold"), dict(profile="default")]:
         reply = await client.call(**{**params, **override})
         assert reply["error"]["code"] == 4001, reply
+    params["subagent_id"] = "  child  "
+    if not client.legacy:
+        with patch("gateway.session_policy.policy_for_source", return_value=SimpleNamespace(ignore_user_config=True)):
+            result = (await client.call(**params))["result"]
+        assert result["status"] == "rejected" and "managed worker" in result["error"]
+        assert result["subagent_id"] == "child"
     client.owner["agent"] = None
     result = (await client.call(**params))["result"]
     assert result["status"] == "rejected" and result["error"]
+    assert result["subagent_id"] == "child"
     assert client.owner["agent"] is None and "cold" not in client.authority.sessions
 
 
@@ -186,13 +199,30 @@ async def test_only_an_attached_transport_or_current_authorized_route_can_contin
     assert (await client.call(**args))["error"]["message"] == "stale_generation"
 
 
-async def test_no_inline_fallback_when_the_background_pool_is_full(client):
+async def test_no_inline_fallback_when_the_background_pool_is_full(client, tmp_path):
+    from gateway.runtime_ownership import process_ownership
+    from tests.tools.test_delegate_auto_resume import _enable
+    from tests.tools.test_delegate_auto_resume_parent_wins import _limited_child
     from tools.async_delegation import dispatch_async_delegation_batch
+    from tools.delegate_tool_registry import _recent_subagents
 
     model = _ScriptedModel()
-    with owner_scope(client.authority), patch("run_agent.AIAgent", side_effect=model):
-        sub, _ = _spawn(client.parent, "initial")
+    with owner_scope(client.authority):
+        _enable(max_concurrent_children=1, worktree_isolation=False)
+        try:
+            sub, _ = _limited_child(tmp_path, client.parent)
+        finally:
+            process_ownership.release(client.home)
+    spec = _recent_subagents[sub]["resume"]
+    assert _db_rows(client.parent)[sub][2]["auto_promised"] is True
     release = threading.Event()
+    states_at_close = []
+
+    def rebuild(**kwargs):
+        child = model(**kwargs)
+        # A concurrent retry must not be able to claim the row during teardown.
+        child.close.side_effect = lambda: states_at_close.append(_db_rows(client.parent)[sub][0])
+        return child
 
     def hold_slot():
         assert release.wait(15)
@@ -202,14 +232,22 @@ async def test_no_inline_fallback_when_the_background_pool_is_full(client):
                                            role="leaf", model="test", session_key="busy", runner=hold_slot)
     params = dict(session_id=client.sid, subagent_id=sub, text="next")
     try:
-        with patch("run_agent.AIAgent", side_effect=model):
+        with patch("run_agent.AIAgent", side_effect=rebuild):
             reply = await client.call(**params)
         assert reply["result"]["status"] == "rejected" and "capacity" in reply["result"]["error"]
-        assert len(model.turns) == 1
+        assert not model.turns and not client.parent._active_children
+        assert states_at_close == ["claimed"]
+        assert _recent_subagents[sub]["resume"] is spec
+        state, _, record = _db_rows(client.parent)[sub]
+        assert state == "resumable" and record["auto_promised"] is True
     finally:
         release.set()
         await asyncio.to_thread(_completion, busy["delegation_id"])
     with patch("run_agent.AIAgent", side_effect=model):
         retried = await client.call(**params)
         assert retried["result"]["status"] == "continued"
-        await asyncio.to_thread(_completion, retried["result"]["delegation_id"])
+        event = await asyncio.to_thread(_completion, retried["result"]["delegation_id"])
+    assert event["session_key"] == client.route and event["results"][0]["summary"] == "done: next"
+    assert [turn["message"] for turn in model.turns] == ["next"]
+    state, _, record = _db_rows(client.parent)[sub]
+    assert state == "completed" and record["auto_promised"] is False

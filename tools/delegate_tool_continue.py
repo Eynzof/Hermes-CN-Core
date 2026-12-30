@@ -148,6 +148,14 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
     return stored_child_session(db, sid, [session_id]) or session_id
 
 
+def _discard_unstarted_child(parent_agent: Any, child: Any) -> None:
+    """Leave the claim to continue_subagent so it restores the in-memory spec before releasing the row."""
+    from tools.delegate_tool_child_run import _close_child, _detach_child
+    child._delegate_claim = None
+    _detach_child(parent_agent, child)
+    _close_child(child, "Failed to close an unstarted continue's child")
+
+
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
     record: Optional[dict[str, Any]] = None, run_origin: str = "continue", *, detached_only: bool = False,
@@ -158,7 +166,7 @@ def _start(
         DEFAULT_MAX_ITERATIONS, _build_children, _get_max_concurrent_children, _load_config, _oneshot_spawn_budget,
         _parent_live_home,
     )
-    from tools.delegate_tool_dispatch import _Batch, _capture_origin, _run_batch
+    from tools.delegate_tool_dispatch import _Batch, _capture_origin, _DetachRefused, _run_batch
     from tools.delegation_live_log import create_live_transcripts
 
     route = spec["route"]
@@ -201,17 +209,18 @@ def _start(
             from tools.delegate_tool_auto_resume import confirm_start
             from tools.delegate_tool_resumable import _db_path_for
             if cancelled := confirm_start(_db_path_for(parent_agent), sid):
-                from tools.delegate_tool_child_run import _close_child, _detach_child
-                children[0][2]._delegate_claim = None
-                _detach_child(parent_agent, children[0][2])
-                _close_child(children[0][2], "Failed to close a cancelled continue's child")
+                _discard_unstarted_child(parent_agent, children[0][2])
                 return None, cancelled
     batch = _Batch(
         task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds, None, "leaf",
         _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
         detached_only=detached_only,
     )
-    return _run_batch(batch, background), None
+    try:
+        return _run_batch(batch, background), None
+    except _DetachRefused as exc:
+        _discard_unstarted_child(parent_agent, children[0][2])
+        return None, str(exc)
 
 
 def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool,

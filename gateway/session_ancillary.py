@@ -64,10 +64,10 @@ def _continue_child(authority, live, ref, request):
                 raise RuntimeStoreError('not_found')
             target = _require_current_route(authority, ref)
             if managed_policy(authority, ref) is not None:
-                return rejected(request.subagent_id, 'Continuation is unavailable in managed worker sessions.')
+                return rejected(request.subagent_id.strip(), 'Continuation is unavailable in managed worker sessions.')
             parent, route = authority.agent(ref), live.route
             if parent is None or live.source is None:
-                return rejected(request.subagent_id, 'No live parent agent is attached. Send a message first.')
+                return rejected(request.subagent_id.strip(), 'No live parent agent is attached. Send a message first.')
             if getattr(parent, 'session_id', None) != target:
                 raise RuntimeStoreError('stale_generation')
             source = session_env_source(authority.runner, live.source)

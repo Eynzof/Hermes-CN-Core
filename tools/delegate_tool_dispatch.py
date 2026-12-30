@@ -26,6 +26,10 @@ from tools.delegate_tool_results import _finalize_child_results
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
 
+class _DetachRefused(Exception):
+    """No child started. The continue caller still owns the resume spec and durable claim."""
+
+
 @dataclass
 class _Batch:
     """One delegate_task call's built children plus everything needed to run them
@@ -54,8 +58,7 @@ class _Batch:
     # Result entries of tasks their backend refused (no child): joined into a sync result, listed in a background
     # call's dispatch payload. Units carved for async dispatch never carry them.
     refused: list = field(default_factory=list)
-    # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
-    # caller is not a turn, so a joined result would never reach the parent).
+    # Scheduler and RPC continuations have no parent turn to receive a joined result.
     detached_only: bool = False
 
     def owner_kwargs(self) -> dict[str, Any]:
@@ -484,7 +487,9 @@ def _dispatch_background(batch: _Batch) -> str:
         batch.origin_wake_sid, batch.origin_session_history_delivery,
         oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
     )
-    if wake_sid is None:  # (a detached-only continue checked this before building its child)
+    if wake_sid is None:
+        if batch.detached_only:
+            raise _DetachRefused("Not continued: this session cannot receive a detached result.")
         logger.info("delegate_task: async delivery unsupported on this session runtime; running the batch synchronously instead.")
         return _run_sync_with_note(batch, "no_async")
 
@@ -517,7 +522,7 @@ def _dispatch_background(batch: _Batch) -> str:
             continue
         _restore_parent_cancellation(unit)
         if not dispatched and batch.detached_only:
-            return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
+            raise _DetachRefused(f"Not continued: the background pool is at capacity ({dispatch.get('error', 'rejected')}).")
         if not dispatched:
             logger.info(
                 "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
@@ -532,14 +537,6 @@ def _dispatch_background(batch: _Batch) -> str:
     if inline_results:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)
-
-def _refuse_detached_only(batch: _Batch, why: str) -> str:
-    """A detached-only batch that cannot detach: nothing ran, its children are released."""
-    from tools.registry import tool_error
-    for _, _, child in batch.children:
-        _release_unstarted_child(batch, child)
-    return tool_error(f"Not continued: {why}.")
-
 
 def _run_batch(batch: _Batch, background: bool) -> str:
     """Tool result JSON: a dispatch handle (background) or the joined combined results."""

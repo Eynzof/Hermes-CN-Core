@@ -23,10 +23,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
-import tempfile
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -121,57 +120,37 @@ def _text_resp(text: str) -> dict:
 
 @pytest.fixture()
 def agent_env():
-    """Spin up the mock provider + an isolated HERMES_HOME, yield (agent, helpers)."""
-    _MockHandler.captured_requests = []
-    _MockHandler.response_queue = []
-    srv = HTTPServer(("127.0.0.1", 0), _MockHandler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-
-    test_home = tempfile.mkdtemp(prefix="hermes_e2e_47967_")
-    os.makedirs(os.path.join(test_home, ".hermes"))
-    prev_home = os.environ.get("HERMES_HOME")
-    os.environ["HERMES_HOME"] = os.path.join(test_home, ".hermes")
-
-    # Import fresh so the patched conversation_loop is exercised even when the
-    # module was imported earlier in the same worker.
-    saved_modules = dict(sys.modules)  # restored in finally — see below
-    for mod in list(sys.modules):
-        if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
-            del sys.modules[mod]
+    """Use conftest's per-test HERMES_HOME and keep one generation of the Relay and logging modules."""
+    import hermes_logging
+    from hermes_cli.lifecycle import finalize_session
     from run_agent import AIAgent
 
-    agent = AIAgent(
-        api_key="test-key", base_url=f"http://127.0.0.1:{port}/v1",
-        provider="openai-compat", model="test-model",
-        max_iterations=10, enabled_toolsets=[],
-        quiet_mode=True, skip_context_files=True, skip_memory=True,
-        save_trajectories=False, platform="cli",
-    )
-    agent.valid_tool_names = {"terminal", "read_file", "write_file", "execute_code", "session_search"}
+    _MockHandler.captured_requests = []
+    _MockHandler.response_queue = []
+    with ExitStack() as cleanup:
+        # A pooled worker can already own log handlers. Only drain and stop a
+        # queue we start here, while its temporary home still exists.
+        if not hermes_logging._queued_file_handlers:
+            cleanup.callback(hermes_logging._reset_queued_handlers)
 
-    try:
+        srv = cleanup.enter_context(HTTPServer(("127.0.0.1", 0), _MockHandler))
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        cleanup.callback(thread.join)
+        cleanup.callback(srv.shutdown)
+
+        agent = AIAgent(
+            api_key="test-key", base_url=f"http://127.0.0.1:{port}/v1",
+            provider="openai-compat", model="test-model",
+            max_iterations=10, enabled_toolsets=[],
+            quiet_mode=True, skip_context_files=True, skip_memory=True,
+            save_trajectories=False, platform="cli",
+        )
+        cleanup.callback(agent.close)
+        cleanup.callback(finalize_session, session_id=agent.session_id)
+        agent.valid_tool_names = {"terminal", "read_file", "write_file", "execute_code", "session_search"}
         yield agent, _MockHandler
-    finally:
-        srv.shutdown()
-        shutil.rmtree(test_home, ignore_errors=True)
-        # Put the original module objects back: sibling test files hold module-level
-        # references into hermes_cli.*/tools.* and their monkeypatches would otherwise
-        # land on modules the app no longer imports.
-        sys.modules.clear()
-        sys.modules.update(saved_modules)
-        for _name, _mod in saved_modules.items():
-            _parent, _, _child = _name.rpartition(".")
-            if _parent and _parent in saved_modules:
-                try:
-                    setattr(saved_modules[_parent], _child, _mod)
-                except Exception:
-                    pass
-        if prev_home is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = prev_home
 
 
 def _tool_results(handler) -> list[str]:

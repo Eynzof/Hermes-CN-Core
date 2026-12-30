@@ -108,6 +108,9 @@ def probe(tmp_path):
                  and backups not in p.parents
                  and any(k.encode() in p.read_bytes() for k in keys.values())]
         assert not leaks, leaks
+        # Boot writes this request synchronously, even if its detached installer
+        # happens to finish before the credential scan.
+        assert not (home / 'cache/default-plugins.rerun').exists()
         return {'pids': pids, 'requests': 4, 'concurrent_inline_keys': True, 'restart_actual_inference': True,
                 'frozen_endpoint_key': True, 'creation_retry_identity': True, 'changed_key_refused': True,
                 'durable_policy_redacted': True, 'original_config_unchanged_by_daemon': True}

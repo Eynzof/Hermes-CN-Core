@@ -85,6 +85,9 @@ def seed_offline_models_dev(home):
 @contextmanager
 def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
     seed_offline_models_dev(env.get('HERMES_HOME', home))
+    # Callers rebuild a minimal environment, losing conftest's offline policy.
+    # A detached plugin installer can outlive even a killed and reaped owner.
+    env = dict(env, HERMES_DISABLE_LAZY_INSTALLS='1')
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
     with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
         proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)

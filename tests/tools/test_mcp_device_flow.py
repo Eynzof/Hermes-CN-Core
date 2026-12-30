@@ -21,6 +21,7 @@ def test_device_login_registers_authorizes_and_persists(mode):
     polls = [row for row in tokens if row["data"]["grant_type"] != "refresh_token"]
     assert any(row["data"]["grant_type"] == "refresh_token" for row in tokens), result
     assert "Connected" in result["refresh_output"], result
+    assert not result["plugin_install_requested"]
     assert all(row["data"]["grant_type"] == DEVICE_GRANT for row in polls)
     assert all(row["data"]["resource"].endswith("/mcp") for row in polls)
     if mode == "success":
@@ -38,3 +39,4 @@ def test_device_login_failure_does_not_persist_or_disclose_credentials(mode):
     assert "Authentication failed" in result["output"], result
     assert "fixture-device-secret" not in result["output"], result
     assert "Authenticated" not in result["output"], result
+    assert not result["plugin_install_requested"]

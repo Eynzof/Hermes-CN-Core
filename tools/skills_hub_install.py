@@ -21,7 +21,7 @@ from tools.skills_guard import ScanResult, content_hash
 from tools.skills_hub_github import GitHubAuth
 from tools.skills_hub_models import (
     SkillBundle, SkillSource, _normalize_lock_install_path, _validate_bundle_rel_path,
-    _validate_install_parent_path, _validate_skill_name,
+    _validate_install_parent_path, _validate_skill_name, hub,
 )
 
 if TYPE_CHECKING:  # origin class; runtime use is via the lazy origin import
@@ -136,15 +136,14 @@ def _category_skill_dirs(directory: Path) -> list[str]:
     ]
 
 
-def _check_install_target(install_dir: Path) -> None:
+def _check_install_target(install_dir: Path, *, force: bool = False) -> None:
     """Raise ValueError when installing at ``install_dir`` would destroy other skills.
 
     - Nesting inside an existing skill dir (``--category <existing-skill>``)
       would make a later update/uninstall of the outer skill rmtree the inner one.
     - A stray regular file at the target: rmtree would raise NotADirectoryError.
-    - A category bucket (dir without SKILL.md that holds other skills) must never
-      be silently wiped; a dir that directly contains SKILL.md is an existing
-      install and stays overwritable (hub installs are lock-guarded in do_install).
+    - Category buckets and redirects are protected even with --force.
+    - Only a Hub-managed directory without a Desktop ledger can be replaced implicitly.
     """
     from tools.skills_hub import _skills_dir
     # Refuse to nest a skill inside an existing skill directory. Installing with ``--category
@@ -158,46 +157,52 @@ def _check_install_target(install_dir: Path) -> None:
             raise ValueError(f"Refusing to install into '{ancestor.name}': it is an "
                              f"existing skill directory, not a category. Choose a different category.")
         ancestor = ancestor.parent
+    if _is_path_redirect(install_dir):
+        raise ValueError(f"Unsafe install path: {install_dir}")
     if not install_dir.exists():
         return
     if not install_dir.is_dir():
         raise ValueError(f"Refusing to install: '{install_dir.name}' already exists "
                          f"and is not a directory. Remove it or choose a different skill name.")
-    # Guard against silent data loss when the install target collides with an existing category bucket (a
-    # directory that holds other skills). This was reported as GitHub issue #75983: installing a skill with
-    # --name matching an existing category directory caused rmtree to wipe all sibling skills. A directory
-    # that directly contains SKILL.md is an existing skill installation and stays overwritable
-    # (hub-installed skills are additionally guarded by the lock-file check in do_install()). But a
-    # directory that contains *other* skill directories is a category bucket and must NOT be silently
-    # deleted.
+    # A category can contain unrelated skills several levels down (#75983).
     if not (install_dir / "SKILL.md").exists():
         skill_dirs_in = _category_skill_dirs(install_dir)
         if skill_dirs_in:
             raise ValueError(f"Refusing to overwrite category directory '{install_dir}' "
                              f"which contains {len(skill_dirs_in)} skill(s): {', '.join(sorted(skill_dirs_in))}. "
                              f"Use a different --name or install into a subcategory.")
+    if force:
+        return
+    marker = install_dir / ".hermes-bundled-skill.json"
+    if marker.exists() or marker.is_symlink():
+        raise ValueError(f"Refusing to overwrite Desktop-bundled skill '{install_dir}'. "
+                         "Use --force to replace it explicitly.")
+    entry = hub().HubLockFile().get_installed(install_dir.name)
+    if not entry or _resolve_lock_install_path(entry.get("install_path", ""), install_dir.name) != install_dir:
+        raise ValueError(f"Refusing to overwrite '{install_dir}': this directory is not tracked "
+                         "by Skills Hub. Use --force to replace it explicitly.")
+
+
+def checked_install_target(skill_name: str, category: str, *, force: bool = False) -> Path:
+    """Shared preflight and final check at the destructive boundary."""
+    name = _validate_skill_name(skill_name)
+    parent = _validate_install_parent_path(category) if category else ""
+    target = _resolve_lock_install_path(f"{parent}/{name}" if parent else name, name)
+    _check_install_target(target, force=force)
+    return target
 
 
 def install_from_quarantine(
     quarantine_path: Path, skill_name: str, category: str, bundle: SkillBundle, scan_result: ScanResult,
-    scan_provenance: Optional[dict[str, Any]] = None,
+    scan_provenance: Optional[dict[str, Any]] = None, *, force: bool = False,
 ) -> Path:
     """Move a scanned skill from quarantine into the skills directory."""
     from tools.skills_hub import HubLockFile, _quarantine_dir, _skills_dir, append_audit_log
-    safe_skill_name = _validate_skill_name(skill_name)
-    safe_category = _validate_install_parent_path(category) if category else ""
     quarantine_resolved = quarantine_path.resolve()
     if not quarantine_resolved.is_relative_to(_quarantine_dir().resolve()):
         raise ValueError(f"Unsafe quarantine path: {quarantine_path}")
 
-    install_rel_path = f"{safe_category}/{safe_skill_name}" if safe_category else safe_skill_name
-    # Same validator the uninstaller uses, so a lock entry can never point at a
-    # symlink-redirected target.
-    install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
-    _check_install_target(install_dir)
-    if install_dir.exists():
-        shutil.rmtree(install_dir)
-
+    safe_skill_name = _validate_skill_name(skill_name)
     try:
         skill_size = (quarantine_path / "SKILL.md").stat().st_size
     except OSError:
@@ -220,6 +225,9 @@ def install_from_quarantine(
                 rel = entry
             raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
 
+    install_dir = checked_install_target(safe_skill_name, category, force=force)
+    if install_dir.exists():
+        shutil.rmtree(install_dir)
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(quarantine_path), str(install_dir))
     if quarantine_path.parent.resolve() != _quarantine_dir().resolve():

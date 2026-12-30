@@ -36,6 +36,7 @@ load_config = late("load_config", "hermes_cli.config")
 # Labels per hub source id (matches `hermes skills search` provenance); keep in
 # sync with create_source_router()'s source list.
 _SKILL_HUB_SOURCE_LABELS = {
+    "cn-registry": "中文社区技能库",
     "official": "Official catalog",
     "hermes-index": "Hermes Index",
     "skills-sh": "skills.sh",
@@ -81,10 +82,14 @@ def _flag(obj, attr: str) -> bool:
 
 
 def _skill_meta_to_payload(m) -> dict:
-    return {
+    payload = {
         "name": m.name, "description": m.description, "source": m.source,
         "identifier": m.identifier, "trust_level": m.trust_level, "repo": m.repo,
         "tags": list(m.tags or [])}
+    if m.source == "cn-registry":
+        for key in ("title_zh", "summary_zh", "category", "bundled", "version", "license", "stale_expired"):
+            payload[key] = m.extra[key]
+    return payload
 
 
 def _clear_skills_prompt_cache() -> None:
@@ -590,17 +595,31 @@ async def list_skills_hub_sources(profile: Optional[str] = None):
 
     def _run():
         sources = _hub_sources(profile)
+        from tools.skills_hub_cn_registry import CnRegistrySkillSource
+
+        # Include opted-in but incomplete configurations as unavailable without
+        # routing any searches to them. Bind writes to the requested profile.
+        with _config_profile_scope(profile):
+            registry = next((src for src in sources if src.source_id() == "cn-registry"), None)
+            if registry is None:
+                registry = CnRegistrySkillSource()
+                if registry.config.enabled:
+                    sources = [registry, *sources]
+            status = registry.status() if registry.config.enabled else None
+        prefer_registry = bool(status and registry.is_available())
         out = []
         index_available = False
         featured = []
         for src in sources:
             sid = src.source_id()
             entry = {"id": sid, "label": _SKILL_HUB_SOURCE_LABELS.get(sid, sid)}
+            if sid == "cn-registry" and status:
+                entry.update(status)
             # GitHub exposes a rate-limit flag; the index an availability flag.
             if sid == "github":
                 entry["rate_limited"] = _flag(src, "is_rate_limited")
             if sid == "hermes-index":
-                index_available = _flag(src, "is_available")
+                index_available = not prefer_registry and _flag(src, "is_available")
                 entry["available"] = index_available
                 # Empty-query search on the index returns featured/popular skills.
                 if index_available:
@@ -612,7 +631,8 @@ async def list_skills_hub_sources(profile: Optional[str] = None):
             out.append(entry)
         # Which sources are worth searching individually (see _API_SOURCE_IDS).
         for entry in out:
-            entry["searchable"] = not (index_available and entry["id"] in _API_SOURCE_IDS)
+            entry["searchable"] = (entry["id"] in {"cn-registry", "official"} if prefer_registry
+                                   else not (index_available and entry["id"] in _API_SOURCE_IDS))
         return {
             "sources": out, "index_available": index_available, "featured": featured,
             "installed": _installed_hub_identifiers(profile)}
@@ -626,16 +646,19 @@ async def search_skills_hub(
     q: str = "", source: str = "all", limit: int = 20, profile: Optional[str] = None):
     """Search the skill hub across all configured sources (network-bound)."""
     query = (q or "").strip()
-    if not query:
+    browse = source == "cn-registry" and not query
+    if not query and not browse:
         return {"results": [], "source_counts": {}, "timed_out": [], "installed": {}}
 
     def _run():
         from tools.skills_hub_search import parallel_search_sources
 
-        sources = _hub_sources(profile)
-        capped = min(max(limit, 1), 50)
-        all_results, source_counts, timed_out = parallel_search_sources(
-            sources, query=query, source_filter=source or "all", overall_timeout=30)
+        capped = min(max(limit, 1), 100 if browse else 50)
+        with _config_profile_scope(profile):
+            sources = _hub_sources(profile)
+            all_results, source_counts, timed_out = parallel_search_sources(
+                sources, query=query, source_filter=source or "all", overall_timeout=30,
+                per_source_limits={"cn-registry": capped})
 
         # Dedupe by identifier, preferring higher trust (mirrors unified_search).
         _rank = {"builtin": 2, "trusted": 1, "community": 0}

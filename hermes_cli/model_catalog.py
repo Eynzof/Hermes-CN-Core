@@ -11,9 +11,11 @@ CN fork: the master URL is the Hermes CN Desktop mirror, and a bundled
 from __future__ import annotations
 
 import contextvars
+import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import sysconfig
 import threading
@@ -22,6 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from hermes_cli.version_info import hermes_user_agent
 from utils import atomic_json_write
@@ -91,6 +94,30 @@ def clear_fetch_backoff() -> None:
             del _fetch_retry_after[key]
 
 
+def _valid_catalog_override(url: str) -> bool:
+    """Validate before urlsplit can discard controls. Never resolve DNS on a picker read."""
+    if not url or re.search(r"[\s\\\x00-\x1f\x7f-\x9f]|%(?![0-9a-fA-F]{2})", url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.port == 0 or parsed.netloc.endswith(":")):
+            return False
+        host = parsed.hostname.removesuffix(".").encode("idna").decode("ascii")
+    except ValueError:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        return (len(host) <= 253 and len(labels) > 1
+                and labels[-1] not in {"localhost", "local", "internal", "lan", "home", "localdomain"}
+                and not re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", labels[-1])
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                        for label in labels))
+    return address.is_global and not address.is_multicast and "%" not in host
+
+
 def _load_catalog_config() -> dict[str, Any]:
     """Load the ``model_catalog`` config block with defaults filled in."""
     try:
@@ -117,9 +144,18 @@ def _load_catalog_config() -> dict[str, Any]:
     if ttl_minutes <= 0:
         ttl_minutes = DEFAULT_TTL_MINUTES
 
+    url = str(raw.get("url") or DEFAULT_CATALOG_URL)
+    # health: allow HX002 -- Desktop launch bridge for the default mirror only. Explicit YAML always wins.
+    override = os.environ.get("HERMES_MODEL_CATALOG_URL", "")
+    fallbacks = ()
+    if url == DEFAULT_CATALOG_URL and _valid_catalog_override(override):
+        url = override
+        fallbacks = tuple(dict.fromkeys((url, DEFAULT_CATALOG_URL, *DEFAULT_CATALOG_FALLBACK_URLS)))[1:]
+
     return {
         "enabled": bool(raw.get("enabled", True)),
-        "url": str(raw.get("url") or DEFAULT_CATALOG_URL),
+        "url": url,
+        "fallback_urls": fallbacks,
         "ttl_hours": ttl_minutes / 60.0,
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {}}
 
@@ -132,7 +168,7 @@ def _cache_path() -> Path:
 
 def _fetch_manifest(url: str, timeout: float) -> dict[str, Any] | None:
     """HTTP GET the manifest URL and return a validated dict, or None on failure."""
-    proxy_env = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+    proxy_env = any(os.environ.get(name) for name in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"))
 
     def _do_fetch(use_proxy: bool = True) -> Any:
         # CN fork: retry without the proxy when the configured proxy refuses the connection.
@@ -150,10 +186,9 @@ def _fetch_manifest(url: str, timeout: float) -> dict[str, Any] | None:
         reason = getattr(exc.reason, "winerror", None) or getattr(exc.reason, "errno", None)
         if proxy_env and reason in (10061, 111, 61):  # ECONNREFUSED on Windows/Linux/macOS
             logger.warning(
-                "model catalog fetch failed because the configured proxy %s refused the connection; "
+                "model catalog fetch failed because the configured proxy refused the connection; "
                 "trying a direct fetch. If the direct fetch succeeds, consider unsetting "
                 "HTTP_PROXY/HTTPS_PROXY or checking the proxy.",
-                proxy_env,
             )
             try:
                 data = _do_fetch(use_proxy=False)
@@ -302,7 +337,7 @@ _catalog_swr_lock = threading.Lock()
 _catalog_swr_inflight: set[str] = set()
 
 
-def _spawn_catalog_swr_refresh(url: str) -> None:
+def _spawn_catalog_swr_refresh(url: str, *fallback_urls: str) -> None:
     """Refresh the catalog manifest off-thread (fire-and-forget, deduped per cache path)."""
     inflight_key = str(_cache_path())
     with _catalog_swr_lock:
@@ -312,7 +347,8 @@ def _spawn_catalog_swr_refresh(url: str) -> None:
 
     def _refresh() -> None:
         try:
-            fetched = _fetch_manifest_with_fallback(url, DEFAULT_FETCH_TIMEOUT)
+            fetched = _fetch_manifest_with_fallback(
+                url, DEFAULT_FETCH_TIMEOUT, fallback_urls or DEFAULT_CATALOG_FALLBACK_URLS)
             if fetched is not None:
                 _write_disk_cache(fetched)
         except Exception:
@@ -352,6 +388,7 @@ def get_catalog(*, force_refresh: bool = False, cache_only: bool = False) -> dic
     if not cfg["enabled"]:
         return {}
     ttl_seconds = max(0.0, cfg["ttl_hours"] * 3600.0)
+    fallbacks = cfg.get("fallback_urls", ())
     disk_data, disk_mtime = _read_disk_cache()
     now = time.time()
     disk_fresh = disk_data is not None and (now - disk_mtime) < ttl_seconds
@@ -364,7 +401,7 @@ def get_catalog(*, force_refresh: bool = False, cache_only: bool = False) -> dic
             # Stale-while-revalidate: serve the expired disk copy now and refresh off-thread so the
             # /model picker (which calls this on every open) never blocks on the manifest fetch.
             # Only a cold cache (no disk copy at all) still blocks.
-            _spawn_catalog_swr_refresh(cfg["url"])
+            _spawn_catalog_swr_refresh(cfg["url"], *fallbacks)
         return _remember(disk_data, disk_mtime)
 
     # CN fork: seed a cold cache from a bundled copy first so offline/fresh
@@ -374,16 +411,16 @@ def get_catalog(*, force_refresh: bool = False, cache_only: bool = False) -> dic
 
     if cache_only and not force_refresh:
         if not _backing_off("manifest", cfg["url"]):
-            _spawn_catalog_swr_refresh(cfg["url"])
+            _spawn_catalog_swr_refresh(cfg["url"], *fallbacks)
         if disk_data is not None:
             return _remember(disk_data, disk_mtime)
         return {}
 
     if not force_refresh and disk_data is None and _backing_off("manifest", cfg["url"]):
         return {}
-    # CN fork: the synchronous fetch walks NO fallback chain — the CN mirror is
-    # the primary source; upstream fallback URLs are only used by the SWR refresh.
-    fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT, fallback_urls=())
+    # Only a managed primary opts into synchronous failover. Existing user
+    # URLs and the default still use the upstream mirrors solely on SWR.
+    fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT, fallback_urls=fallbacks)
     _note_fetch_result("manifest", cfg["url"], fetched is not None)
     if fetched is not None:
         _write_disk_cache(fetched)

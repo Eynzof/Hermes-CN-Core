@@ -15,8 +15,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from tools.skills_hub_clawhub import ClawHubSource
+from tools.skills_hub_cn_registry import CnRegistrySkillSource
 from tools.skills_hub_github import GitHubAuth, GitHubSource, _filter_results_by_provider, _provider_filter_of
-from tools.skills_hub_models import SkillMeta, SkillSource, TRUST_RANK, _dedupe_by_trust, hub
+from tools.skills_hub_models import SkillMeta, SkillSource, TRUST_RANK, _dedupe_by_trust, _matches_query, hub
 from tools.skills_hub_official import HermesIndexSource, OptionalSkillSource
 from tools.skills_hub_skillssh import SkillsShSource
 from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, WellKnownSkillSource
@@ -101,8 +102,10 @@ def create_source_router(auth: Optional[GitHubAuth] = None) -> list[SkillSource]
     from tools.skills_hub import TapsManager
     if auth is None:
         auth = GitHubAuth()
+    registry = CnRegistrySkillSource()
     return [
-        OptionalSkillSource(auth=auth),   # official optional skills (highest priority)
+        *([registry] if registry.configured else []),
+        OptionalSkillSource(auth=auth),
         HermesIndexSource(auth=auth),     # centralized index (search + resolved install paths)
         SkillsShSource(auth=auth),
         WellKnownSkillSource(),
@@ -115,10 +118,15 @@ def create_source_router(auth: Optional[GitHubAuth] = None) -> list[SkillSource]
 
 
 def _search_one_source(
-    src: SkillSource, query: str, limit: int, provider_filter: str = "",
+    src: SkillSource, query: str, limit: int, provider_filter: str = "", local_official: bool = False,
 ) -> tuple[str, list[SkillMeta]]:
     """Search a single source.  Runs in a thread for parallelism."""
     try:
+        # OptionalSkillSource.search fills short result sets from GitHub. The
+        # registry fast path only needs the already bundled catalog.
+        if local_official and isinstance(src, OptionalSkillSource):
+            matches = [m for m in src.list_local() if _matches_query(query.lower(), m.name, m.description, m.tags)]
+            return src.source_id(), matches[:limit]
         # These sources mix providers in one catalog. Narrow before their top-N
         # cut so another provider cannot crowd every requested match out.
         if provider_filter and isinstance(src, (HermesIndexSource, GitHubSource)):
@@ -135,9 +143,16 @@ def _select_active_sources(sources: list[SkillSource], source_filter: str) -> li
     A provider filter (nvidia/openai/...) is not a source id — the data lives
     in the index/github source under ``extra.provider`` — so it selects like
     "all". Mixed-provider sources narrow before their top-N cut; the walker
-    cuts every source's results. "official" is always queried alongside an
-    explicit source filter.
+    cuts every source's results. An explicit registry query is scoped to that
+    registry. Legacy explicit sources still include "official".
     """
+    if source_filter == "cn-registry":
+        return [src for src in sources if src.source_id() == "cn-registry"]
+    # Check this before the lazy hermes-index availability probe (network I/O).
+    if source_filter == "all" and any(
+        isinstance(src, CnRegistrySkillSource) and src.is_available() for src in sources
+    ):
+        return [src for src in sources if src.source_id() in {"cn-registry", "official"}]
     effective = "all" if _provider_filter_of(source_filter) else source_filter
     index_available = effective == "all" and any(
         src.source_id() == "hermes-index" and getattr(src, "is_available", False) for src in sources
@@ -145,6 +160,8 @@ def _select_active_sources(sources: list[SkillSource], source_filter: str) -> li
     active: list[SkillSource] = []
     for src in sources:
         sid = src.source_id()
+        if sid == "cn-registry" and source_filter != "all":
+            continue
         if effective != "all" and sid != effective and sid != "official":
             continue
         if index_available and sid in _API_SOURCE_IDS:
@@ -176,7 +193,7 @@ def _index_miss_fallback_sources(
 def _fan_out(
     active: list[SkillSource], query: str, per_source_limits: dict[str, int], provider_filter: str,
     deadline: float, on_source_done: Optional[Any], all_results: list[SkillMeta],
-    source_counts: dict[str, int], timed_out_ids: list[str],
+    source_counts: dict[str, int], timed_out_ids: list[str], *, local_official: bool = False,
 ) -> None:
     """Query ``active`` in parallel until ``deadline`` (monotonic), merging into the accumulators."""
     from concurrent.futures import as_completed
@@ -192,7 +209,7 @@ def _fan_out(
     pool = DaemonThreadPoolExecutor(max_workers=min(len(active), 8))
     futures = {
         pool.submit(
-            _search_one_source, src, query, per_source_limits.get(src.source_id(), 50), provider_filter,
+            _search_one_source, src, query, per_source_limits.get(src.source_id(), 50), provider_filter, local_official,
         ): src.source_id()
         for src in active
     }
@@ -248,13 +265,17 @@ def parallel_search_sources(
         return all_results, source_counts, timed_out_ids
 
     deadline = time.monotonic() + overall_timeout
+    active_ids = {src.source_id() for src in active}
     _fan_out(active, query, per_source_limits, provider_filter, deadline, on_source_done,
-             all_results, source_counts, timed_out_ids)
+             all_results, source_counts, timed_out_ids,
+             local_official="cn-registry" in active_ids and "hermes-index" not in active_ids)
     fallback = _index_miss_fallback_sources(sources, active, query, source_counts, provider_filter)
     if fallback:
         fallback_deadline = min(deadline, time.monotonic() + _INDEX_MISS_FALLBACK_BUDGET)
         _fan_out(fallback, query, per_source_limits, provider_filter, fallback_deadline, on_source_done,
                  all_results, source_counts, timed_out_ids)
+    if "cn-registry" in active_ids:
+        all_results.sort(key=lambda meta: meta.source != "cn-registry")
     return all_results, source_counts, timed_out_ids
 
 

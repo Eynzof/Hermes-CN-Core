@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import orjson
 import logging
+from agent.web_search_provider import web_httpx_options
 from agent.re_compat import re
 from typing import Any, Dict, List, Optional
 
@@ -138,7 +139,8 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
         resp = None
         for attempt in range(2):
             try:
-                resp = httpx.post(f"{base_url}/responses", headers=headers, json=payload, timeout=timeout)
+                url = f"{base_url}/responses"
+                resp = httpx.post(url, headers=headers, json=payload, timeout=timeout, **web_httpx_options(url))
                 resp.raise_for_status()
                 break
             except httpx.HTTPStatusError as exc:

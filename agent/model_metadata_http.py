@@ -25,6 +25,12 @@ def resolve_verify(base_url: str = ""):
     )
 
 
+def routing(url: str) -> dict:
+    from agent.httpx_clients import proxy_for_base_url
+
+    return {"proxy": proxy_for_base_url(url), "trust_env": False}
+
+
 @contextmanager
 def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     import httpx
@@ -43,8 +49,13 @@ def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     if isinstance(timeout, tuple):
         connect, read = timeout
         timeout = httpx.Timeout(read, connect=connect)
+    from agent.httpx_clients import routed_transport
+    from agent.network_proxy import current_policy
+
+    verify = resolve_verify() if verify is None else verify
     with httpx.Client(
-        verify=resolve_verify() if verify is None else verify,
+        verify=verify, trust_env=False,
+        transport=routed_transport(httpx, current_policy(), model=True, verify=verify),
         timeout=timeout,
         follow_redirects=True,
         event_hooks={"request": [scope_credentials]},

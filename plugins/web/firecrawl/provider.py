@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from agent.web_search_provider import use_managed_web_transport, web_httpx_options
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -109,15 +110,18 @@ def _use_keyless_ring(capability: Optional[str] = None) -> bool:
     return use_keyless("firecrawl", "")
 
 
-class _KeylessFirecrawlClient:
-    """Minimal REST client for Firecrawl's keyless cloud mode; duck-types the SDK's
-    ``search`` / ``scrape`` and never sends an Authorization header."""
+class _FirecrawlRestClient:
+    """SDK-compatible search/scrape for keyless and explicitly routed requests."""
 
-    def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL):
+    def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL, api_key: str = ""):
         self.api_url = api_url.rstrip("/")
+        self.headers = {"Content-Type": "application/json"}
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = httpx.post(f"{self.api_url}{path}", json=payload, headers={"Content-Type": "application/json"}, timeout=60.0)
+        url = f"{self.api_url}{path}"
+        response = httpx.post(url, json=payload, headers=self.headers, timeout=60.0, **web_httpx_options(url))
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -132,6 +136,13 @@ class _KeylessFirecrawlClient:
         if timeout is not None:
             payload["timeout"] = timeout
         return self._post("/v2/scrape", payload)
+
+
+class _KeylessFirecrawlClient(_FirecrawlRestClient):
+    """Keyless ring never accepts or forwards an API key."""
+
+    def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL):
+        super().__init__(api_url)
 
 
 def _get_firecrawl_gateway_url() -> str:
@@ -213,6 +224,8 @@ def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
         logger.error("Firecrawl client initialization failed: %s", log)
         raise ValueError(message())
     client_mode, kwargs, client_config = resolved
+    if use_managed_web_transport():
+        return _FirecrawlRestClient(**kwargs)
     cached = getattr(wt, "_firecrawl_client", None)
     if cached is not None and getattr(wt, "_firecrawl_client_config", None) == client_config:
         return cached

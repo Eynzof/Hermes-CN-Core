@@ -47,8 +47,8 @@ if _bootstrap_root not in sys.path:
 from hermes_cli import _startup_fast
 import itertools
 
-# A literal ``~``/``$VAR`` in HERMES_HOME (fish, or any quoted value) must become absolute
-# before the first reader — otherwise it resolves against cwd and scaffolds <cwd>/~/.hermes.
+if __name__ == "__main__":
+    _startup_fast.dispatch_frozen_worker(sys.argv[1:])
 _startup_fast.normalize_hermes_home_env()
 
 # Startup-liveness watchdog: for gateway runs, arm BEFORE the heavy import

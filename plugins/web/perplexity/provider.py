@@ -37,6 +37,7 @@ Use Firecrawl / Exa / Parallel when a verbatim full-page dump is required.
 from __future__ import annotations
 
 import logging
+from agent.web_search_provider import web_httpx_options
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
@@ -113,6 +114,7 @@ def _perplexity_request(endpoint: str, payload: dict[str, Any], gateway=None) ->
             "Content-Type": "application/json",
             **headers,
         },
+        **web_httpx_options(url),
     )
     if response.status_code >= 400:
         body = (response.text or "").strip()

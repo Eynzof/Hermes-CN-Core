@@ -11,6 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
+import sys
 import orjson
 from unittest.mock import MagicMock, patch
 
@@ -208,7 +209,8 @@ class TestCheckWebApiKey:
         monkeypatch.delenv("XAI_API_KEY", raising=False)
         monkeypatch.setattr(web_tools, "_is_tool_gateway_ready", lambda: False)
         monkeypatch.setattr(web_tools, "check_firecrawl_api_key", lambda: False)
-        monkeypatch.setattr(web_tools, "_ddgs_package_importable", lambda: False)
+        # Also simulate absence in the plugin registry in cn-desktop environments.
+        monkeypatch.setitem(sys.modules, "ddgs", None)
         monkeypatch.setattr("tools.xai_http.has_xai_credentials", lambda: False)
         # Disable the keyless free tier — with it on, zero credentials still
         # resolves (Parallel/Exa anonymous MCP; see test_web_keyless_fallback.py).

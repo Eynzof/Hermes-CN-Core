@@ -20,6 +20,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+
+from hermes_cli.urllib_security import open_local_url
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -302,7 +304,7 @@ def _router_request(endpoint: dict[str, Any], path: str, *, timeout: float, payl
         data = json.dumps(payload).encode()
     req = urllib.request.Request(endpoint["base_url"].rsplit("/v1", 1)[0] + path, data=data, headers=headers,
                                  method="POST" if payload is not None else None)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with open_local_url(req, timeout=timeout) as r:
         return None if payload is not None else json.loads(r.read())
 
 

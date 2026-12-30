@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import orjson
 import logging
+from agent.web_search_provider import web_request
 import time
 from datetime import date, datetime, timezone, UTC
 from typing import Any, Dict, List, Optional, Tuple
@@ -168,7 +169,7 @@ def _post_with_retries(url: str, headers: dict[str, str], payload: dict[str, Any
     max_retries = _get_x_search_int("retries", DEFAULT_X_SEARCH_RETRIES, 0)
     for attempt in range(max_retries + 1):
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            response = web_request("post", url, headers=headers, json=payload, timeout=timeout_seconds)
             response.raise_for_status()
             return response
         except requests.HTTPError as e:

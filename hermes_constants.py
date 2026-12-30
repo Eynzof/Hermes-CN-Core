@@ -994,7 +994,12 @@ def socket_safe_tmpdir() -> str:
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME"})
+# Desktop's per-process snapshot is never a user-configurable dotenv setting.
+MANAGED_PROXY_KEYS = frozenset({
+    "HERMES_MANAGED_PROXY_MODE", "HERMES_MANAGED_PROXY_URL",
+    "HERMES_MANAGED_PROXY_BYPASS", "HERMES_MANAGED_PROXY_VERSION",
+})
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME"}) | MANAGED_PROXY_KEYS
 
 
 def is_launch_only_env_key(name: str) -> bool:

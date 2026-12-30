@@ -65,6 +65,22 @@ def _mcp_proxy_mounts(httpx_mod, url: str, ssl_verify, client_cert, server_name:
     the same wire-body cap as the direct one. A proxy the installed httpx cannot build (e.g.
     ``socks://`` without socksio) raises here and surfaces as this server's connect error.
     """
+    from agent.network_proxy import current_policy, managed_launch
+
+    if managed_launch():
+        from agent.httpx_clients import routed_transport
+        from hermes_cli.urllib_security import url_origin
+        from tools.url_safety import SSRFConnectionBlocked, is_always_blocked_url, is_safe_url
+
+        def validate(target):
+            # Explicitly configured local MCP services are allowed. Redirects
+            # and SSE endpoints on any other origin must pass the full check.
+            if is_always_blocked_url(target) or (url_origin(target) != url_origin(url) and not is_safe_url(target)):
+                raise SSRFConnectionBlocked("Blocked MCP destination")
+
+        transport = routed_transport(httpx_mod, current_policy(), async_mode=True, verify=ssl_verify,
+                                     validate=validate, **_present(cert=client_cert))
+        return {"all://": _make_mcp_body_cap_transport(httpx_mod, transport)}
     host = urllib.parse.urlsplit(url).hostname or ""
     if not host or is_loopback_host(host) or should_bypass_proxy(url) or urllib.request.proxy_bypass(host):
         return None
@@ -479,7 +495,7 @@ class MCPServerTransportMixin:
             configured_header_names={key.lower() for key in probe_headers})
         try:
             async with _build_client(
-                    follow_redirects=True, timeout=_httpx.Timeout(timeout), transport=probe_transport,
+                    trust_env=False, follow_redirects=True, timeout=_httpx.Timeout(timeout), transport=probe_transport,
                     **_present(mounts=_mcp_proxy_mounts(_httpx, url, ssl_verify, client_cert, self.name))) as client:
                 resp = await client.head(url, headers=probe_headers)  # cheapest; GET on 405/501
                 if resp.status_code in (405, 501):
@@ -566,7 +582,7 @@ class MCPServerTransportMixin:
         def _sse_client_factory(headers=None, timeout=None, auth=None):
             inner_transport = _httpx_mod.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))
             return _httpx_mod.AsyncClient(
-                follow_redirects=True,
+                follow_redirects=True, trust_env=False,
                 timeout=timeout if timeout is not None else _httpx_mod.Timeout(30.0, read=300.0),
                 transport=_make_mcp_body_cap_transport(_httpx_mod, inner_transport),
                 **_present(mounts=_mcp_proxy_mounts(_httpx_mod, url, ssl_verify, client_cert, self.name),
@@ -594,7 +610,7 @@ class MCPServerTransportMixin:
         # verify/cert live on the inner transport: a custom transport= makes client-level TLS kwargs
         # inert — and suppresses httpx's own proxy auto-detection, hence the explicit mounts=.
         inner_transport = httpx.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))
-        client_kwargs: dict = {"follow_redirects": True, "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
+        client_kwargs: dict = {"follow_redirects": True, "trust_env": False, "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
                                **({"headers": headers} if headers else {}),
                                "event_hooks": {"response": [_make_http_rejection_recorder(self._http_rejection)]},
                                "transport": _make_mcp_body_cap_transport(httpx, inner_transport),

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import logging
+from agent.web_search_provider import web_httpx_options
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -44,7 +45,7 @@ def _tavily_request(endpoint: str, payload: dict[str, Any], *, api_key: Optional
     base_url = provider_env("TAVILY_BASE_URL") or "https://api.tavily.com"
     url = f"{base_url}/{endpoint.lstrip('/')}"
     logger.info("Tavily %s request to %s", endpoint, url)
-    response = httpx.post(url, json=payload, timeout=60, headers=_tavily_headers(api_key))
+    response = httpx.post(url, json=payload, timeout=60, headers=_tavily_headers(api_key), **web_httpx_options(url))
     if response.status_code >= 400:
         raise ValueError(http_status_detail(response))
     return response.json()

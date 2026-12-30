@@ -114,7 +114,8 @@ def _spawn_worker(env: dict[str, str]) -> subprocess.Popen:
     # stdin/stdout/stderr stay explicit keyword args so scripts/check_subprocess_stdin.py sees them
     # (TUI gateway inherits stdin). stderr=DEVNULL: a chatty child would deadlock a stdout-only drain.
     return subprocess.Popen(
-        [sys.executable, worker_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        [sys.executable, "__ddgs-worker" if getattr(sys, "frozen", False) else worker_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=env, text=True, encoding="utf-8", errors="replace", **extra_kwargs,
     )
 
@@ -145,9 +146,10 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
     Raises ``TimeoutError``, ``_SearchInterrupted``, or ``RuntimeError``."""
     from tools.interrupt import is_interrupted  # lazy: keep plugin import light
     from tools.environments.local import _sanitize_subprocess_env
+    from agent.web_search_provider import web_worker_env
     global _last_worker_proc
     request: dict[str, Any] = {"query": query, "safe_limit": safe_limit}
-    env = _sanitize_subprocess_env(dict(os.environ))
+    env = web_worker_env(_sanitize_subprocess_env(dict(os.environ)))
     if _test_hook:
         request["test_hook"] = _test_hook
         env["HERMES_DDGS_ALLOW_TEST_HOOKS"] = "1"

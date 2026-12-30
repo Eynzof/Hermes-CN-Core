@@ -591,7 +591,7 @@ def ollama_model_supports_thinking(
     """Tri-state: True if an Ollama (Cloud or local) model advertises ``thinking`` in native
     ``/api/show`` ``capabilities`` (authoritative; OpenAI-compat ``/v1/models`` omits it), False
     when the probe succeeded without it, None when it failed (caller treats as "don't emit")."""
-    import httpx
+    from agent.httpx_clients import build_httpx_client
 
     server_url = (base_url or "").strip().rstrip("/")
     server_url = server_url.removesuffix("/v1")
@@ -602,7 +602,7 @@ def ollama_model_supports_thinking(
     from agent.command_token_source import materialize_probe_api_key
     token = materialize_probe_api_key(api_key)
     try:
-        with httpx.Client(timeout=timeout, headers={"Authorization": f"Bearer {token}"} if token else {}) as client:
+        with build_httpx_client(base_url=server_url, timeout=timeout, headers={"Authorization": f"Bearer {token}"} if token else {}) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             if resp.status_code != 200:
                 return None

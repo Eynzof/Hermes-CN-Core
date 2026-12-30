@@ -8,15 +8,16 @@ keeps session startup from paying that certificate-load cost repeatedly.
 from __future__ import annotations
 
 
+import asyncio
 import os
 import ssl
-import urllib.request
+import threading
 from functools import lru_cache
 from typing import Iterable
 
 import certifi
 
-from utils import base_url_hostname, normalize_proxy_env_vars, normalize_proxy_url
+from agent.network_proxy import current_policy, managed_launch
 
 
 _CA_FILE_ENV_VARS = (
@@ -62,36 +63,10 @@ def get_shared_ssl_context() -> ssl.SSLContext:
     return _shared_ssl_context(cafile, capath)
 
 
-def _proxy_from_env() -> str | None:
-    for key in (
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "all_proxy",
-    ):
-        normalized = normalize_proxy_url(os.getenv(key, ""))
-        if normalized:
-            return normalized
-    return None
-
-
 def proxy_for_base_url(base_url: str | None) -> str | None:
-    """Return the env proxy unless NO_PROXY excludes ``base_url``."""
+    from agent.process_bootstrap import _get_proxy_for_base_url
 
-    proxy = _proxy_from_env()
-    if not proxy or not base_url:
-        return proxy
-    host = base_url_hostname(base_url)
-    if not host:
-        return proxy
-    try:
-        if urllib.request.proxy_bypass_environment(host):
-            return None
-    except Exception:
-        pass
-    return proxy
+    return _get_proxy_for_base_url(base_url)
 
 
 def keepalive_socket_options() -> list[tuple]:
@@ -143,7 +118,6 @@ def build_httpx_client(
 
     import httpx
 
-    normalize_proxy_env_vars()
     if verify is None or verify is True:
         verify = get_shared_ssl_context()
     kwargs = {"verify": verify}
@@ -151,28 +125,80 @@ def build_httpx_client(
         kwargs["timeout"] = timeout
     if headers is not None:
         kwargs["headers"] = headers
-    if socket_options is not None:
+    kwargs["trust_env"] = False
+    if not base_url or managed_launch():
+        kwargs["transport"] = routed_transport(httpx, current_policy(), model=True,
+                                               verify=verify, socket_options=socket_options)
+    else:
         kwargs["transport"] = httpx.HTTPTransport(
-            verify=verify,
-            socket_options=socket_options,
+            verify=verify, socket_options=socket_options, proxy=proxy_for_base_url(base_url),
         )
-        proxy = proxy_for_base_url(base_url)
-        if proxy:
-            kwargs["proxy"] = proxy
     return httpx.Client(**kwargs)
 
 
 def build_openai_http_client():
     """Build an OpenAI SDK default client with cached certificate state."""
 
+    import httpx
     from openai import DefaultHttpxClient
 
-    return DefaultHttpxClient(verify=get_shared_ssl_context())
+    transport = routed_transport(httpx, current_policy(), model=True, async_mode=False,
+                                 verify=get_shared_ssl_context())
+    return DefaultHttpxClient(transport=transport, trust_env=False)
 
 
 def build_openai_async_http_client():
     """Build an OpenAI SDK async default client with cached certificate state."""
 
+    import httpx
     from openai import DefaultAsyncHttpxClient
 
-    return DefaultAsyncHttpxClient(verify=get_shared_ssl_context())
+    transport = routed_transport(httpx, current_policy(), model=True, async_mode=True,
+                                 verify=get_shared_ssl_context())
+    return DefaultAsyncHttpxClient(transport=transport, trust_env=False)
+
+
+def routed_transport(httpx_mod, policy, *, async_mode=False, model=False, validate=None,
+                     direct=None, **options):
+    """Choose again on each hop, even when no SDK base URL was supplied.
+
+    Own the transports for this client alone. The optional direct transport can
+    carry a connect-time DNS guard; validate also checks URLs before proxy use.
+    """
+    factory = httpx_mod.AsyncHTTPTransport if async_mode else httpx_mod.HTTPTransport
+    transports = {None: direct if direct is not None else factory(**options)}
+    lock = threading.Lock()
+
+    def select(request):
+        # A bad ambient proxy or a missing optional SOCKS transport must never
+        # prevent a direct local request. Build only the selected pool.
+        address = policy.proxy_for(str(request.url), model=model)
+        with lock:
+            if address not in transports:
+                transports[address] = factory(proxy=address, **options)
+            return transports[address]
+
+    if async_mode:
+        class AsyncRouter(httpx_mod.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                if validate:
+                    await asyncio.to_thread(validate, str(request.url))
+                return await select(request).handle_async_request(request)
+
+            async def aclose(self):
+                for transport in transports.values():
+                    await transport.aclose()
+
+        return AsyncRouter()
+
+    class Router(httpx_mod.BaseTransport):
+        def handle_request(self, request):
+            if validate:
+                validate(str(request.url))
+            return select(request).handle_request(request)
+
+        def close(self):
+            for transport in transports.values():
+                transport.close()
+
+    return Router()

@@ -36,7 +36,7 @@ def test_operator_no_proxy_wildcard_is_left_alone():
     assert add_loopback_no_proxy({"NO_PROXY": "*"}) == {"NO_PROXY": "*"}
 
 
-NO_PROXIES = {"proxies": {"http": None, "https": None}}
+NO_PROXIES = {"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False}
 
 
 @pytest.mark.parametrize("url, expected, http_expected", [

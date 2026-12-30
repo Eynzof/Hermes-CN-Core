@@ -162,6 +162,20 @@ def launch_dotenv_keys() -> frozenset[str]:
     return frozenset(_LOADED_DOTENV_KEYS)
 
 
+def proxy_env_sources() -> dict[str, str]:
+    """Names, never values. Only attribute writes still in force after the managed layer.
+
+    Read lazily: the gateway can replay an update or reload dotenv more than once.
+    A project fallback skipped because a key existed is not a user override.
+    """
+    with _DOTENV_LOCK:
+        return {
+            key: "admin" if key in _MANAGED_DOTENV_KEYS else "dotenv"
+            for key, (_, published, _) in _DOTENV_PUBLISHED.items()
+            if key.upper().endswith("_PROXY") and os.environ.get(key) == published
+        }
+
+
 def dotenv_published_values(name: str) -> frozenset[str]:
     """The values dotenv loads in this process last wrote to ``name``, its name matched case-insensitively:
     on Windows ``https_proxy`` in a .env and an inherited ``HTTPS_PROXY`` are one environment variable."""

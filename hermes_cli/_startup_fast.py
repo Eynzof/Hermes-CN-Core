@@ -30,6 +30,7 @@ import sys
 __all__ = [
     "active_profile_may_override_home",
     "container_mode_may_be_active",
+    "dispatch_frozen_worker",
     "ensure_project_root_on_path",
     "is_container_startup_environment",
     "is_desktop_ssh_backend_argv",
@@ -41,6 +42,19 @@ __all__ = [
     "read_openai_version",
     "try_fast_version",
 ]
+
+
+def dispatch_frozen_worker(argv: list[str]) -> None:
+    """PyInstaller is the CLI. Run only the shipped worker, before dotenv reload."""
+    if not getattr(sys, "frozen", False) or argv[:1] != ["__ddgs-worker"]:
+        return
+    if len(argv) != 1:
+        raise SystemExit(2)
+    import runpy
+
+    worker = os.path.join(sys._MEIPASS, "plugins", "web", "ddgs", "_search_worker.py")
+    runpy.run_path(worker, run_name="__main__")
+    raise SystemExit(0)
 
 
 def _read_text(path: str) -> str | None:

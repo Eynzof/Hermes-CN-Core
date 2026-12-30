@@ -948,12 +948,12 @@ def _get_dashboard_plugins(force_rescan: bool = False) -> list:
     return _dashboard_plugins_cache
 
 
-# Router mounting. ORDER IS ROUTE-MATCHING ORDER: literal paths must land before
-# templated siblings (e.g. /api/sessions/bulk-delete before /api/sessions/{id}).
+# Route order matters: literal paths must precede templated siblings.
 from hermes_cli.web_routers import (
     files as _files_routes,
     git as _git_routes,
     local_models as _local_models_routes,
+    network_proxy as _network_proxy_routes,
     status as _status_routes,
     actions as _actions_routes,
     audio as _audio_routes,
@@ -985,7 +985,6 @@ from hermes_cli.web_routers import (
     webapp_relay_proxy as _webapp_relay_proxy_routes,
     peer as _peer_routes,
 )
-
 import hermes_cli.web_routers.desktop_plugins as _desktop_plugin_routes
 import hermes_cli.web_routers.uploads as _upload_routes
 from fastapi import Depends as _Depends
@@ -997,6 +996,7 @@ app.include_router(_upload_routes.router, dependencies=[_Depends(_route_on("brow
 app.include_router(_desktop_plugin_routes.router, dependencies=[_Depends(_route_on("desktop_plugins"))])
 app.include_router(_git_routes.router)
 app.include_router(_local_models_routes.router)
+app.include_router(_network_proxy_routes.router)
 app.include_router(_status_routes.router)
 app.include_router(_actions_routes.router)
 app.include_router(_audio_routes.router)

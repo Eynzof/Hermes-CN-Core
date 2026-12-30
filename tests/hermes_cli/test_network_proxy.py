@@ -1,0 +1,115 @@
+"""Only authenticated, fixed-target, credential-free, bounded network probes."""
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from tests.agent.network_proxy_fixtures import isolate, listener
+
+ROOT = "/api/network-proxy"
+
+
+@pytest.fixture
+def client(monkeypatch):
+    from hermes_cli.web_server import _SESSION_HEADER_NAME, _SESSION_TOKEN, app
+
+    isolate(monkeypatch)
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_VERSION", "17")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "socks5h://example.invalid:12")
+    api = TestClient(app)
+    api.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
+    yield api
+    api.close()
+
+
+def test_gate_and_rejected_input(client):
+    api = TestClient(client.app)
+    assert api.get(ROOT + "/status").status_code in (401, 403)
+    assert api.post(ROOT + "/probe", json={"target": "xai"}).status_code in (401, 403)
+    for bad in ({"url": "sensitive"}, {"target": "https://sensitive/"},
+                {"target": "duckduckgo", "extra": "sensitive"}, {"target": []}):
+        response = client.post(ROOT + "/probe", json=bad)
+        assert response.status_code in (400, 422)
+        assert "sensitive" not in response.text
+
+
+def test_status_and_blocked_secret(client, monkeypatch):
+    response = client.get(ROOT + "/status")
+    assert response.status_code == 200 and "example.invalid" not in response.text
+    result = response.json()
+    assert result["managedVersion"] == "17" and result["mode"] == "manual"
+    assert result["loopbackEnforced"] and result["effectiveScheme"] == "socks5h"
+    assert result["stackCapabilities"]["aiohttp"] == []
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "http://test:sensitive@127.0.0.1:9")
+    response = client.get(ROOT + "/status")
+    assert "sensitive" not in response.text and "127.0" not in response.text
+    assert response.json()["conflicts"] == [{"key": "HERMES_MANAGED_PROXY_URL", "source": "security"}]
+    blocked = client.post(ROOT + "/probe", json={"target": "duckduckgo"}).json()
+    assert blocked["status"] == "conflict_blocked" and blocked["route"] == "none"
+
+
+def test_real_connect_without_credentials(client, monkeypatch):
+    with listener(407) as (port, requests):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"http://127.0.0.1:{port}")
+        result = client.post(ROOT + "/probe", json={"target": "xai"}).json()
+        assert result["status"] == "proxy_auth_required"
+        assert result["elapsedMs"] >= 0 and result["route"] == "proxy"
+        assert requests == [("api.x.ai:443", None)]
+
+
+@pytest.mark.parametrize(("code", "status"), [(200, "ok"), (403, "target_responded_auth_or_limit"),
+                                             (429, "target_responded_auth_or_limit"), (302, "ok")])
+def test_fixed_target_does_not_follow(client, monkeypatch, code, status):
+    calls = []
+
+    async def fake(self, request):
+        calls.append(str(request.url))
+        assert not {"authorization", "cookie", "proxy-authorization"}.intersection(request.headers)
+        assert request.extensions["timeout"]["connect"] == 3
+        return httpx.Response(code, headers={"Location": "https://blocked.invalid"}, content=b"sensitive")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake)
+    response = client.post(ROOT + "/probe", json={"target": "duckduckgo"})
+    assert "sensitive" not in response.text
+    result = response.json()
+    assert result["status"] == status and result["httpStatus"] == code
+    assert calls == ["https://duckduckgo.com/"]
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_BYPASS", "duckduckgo.com")
+    assert client.post(ROOT + "/probe", json={"target": "duckduckgo"}).json()["status"] == "bypassed_direct"
+
+
+def test_frozen_dispatch_has_no_script_argument(monkeypatch, tmp_path):
+    import io
+    import sys
+    from pathlib import Path
+    from hermes_cli._startup_fast import dispatch_frozen_worker
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(Path(__file__).resolve().parents[2]), raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"test_hook":"empty"}'))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setenv("HERMES_DDGS_ALLOW_TEST_HOOKS", "1")
+    with pytest.raises(SystemExit) as rejected:
+        dispatch_frozen_worker(["__ddgs-worker", str(tmp_path / "outside.py")])
+    assert rejected.value.code == 2
+    with pytest.raises(SystemExit) as completed:
+        dispatch_frozen_worker(["__ddgs-worker"])
+    assert completed.value.code == 0
+    assert '"ok": true' in sys.stdout.getvalue()
+
+
+@pytest.mark.parametrize(("exc", "status"), [
+    (httpx.ConnectTimeout("private"), "timeout"),
+    (httpx.ConnectError("private"), "proxy_unreachable"),
+    (httpx.ConnectError("CERTIFICATE_VERIFY_FAILED private"), "tls_error"),
+    (httpx.RemoteProtocolError("private"), "protocol_mismatch"),
+])
+def test_safe_failure_stages(client, monkeypatch, exc, status):
+    async def fail(self, request):
+        raise exc
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
+    response = client.post(ROOT + "/probe", json={"target": "xai"})
+    assert response.json()["status"] == status
+    assert "private" not in response.text and "example.invalid" not in response.text

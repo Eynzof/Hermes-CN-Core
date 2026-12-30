@@ -89,6 +89,15 @@ def test_bad_profile_never_falls_back(home):
     assert not result.stdout or json.loads(result.stdout)["ok"] is False
 
 
+def test_legacy_tools_mode_points_to_plugin_on_stderr_only(home):
+    """The early dispatcher must reject legacy plugin clients, even with --allow-ask."""
+    result = subprocess.run(_command("--allow-ask", "--tools"), stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=20, check=False)
+    assert result.returncode == 2 and result.stdout == b""
+    assert b"hermes mcp-serve" in result.stderr and b"plugins install mcp-serve" in result.stderr
+    assert not (home / "plugins" / "mcp-serve").exists()
+
+
 # Only the one-shot chat child is replaced. Everything up to subprocess.run, including
 # argparse, profile selection, SDK dispatch and the stdio transport, runs in the server.
 _FAKE_CHILD = """

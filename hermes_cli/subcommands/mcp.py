@@ -8,6 +8,15 @@ import sys
 from typing import Callable
 
 
+class _LegacyServeTools(argparse.Action):
+    """Keep the original plugin's --tools clients from launching a different server."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from hermes_cli.left_core_migration import moved_command_hint
+
+        parser.error("--tools requires the legacy plugin. " + moved_command_hint("hermes mcp", "serve"))
+
+
 def serve_early(argv: list[str]) -> int:
     """Use the same parser and dispatch before the general CLI opens logs or maintains the home."""
     with contextlib.redirect_stdout(sys.stderr):
@@ -42,6 +51,7 @@ def build_mcp_parser(subparsers, *, cmd_mcp: Callable) -> None:
                         help="Allow clients to run agent tasks as this profile")
     serve.add_argument("--check", action="store_true", help="Print offline diagnostics as JSON and exit")
     serve.add_argument("--name", default="hermes", help="MCP server name")
+    serve.add_argument("--tools", action=_LegacyServeTools, nargs=0, help=argparse.SUPPRESS)
 
     mcp_add_p = mcp_sub.add_parser("add", help="Add an MCP server")
     mcp_add_p.add_argument("name", help="Server name (used as config key)")

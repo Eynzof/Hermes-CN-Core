@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from agent.web_search_provider import web_request
 import re
 import threading
 import uuid
@@ -200,7 +201,7 @@ def mcp_call(url: str, tool: str, arguments: dict[str, Any], timeout: int = _TIM
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "hermes-agent"}
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        response = web_request("post", url, json=payload, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
         raise KeylessMCPError(f"request failed: {exc}") from exc
     if response.status_code >= 400:
@@ -322,11 +323,10 @@ def firecrawl_extract_keyless(urls: list[str]) -> list[dict[str, Any]]:
 # --- Keenable keyless (api.keenable.ai public endpoints) ----------------------
 def _keenable_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     """Call a Keenable public endpoint with the mandatory X-Keenable-Title app id."""
-    import requests
     headers = {"X-Keenable-Title": _KEENABLE_TITLE}
     if method == "post":
         headers["Content-Type"] = "application/json"
-    response = getattr(requests, method)(f"{KEENABLE_API_URL}{path}", headers=headers, timeout=_TIMEOUT_SECONDS, **kwargs)
+    response = web_request(method, f"{KEENABLE_API_URL}{path}", headers=headers, timeout=_TIMEOUT_SECONDS, **kwargs)
     if response.status_code >= 400:
         body = _response_text(response).strip()
         raise KeylessMCPError(keenable_origin_error(response.status_code, body) or f"HTTP {response.status_code}: {body[:300]}")

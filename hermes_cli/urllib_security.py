@@ -77,6 +77,44 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def open_local_url(request, *, timeout: float, ssl_context=None):
+    """Private runtime/management calls must neither inherit proxies nor redirect."""
+    handlers = [urllib.request.ProxyHandler({}), NoRedirectHandler()]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+
+
+def open_model_catalog_url(req: urllib.request.Request, *, timeout: float, ssl_context=None):
+    from agent.network_proxy import local_model_url
+
+    if not local_model_url(req.full_url):
+        return open_credentialed_url(req, timeout=timeout, ssl_context=ssl_context)
+
+    # Catalog redirects between local endpoints are supported, with the
+    # existing cross-origin header allowlist. Runtime control never redirects.
+    def local_opener(redirect):
+        handlers = [urllib.request.ProxyHandler({}), redirect, _LocalCatalogOnly()]
+        if ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+        return urllib.request.build_opener(*handlers)
+
+    return open_credentialed_url(req, timeout=timeout, opener_factory=local_opener)
+
+
+class _LocalCatalogOnly(urllib.request.BaseHandler):
+    """Do not turn a local server redirect into an unproxied public request."""
+
+    def http_request(self, request):
+        from agent.network_proxy import local_model_url
+
+        if not local_model_url(request.full_url):
+            raise ValueError("Local model catalog redirected outside the local network")
+        return request
+
+    https_request = http_request
+
+
 class SafeCredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Preserve request headers only while redirects stay on one origin, reached the same way: a
     plaintext ``http://`` hop that skips the proxy (``dials_loopback``) and one that does not differ."""

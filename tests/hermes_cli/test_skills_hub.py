@@ -403,7 +403,7 @@ def _install_mocks(monkeypatch, tmp_path, source_factory, category_hint=""):
 
     install_calls: list = []
 
-    def _install_from_quarantine(q, name, category, bundle, result):
+    def _install_from_quarantine(q, name, category, bundle, result, *, force=False):
         install_calls.append({"name": name, "category": category})
         install_dir = tmp_path / "skills" / (f"{category}/" if category else "") / name
         install_dir.mkdir(parents=True, exist_ok=True)

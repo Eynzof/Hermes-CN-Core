@@ -89,9 +89,7 @@ def _terminate_and_reap(proc: Optional[subprocess.Popen], *, grace: float = _TER
 
 
 def _spawn_worker(env: dict[str, str]) -> subprocess.Popen:
-    """Start ``_search_worker.py`` as a script with ``plugins`` importable. Running as a
-    script puts ``plugins/web/ddgs/`` on ``sys.path[0]``, breaking ``import plugins...``,
-    so the real package location is prepended to PYTHONPATH."""
+    """Start the packaged module when frozen, or the worker script with ``plugins`` importable."""
 
     # pm store PATH: the worker runs under the STORE python, whose third-party
     # imports (ddgs/primp) arrive via the launcher-composed PYTHONPATH. The
@@ -107,17 +105,19 @@ def _spawn_worker(env: dict[str, str]) -> subprocess.Popen:
     path_entry = _plugins_path_entry()
     if path_entry and path_entry not in child_pythonpath.split(os.pathsep):
         env["PYTHONPATH"] = path_entry + os.pathsep + child_pythonpath if child_pythonpath else path_entry
-    worker_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_search_worker.py")
     # Own process group/session. The 30 s cap terminates then kills the worker's pid only, not its group.
     # detached-spawn: ok — awaited under a 30 s cap that kills the worker; an owner killed mid-search leaves it running until that search returns (unbounded if primp hangs)
     extra_kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
     # stdin/stdout/stderr stay explicit keyword args so scripts/check_subprocess_stdin.py sees them
     # (TUI gateway inherits stdin). stderr=DEVNULL: a chatty child would deadlock a stdout-only drain.
-    # PyInstaller-frozen runtime (CN desktop): sys.executable is the Hermes CLI
-    # binary, so ``[sys.executable, worker.py]`` ran ``hermes worker.py`` and
-    # argparse exited with code 2 (#620). Use the hidden ``__run-script`` entry.
-    from tools.runtime_compat import hermes_cli_argv, is_frozen_runtime
-    worker_argv = hermes_cli_argv("__run-script", worker_path) if is_frozen_runtime() else [sys.executable, worker_path]
+    # Frozen dispatch must precede CLI startup: loading dotenv here would restore
+    # credentials and overwrite the proxy settings selected for this worker.
+    from tools.runtime_compat import is_frozen_runtime
+
+    if is_frozen_runtime():
+        worker_argv = [sys.executable, "-m", "plugins.web.ddgs._search_worker"]
+    else:
+        worker_argv = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "_search_worker.py")]
     return subprocess.Popen(
         worker_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=env, text=True, encoding="utf-8", errors="replace", **extra_kwargs,
@@ -155,9 +155,10 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
     Raises ``TimeoutError``, ``_SearchInterrupted``, or ``RuntimeError``."""
     from tools.context import is_interrupted  # lazy: keep plugin import light
     from terminal_backends.local import _sanitize_subprocess_env
+    from agent.web_search_provider import web_worker_env
     global _last_worker_proc
     request: dict[str, Any] = {"query": query, "safe_limit": safe_limit}
-    env = _sanitize_subprocess_env(dict(os.environ))
+    env = web_worker_env(_sanitize_subprocess_env(dict(os.environ)))
     if _test_hook:
         request["test_hook"] = _test_hook
         env["HERMES_DDGS_ALLOW_TEST_HOOKS"] = "1"

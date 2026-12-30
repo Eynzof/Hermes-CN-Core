@@ -288,8 +288,8 @@ class TestDDGSSearchOnlyErrors:
         assert "duckduckgo" in result["error"].lower() or "ddgs" in result["error"].lower()
 
 
-def test_frozen_runtime_spawns_worker_through_run_script(monkeypatch):
-    """#620: the frozen CN runtime has no python, so the worker must go via __run-script."""
+def test_frozen_runtime_spawns_allowlisted_worker_module(monkeypatch):
+    """The frozen entry must dispatch before the CLI can reload dotenv."""
     import subprocess as _subprocess
     from plugins.web.ddgs import provider
 
@@ -322,8 +322,7 @@ def test_frozen_runtime_spawns_worker_through_run_script(monkeypatch):
     assert provider._run_ddgs_search_bounded("hermes", 3) == []
     argv = captured["argv"]
     assert argv[0] == provider.sys.executable
-    assert argv[1] == "__run-script"
-    assert argv[2].endswith("_search_worker.py")
+    assert argv[1:] == ["-m", "plugins.web.ddgs._search_worker"]
 
 
 def test_worker_envelope_survives_leading_stdout_noise(monkeypatch):

@@ -1,5 +1,7 @@
 # Hermes Agent - Development Guide
 
+> **CN Fork**：默认生产分支 `release/v1.0-stable`（非 `main`），勿动 `apps/desktop/`；规范见 `CLAUDE.md`。
+
 This root file is a hub: what applies everywhere, then a routing table. Each area's `AGENTS.md`
 loads automatically when you work in that directory; read it before editing there.
 `python scripts/check` caps this file at 12k chars and every root-to-area chain at 30k: long form
@@ -70,10 +72,6 @@ after pulling to refresh the hook). `just` lists every developer command (leftho
 recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
 fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 `# health: allow <RULE> -- <why>` does.
-
-### Hermes CN 开发流程
-
-预检与收尾见 [`docs/cn-dev-workflow.zh-CN.md`](docs/cn-dev-workflow.zh-CN.md)。
 
 ## Project Structure
 

@@ -16,7 +16,8 @@ from typing import Any, Optional
 
 from hermes_bootstrap import _happy_eyeballs_create_connection
 from utils import base_url_hostname, normalize_proxy_url
-from agent.proxy_bypass import first_proxy_env_value, is_loopback_host, should_bypass_proxy, split_host_port
+from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy
+from agent.network_proxy import current_policy, local_model_url, managed_launch
 from agent.thread_scoped_output import _ThreadRoutingStream
 
 
@@ -175,17 +176,15 @@ def _get_proxy_from_env() -> Optional[str]:
 
 
 def _get_proxy_for_base_url(base_url: Optional[str]) -> Optional[str]:
-    """Env-configured proxy unless the target is loopback or NO_PROXY excludes this base URL
-    (same matcher as the gateway adapters: CIDR, ``*.`` wildcards and host:port entries all count)."""
+    """The desktop snapshot is opt-in. Keep legacy env priority for unmanaged CLI."""
+    raw = (base_url or "").strip()
+    url = raw if "://" in raw else f"https://{raw}"
+    if managed_launch():
+        return current_policy().proxy_for(url, model=True)
     proxy = _get_proxy_from_env()
-    if not (proxy and base_url):
+    if not proxy or not raw:
         return proxy
-    raw = base_url.strip()
-    target = raw if "://" in raw else f"//{raw}"
-    host, _ = split_host_port(target)
-    if is_loopback_host(host):
-        return None
-    return None if should_bypass_proxy(target) else proxy
+    return None if should_bypass_proxy(url) or local_model_url(url) else proxy
 
 
 def _shared_transport_cls():
@@ -271,7 +270,7 @@ def close_shared_transports() -> int:
 
 
 def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True) -> Optional[Any]:
-    """httpx client for OpenAI SDK calls with env-only proxy policy (None on failure).
+    """HTTPX client for OpenAI SDK calls. Managed and local routes fail closed.
 
     Explicit no-proxy mounts disable httpx's ``trust_env`` path so macOS system
     proxies (which omit the ExceptionsList) are never applied. ``keepalive_expiry``
@@ -288,9 +287,10 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
     See #12952, #54049.
     See #10933.
     """
+    # With no base URL the first request may still be a forced-direct local model.
+    proxy = _get_proxy_for_base_url(base_url) if base_url else None
     try:
         import httpx
-        proxy = _get_proxy_for_base_url(base_url)
         limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)
         timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)  # read=None for SSE streaming
         transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
@@ -300,6 +300,12 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
         hooks = codex_request_compression_hooks(base_url, async_mode=async_mode)
         if hooks:
             client_cls = functools.partial(codex_zstd_replay_client_cls(async_mode), event_hooks=hooks)
+        if not base_url or (proxy and managed_launch()):
+            from agent.httpx_clients import routed_transport
+
+            transport = routed_transport(httpx, current_policy(), model=True, async_mode=async_mode,
+                                         limits=limits, verify=verify)
+            return client_cls(limits=limits, timeout=timeout, transport=transport, trust_env=False)
         if proxy is None:
             happy_eyeballs = not async_mode and _uses_codex_cloud_transport(base_url)
             # One pool serves every agent in the process, so its ceiling must cover a whole
@@ -327,9 +333,12 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
                 }
                 # Default transport = the https view; otherwise httpx builds a third, never-used
                 # direct transport (pool + SSL context) per client.
-                return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts)
-        return client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify)
+                return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts, trust_env=False)
+        return client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None,
+                          verify=verify, trust_env=False)
     except Exception:
+        if managed_launch() or (base_url and local_model_url(base_url)):
+            raise  # SDK fallback would silently re-enable ambient proxies
         return None
 
 

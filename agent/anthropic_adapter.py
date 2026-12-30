@@ -482,15 +482,14 @@ def _build_anthropic_client_with_bearer_hook(
     and rewrites ``Authorization``; the SDK skips its own auth when ``http_client`` is given. The
     placeholder ``auth_token`` is still required at construction and makes any leak diagnosable."""
     sdk = _require_sdk("Azure Foundry Anthropic-style endpoints with Entra ID auth", verb="Install with")
-    normalize_proxy_env_vars()
     from agent.azure_identity_adapter import build_bearer_http_client
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
     # A key_cmd on the native host can print a Console API key, which (as in the static path's
     # _auth_style) belongs in x-api-key; OAuth tokens and Azure/third-party routes keep Bearer. The
     # auth header follows each mint, the OAuth identity below the first one: a key_cmd switching
     # between OAuth and a Console key mid-session needs a client rebuild.
-    kwargs["http_client"] = build_bearer_http_client(
-        token_provider, timeout=kwargs["timeout"],
+    bearer_factory = functools.partial(
+        build_bearer_http_client, token_provider,
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
     )
     kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
@@ -504,7 +503,8 @@ def _build_anthropic_client_with_bearer_hook(
         headers["x-app"] = "cli"
     else:
         headers = _beta_header(betas)
-    return _new_sdk_client(sdk, kwargs, headers, route=base_url, identity=(provider, requested_provider))
+    return _new_sdk_client(sdk, kwargs, headers, route=base_url, identity=(provider, requested_provider),
+                           bearer_factory=bearer_factory)
 
 
 def _cn_add_keepalive(client) -> None:
@@ -526,7 +526,7 @@ def _cn_add_keepalive(client) -> None:
 
 
 def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route: str | None = None,
-                    identity: tuple[str | None, str | None] = (None, None)):
+                    identity: tuple[str | None, str | None] = (None, None), *, bearer_factory=None):
     """``sdk.Anthropic(**kwargs)`` with ``headers`` attached, sending exactly ONE credential.
     ``route`` is the caller's un-normalized base_url (the ``/v1`` form ``custom_providers`` entries are
     keyed by; ``kwargs["base_url"]`` has it stripped) for the per-provider ``extra_headers`` lookup, and
@@ -549,9 +549,26 @@ def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route:
     merged.update(_custom_provider_extra_headers(route or kwargs.get("base_url"), *identity, kwargs.get("api_key") or kwargs.get("auth_token")))
     if merged:
         kwargs["default_headers"] = merged
-    if "http_client" in kwargs:  # the caller's transport (Entra bearer) keeps its own redirect policy
-        return sdk.Anthropic(**kwargs)
-    return _refuse_cross_origin_redirects(sdk.Anthropic(**kwargs))
+    from agent.network_proxy import local_model_url, managed_launch
+
+    base = kwargs.get("base_url") or os.getenv("ANTHROPIC_BASE_URL")
+    if managed_launch() or (base and local_model_url(base)):
+        from anthropic._base_client import SyncHttpxClientWrapper
+        from agent.httpx_clients import build_httpx_client, keepalive_socket_options
+
+        # Choose the transport before constructing either client. The bearer
+        # factory installs per-request auth and keeps redirects disabled. The
+        # SDK wrapper closes abandoned pools on the static credential path.
+        kwargs["http_client"] = build_httpx_client(
+            base_url=base, timeout=kwargs["timeout"], socket_options=keepalive_socket_options(),
+            client_cls=bearer_factory or SyncHttpxClientWrapper,
+        )
+    else:
+        normalize_proxy_env_vars()
+        if bearer_factory:
+            kwargs["http_client"] = bearer_factory(timeout=kwargs["timeout"])
+    client = sdk.Anthropic(**kwargs)
+    return client if bearer_factory else _refuse_cross_origin_redirects(client)
 
 
 def _custom_provider_extra_headers(base_url, provider=None, requested_provider=None, api_key=None) -> dict[str, str]:
@@ -609,7 +626,6 @@ def build_anthropic_client(
             api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta, provider=provider,
             requested_provider=requested_provider,
         )
-    normalize_proxy_env_vars()
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
     if "default_query" in kwargs:  # historical: this path also strips a stray trailing slash on Azure
         kwargs["base_url"] = normalized_base_url.rstrip("/")

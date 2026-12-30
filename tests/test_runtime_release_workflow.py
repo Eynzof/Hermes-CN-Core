@@ -9,6 +9,7 @@ failure mode behind issue #16 (MCP) and the 飞书/钉钉/企微/微信 desktop 
 """
 
 import hashlib
+from itertools import pairwise
 import json
 import os
 import plistlib
@@ -355,6 +356,31 @@ def test_runtime_workflow_freezes_anthropic_sdk_for_minimax_cn():
     assert "--collect-submodules anthropic" in workflow
     assert "--copy-metadata anthropic" in workflow
     assert "anthropic" in _frozen_verify_packages()
+
+
+def test_runtime_socks_backends_and_offline_smoke(monkeypatch):
+    """The same offline gate must run in the build env and inside the shipped executable."""
+    import runpy
+
+    build = _workflow_step_script("build", "Build self-contained executable")
+    command = build.split("pyinstaller --noconfirm", 1)[1].replace("\\\n", "").splitlines()[0]
+    argv = shlex.split(command)
+    options = set(pairwise(argv))
+    assert ("--collect-submodules", "socksio") in options
+    for module in ("socks", "urllib3.contrib.socks"):
+        assert ("--hidden-import", module) in options
+    for name in ("socksio", "PySocks", "urllib3"):
+        assert ("--copy-metadata", name) in options
+    smoke = "scripts/smoke_runtime_socks.py"
+    assert f"python {smoke}" in _workflow_step_script("build", "Verify platform backends importable (build env)")
+    assert f"__run-script {smoke}" in _workflow_step_script("build", "Verify frozen runtime backends")
+    script = str(_repo_root() / smoke)
+    runpy.run_path(script, run_name="__main__")
+    for module in ("socksio", "socks", "urllib3.contrib.socks"):
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, module, None)
+            with pytest.raises(ImportError):
+                runpy.run_path(script, run_name="__main__")
 
 
 def test_runtime_workflow_freezes_native_mcp_client():

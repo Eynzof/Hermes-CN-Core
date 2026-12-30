@@ -15,6 +15,8 @@ import threading
 import time
 import urllib.request
 
+from hermes_cli.urllib_security import open_local_url
+
 logger = logging.getLogger(__name__)
 
 _TEXT_STAGE_SHARE = 0.85     # composite range share for the text model
@@ -88,7 +90,7 @@ def _watch() -> None:
         try:
             req = urllib.request.Request(f"{base}/models/sse", headers={
                 "Authorization": f"Bearer {key}", "Accept": "text/event-stream"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with open_local_url(req, timeout=60) as r:
                 buf = b""
                 while True:
                     chunk = r.read1(4096) if hasattr(r, "read1") else r.read(4096)

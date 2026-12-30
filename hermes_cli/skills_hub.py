@@ -28,10 +28,12 @@ _TRUST_RANK = {"builtin": 3, "trusted": 2, "community": 1}
 # silently caps the hub (50 and 5000 both truncated). The index is disk-cached and browse
 # paginates client-side. The external limits only apply when the index is unavailable.
 _BROWSE_LIMITS = {
+    "cn-registry": 1000000,
     "hermes-index": 1000000, "official": 200, "skills-sh": 200, "well-known": 50,
     "github": 200, "clawhub": 500, "lobehub": 500, "browse-sh": 500}
 # Programmatic (TUI gateway) browse keeps its own, lower caps.
 _BROWSE_API_LIMITS = {
+    "cn-registry": 100,
     "hermes-index": 5000, "official": 100, "skills-sh": 100, "well-known": 25,
     "github": 100, "clawhub": 50, "lobehub": 50, "browse-sh": 500}
 _EXTRA_META_LABELS = (
@@ -259,6 +261,13 @@ def _resolve_source_meta_and_bundle(identifier: str, sources):
     """(meta, bundle, source) from ONE adapter — mixing skills.sh metadata with a ClawHub zip of
     a same-named skill once showed the wrong SKILL.md. Falls back to the first meta-only hit.
     """
+    # Never reinterpret a missing, expired or revoked signed ID as a
+    # same-named skill in another registry, even with --force.
+    if identifier.startswith("cn/") and identifier.count("/") == 1:
+        src = next((s for s in sources if s.source_id() == "cn-registry"), None)
+        if src is None:
+            return None, None, None
+        return (*src.resolve(identifier), src)
     first_meta = None
     first_meta_source = None
     for src in sources:
@@ -281,11 +290,16 @@ def _full_identifier(identifier: str, sources, c, attempt: Optional[dict] = None
 def _resolve_identifier(identifier: str, sources, c) -> tuple:
     """Short-name resolution + (meta, bundle, source). identifier == "" means unresolved."""
     from tools.skills_hub import skills_hub_http_session
+    from tools.skills_hub_cn_registry import RegistryError
     with skills_hub_http_session():
         identifier = _full_identifier(identifier, sources, c)
         if not identifier:
             return "", None, None, None
-        return (identifier, *_resolve_source_meta_and_bundle(identifier, sources))
+        try:
+            return (identifier, *_resolve_source_meta_and_bundle(identifier, sources))
+        except RegistryError as exc:
+            c.print(str(exc), markup=False)
+            return "", None, None, None
 
 
 def _is_valid_installed_skill_name(name: str) -> bool:
@@ -701,6 +715,10 @@ def _scan_source_for_install(bundle, meta, identifier: str, matched_source) -> t
     """``(scan source, explicit trust tier or None)`` for a resolved hub bundle. Builtin trust only for the
     official adapter's own optional-skills bytes (local, or its NousResearch/hermes-agent live-repo fallback): a
     catalog stub's upstream bundle is live third-party content labelled ``trusted``, so a dangerous verdict blocks."""
+    from tools.skills_hub_cn_registry import CnRegistrySkillSource
+
+    if isinstance(matched_source, CnRegistrySkillSource):
+        return bundle.identifier, matched_source.TRUST_LEVEL
     if _is_official_adapter(matched_source):
         bundle_trust = getattr(bundle, "trust_level", "")
         upstream_repo = (getattr(bundle, "metadata", None) or {}).get("upstream_repo")
@@ -804,6 +822,7 @@ def _registry_prefixes() -> tuple:
     from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, WellKnownSkillSource
 
     return (
+        ("cn/", "cn-registry"),
         *((f"{cls.SOURCE_ID}/", cls.SOURCE_ID) for cls in (OptionalSkillSource, ClawHubSource, LobeHubSource, BrowseShSource)),
         *((prefix, SkillsShSource.SOURCE_ID) for prefix in SkillsShSource._ID_PREFIX_ALIASES),
         (f"{WellKnownSkillSource.SOURCE_ID}:", WellKnownSkillSource.SOURCE_ID),
@@ -839,7 +858,8 @@ def _record_skill_install(identifier: str, bundle, outcome: str, attempt: Option
 def do_install(identifier: str, category: str = "", force: bool = False,
                console: Optional[Console] = None, skip_confirm: bool = False,
                invalidate_cache: bool = True, name_override: str = "",
-               source_id: Optional[str] = None, reinstall_existing: bool = False) -> Optional[bool]:
+               source_id: Optional[str] = None, reinstall_existing: bool = False,
+               force_overwrite: bool = False) -> Optional[bool]:
     """Fetch, quarantine, scan, confirm, and install a skill. ``source_id`` pins resolution to one
     adapter; callers that know the provenance (``do_update``) must pass it so a bare identifier
     cannot resolve to a same-named skill elsewhere. ``reinstall_existing`` lets update flows replace
@@ -875,7 +895,8 @@ def do_install(identifier: str, category: str = "", force: bool = False,
         try:
             bundle, outcome, installed = _install_skill(identifier, category, force, console or _console,
                                                         skip_confirm, invalidate_cache, name_override, source_id,
-                                                        attempt=attempt, reinstall_existing=reinstall_existing)
+                                                        attempt=attempt, reinstall_existing=reinstall_existing,
+                                                        force_overwrite=force_overwrite)
         except Exception as exc:
             if fresh:
                 _record_skill_install(identifier, None, "failed", attempt, error=exc)
@@ -885,9 +906,19 @@ def do_install(identifier: str, category: str = "", force: bool = False,
         return installed
 
 
+def _install_category(c: Console, bundle, category: str, skip_confirm: bool, official: bool) -> str:
+    if category:
+        return category
+    if bundle.source == "url" and not skip_confirm:
+        return _prompt_for_category(c, _existing_categories())
+    # Retain every parent segment of a nested official skill.
+    return "/".join(bundle.identifier.split("/")[1:-1]) if official else ""
+
+
 def _install_skill(identifier: str, category: str, force: bool, c: Console, skip_confirm: bool,
                    invalidate_cache: bool, name_override: str, source_id: Optional[str],
-                   attempt: Optional[dict] = None, reinstall_existing: bool = False) -> tuple:
+                   attempt: Optional[dict] = None, reinstall_existing: bool = False,
+                   force_overwrite: bool = False) -> tuple:
     """``do_install``'s body: ``(bundle, outcome, installed)``. ``outcome`` is the extension-install
     event (None when this was no new install); ``installed`` is ``do_install``'s return value.
     ``attempt`` collects the metric's ``registry`` (adapter id) and, on a failed exit, its
@@ -895,7 +926,10 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
     attempt = attempt if attempt is not None else {}
     attempt["registry"] = "none"
     from tools.skills_hub import HubLockFile, ensure_hub_dirs, skills_hub_http_session
-    from tools.skills_hub_install import discard_quarantine, install_from_quarantine, quarantine_bundle
+    from tools.skills_hub_cn_registry import RegistryError
+    from tools.skills_hub_install import (
+        checked_install_target, discard_quarantine, install_from_quarantine, quarantine_bundle,
+    )
     from tools.skills_guard import should_allow_install
     ensure_hub_dirs()
     from tools.skills_sync_bundled_ops import bundled_skill_for_install
@@ -920,7 +954,12 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
                 attempt["failure_class"] = "auth_rejected"
             return None, "failed", False
         c.print(f"\n[bold]Fetching:[/] {identifier}")
-        meta, bundle, _matched_source = _resolve_source_meta_and_bundle(identifier, sources)
+        try:
+            meta, bundle, _matched_source = _resolve_source_meta_and_bundle(identifier, sources)
+        except RegistryError as exc:
+            c.print(f"Not installed: {exc}", markup=False)
+            attempt.update(registry="cn-registry", failure_class="fetch_failed")
+            return None, "failed", False
     if _matched_source is not None:
         attempt["registry"] = _matched_source.source_id() or "other"
     elif attempt.get("registry") == "unresolved":
@@ -932,16 +971,17 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
         attempt["failure_class"] = "invalid_name"
         return bundle, "failed", False
 
-    # URL-sourced skills: pick a category interactively when none was given (TTY only;
-    # non-interactive installs fall through to flat install like every other source).
-    if bundle.source == "url" and not category and not skip_confirm:
-        category = _prompt_for_category(c, _existing_categories())
-    # Official skills can be nested ("official/mlops/training/trl-fine-tuning"): keep every
-    # identifier segment between "official" and the final slug as the category path.
     official = _is_official_adapter(_matched_source)
-    if official and not category:
-        category = "/".join(bundle.identifier.split("/")[1:-1])
+    category = _install_category(c, bundle, category, skip_confirm, official)
 
+    # Update --force authorizes replacement only, never a Skills Guard override.
+    overwrite = force or force_overwrite
+    try:
+        checked_install_target(bundle.name, category, force=overwrite)
+    except ValueError as exc:
+        _invalid_path(c, bundle, exc)
+        attempt["failure_class"] = "invalid_bundle"
+        return bundle, "failed", False
     existing = HubLockFile().get_installed(bundle.name)
     if existing:
         c.print(f"[yellow]Warning:[/] '{bundle.name}' is already installed at {existing['install_path']}")
@@ -982,7 +1022,7 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
             return bundle, None, None
 
         try:
-            install_dir = install_from_quarantine(q_path, bundle.name, category, bundle, result)
+            install_dir = install_from_quarantine(q_path, bundle.name, category, bundle, result, force=overwrite)
         except ValueError as exc:
             _invalid_path(c, bundle, exc, q_path)
             attempt["failure_class"] = "invalid_bundle"
@@ -1158,7 +1198,7 @@ def do_update(name: Optional[str] = None, console: Optional[Console] = None,
         # ``force`` only means "overwrite local edits". The installed name keeps a nameless URL
         # skill updatable without the prompt skip_confirm suppresses.
         if do_install(entry["identifier"], category=category, console=c, skip_confirm=True,
-                      reinstall_existing=True, name_override=entry["name"],
+                      reinstall_existing=True, name_override=entry["name"], force_overwrite=force,
                       source_id=entry.get("source", "") or None) is False:
             failed.append(entry["name"])
 

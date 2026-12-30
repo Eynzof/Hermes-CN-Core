@@ -160,6 +160,40 @@ def test_strict_auto_can_use_main_as_primary_but_never_its_fallbacks(routes):
         fallback.assert_not_called()
 
 
+@pytest.mark.parametrize("alias", ["main", "custom"])
+def test_strict_chain_skips_implicit_destinations(routes, alias, monkeypatch):
+    configure, faults, seen, _ = routes
+    llm = configure(allow_main_fallback=False,
+                    fallback_chain=[{"provider": alias, "model": "conversation"}, _SPARE])
+    discover = Mock(return_value=(None, None))
+    monkeypatch.setattr(aux, "_resolve_api_key_provider", discover)
+    faults["primary"] = 429
+    result = llm.complete_structured(**_STRUCTURED)
+    assert (result.provider, result.model, result.fallback_used) == ("custom:spare", "backup-served", True)
+    assert "conversation" not in seen
+    discover.assert_not_called()
+
+
+def test_strict_bare_custom_cannot_borrow_cached_or_discovered_endpoint(routes, monkeypatch):
+    configure, _, seen, _ = routes
+    llm = configure(provider="custom")
+    monkeypatch.setattr(aux, "_try_custom_endpoint", lambda: (None, None))
+    discover = Mock(side_effect=lambda: aux.resolve_provider_client("custom:pinned", "primary"))
+    monkeypatch.setattr(aux, "_resolve_api_key_provider", discover)
+    llm.complete(_MESSAGES, task=_TASK)
+    discover.assert_called_once()
+    configure(provider="custom", allow_main_fallback=False)
+    with pytest.raises(aux.AuxiliaryClientUnavailable):
+        llm.complete(_MESSAGES, task=_TASK)
+    aux.shutdown_cached_clients()
+    with pytest.raises(aux.AuxiliaryClientUnavailable):
+        llm.complete(_MESSAGES, task=_TASK)
+    discover.assert_called_once()
+    assert seen == ["primary"]
+    configure(provider="custom", allow_main_fallback=False, base_url="http://127.0.0.1:9002/v1")
+    assert llm.complete(_MESSAGES, task=_TASK).model == "primary-served"
+
+
 def test_strict_task_does_not_enter_auto_rescue_when_pinned_client_is_unavailable(routes, monkeypatch):
     configure, _, seen, fallbacks = routes
     llm = configure(provider="openrouter", allow_main_fallback=False)

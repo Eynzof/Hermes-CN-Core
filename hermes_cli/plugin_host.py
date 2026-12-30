@@ -705,12 +705,14 @@ class PluginHost:
                 raise AttributeError(name) from exc
 
         def __setattr__(self_: Any, name: str, value: Any) -> None:
-            if not name.startswith("_") and not _holds_live_handle(value):
-                host.obj_setattr(slot, name, value)
-                live.add(name)
-                return
-            live.discard(name)
-            object.__setattr__(self_, name, value)
+            with slot._lock:
+                if not name.startswith("_") and not _holds_live_handle(value):
+                    host.obj_setattr(slot, name, value)
+                    live.add(name)
+                    return
+                object.__setattr__(self_, name, value)
+                live.discard(name)
+                slot._attrs.pop(name, None)
 
         namespace.update(__getattribute__=__getattribute__, __getattr__=__getattr__, __setattr__=__setattr__,
                          __module__=__name__, __hermes_plugin_host_ref__=slot,
@@ -753,10 +755,12 @@ class _ObjectSlot:
                 # Never start a new process just to tear down an object that already died.
                 if not self._current():
                     return None
-                ref, generation = self.ref, self.generation
+            if method == "initialize" and self._reload is not None and not self._current():
+                result = self._replace(params, returns)
             else:
-                ref, generation = self.live()
-            result = self._host._call(op, {"ref": ref, **params}, generation=generation, returns=returns)
+                ref, generation = ((self.ref, self.generation) if method in {"initialize", "shutdown"}
+                                   else self.live())
+                result = self._host._call(op, {"ref": ref, **params}, generation=generation, returns=returns)
             if self._reload is not None:
                 if op == "obj_setattr":
                     self._attrs[params["name"]] = params
@@ -768,29 +772,43 @@ class _ObjectSlot:
 
     def live(self) -> tuple[int, int]:
         with self._lock:
-            if self._reload is None or self._current():
-                return self.ref, self.generation
-            fresh = self._reload()
-            ref, generation = int(fresh["__object__"]), int(fresh["generation"])
-            try:
-                for params in self._attrs.values():
-                    self._host._call("obj_setattr", {"ref": ref, **params}, generation=generation)
+            if self._reload is not None and not self._current():
+                self._replace()
+            return self.ref, self.generation
+
+    def _replace(self, initialize: Optional[dict] = None, returns: Any = None) -> Any:
+        """Under the slot lock, publish only after replay or a superseding initialize succeeds."""
+        assert self._reload is not None
+        fresh = self._reload()
+        ref, generation = int(fresh["__object__"]), int(fresh["generation"])
+        result = None
+        replaying = True
+        try:
+            for params in self._attrs.values():
+                self._host._call("obj_setattr", {"ref": ref, **params}, generation=generation)
+            if initialize is None:
                 for params in self._lifecycle.values():
                     self._host._call("obj_invoke", {"ref": ref, **params}, generation=generation)
-            except Exception as exc:
-                self._host._release(generation, ref)
-                raise PluginHostUnavailable(f"plugin host object replay failed: {exc}") from exc
-            # No host lock across RPCs: plugins can call back into Hermes during a load.
-            with self._host._lock:
-                if generation != self._host._generation or not self._host.alive:
-                    raise PluginHostUnavailable("plugin host exited during object replay")
-                if self._finalizer is not None:
-                    self._finalizer.detach()
-                self.ref, self.generation = ref, generation
-                proxy = self._proxy() if self._proxy is not None else None
-                if proxy is not None:
-                    self.track(proxy)
-            return ref, generation
+            else:
+                replaying = False
+                result = self._host._call("obj_invoke", {"ref": ref, **initialize},
+                                          generation=generation, returns=returns)
+        except Exception as exc:
+            self._host._release(generation, ref)
+            if not replaying:
+                raise  # preserve the caller's own initialization error
+            raise PluginHostUnavailable(f"plugin host object replay failed: {exc}") from exc
+        # No host lock across RPCs: plugins can call back into Hermes during a load.
+        with self._host._lock:
+            if generation != self._host._generation or not self._host.alive:
+                raise PluginHostUnavailable("plugin host exited during object replay")
+            if self._finalizer is not None:
+                self._finalizer.detach()
+            self.ref, self.generation = ref, generation
+            proxy = self._proxy() if self._proxy is not None else None
+            if proxy is not None:
+                self.track(proxy)
+        return result
 
 
 class _StrongRef:

@@ -70,7 +70,10 @@ def unavailable_client_route(
         logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain", task or "call", provider)
         client, resolved = aux._get_cached_client("auto", async_mode=async_mode, main_runtime=main_runtime, task=task)
         effective = aux._effective_provider_for_client(client, "auto")
-    return ResolvedAuxRoute(client, resolved, provider, effective, effective) if client is not None else None
+    if client is None:
+        return None
+    target = effective or provider
+    return ResolvedAuxRoute(client, resolved, provider, target, target)
 
 
 _lock = threading.Lock()

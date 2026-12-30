@@ -4160,7 +4160,7 @@ def _context_too_small(
 
 
 def _try_configured_fallback_chain(
-    task: str, failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
+    task: Optional[str], failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
     failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Try auxiliary.<task>.fallback_chain entries in order (each needs ``provider``; model/base_url/api_key optional).
@@ -4172,6 +4172,8 @@ def _try_configured_fallback_chain(
     chain = config.get("fallback_chain")
     if not chain or not isinstance(chain, list):
         return None, None, ""
+    strict = config.get("allow_main_fallback") is False
+    resolve = functools.partial(_resolve_fallback_entry, task=task) if strict else _resolve_fallback_entry
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
     tried = []
@@ -4180,7 +4182,7 @@ def _try_configured_fallback_chain(
         if not isinstance(entry, dict):
             continue
         fb_provider = str(entry.get("provider", "")).strip()
-        if not fb_provider or (fb_provider.lower() == "auto" and config.get("allow_main_fallback") is False):
+        if not fb_provider or (strict and fb_provider.lower() in {"auto", "main"}):
             continue
         fb_model_raw = str(entry.get("model", "")).strip()
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
@@ -4193,7 +4195,7 @@ def _try_configured_fallback_chain(
         fb_model = fb_model_raw or None
         label = f"fallback_chain[{i}]({fb_provider})"
         try:
-            fb_client, resolved_model = _resolve_fallback_entry(entry)
+            fb_client, resolved_model = resolve(entry)
         except Exception:
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, label) not in skip_lanes:
@@ -4229,13 +4231,14 @@ def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
     return resolve_entry_api_key(entry)
 
 
-def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optional[str]]:
+def _resolve_fallback_entry(entry: dict[str, Any], *, task: Optional[str] = None) -> tuple[Optional[Any], Optional[str]]:
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
     model = str(entry.get("model") or "").strip() or None
     if not provider or not model:
         return None, None
-    client, resolved_model = resolve_provider_client(
+    resolve = functools.partial(resolve_provider_client, task=task) if task else resolve_provider_client
+    client, resolved_model = resolve(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
@@ -4439,11 +4442,7 @@ def _try_discovery_chain() -> tuple[Optional[OpenAI], Optional[str], str]:
 def _resolve_auto_route(
     main_runtime: Optional[dict[str, Any]] = None, task: Optional[str] = None
 ) -> tuple[Optional[OpenAI], Optional[str], str]:
-    """Full auto-detection chain, including the selected provider identity. Priority: (1) main provider +
-    main model, regardless of provider type ("auto" means "my main model for side tasks too"; explicit
-    per-task overrides still win); (2) configured fallback policy — task chain, then the main agent's
-    top-level chain; (3) OpenRouter → Nous → custom → Codex → API-key providers, only with no policy
-    and no working main client."""
+    """Select the task route, respecting the policy on main fallback and provider discovery."""
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
@@ -4888,6 +4887,9 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         if not custom_base:
             logger.warning("resolve_provider_client: explicit custom endpoint requested but base_url is empty")
             return None, None
+    elif not _allow_main_fallback(req.task):
+        # An unbound custom pin would borrow the main endpoint or discover an unrelated account.
+        return None, None
     elif main_runtime:
         # Reuse main_runtime's concrete base_url + api_key (and its name, which binds its entry's headers) for a
         # named custom provider: re-resolving from bare "custom" loses the name and lands on the wrong provider (#45472).
@@ -5540,7 +5542,7 @@ def resolve_vision_provider_client(
                 return _finalize_vision_client(requested, client, final_model, resolved_model, async_mode)
         # Fallback: try without explicit base_url (old behavior)
     client, final_model = _get_cached_client(
-        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True,
+        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True, task="vision",
     )
     return requested, client, (final_model if client is not None else None)
 
@@ -5607,7 +5609,8 @@ def _client_cache_key(
     runtime = _normalize_main_runtime(main_runtime)
     # `auto` resolves through the main runtime and task-specific policy, so both join the key.
     runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
-    task_key = (task or "", _task_prefers_fast_model(task), _allow_main_fallback(task)) if provider == "auto" else ""
+    policy_bound = provider == "auto" or (not base_url and _normalize_aux_provider(provider) == "custom")
+    task_key = (task or "", _task_prefers_fast_model(task), _allow_main_fallback(task)) if policy_bound else ""
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would
     # share an entry, and the second builder's _store_cached_client would close the first's client.
@@ -7223,7 +7226,7 @@ def _resolve_call_client(
         effective_provider = _effective_provider_for_client(client, resolved_provider)
     if client is not None:
         label = getattr(client, "_hermes_aux_fallback_label", "")
-        return ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider,
+        return ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider or resolved_provider,
                                 label if isinstance(label, str) else "")
     rescue = unavailable_client_route(task, resolved_provider, resolved_model, resolved_base_url,
                                       main_runtime=main_runtime, async_mode=async_mode)
@@ -7693,7 +7696,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         else None
     )
     task_chain_only = explicit_auth_with_task_chain or task_config.get("allow_main_fallback") is False
-    walk = dict(reason=reason, failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+    walk: dict[str, Any] = dict(reason=reason, failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
     fb_client, fb_model, fb_label = _try_configured_fallback_chain(
         task, resolved_provider or "auto", failed_model=_chain_failed_model, **walk)
     if fb_client is None and not task_chain_only:

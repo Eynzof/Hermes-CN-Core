@@ -384,6 +384,55 @@ def test_a_dead_receiver_releases_its_host_callable_and_an_async_one_still_fires
         host.shutdown()
 
 
+@pytest.mark.platforms("any")
+def test_hosted_structured_completion_returns_serving_route(tmp_path, monkeypatch):
+    import httpx
+    from agent import auxiliary_client as aux
+    from hermes_cli import config
+    from tools.registry import registry
+
+    home = _home_with_plugins(tmp_path, monkeypatch, {"routeprobe": '''
+import json, os
+def register(ctx):
+    ctx.register_auxiliary_task("route_classify", display_name="Classify", description="test")
+    def run(args, **kwargs):
+        r = ctx.llm.complete_structured(task="route_classify", instructions="classify", json_mode=True,
+                                        input=[{"type": "text", "text": "hi"}])
+        return json.dumps([os.getpid(), r.provider, r.model, r.fallback_used, r.parsed])
+    ctx.register_tool(name="route_probe", toolset="routeprobe", handler=run,
+                      schema={"name": "route_probe", "description": "test",
+                              "parameters": {"type": "object", "properties": {}}})
+'''})
+    cfg = config.read_raw_config()
+    cfg["providers"] = {"spare": {"base_url": "http://127.0.0.1:9002/v1"}}
+    cfg["auxiliary"] = {"transient_retries": 0, "route_classify": {
+        "provider": "custom", "base_url": "http://127.0.0.1:9001/v1", "model": "primary",
+        "allow_main_fallback": False, "fallback_chain": [{"provider": "custom:spare", "model": "backup"}]}}
+    config.atomic_config_write(home / "config.yaml", cfg)
+
+    def send(request):
+        if request.url.port == 9001:
+            return httpx.Response(429, json={"error": {"message": "rate limit exceeded"}})
+        assert request.url.port == 9002 and json.loads(request.content)["model"] == "backup"
+        return httpx.Response(200, json={"id": "probe", "created": 1, "object": "chat.completion",
+            "model": "backup-served", "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "{}"}}]})
+
+    monkeypatch.setattr(aux, "_openai_http_client_kwargs",
+                        lambda url: {"http_client": httpx.Client(transport=httpx.MockTransport(send))})
+    manager = plugins_mod.get_plugin_manager()
+    try:
+        manager.discover_and_load()
+        pid = manager._plugin_host().pid
+        assert pid and pid != os.getpid()
+        reply = registry.dispatch("route_probe", {}, scope=manager.scope_key)
+        assert json.loads(reply) == [pid, "custom:spare", "backup-served", True, {}]
+    finally:
+        manager.unload()
+        manager._plugin_host().shutdown()
+        aux.shutdown_cached_clients()
+
+
 REPLAY_PLUGIN = '''
 import os
 from agent.memory_provider import MemoryProvider
@@ -441,6 +490,31 @@ def _kill_host(host):
 
 
 @pytest.mark.platforms("posix")
+def test_slot_replay_restores_live_notice_callback_after_restart(tmp_path, monkeypatch):
+    from plugins.memory import load_memory_provider
+
+    home = _home_with_plugins(tmp_path, monkeypatch, {})
+    plugin = home / "plugins" / "noticetest"
+    plugin.mkdir(parents=True)
+    (plugin / "__init__.py").write_text(NOTICE_PLUGIN, encoding="utf-8")
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    seen = []
+
+    def notice(event):
+        seen.append(event.text)
+
+    try:
+        provider = load_memory_provider("noticetest")
+        provider.initialize("session", notice_callback=notice)
+        assert seen == ["init"]
+        _kill_host(host)
+        provider.emit("after restart")
+        assert seen == ["init", "init", "after restart"]
+    finally:
+        host.shutdown()
+
+
+@pytest.mark.platforms("posix")
 def test_slot_replay_once_before_concurrent_calls_and_never_after_shutdown(replay_provider):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -478,6 +552,36 @@ def test_slot_replay_once_before_concurrent_calls_and_never_after_shutdown(repla
     provider.shutdown()
     _kill_host(host)
     assert provider.get_runtime_status() == {"pid": host.pid, "home": str(home), "events": [], "options": None}
+
+
+@pytest.mark.platforms("posix")
+def test_slot_restart_explicit_initialize_replaces_old_session_before_publication(replay_provider):
+    home, host, provider = replay_provider
+    provider.options = {"mode": "new"}
+    provider.initialize("old")
+    provider.on_session_switch("older")
+    _kill_host(host)
+    provider.initialize("fresh")
+    expected = [["init", "fresh", {}, {"mode": "new"}]]
+    assert provider.get_runtime_status()["events"] == expected
+    _kill_host(host)
+    (home / "reject").touch()
+    with pytest.raises(ValueError, match="initialization refused"):
+        provider.initialize("failed")
+    (home / "reject").unlink()
+    assert provider.get_runtime_status()["events"] == expected
+
+
+@pytest.mark.platforms("posix")
+def test_slot_restart_drops_wire_value_replaced_by_local_handle(replay_provider):
+    _, host, provider = replay_provider
+    provider.options = {"mode": "old"}
+    handle = object()
+    provider.options = handle
+    provider.initialize("bound")
+    _kill_host(host)
+    assert provider.options is handle
+    assert provider.get_runtime_status()["events"] == [["init", "bound", {}, None]]
 
 
 @pytest.mark.platforms("posix")

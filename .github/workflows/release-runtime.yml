@@ -444,6 +444,8 @@ jobs:
       - name: Verify platform backends importable (build env)
         shell: bash
         run: |
+          # P-225: exercise the same offline SOCKS checks before and after freezing.
+          python scripts/smoke_runtime_socks.py
           # Fail the build BEFORE PyInstaller if the cn-desktop extra is missing
           # a dependency — this is the exact failure mode behind issue #16 (MCP)
           # and the Feishu/DingTalk/WeCom/WeChat desktop reports, where an
@@ -626,6 +628,9 @@ jobs:
             --collect-submodules pydantic \
             --collect-submodules anthropic \
             --collect-submodules mcp \
+            --collect-submodules socksio \
+            --hidden-import socks \
+            --hidden-import urllib3.contrib.socks \
             --collect-submodules tools \
             --collect-submodules plugins.web \
             --collect-submodules plugins.dashboard_auth \
@@ -698,6 +703,9 @@ jobs:
             --copy-metadata pydantic \
             --copy-metadata anthropic \
             --copy-metadata mcp \
+            --copy-metadata socksio \
+            --copy-metadata PySocks \
+            --copy-metadata urllib3 \
             --copy-metadata ddgs \
             --copy-metadata exa-py \
             --copy-metadata firecrawl-py \
@@ -898,6 +906,7 @@ jobs:
         shell: bash
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          HERMES_HOME="$RUNNER_TEMP/hermes-socks-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_socks.py
           internal="dist/$NAME/_internal"
           # Every backend bundled via the cn-desktop extra must leave its
           # dist-info in the frozen output. A missing one means PyInstaller did

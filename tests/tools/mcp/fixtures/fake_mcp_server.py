@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -552,6 +553,13 @@ class RunningFakeHttpMcpServer:
             if self.ssl_cert_reqs is not None:
                 cfg_kwargs["ssl_cert_reqs"] = self.ssl_cert_reqs
         config = uvicorn.Config(wrapped, **cfg_kwargs)
+        if self.ssl_certfile:
+            # Earlier clients may have injected truststore. Its client-side peer check
+            # cannot serve TLS. Retain Uvicorn's cert chain, CA and client-cert policy.
+            config.load()
+            if type(config.ssl).__module__.startswith("truststore."):
+                config.ssl = config.ssl._ctx
+                config.ssl.sslobject_class = ssl.SSLObject
         self._server = uvicorn.Server(config)
 
         def _serve() -> None:

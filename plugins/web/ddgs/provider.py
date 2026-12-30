@@ -155,9 +155,10 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
     Raises ``TimeoutError``, ``_SearchInterrupted``, or ``RuntimeError``."""
     from tools.context import is_interrupted  # lazy: keep plugin import light
     from terminal_backends.local import _sanitize_subprocess_env
+    from agent.web_search_provider import web_worker_env
     global _last_worker_proc
     request: dict[str, Any] = {"query": query, "safe_limit": safe_limit}
-    env = _sanitize_subprocess_env(dict(os.environ))
+    env = web_worker_env(_sanitize_subprocess_env(dict(os.environ)))
     if _test_hook:
         request["test_hook"] = _test_hook
         env["HERMES_DDGS_ALLOW_TEST_HOOKS"] = "1"

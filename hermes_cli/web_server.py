@@ -839,8 +839,7 @@ def _get_dashboard_plugins(force_rescan: bool = False) -> list:
     return _dashboard_plugins_cache
 
 
-# Router mounting. ORDER IS ROUTE-MATCHING ORDER: literal paths must land before
-# templated siblings (e.g. /api/sessions/bulk-delete before /api/sessions/{id}).
+# Route order matters: literal paths must precede templated siblings.
 from hermes_cli.web_routers import (
     artifacts as _artifacts_routes,
     files as _files_routes,
@@ -848,6 +847,7 @@ from hermes_cli.web_routers import (
     git as _git_routes,
     linear as _linear_routes,
     local_models as _local_models_routes,
+    network_proxy as _network_proxy_routes,
     status as _status_routes,
     cloud as _cloud_routes,
     actions as _actions_routes,
@@ -884,7 +884,6 @@ from hermes_cli.web_routers import (
     peer as _peer_routes,
     pool_claim as _pool_claim_routes,
 )
-
 import hermes_cli.web_routers.desktop_plugins as _desktop_plugin_routes
 import hermes_cli.web_routers.uploads as _upload_routes
 import hermes_cli.web_routers.cn_fork as _cn_fork_routes
@@ -910,6 +909,7 @@ app.include_router(_desktop_plugin_routes.router, dependencies=[_Depends(_route_
 app.include_router(_git_routes.router)
 app.include_router(_linear_routes.router)
 app.include_router(_local_models_routes.router)
+app.include_router(_network_proxy_routes.router)
 app.include_router(_status_routes.router)
 app.include_router(_cloud_routes.router)
 app.include_router(_actions_routes.router)

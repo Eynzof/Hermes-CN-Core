@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from agent.web_search_provider import web_httpx_options
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -220,7 +221,7 @@ def http_get_json(
     """GET ``url`` and parse JSON → ``(data, None)`` or ``(None, failure_dict)``.
     ``reach_target`` overrides the "Could not reach ..." subject (SearXNG includes its URL)."""
     try:
-        resp = httpx.get(url, params=params, headers=headers, timeout=timeout)
+        resp = httpx.get(url, params=params, headers=headers, timeout=timeout, **web_httpx_options(url))
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         logger.warning("%s HTTP error: %s", label, exc)

@@ -1164,8 +1164,14 @@ def socket_safe_tmpdir() -> str:
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
+# Desktop's per-process snapshot is never a user-configurable dotenv setting.
+MANAGED_PROXY_MODE = "HERMES_MANAGED_PROXY_MODE"
+MANAGED_PROXY_KEYS = frozenset({
+    MANAGED_PROXY_MODE, "HERMES_MANAGED_PROXY_URL",
+    "HERMES_MANAGED_PROXY_BYPASS", "HERMES_MANAGED_PROXY_VERSION",
+})
 LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
-                                  "HERMES_INSTALL_STATE_DIR", "HERMES_POOL_CLAIM_SECRET"})
+                                  "HERMES_INSTALL_STATE_DIR", "HERMES_POOL_CLAIM_SECRET"}) | MANAGED_PROXY_KEYS
 
 # [CN-fork] P-201: Under Desktop unified managed Gateway (`HERMES_DESKTOP_MANAGED=1`),
 # dotenv files and config scalar bridges must never override launch-supplied managed

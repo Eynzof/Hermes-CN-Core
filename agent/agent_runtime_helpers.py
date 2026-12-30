@@ -1490,8 +1490,6 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         _validate_proxy_env_urls,
     )
     from agent.ssl_verify import resolve_httpx_verify
-    # Treat client_kwargs as read-only: callers pass agent._client_kwargs, and in-place mutation
-    # leaks into later requests (a torn-down httpx transport got reused).
     # Callers pass agent._client_kwargs (or shallow copies of it) in; any in-place mutation leaks back into
     # the stored dict and is reused on subsequent requests. #10933 hit this by injecting an httpx.Client
     # transport that was torn down after the first request, so the next request wrapped a closed transport
@@ -1528,8 +1526,10 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         ca_bundle=ssl_ca_cert, ssl_verify=ssl_verify_cfg,
         base_url=str(client_kwargs.get("base_url", "")),
     )
-    _validate_proxy_env_urls()
     _validate_base_url(client_kwargs.get("base_url"))
+    from agent.network_proxy import managed_launch, local_model_url
+    if not managed_launch() and not local_model_url(str(client_kwargs.get("base_url") or "")):
+        _validate_proxy_env_urls()
     # Provider-supplied client (registration seam): a provider whose wire protocol is not
     # OpenAI-over-HTTP supplies its own client from ProviderProfile.create_client(). Consulted
     # before the built-in ladder so a profile registered from ~/.hermes/plugins/ or a pip entry

@@ -25,7 +25,11 @@ from typing import Any, Dict, Optional, Set
 from hermes_constants import get_hermes_home
 from utils import atomic_write_text, normalize_proxy_url
 from agent.deadline import clamp_timeout
-from agent.proxy_bypass import is_loopback_host, should_bypass_proxy
+from agent.httpx_clients import routed_transport
+from agent.network_proxy import managed_launch
+from hermes_cli.urllib_security import url_origin
+from utils.url_safety import SSRFConnectionBlocked, is_always_blocked_url, is_safe_url
+from agent.proxy_bypass import is_direct_connect_host, should_bypass_proxy
 from agent import runtime_cwd as _runtime_cwd
 from tools.mcp.errors import (
     _MCP_HTTP_MAX_BODY_BYTES,
@@ -96,14 +100,25 @@ def _mcp_proxy_mounts(httpx_mod, url: str, ssl_verify, client_cert, server_name:
     transport and the gateway adapters use (CIDR ranges and ``*.host`` forms the stdlib check
     does not understand) — plus ``urllib.request.proxy_bypass`` for the OS bypass list
     (Windows ``ProxyOverride`` / macOS exceptions). Loopback is never dialed through a proxy
-    (``agent.proxy_bypass.is_loopback_host``), NO_PROXY or not.
+    (``agent.proxy_bypass.is_direct_connect_host``), NO_PROXY or not.
 
     A mount wins over ``transport=`` for the URLs it matches, so each proxy transport is wrapped in
     the same wire-body cap as the direct one. A proxy the installed httpx cannot build (e.g.
     ``socks://`` without socksio) raises here and surfaces as this server's connect error.
     """
+    if managed_launch():
+        def validate(target):
+            # Explicitly configured local MCP services are allowed. Redirects
+            # and SSE endpoints on any other origin must pass the full check.
+            if is_always_blocked_url(target) or (url_origin(target) != url_origin(url) and not is_safe_url(target)):
+                raise SSRFConnectionBlocked("Blocked MCP destination")
+
+        transport = routed_transport(
+            httpx_mod, async_mode=True, verify=_build_http_ssl_verify(ssl_verify, client_cert), validate=validate,
+        )
+        return {"all://": _make_mcp_body_cap_transport(httpx_mod, transport)}
     host = urllib.parse.urlsplit(url).hostname or ""
-    if not host or is_loopback_host(host) or should_bypass_proxy(url) or urllib.request.proxy_bypass(host):
+    if not host or is_direct_connect_host(host) or should_bypass_proxy(url) or urllib.request.proxy_bypass(host):
         return None
     proxies = urllib.request.getproxies()
     mounts: dict = {}
@@ -146,6 +161,7 @@ def _build_mcp_http_client(
     )
     kwargs: dict = {
         "follow_redirects": True,
+        "trust_env": False,
         "timeout": timeout,
         "transport": _make_mcp_body_cap_transport(httpx_mod, inner_transport),
         **_present(mounts=mounts, headers=headers or None, auth=oauth_auth),

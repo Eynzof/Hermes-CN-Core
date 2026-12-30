@@ -13,6 +13,8 @@ import logging
 import threading
 import urllib.request
 
+from hermes_cli.urllib_security import open_local_url
+
 from agent.deadline import poll_until
 
 LLAMACPP_ALIASES = frozenset({"llamacpp", "llama.cpp", "llama-cpp"})
@@ -83,7 +85,7 @@ def managed_get_json(base: str, api_key: str, route: str, timeout_s: float) -> o
     """Authenticated GET against the managed router; raises on any transport/decode failure."""
     req = urllib.request.Request(f"{base}{route}",
                                  headers={"Authorization": f"Bearer {api_key}"})
-    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+    with open_local_url(req, timeout=timeout_s) as r:
         return json.loads(r.read())
 
 

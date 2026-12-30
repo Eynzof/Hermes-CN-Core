@@ -551,6 +551,21 @@ def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route:
         kwargs["default_headers"] = merged
     if "http_client" in kwargs:  # the caller's transport (Entra bearer) keeps its own redirect policy
         return sdk.Anthropic(**kwargs)
+    from agent.network_proxy import local_model_url, managed_launch
+
+    base = kwargs.get("base_url") or os.getenv("ANTHROPIC_BASE_URL")
+    if managed_launch() or (base and local_model_url(base)):
+        from anthropic._base_client import SyncHttpxClientWrapper
+        from agent.httpx_clients import build_httpx_client, keepalive_socket_options
+
+        # The SDK wrapper owns same-origin redirect defaults and closes abandoned pools.
+        # Pass an explicit transport so it cannot rediscover environment proxy mounts.
+        kwargs["http_client"] = build_httpx_client(
+            base_url=base, timeout=kwargs["timeout"], socket_options=keepalive_socket_options(),
+            client_cls=SyncHttpxClientWrapper,
+        )
+    else:
+        normalize_proxy_env_vars()
     return _refuse_cross_origin_redirects(sdk.Anthropic(**kwargs))
 
 
@@ -609,7 +624,6 @@ def build_anthropic_client(
             api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta, provider=provider,
             requested_provider=requested_provider,
         )
-    normalize_proxy_env_vars()
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
     if "default_query" in kwargs:  # historical: this path also strips a stray trailing slash on Azure
         kwargs["base_url"] = normalized_base_url.rstrip("/")

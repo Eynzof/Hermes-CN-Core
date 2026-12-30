@@ -48,6 +48,9 @@ Lanes:
   set of tests reads, so a one-entry PR need not run 23k tests on three OSes.
   ``plugin-catalog/README.md`` is not entry data (a docs page mirrors it), and
   any other file in the diff brings the full Python suite back.
+* ``macos_os``        — the two macOS slices in tests-os.yml. Only skip them
+  for PRs in known trees outside the platform, installer and host test paths.
+  Unknown trees, moves, missing diffs and non-PR events keep both slices.
 * ``remote_backends`` — the SSH and Docker terminal backends against a real
   sshd container and the runner's Docker daemon (remote-backends.yml). Every
   other test of those backends is mocked, so a change to the backends, the
@@ -215,7 +218,7 @@ _SHARED_FIXTURE_CONSUMERS: dict[str, tuple[str, ...]] = {
 # What a fixture inherits from its consumers: the lanes that run them as tests.
 # Not the slow suites a consumer's path also matches (an Electron test file under
 # electron/update-* starts the Desktop update E2E, which never reads the corpus).
-_FIXTURE_CONSUMER_LANES = ("python", "rust", "frontend", "desktop_updater")
+_FIXTURE_CONSUMER_LANES = ("python", "rust", "frontend", "desktop_updater", "macos_os")
 
 # Rust crates — currently just the Tauri bootstrap installer (Hermes-Setup).
 # These live under ``apps/``, so before this lane existed a ``.rs`` edit matched
@@ -236,6 +239,37 @@ _REMOTE_BACKEND_PATHS = (
     "scripts/ci/test_sshd_container_setup.sh",
     "scripts/run_tests.sh",
 )
+
+# [CN-fork] macOS and shared host surfaces. Use main's pre-move names:
+# terminal backends live under tools/ here. Keep the sparse detect checkout
+# independent of the presence of any changed file on disk.
+_MACOS_OS_PATHS = (
+    "pm/", "hermes_platform/", "pyproject.toml", "uv.lock",
+    "scripts/install.sh", "setup-hermes.sh", "scripts/desktop-update/",
+    "scripts/run_tests", "scripts/ci/list_os_marked_tests.py",
+    "hermes_cli/gateway.py", "hermes_cli/main_desktop", "hermes_cli/update_",
+    "hermes_cli/clipboard.py", "agent/ssl_verify.py", "agent/vault", "agent/file_safety",
+    "gateway/control_socket", "apps/shared/src/node/control-socket.",
+    "tools/computer_use", "tools/environments/", "tools/terminal_tool", "tools/process_registry",
+    "tools/tts_", "tools/transcription_", "tools/stt_",
+    "tests/hermes_platform/", "tests/pm/", "tests/computer_use/",
+    "tests/scripts/install/test_install_sh_", "tests/scripts/desktop_update/test_desktop_update_posix_",
+    "tests/tools/test_terminal_", "tests/tools/test_process_registry", "tests/gateway/test_control_socket",
+    "tests/tools/test_docker_environment.py", "tests/tools/test_ssh_environment.py",
+    "tests/conftest.py", "tests/_fixtures/",
+)
+_MACOS_OS_KEYWORDS = ("macos", "darwin", "launchd", "keychain", "launchctl", "posix")
+# Only recognised locations can opt out. A new top-level package or build
+# entry point gets both macOS shards until its platform impact is known.
+_MACOS_KNOWN_PATHS = (
+    "agent/", "gateway/", "hermes_cli/", "tui_gateway/", "tools/", "tests/", "tests-js/",
+    "locales/", "skills/", "optional-skills/", "optional-mcps/", "plugins/", "plugin-catalog/",
+    "scripts/", "hermes_state_",
+)
+_MACOS_KNOWN_FILES = {
+    "cli-config.yaml.example", "run_agent.py", "model_tools.py", "hermes_state.py",
+    ".prettierrc", "eslint.config.shared.mjs",
+}
 
 # The slow lanes and the paths that start each one on a pull request. A path
 # belongs here when the lane is the only CI that exercises it for real: the
@@ -638,6 +672,14 @@ def _is_rust(p: str) -> bool:
     )
 
 
+def _is_macos_os(p: str) -> bool:
+    lowered = p.lower()
+    if p.startswith(_MACOS_OS_PATHS) or any(token in lowered for token in _MACOS_OS_KEYWORDS):
+        return True
+    return not (p.startswith(_MACOS_KNOWN_PATHS) or p in _MACOS_KNOWN_FILES
+                or p.startswith(_PY_SKIP) or _py_irrelevant(p))
+
+
 def _slow_lanes(files: list[str]) -> dict[str, bool]:
     """The slow lanes a pull request with this diff runs; see ``_E2E_LANES``."""
     lanes = {
@@ -686,6 +728,7 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
             f.startswith(_BOOTSTRAP_PATHS) or f in _BOOTSTRAP_FILES for f in files
         ),
         "desktop_updater": any(_is_desktop_updater(f) for f in files),
+        "macos_os": any(_is_macos_os(f) for f in files),
         "rust": any(_is_rust(f) for f in files),
         "remote_backends": any(f.startswith(_REMOTE_BACKEND_PATHS) for f in files),
         "catalog": catalog,
@@ -707,6 +750,7 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
         ret["npm_lock"] = True
         ret["bootstrap"] = True
         ret["desktop_updater"] = True
+        ret["macos_os"] = True
         ret["rust"] = True
         ret["remote_backends"] = True
         ret["catalog"] = True
@@ -810,7 +854,8 @@ def changed_paths(lines: list[str]) -> list[str]:
 
 def main() -> int:
     lines = sys.stdin.read().splitlines()
-    if not any(f.strip() for f in lines):
+    no_pinned_diff = not any(f.strip() for f in lines)
+    if no_pinned_diff:
         recovered = pull_request_changed_files()
         if recovered:
             print(
@@ -821,6 +866,10 @@ def main() -> int:
             lines = recovered
     files = changed_paths(lines)
     lanes = classify(files, run_e2e=RUN_E2E_LABEL in pull_request_labels())
+    # A live PR-file fallback may describe a newer head. Keep macOS on
+    # when the pinned comparison was empty or either diff form reports a move.
+    if no_pinned_diff or os.environ.get("PR_HAS_DELETIONS") == "true" or any("\t" in line for line in lines):
+        lanes["macos_os"] = True
     out = "\n".join(f"{key}={str(value).lower()}" for key, value in lanes.items())
     if dest := os.environ.get("GITHUB_OUTPUT"):
         with open(dest, "a", encoding="utf-8", errors="replace") as fh:

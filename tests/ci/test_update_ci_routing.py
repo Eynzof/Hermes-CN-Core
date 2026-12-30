@@ -96,7 +96,7 @@ def _on(workflow: dict) -> dict:
     return workflow.get("on", workflow.get(True)) or {}
 
 
-def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch") -> dict[str, Any]:
+def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch", *, release: bool = False) -> dict[str, Any]:
     """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs.
 
     Replays a manual dispatch by default: E2E lanes reach their consumers only on a dispatch or a
@@ -111,7 +111,7 @@ def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch
     classify = next(s for s in detect["steps"] if s.get("id") == "classify")
     assert classify["uses"] == "./.github/actions/detect-changes"
     steps = {"classify": {"outputs": action_out}}
-    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": {}}
+    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": {"release": release}}
     steps["gate-lanes"] = {"outputs": workflow_steps.outputs(gate, ctx)}
     return {k: gha.render(v, ctx) for k, v in detect["outputs"].items()}
 
@@ -123,8 +123,9 @@ def _inputs_for(called: str, given: dict[str, Any]) -> dict[str, Any]:
     return {name: given.get(name, spec.get("default")) for name, spec in declared.items()}
 
 
-def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None) -> dict:
-    """Which jobs of ``rel`` run on a pull request, recursing into called workflows.
+def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None,
+                  event_name: str = "pull_request") -> dict:
+    """Which jobs of ``rel`` run for this event, recursing into called workflows.
 
     Returns ``{job: {"inputs": ..., "jobs": <child result>}}`` for every job that runs.
     ``detect`` (ci.yaml only) is the replayed ``detect`` job's outputs.
@@ -150,7 +151,7 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             all_ran = all(n in ran for n in needs)
             ctx = {
                 "inputs": inputs,
-                "github": {"event_name": "pull_request", "ref_type": "branch"},
+                "github": {"event_name": event_name, "ref_type": "branch"},
                 "needs": {n: {"outputs": (ran.get(n) or {}).get("outputs", {}),
                               "result": "success" if n in ran else "skipped"} for n in needs},
                 "__status__": {"always": True, "success": all_ran, "failure": False, "cancelled": False},
@@ -171,7 +172,7 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
                 called = uses[2:]
                 given = {k: gha.render(v, ctx) for k, v in (body.get("with") or {}).items()}
                 entry["inputs"] = _inputs_for(called, given)
-                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"])
+                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"], event_name=event_name)
             ran[name] = entry
         assert progressed, f"{rel}: unresolvable needs among {pending}"
     return ran
@@ -846,3 +847,53 @@ def test_run_tests_forwards_the_strict_switch():
     text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
     allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
     assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()
+
+
+@pytest.mark.parametrize("paths", [
+    # OS-independent changes from #342, #343 and #344. Keep Windows on all three.
+    ["agent/swarm_mode.py", "gateway/session_swarm.py", "apps/shared/src/gateway-contract.generated.ts"],
+    ["tools/delegate_tool_continue.py", "tests/gateway/test_session_subagent_continue.py"],
+    ["agent/delegation_context.py", "model_tools.py", "tests/tools/test_delegate_fork.py"],
+])
+def test_independent_python_pr_skips_only_macos(paths):
+    detect = _detect_outputs(_real_classifier(paths), "pull_request")
+    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=detect)
+    assert _reached(run, "tests-os", "os-tests-macos") is None
+    windows = _reached(run, "tests-os", "os-tests")
+    rows = windows["body"]["strategy"]["matrix"]["include"]
+    assert [(r["runner"], r["marker"], r.get("slice")) for r in rows] == [
+        ("windows-latest", "windows", None),
+        ("windows-11-arm", "windows", "1/2"),
+        ("windows-11-arm", "windows", "2/2"),
+    ]
+
+
+@pytest.mark.parametrize("event,release,paths", [
+    ("pull_request", False, ["agent/x.py\thermes_cli/gateway_launchd.py"]),
+    ("pull_request", False, ["hermes_platform/host/facts.py"]),
+    ("pull_request", False, [".github/workflows/ci.yaml"]),
+    ("pull_request", False, ["unknown-tree/file"]),
+    ("pull_request", False, []),
+    ("push", False, []),
+    ("workflow_dispatch", False, []),
+    ("workflow_dispatch", True, ["agent/x.py"]),
+])
+def test_macos_dispatch_runs_both_required_slices(event, release, paths):
+    detect = _detect_outputs(_real_classifier(paths), event, release=release)
+    run = _run_workflow(".github/workflows/ci.yaml", inputs={"release": release}, detect=detect, event_name=event)
+    mac = _reached(run, "tests-os", "os-tests-macos")
+    assert mac is not None
+    workflow_steps.required(mac["body"], mac["ctx"])
+    rows = mac["body"]["strategy"]["matrix"]["include"]
+    assert [(gha.render(mac["body"]["name"], {"matrix": r}), r["runner"], r["marker"], r["slice"])
+            for r in rows] == [
+        ("macOS-only tests (1/2)", "macos-latest", "macos", "1/2"),
+        ("macOS-only tests (2/2)", "macos-latest", "macos", "2/2"),
+    ]
+
+
+def test_macos_is_on_by_default_and_can_start_tests_os_alone():
+    assert _inputs_for(".github/workflows/tests-os.yml", {})["macos_os"] is True
+    lanes = dict.fromkeys(cc.classify([]), False)
+    lanes["macos_os"] = True
+    assert _reached(_ci_run(lanes), "tests-os", "os-tests-macos") is not None

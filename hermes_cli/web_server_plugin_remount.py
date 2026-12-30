@@ -148,8 +148,11 @@ def _remount_one(app: Any, plugin: dict, enabled_set: set, disabled_set: set) ->
     return True
 
 
-def remount_updated_plugin_apis() -> dict[str, list[str]]:
+def remount_updated_plugin_apis(*, rebind_user_plugins: bool = False) -> dict[str, list[str]]:
     """Remount every mounted dashboard plugin API whose directory changed since its mount.
+
+    After a config-driven reload, user routers may hold an unloaded plugin module even if
+    their source did not change. Rebind them through the same atomic swap and consent checks.
 
     ``{"remounted": [names], "failed": [names]}``; ``failed`` keep serving their previous version
     (the new code did not import or has no router). A plugin the gates refuse now is left alone. Never raises. A no-op in a process that
@@ -168,7 +171,8 @@ def remount_updated_plugin_apis() -> dict[str, list[str]]:
                 recorded = _mounted_revisions.get(name)
                 if (recorded is None or not plugin.get("_api_file")
                         or not dashboard._plugin_api_mounted(app, name)
-                        or source_digest(plugin["_dir"]) == recorded
+                        or (not (rebind_user_plugins and plugin.get("source") == "user")
+                            and source_digest(plugin["_dir"]) == recorded)
                         # Refused now (disabled since its mount): the runtime gate already answers for it.
                         or dashboard._plugin_api_mount_skip_reason(plugin, enabled_set, disabled_set)):
                     continue

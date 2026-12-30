@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-234 | 插件宿主、辅助模型路由和仪表盘插件接口 | 宿主重启后重放已确认的提供方状态。按任务应用 `allow_main_fallback`，并在 `GET /api/model/auxiliary` 返回生效值。仪表盘首次挂载路由时加锁，每个等待请求重试一次。 | 保留会话状态，尊重用户对插件默认策略的覆盖，避免并发首次请求误报 404。 | 仅社区版 |
 | P-228 | 模型探测、会话缓存、会话预览、模型能力契约、命令行版本和运行时元数据 | H292 让桌面探测遵守代理策略，稳定本地桌面会话首轮缓存标识，在预览截断前提取图片消息正文，补齐模型能力字段并读取冻结版 OpenAI 版本。 | 修复 v1.1.0 RC1 五项问题，保留消息原文和原协议必填字段。 | 仅社区版 |
 | P-225 | `agent/network_proxy.py`、模型与网页客户端、`tools/mcp/transport.py`、`hermes_cli/web_routers/network_proxy.py`、`.github/workflows/release-runtime.yml` | 各客户端按桌面启动快照选择代理。本地模型强制直连，网页逐跳检查目标，状态与固定目标探针沿用鉴权并隐去敏感值。冻结包收集并离线验证 HTTPX 与 Requests 的 SOCKS 依赖。 | 在中文运行时支持跟随系统、手动代理和直连，保留凭据配置与 Docker 出站策略。 | CN 专用 |
 | P-220 | `agent/{turn_response_check,turn_usage,codex_runtime,managed_worker}.py`, `gateway/{run_turn_runner,session_usage,session_ingress,session_managed_worker,session_settlement_recovery,session_controls}.py`, `tui_gateway/{server,owner_forward}.py`, `tui_gateway/contracts/{canonical,events}.py`, `apps/shared/src/gateway-contract.*` | 托管网关的常驻执行器与子进程在完成事件和带结果的终态回执中返回同一 `turn_id` 及单轮 `turn_usage`。模型调用后即使失败或中断也保留用量。截断续写、重试和拒答前逐次记账。无效回复只对正用量记账，断流占位回复保留压缩校验状态。语音用量按实际服务模型归集。托管与内嵌网关均保留未缓存输入零值，补齐缓存读写量。旧版转发保留原有文本和状态，传递回合标识及用量。 | 避免缓存全命中触发误重置，避免漏计截断响应。单轮统计排除缓存保活，区分未知值和零值，保留完成事件累计量与回执含缓存输入的原有语义。 | 延续 P-109，用量核算修复可提给上游。 |

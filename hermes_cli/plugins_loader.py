@@ -13,6 +13,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import logging
+import os
 import re
 import sys
 import threading
@@ -799,9 +800,17 @@ class PluginLoaderMixin:
                                manifest.name, lang_id, locales_dir, lang_id)
 
     def _runs_in_plugin_host(self, manifest: PluginManifest) -> bool:
-        """``plugins.isolation: host`` sends every non-bundled Python plugin to the profile's host."""
-        from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-        return manifest.source != "bundled" and isolation_mode() == ISOLATION_HOST
+        """A secondary profile's dashboard runs user APIs in its host even in in-process mode
+        (PLG-3). Their register() must run there too, so the API sees its own live context."""
+        from hermes_cli.plugin_isolation import HOST_PROCESS_ENV, ISOLATION_HOST, isolation_mode
+        from hermes_constants import get_process_hermes_home, hermes_home_key
+        if manifest.source == "bundled" or os.environ.get(HOST_PROCESS_ENV) == "1":
+            return False
+        return isolation_mode() == ISOLATION_HOST or (
+            manifest.source == "user" and manifest.path is not None
+            and hermes_home_key() != hermes_home_key(get_process_hermes_home())
+            and (Path(manifest.path) / "dashboard" / "manifest.json").is_file()
+        )
 
     def _plugin_host(self) -> Any:
         """This manager's plugin host (one process per profile home), created on first use. Creation

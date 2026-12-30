@@ -41,6 +41,7 @@ def test_status_policy(job, result, ordinary, excluded, release):
     ("e2e", ("tests", "tests-os")),
     ("e2e_upgrade", ("tests", "tests-os")),
     ("desktop_updater", ("tests-os",)),
+    ("macos_os", ("tests-os",)),
     ("e2e_desktop_update", ("e2e-desktop-update",)),
     ("remote_backends", ("remote-backends",)),
     ("catalog", ("catalog-tests",)),
@@ -57,6 +58,16 @@ def test_selected_update_consumers_must_succeed(lane, jobs, result):
     # False string outputs must not arm a job merely because they are truthy.
     needs["detect"]["outputs"][lane] = "false"
     assert evaluate_gate(needs)["ok"]
+
+
+@pytest.mark.parametrize("macos_os", ["true", "false"])
+def test_failed_os_shard_cannot_be_waived_as_superseded(macos_os):
+    # A failed matrix cell makes its reusable workflow fail, including on Windows-only PRs.
+    needs = {"detect": {"result": "success", "outputs": {"python": "true", "macos_os": macos_os}},
+             "tests": {"result": "success"}, "tests-os": {"result": "failure"}}
+    verdict = evaluate_gate(needs)
+    assert verdict == {"ok": False, "failed": ["tests-os"], "allowed_skips": []}
+    assert not required_results.only_cancellations(needs, verdict)
 
 
 def test_release_exclusion_policy():

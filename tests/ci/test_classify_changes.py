@@ -46,6 +46,7 @@ DEFAULT = {
     "npm_lock": True,
     "bootstrap": True,
     "desktop_updater": True,
+    "macos_os": True,
     "rust": True,
     "remote_backends": True,
     "catalog": True,
@@ -54,7 +55,7 @@ DEFAULT = {
 SLOW_LANES = {"docker", "nix", "e2e", "e2e_upgrade", "e2e_desktop_core", "e2e_desktop_update"}
 
 
-def _lanes(python=False, frontend=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, rust=False, docker_meta=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, remote_backends=False, catalog=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, macos_os=False, rust=False, docker_meta=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, remote_backends=False, catalog=False) -> dict[str, bool]:
     # python_prod tracks python except for tests-only diffs; default it to
     # python so the majority of cases don't need to spell it out.
     #
@@ -80,6 +81,7 @@ def _lanes(python=False, frontend=False, scan=False, deps=False, uv_lock=False, 
         "npm_lock": npm_lock,
         "bootstrap": bootstrap,
         "desktop_updater": desktop_updater,
+        "macos_os": macos_os,
         "rust": rust,
         "remote_backends": remote_backends,
         "catalog": catalog,
@@ -114,9 +116,9 @@ CASES = {
     # install, so they start those slow lanes on the PR itself.
     "dep manifest → python": (
         ["pyproject.toml"],
-        _lanes(python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, docker=True, nix=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, docker=True, nix=True, e2e_upgrade=True),
     ),
-    "uv.lock → python": (["uv.lock"], _lanes(python=True, uv_lock=True, docker=True, nix=True, e2e_upgrade=True)),
+    "uv.lock → python": (["uv.lock"], _lanes(macos_os=True, python=True, uv_lock=True, docker=True, nix=True, e2e_upgrade=True)),
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
@@ -144,7 +146,7 @@ CASES = {
     ),
     "control-socket vectors → python + frontend": (
         ["apps/shared/src/node/control-socket.vectors.json"],
-        _lanes(python=True, frontend=True, e2e_desktop_core=True),
+        _lanes(macos_os=True, python=True, frontend=True, e2e_desktop_core=True),
     ),
     "desktop slash-registry JSON → python + frontend": (
         ["apps/desktop/src/lib/desktop-slash-registry.json"],
@@ -208,13 +210,13 @@ CASES = {
     # the install + update journey, so it starts e2e_upgrade as well.
     "windows.ps1 → desktop_updater": (
         ["scripts/desktop-update/windows.ps1"],
-        _lanes(python=True, desktop_updater=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(macos_os=True, python=True, desktop_updater=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     # The shipped updater page is exercised by the desktop Electron suite;
     # a page-only change must run that suite as well as the server tests.
     "updater ui.html → frontend + desktop_updater": (
         ["scripts/desktop-update/ui.html"],
-        _lanes(python=True, frontend=True, desktop_updater=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(macos_os=True, python=True, frontend=True, desktop_updater=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     # tests-js/desktop-build-cache-inputs.test.mjs checks the key owner against the Node graph.
     "desktop cache key owner → python + frontend": (
@@ -250,7 +252,7 @@ CASES = {
         _lanes(frontend=True, bootstrap=True),
     ),
     # Unknown top-level file keeps Python on rather than risk a silent skip.
-    "unknown toplevel → python": (["Makefile"], _lanes(python=True)),
+    "unknown toplevel → python + macos_os": (["Makefile"], _lanes(macos_os=True, python=True)),
     "mixed docs+python → python": (["README.md", "agent/x.py"], _lanes(python=True, scan=True)),
     "mixed docs+frontend → frontend": (["README.md", "apps/x.tsx"], _lanes(frontend=True)),
     # tests-only diffs: pytest lanes stay ON, product jobs (Desktop E2E,
@@ -264,11 +266,11 @@ CASES = {
     # The shared harness can break every Python E2E suite.
     "conftest → python + desktop_updater + python e2e": (
         ["tests/conftest.py"],
-        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
     ),
     "conftest fixture module → python + desktop_updater + python e2e": (
         ["tests/_fixtures/platform_gating.py"],
-        _lanes(python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, python_prod=False, scan=True, desktop_updater=True, e2e=True, e2e_upgrade=True),
     ),
     "tests + prod source → both lanes": (
         ["tests/agent/test_foo.py", "agent/x.py"],
@@ -280,19 +282,19 @@ CASES = {
     # .py/.pth payloads are what it scans for).
     "test runner script → python_prod stays on": (
         ["scripts/run_tests_parallel.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, scan=True, e2e=True, e2e_upgrade=True),
     ),
     "runner launch module → same lanes as the runner": (
         ["scripts/run_tests_launch.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, scan=True, e2e=True, e2e_upgrade=True),
     ),
     "fork-server child → same lanes as the runner": (
         ["scripts/run_tests_fork_child.py"],
-        _lanes(python=True, scan=True, e2e=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, scan=True, e2e=True, e2e_upgrade=True),
     ),
     # Supply-chain lanes
-    ".pth file → scan": (["evil.pth"], _lanes(python=True, scan=True)),
-    "setup.py → scan": (["setup.py"], _lanes(python=True, scan=True, docker=True, nix=True, e2e_upgrade=True)),
+    ".pth file → scan": (["evil.pth"], _lanes(macos_os=True, python=True, scan=True)),
+    "setup.py → scan": (["setup.py"], _lanes(macos_os=True, python=True, scan=True, docker=True, nix=True, e2e_upgrade=True)),
     # Files CODEOWNERS owns carry no lane of their own: they only route as code.
     "mcp catalog manifest → python only": (
         ["optional-mcps/foo/manifest.yaml"],
@@ -338,11 +340,11 @@ CASES = {
     # and the Tauri app's non-Rust sources.
     "install.sh → bootstrap lane": (
         ["scripts/install.sh"],
-        _lanes(python=True, bootstrap=True, python_prod=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(macos_os=True, python=True, bootstrap=True, python_prod=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
     "setup-hermes.sh → bootstrap lane": (
         ["setup-hermes.sh"],
-        _lanes(python=True, bootstrap=True, python_prod=True, e2e_upgrade=True),
+        _lanes(macos_os=True, python=True, bootstrap=True, python_prod=True, e2e_upgrade=True),
     ),
     "tauri installer source → bootstrap + rust": (
         ["apps/bootstrap-installer/src-tauri/src/lib.rs"],
@@ -361,16 +363,16 @@ CASES = {
     # Real SSH/Docker backend lane: the backends, the terminal tool, the real tests
     # and their sshd harness start it; neighbouring tools code does not.
     "ssh backend → remote_backends": (
-        ["tools/environments/ssh.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["tools/environments/ssh.py"], _lanes(macos_os=True, python=True, scan=True, remote_backends=True)),
     "docker backend → remote_backends": (
-        ["tools/environments/docker.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["tools/environments/docker.py"], _lanes(macos_os=True, python=True, scan=True, remote_backends=True)),
     "terminal tool sibling → remote_backends": (
-        ["tools/terminal_tool_backends.py"], _lanes(python=True, scan=True, remote_backends=True)),
+        ["tools/terminal_tool_backends.py"], _lanes(macos_os=True, python=True, scan=True, remote_backends=True)),
     "real docker backend test → remote_backends": (
         ["tests/tools/test_docker_backend_real.py"],
         _lanes(python=True, python_prod=False, scan=True, remote_backends=True)),
     "mocked docker unit test → no remote_backends": (
-        ["tests/tools/test_docker_environment.py"], _lanes(python=True, python_prod=False, scan=True)),
+        ["tests/tools/test_docker_environment.py"], _lanes(macos_os=True, python=True, python_prod=False, scan=True)),
     "sshd harness → remote_backends": (
         ["scripts/ci/start_test_sshd.sh"], _lanes(python=True, remote_backends=True)),
     "sshd container setup → remote_backends": (
@@ -389,9 +391,9 @@ CASES = {
     ),
     "updater → e2e_upgrade + desktop update": (
         ["hermes_cli/update_cmd_git.py"],
-        _lanes(python=True, scan=True, e2e_upgrade=True, e2e_desktop_update=True),
+        _lanes(macos_os=True, python=True, scan=True, e2e_upgrade=True, e2e_desktop_update=True),
     ),
-    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(python=True, scan=True, e2e_upgrade=True, docker=True)),
+    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(macos_os=True, python=True, scan=True, e2e_upgrade=True, docker=True)),
     # The update pipeline lives beyond the update_* family too: the entry
     # point, launch-time recovery, the gateway restart/pause surface.
     # main.py is also `hermes desktop --build-only`, the update's Desktop rebuild.
@@ -494,7 +496,8 @@ def test_every_slow_lane_path_matches_a_tracked_file():
         pytest.skip("not a git checkout")
     files = [_mod.original_path(f) for f in tracked.stdout.splitlines()]
     tables = {**_mod._E2E_LANES, "docker": _mod._DOCKER_PATHS, "nix": _mod._NIX_LANE_PATHS,
-              "remote_backends": _mod._REMOTE_BACKEND_PATHS}
+              "remote_backends": _mod._REMOTE_BACKEND_PATHS,
+              "macos_os": _mod._MACOS_OS_PATHS}
     dead = {
         (lane, prefix)
         for lane, prefixes in tables.items()
@@ -774,6 +777,31 @@ def test_main_still_fail_opens_when_recovery_is_empty(monkeypatch, capsys):
     assert main() == 0
     out = capsys.readouterr().out
     assert "frontend=true" in out
+
+
+@pytest.mark.parametrize("paths", [
+    ["hermes_cli/gateway_launchd.py"], ["pm/lock.json"], ["hermes_platform/host/facts.py"],
+    ["scripts/ci/list_os_marked_tests.py"], ["agent/vault_store.py"], ["tools/process_registry.py"],
+    ["gateway/control_socket.py"], ["tests/fixtures/update_marker_corpus.json"],
+    ["tests/agent/test_anthropic_keychain.py"], ["agent/x.py", "new-runtime/entry.bin"],
+])
+def test_macos_shared_paths_and_unknown_trees_run_both_slices(paths):
+    assert classify(paths)["macos_os"]
+
+
+@pytest.mark.parametrize("lines,deleted", [
+    ("agent/new.py\tagent/old.py", "false"),  # PR-files API format
+    ("agent/new.py\nagent/old.py", "true"),   # pinned git diff --no-renames
+    ("", "false"),
+])
+def test_macos_runs_on_rename_or_missing_pinned_diff(lines, deleted, monkeypatch, capsys):
+    monkeypatch.setenv("PR_HAS_DELETIONS", deleted)
+    monkeypatch.setattr(_mod, "pull_request_labels", list)
+    monkeypatch.setattr(_mod, "pull_request_changed_files", lambda: ["agent/new.py"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(lines))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    assert main() == 0
+    assert "macos_os=true" in capsys.readouterr().out
 
 
 def test_main_reads_the_run_e2e_label(monkeypatch, capsys):

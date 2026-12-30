@@ -19,12 +19,8 @@ name: OS-specific tests
 # platforms`` expression selects "this host's own marked tests" on either
 # lane — the helper narrows WHICH FILES get imported first.)
 #
-# Deliberately NOT sliced. The marked set is small (tens of tests, not
-# thousands), so one plain ``pytest`` process per OS is both faster and far
-# less machinery than the per-file parallel runner the Linux lane uses.
-# Each lane FAILS when it selects zero tests (pytest exit code 5) — a
-# renamed marker or bad selector can never report a green job that ran
-# nothing.
+# Use the same marker selection and zero-tests guard on every host. Only
+# the macOS job is path-gated within this workflow.
 
 on:
   workflow_call:
@@ -42,6 +38,11 @@ on:
           caller gates them on the classifier's desktop_updater lane so a PR
           that never touched that surface cannot be failed by it. Push /
           dispatch runs fail open (classifier sets every lane true).
+        type: boolean
+        required: false
+        default: true
+      macos_os:
+        description: Run both macOS slices. Only OS-independent pull requests opt out.
         type: boolean
         required: false
         default: true
@@ -82,16 +83,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Two slices: on the old free standard runner (3 cores, 3 workers) one lane ran
-          # ~7.5 min and became the slowest required job once the Linux suite split.
-          - name: macOS-only tests (1/2)
-            runner: macos-latest
-            marker: macos
-            slice: 1/2
-          - name: macOS-only tests (2/2)
-            runner: macos-latest
-            marker: macos
-            slice: 2/2
           - name: Windows-only tests
             runner: windows-latest
             marker: windows
@@ -105,7 +96,7 @@ jobs:
             marker: windows
             timeout: 60
             slice: 2/2
-    steps:
+    steps: &os-test-steps
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -225,6 +216,27 @@ jobs:
         # every earlier step passed: a step that failed midway can leave its own temp files
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
+
+  os-tests-macos:
+    if: inputs.macos_os
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Two slices: on the old free standard runner (3 cores, 3 workers) one lane ran
+          # ~7.5 min and became the slowest required job once the Linux suite split.
+          - name: macOS-only tests (1/2)
+            runner: macos-latest
+            marker: macos
+            slice: 1/2
+          - name: macOS-only tests (2/2)
+            runner: macos-latest
+            marker: macos
+            slice: 2/2
+    steps: *os-test-steps
 
   install-update-e2e:
     # The real scripts/install.ps1 -> `hermes update` HEAD -> NEXT journey on a real Windows

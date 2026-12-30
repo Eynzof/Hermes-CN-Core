@@ -59,6 +59,9 @@ outputs:
   desktop_updater:
     description: Run the Windows desktop-update hand-off (windows.ps1) integration tests.
     value: ${{ steps.classify.outputs.desktop_updater }}
+  macos_os:
+    description: Run the macOS slices for platform, packaging and shared host paths.
+    value: ${{ steps.classify.outputs.macos_os }}
   rust:
     description: Run `cargo test` for the Tauri bootstrap installer.
     value: ${{ steps.classify.outputs.rust }}
@@ -97,6 +100,11 @@ runs:
           for i in 1 2 3; do
             if git fetch --no-tags --filter=blob:none --depth=1 origin "$BASE_SHA" "$HEAD_SHA" && \
               CHANGED="$(git diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")"; then
+              # --no-renames represents every move as delete + add. Detect
+              # deletions without fetching blobs and keep both macOS slices.
+              if ! git diff --no-renames --quiet --diff-filter=D "$BASE_SHA" "$HEAD_SHA"; then
+                export PR_HAS_DELETIONS=true
+              fi
               break
             fi
             if [ "$i" = 3 ]; then

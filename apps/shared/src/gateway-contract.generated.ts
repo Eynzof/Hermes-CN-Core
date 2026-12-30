@@ -346,6 +346,19 @@ export interface SubagentSteerResult {
   text: string
 }
 export type SteerStatus = 'queued' | 'rejected'
+export interface SubagentContinueParams {
+  session_id: string
+  profile?: string | null
+  subagent_id: string
+  text: string
+}
+export interface SubagentContinueResult {
+  status: ContinueStatus
+  subagent_id: string
+  delegation_id?: string | null
+  error?: string | null
+}
+export type ContinueStatus = 'continued' | 'rejected'
 export interface HandoffRequestParams {
   session_id: string
   profile?: string | null
@@ -7692,6 +7705,8 @@ export interface RpcMethods {
   'spawn_tree.load': { params: SpawnTreeLoadParams; result: SpawnTreeLoadResult }
   /** Persist a finished delegation tree snapshot under the session's spawn-trees dir. */
   'spawn_tree.save': { params: SpawnTreeSaveParams; result: SpawnTreeSaveResult }
+  /** Dispatch the next instruction on an owned, finished child's saved conversation. */
+  'subagent.continue': { params: SubagentContinueParams; result: SubagentContinueResult }
   /** Hard-interrupt one owned child; ``found`` is false when it already finished. */
   'subagent.interrupt': { params: SubagentIdParams; result: SubagentInterruptResult }
   /** Live children owned by this session (other sessions' children never leak). */
@@ -8006,6 +8021,7 @@ export const RPC_METHODS = [
   'spawn_tree.list',
   'spawn_tree.load',
   'spawn_tree.save',
+  'subagent.continue',
   'subagent.interrupt',
   'subagent.list',
   'subagent.roster',
@@ -8143,6 +8159,7 @@ export interface CanonicalRpcMethods {
   'sessions.watch': { params: CanonicalWatchParams; result: CanonicalWatchResult }
   /** Ink ``!cmd`` / ``{!cmd}`` on the shared owner: one safe command for a local session, in its frozen launch cwd (``gateway/session_shell.py``). */
   'shell.exec': { params: CanonicalShellExecParams; result: ShellExecResult }
+  'subagent.continue': { params: SubagentContinueParams; result: SubagentContinueResult }
   /** Adopt a registered execution after verifying the live producer claim. */
   'worker.adopt': { params: WorkerScopeParams; result: WorkerExecution }
   /** Sequence-fenced typed persistence write from an adopted worker. */
@@ -8212,6 +8229,7 @@ export const CANONICAL_RPC_METHODS = [
   'sessions.unwatch',
   'sessions.watch',
   'shell.exec',
+  'subagent.continue',
   'worker.adopt',
   'worker.persist',
   'worker.register'

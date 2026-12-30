@@ -438,7 +438,8 @@ class AuthorityConnection:
         original_params = dict(params)
         contract = contract or METHODS.get(method)
         authority = self.authority
-        if (method != 'session.fork_local' and isinstance(ref.session_id, str)
+        # A continuation requires a resident parent. Do not adopt or repair a cold session here.
+        if (method not in ('session.fork_local', 'subagent.continue') and isinstance(ref.session_id, str)
                 and ref.session_id and not getattr(authority, 'retiring', False)
                 and ref.profile_id == getattr(authority, 'profile_id', None)
                 and ref.session_id not in getattr(authority, 'sessions', {ref.session_id: None})):

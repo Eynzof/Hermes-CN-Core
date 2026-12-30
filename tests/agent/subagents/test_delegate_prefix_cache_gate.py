@@ -10,6 +10,7 @@ from hermes_constants import get_hermes_home
 from tests.waiting import wait_until
 from agent.subagents import batch as delegate_tool_dispatch
 from agent.subagents.child_run import _attach_child
+from agent.subagents.config import _get_prefix_stagger_seconds
 from agent.subagents.prefix_gate import PrefixCacheGate
 
 
@@ -49,7 +50,32 @@ def test_cache_sharing_siblings_start_only_after_the_leaders_first_response_begi
     threads[0].join(5)
 
 
-def test_gate_is_off_by_default_bounded_by_the_cap_and_a_stopped_sibling_never_starts():
+def test_omitted_stagger_warms_only_cacheable_batches(monkeypatch):
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from hermes_cli.config_effective import load_user_config_effective
+
+    (get_hermes_home() / "config.yaml").write_text("delegation:\n  max_concurrent_children: 2\n", encoding="utf-8")
+    assert DEFAULT_CONFIG["delegation"]["prefix_stagger_seconds"] == 10
+    assert _get_prefix_stagger_seconds() == 10.0
+    # Presence-sensitive callers pass the effective user section without merging defaults.
+    raw = load_user_config_effective()["delegation"]
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: raw)
+    cap = _get_prefix_stagger_seconds()
+    assert cap == 10.0
+    children = [(0, {}, _child()), (1, {}, _child())]
+    assert PrefixCacheGate.for_children(children, cap).max_wait_s == cap
+    children[0][2]._use_prompt_caching = False
+    assert PrefixCacheGate.for_children(children, cap) is None
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_non_positive_stagger_disables_the_gate(value):
+    (get_hermes_home() / "config.yaml").write_text(
+        f"delegation:\n  prefix_stagger_seconds: {value}\n", encoding="utf-8")
+    assert PrefixCacheGate.for_children([(0, {}, _child()), (1, {}, _child())], _get_prefix_stagger_seconds()) is None
+
+
+def test_gate_is_bounded_by_the_cap_and_a_stopped_sibling_never_starts():
     leader, sibling, stopped = _child(), _child(), _child(_interrupt_requested=True)
     children = [(0, {}, leader), (1, {}, sibling), (2, {}, stopped)]
     assert PrefixCacheGate.for_children(children, max_wait_s=0) is None
@@ -127,7 +153,7 @@ def test_a_non_streamed_first_response_or_a_failed_leader_releases_siblings_befo
 
 
 def test_queued_children_cancelled_by_a_parent_stop_are_detached_and_closed():
-    # Default config (no gate): this teardown runs with the option off.
+    (get_hermes_home() / "config.yaml").write_text("delegation:\n  prefix_stagger_seconds: 0\n", encoding="utf-8")
     parent = SimpleNamespace(_interrupt_requested=False, _delegate_spinner=None, _delegate_depth=0,
                              _active_children=[], _active_children_lock=threading.Lock())
     closed = []

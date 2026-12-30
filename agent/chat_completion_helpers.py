@@ -1402,8 +1402,7 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
     context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
         is_xai_responses=is_xai_responses, endpoint=endpoint)
-    # xAI's /responses 400s on ``pattern``/``format`` keywords and ``enum`` values containing ``/`` (#27197).
-    # Deep-copy first: the sanitizers mutate in place and tools_for_api aliases agent.tools (#27907).
+    # Sanitize a copy for xAI to preserve the frozen tools (#27197, #27907).
     if is_xai_responses:
         try:
             import copy as _copy
@@ -1416,7 +1415,8 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     ephemeral_out = _consume_ephemeral_max_output(agent)
     return agent._get_transport().build_kwargs(model=agent.model,
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
-        reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
+        reasoning_config=reasoning_config,  # Only the Codex wire inherits the parent session header.
+        session_id=(is_codex_backend and getattr(agent, "_delegate_codex_session", None)) or getattr(agent, "session_id", None),
         cache_scope_id=cache_scope_id, base_url=agent.base_url,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,

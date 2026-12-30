@@ -26,7 +26,9 @@ def _route_key(child: Any) -> tuple:
 
 def _caches_prompts(child: Any) -> bool:
     """Only routes Hermes marks for prompt caching benefit; for the rest the wait would be pure latency."""
-    return getattr(child, "_use_prompt_caching", False) is True
+    # Forks extend the already warm parent, never the isolated siblings' cold prefix.
+    return (getattr(child, "_use_prompt_caching", False) is True
+            and not isinstance(getattr(child, "_delegate_fork_history", None), list))
 
 
 def _first_response_started(child: Any) -> bool:

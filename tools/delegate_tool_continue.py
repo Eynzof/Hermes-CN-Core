@@ -194,6 +194,7 @@ def _start(
             max_iterations=_load_config().get("max_iterations", DEFAULT_MAX_ITERATIONS), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
             rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
+                      "mode": spec.get("mode"), "resume_mode_state": spec,
                       "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint")}],
         )
         if err:

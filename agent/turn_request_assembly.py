@@ -122,6 +122,13 @@ def assemble_api_request(
         estimate_tokens_rough,
     )
 
+    # A persistent delegate owns only its own turns. Replay the frozen parent at
+    # the request boundary, before sanitization, cache markers and token pricing.
+    prefix = getattr(agent, "_delegate_fork_history", None)
+    if isinstance(prefix, list):
+        messages = prefix + messages
+        if current_turn_user_idx >= 0:
+            current_turn_user_idx += len(prefix)
     api_messages, effective_system = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx,
         ext_prefetch_cache=_ext_prefetch_cache, plugin_user_context=_plugin_user_context,

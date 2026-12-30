@@ -185,3 +185,26 @@ def delegated_child_subprocess_env(
             or (env and (env.get("HERMES_KANBAN_TASK") or env.get(DELEGATED_CHILD_ENV_MARKER)))):
         return None if env is None else dict(env)
     return scrub_kanban_env(os.environ if env is None else env)
+
+
+# The plugin whitelist covers model dispatch. A copied ContextVar also reaches
+# direct registry calls (e.g. execute_code) that have no plugin hook or TLS.
+_FORK_TOOLS: ContextVar[frozenset[str] | None] = ContextVar("delegate_fork_tools", default=None)
+_DENIED = "Tool '{tool_name}' denied: unavailable to this delegated subagent."
+
+
+@contextmanager
+def fork_tool_permissions(allowed: frozenset[str]) -> Iterator[str]:
+    outer = _FORK_TOOLS.get()
+    token = _FORK_TOOLS.set(allowed if outer is None else allowed & outer)
+    try:
+        yield _DENIED
+    finally:
+        _FORK_TOOLS.reset(token)
+
+
+def fork_tool_refusal(tool_name: str) -> str | None:
+    allowed = _FORK_TOOLS.get()
+    if allowed is not None and tool_name not in allowed:
+        return _DENIED.format(tool_name=tool_name)
+    return None

@@ -145,7 +145,9 @@ it is never the first signal a live parent receives.
 
 ## Delegation (`tools/delegate_tool.py`)
 
-Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
+Spawns a subagent with its own terminal and isolated context by default. A task with `mode: "fork"` replays a frozen
+parent prefix on the same route only. Its advertised tools match the parent, while dispatch permissions come from the
+isolated child. The replay stays outside the child transcript and follows it on continue. In both modes, the parent waits for the summary unless
 `background=true`, which returns a delegation id and re-enters the result via the async-delegation
 completion queue. Shapes: single (`goal` + optional `context`, `toolsets`) or batch (`tasks: [...]`,
 concurrency capped by `delegation.max_concurrent_children`, default 3). A background batch returns as ONE

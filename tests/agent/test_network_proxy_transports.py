@@ -28,7 +28,9 @@ def _tls(tmp_path, monkeypatch):
     certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
                    .serial_number(x509.random_serial_number())
                    .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
-                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+                   .add_extension(x509.SubjectAlternativeName([
+                       x509.IPAddress(ip_address("127.0.0.1")), x509.DNSName("provider.example"),
+                   ]), critical=False)
                    .sign(key, hashes.SHA256()))
     cert, pem = tmp_path / "test.pem", tmp_path / "test.key"
     cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
@@ -37,7 +39,6 @@ def _tls(tmp_path, monkeypatch):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, pem)
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))
-    monkeypatch.setattr("certifi.where", lambda: str(cert))
     return context
 
 
@@ -50,6 +51,9 @@ async def test_httpx_mcp_and_requests(monkeypatch, tmp_path, scheme):
     from tools.mcp_tool_transport import _mcp_proxy_mounts
 
     tls = _tls(tmp_path, monkeypatch) if scheme == "https" else None
+    if tls:
+        # The proxy TLS leg has its own certifi-backed context.
+        monkeypatch.setattr("certifi.where", lambda: str(tmp_path / "test.pem"))
     socks = scheme.startswith("socks")
     url = "http://origin.invalid/models"
     with listener(socks=socks, tls=tls) as (port, hits):
@@ -95,3 +99,28 @@ def test_primp_auto_proxy(monkeypatch, tmp_path, scheme):
         monkeypatch.setenv("no_proxy", env["no_proxy"])
         assert primp.Client(timeout=3).get(url).status_code == 403
         assert direct
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "provider.example"])
+def test_direct_web_client_uses_ssl_cert_file(monkeypatch, tmp_path, host):
+    import httpx
+    from agent.web_search_provider import web_httpx_options
+
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "direct")
+    monkeypatch.delenv("HERMES_CA_BUNDLE", raising=False)
+    tls = _tls(tmp_path, monkeypatch)
+    resolve = socket.getaddrinfo
+
+    def local_dns(name, *args, **kwargs):
+        return resolve("127.0.0.1" if name == "provider.example" else name, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_dns)
+    with listener(tls=tls) as (port, hits), listener(407) as (proxy, leaked):
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{proxy}")
+        url = f"https://{host}:{port}/search"
+        options = web_httpx_options(url)
+        assert options["trust_env"] is False
+        assert httpx.get(url, timeout=3, **options).status_code == 200
+        assert options["verify"].verify_mode == ssl.CERT_REQUIRED
+        assert hits == [("/search", None)]
+        assert not leaked

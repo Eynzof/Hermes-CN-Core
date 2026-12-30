@@ -17,7 +17,7 @@ from agent.proxy_bypass import (
     should_bypass_proxy, split_host_port,
 )
 from hermes_constants import MANAGED_PROXY_KEYS
-from utils import normalize_proxy_url
+from utils import normalize_proxy_url, sanitize_no_proxy_entries
 
 _SCHEMES = ("http", "https", "socks5", "socks5h")
 _PROXY_KEYS = frozenset(f"{prefix}_PROXY" for prefix in
@@ -212,7 +212,9 @@ class ProxyPolicy:
         # launch profile's subprocess environment. Explicit DDGS/PRIMP values
         # disable automatic bypass matching, so never invent one for a snapshot.
         out = {k: v for k, v in out.items() if k.upper() not in _PROXY_KEYS}
-        bypass = no_proxy_entries(self.bypass)
+        # HTTPX cannot compile bracketed IPv6 entries in NO_PROXY. Normalize
+        # only the child env, before merging the mandatory loopback entries.
+        bypass = no_proxy_entries(sanitize_no_proxy_entries(self.bypass))
         if "*" in bypass:
             out["NO_PROXY"] = out["no_proxy"] = "*"
             return out

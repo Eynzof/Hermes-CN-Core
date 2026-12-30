@@ -108,8 +108,8 @@ def web_worker_env(env: dict[str, str]) -> dict[str, str]:
     return current_policy().worker_env(env)
 
 
-def web_httpx_options(url: str) -> dict:
-    """Explicit routing for one provider API call. HTTPX defaults to no redirects."""
+def _web_routing_options(url: str) -> dict:
+    """Routing shared by HTTPX and Requests, each with its own CA handling."""
     from agent.network_proxy import current_policy
     from agent.proxy_bypass import is_local_model_host, split_host_port
 
@@ -121,12 +121,22 @@ def web_httpx_options(url: str) -> dict:
     return {"trust_env": False, "proxy": policy.proxy_for(url)}
 
 
+def web_httpx_options(url: str) -> dict:
+    """Disabling environment proxy discovery also disables HTTPX's CA lookup."""
+    options = _web_routing_options(url)
+    if options:
+        from agent.httpx_clients import get_shared_ssl_context
+
+        options["verify"] = get_shared_ssl_context()
+    return options
+
+
 def web_request(method: str, url: str, **kwargs):
     """Requests provider calls. Disable automatic .netrc and never replay API headers."""
     import requests
     from agent.ssl_verify import requests_verify
 
-    options = web_httpx_options(url)
+    options = _web_routing_options(url)
     if not options:
         return getattr(requests, method.lower())(url, **kwargs)
     with requests.Session() as session:

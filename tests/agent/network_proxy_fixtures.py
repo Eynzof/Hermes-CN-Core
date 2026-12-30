@@ -39,7 +39,7 @@ def isolate(monkeypatch):
 
 
 @contextmanager
-def listener(status=200, *, socks=False, tls=None):
+def listener(status=200, *, socks=False, tls=None, reject_handshake=False):
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -58,6 +58,15 @@ def listener(status=200, *, socks=False, tls=None):
                 self.rfile.read(2)
                 hits.append(("SOCKS", host))
                 self.wfile.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+
+        def handle(self):
+            if not reject_handshake:
+                return super().handle()
+            # Reply before reading an HTTP request line. SOCKS and TLS start
+            # with binary handshakes which need not contain any newlines.
+            self.connection.settimeout(3)
+            hits.append(self.connection.recv(16384)[:1])
+            self.connection.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 
         def do_GET(self):
             hits.append((self.path, self.headers.get("Authorization")))

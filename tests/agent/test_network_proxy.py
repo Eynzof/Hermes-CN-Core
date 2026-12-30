@@ -227,3 +227,53 @@ def test_managed_client_rechecks_model_host_on_each_request(monkeypatch):
                 url = f"http://127.0.0.1:{port}/models"
                 assert client.get(url, headers={"Authorization": "Bearer synthetic-local"}).status_code == 200
         assert len(calls) == 2 and not leaked
+
+
+def test_empty_model_base_defers_invalid_snapshot_until_remote_request(monkeypatch):
+    from agent.network_proxy import ProxyConfigurationError
+    from agent.process_bootstrap import build_keepalive_http_client
+
+    with listener() as (dest, hits), listener(407) as (proxy, leaked):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"http://user:invalid@127.0.0.1:{proxy}")
+        with build_keepalive_http_client("") as client:
+            assert client.get(f"http://127.0.0.1:{dest}/models", timeout=3).status_code == 200
+            with pytest.raises(ProxyConfigurationError):
+                client.get("https://remote.example/models", timeout=3)
+        assert hits == [("/models", None)]
+        assert not leaked
+
+
+def test_worker_ipv6_exceptions_are_httpx_compatible(monkeypatch):
+    import httpx
+    from agent.web_search_provider import web_worker_env
+
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_BYPASS", "[::1], 192.168.1.5")
+    child = web_worker_env({})
+    for key, value in child.items():
+        monkeypatch.setenv(key, value)
+    with httpx.Client():
+        assert child["NO_PROXY"] == child["no_proxy"]
+        entries = child["no_proxy"].split(",")
+        assert entries.count("::1") == 1 and "[::1]" not in entries
+        assert "192.168.1.5" in entries
+
+
+def test_managed_ollama_capability_uses_supplied_httpx_transport(monkeypatch):
+    import httpx
+    from hermes_cli.models_local import ollama_model_supports_thinking
+
+    requests = []
+
+    def capture(request):
+        requests.append(request)
+        return httpx.Response(200, json={"capabilities": ["thinking"]})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(capture)))
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "http://127.0.0.1:9")
+    assert ollama_model_supports_thinking("test", "http://localhost:11434/v1", lambda: "minted")
+    assert requests[0].headers["Authorization"] == "Bearer minted"

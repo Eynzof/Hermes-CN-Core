@@ -113,3 +113,51 @@ def test_safe_failure_stages(client, monkeypatch, exc, status):
     response = client.post(ROOT + "/probe", json={"target": "xai"})
     assert response.json()["status"] == status
     assert "private" not in response.text and "example.invalid" not in response.text
+
+
+@pytest.mark.parametrize(("scheme", "first_byte", "expected"), [
+    ("socks5h", b"\x05", "protocol_mismatch"),
+    ("https", b"\x16", "tls_error"),
+])
+def test_probe_rejects_plaintext_handshake(client, monkeypatch, scheme, first_byte, expected):
+    with listener(reject_handshake=True) as (port, hits):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"{scheme}://127.0.0.1:{port}")
+        response = client.post(ROOT + "/probe", json={"target": "duckduckgo"})
+        assert hits == [first_byte]
+    assert response.status_code == 200
+    assert response.json()["route"] == "proxy"
+    assert response.json()["status"] == expected
+    assert "127.0.0.1" not in response.text and "Bad Request" not in response.text
+
+
+def test_malformed_system_proxy_never_echoed(client, monkeypatch):
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "system")
+    monkeypatch.setenv("HTTPS_PROXY", "http://:badport")
+    response = client.post(ROOT + "/probe", json={"target": "xai"})
+    assert response.status_code == 200
+    assert response.json()["status"] == "protocol_mismatch"
+    assert "badport" not in response.text
+
+
+def test_probe_unknown_failure_is_redacted(client, monkeypatch, caplog):
+    async def fail(self, request):
+        raise RuntimeError("sensitive-diagnostic")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
+    response = client.post(ROOT + "/probe", json={"target": "xai"})
+    assert response.status_code == 200
+    assert response.json()["status"] == "proxy_unreachable"
+    assert "sensitive-diagnostic" not in response.text + caplog.text
+
+
+def test_probe_tls_in_context_with_cycle():
+    import ssl
+    from hermes_cli.web_routers.network_proxy import _failure
+
+    outer = httpx.ConnectError("wrapper")
+    outer.__cause__ = OSError("other cause")
+    outer.__context__ = ssl.SSLError("handshake")
+    outer.__cause__.__context__ = outer
+    assert _failure(outer) == "tls_error"
+    outer.__context__ = None
+    assert _failure(outer) == "proxy_unreachable"

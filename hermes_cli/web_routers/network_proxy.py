@@ -48,14 +48,33 @@ def _failure(exc: Exception) -> str:
         return "timeout"
     if isinstance(exc, httpx.ProxyError) and "407" in str(exc):
         return "proxy_auth_required"
-    cause = exc
-    while cause is not None:
-        if isinstance(cause, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in str(cause):
+
+    # HTTPX and httpcore may wrap the TLS error as an implicit context even
+    # when an explicit cause is present. The two chains can overlap or cycle.
+    protocol_errors = (httpx.ProxyError, httpx.ProtocolError, httpx.UnsupportedProtocol, httpx.InvalidURL)
+    try:
+        from socksio.exceptions import SOCKSError
+    except ImportError:
+        pass  # HTTPX also runs without the optional SOCKS extra.
+    else:
+        protocol_errors += (SOCKSError,)  # includes socksio.exceptions.ProtocolError
+
+    result = "proxy_unreachable"
+    pending = [exc]
+    visited = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in visited:
+            continue
+        visited.add(id(error))
+        if isinstance(error, ssl.SSLError) or any(
+            isinstance(arg, str) and "CERTIFICATE_VERIFY_FAILED" in arg for arg in error.args
+        ):
             return "tls_error"
-        cause = cause.__cause__
-    if isinstance(exc, (httpx.ProxyError, httpx.ProtocolError, httpx.UnsupportedProtocol)):
-        return "protocol_mismatch"
-    return "proxy_unreachable"
+        if isinstance(error, protocol_errors):
+            result = "protocol_mismatch"
+        pending.extend(link for link in (error.__cause__, error.__context__) if link is not None)
+    return result
 
 
 async def _probe(url: str, proxy: str | None) -> int:
@@ -80,12 +99,12 @@ def _response_status(code: int, bypassed: bool) -> str:
 async def network_proxy_probe(request: Request):
     target = await _target(request)
     url = _TARGETS[target]
-    policy = current_policy()
     result = {"target": target, "status": "conflict_blocked", "route": "none", "elapsedMs": 0}
-    if policy.conflicts:
-        return result
     start = time.monotonic()
     try:
+        policy = current_policy()
+        if policy.conflicts:
+            return result
         proxy = policy.proxy_for(url)
         if proxy and urlsplit(proxy).username is not None:
             return result  # never replay credentials from a system proxy
@@ -93,7 +112,7 @@ async def network_proxy_probe(request: Request):
         code = await asyncio.wait_for(_probe(url, proxy), timeout=8)
         result["httpStatus"] = code
         result["status"] = _response_status(code, not proxy and bool(policy.https))
-    except (httpx.HTTPError, OSError, ValueError, ImportError) as exc:
+    except Exception as exc:  # health: allow BLE001 -- probe failures must return enums only, tracebacks can contain credentials
         result["status"] = _failure(exc)
     result["elapsedMs"] = int((time.monotonic() - start) * 1000)
     return result

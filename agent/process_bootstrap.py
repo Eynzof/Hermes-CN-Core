@@ -349,7 +349,8 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
     See #12952, #54049.
     See #10933.
     """
-    proxy = _get_proxy_for_base_url(base_url)
+    # With no base URL the first request may still be a forced-direct local model.
+    proxy = _get_proxy_for_base_url(base_url) if base_url else None
     try:
         import httpx
         limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)

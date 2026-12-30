@@ -200,6 +200,7 @@ const navigation: NavigationConfig = {
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-dsh',
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-gemini-cli',
                     'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent',
+                    'user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-swarm-it',
                   ],
                 },
                 {

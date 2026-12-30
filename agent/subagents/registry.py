@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
+from agent.subagents.resumable import _db_path_for
 from tools.registry import tool_error
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -24,7 +25,29 @@ _active_subagents: dict[str, dict[str, Any]] = {}
 # after the summary was delivered); their completion notifications reach the parent via the shared completion_queue
 # and need delegation attribution even though the live registry entry is gone.
 _RECENT_SUBAGENTS_CAP = 200
+_RECENT_FORK_BYTES_CAP = 8 * 1024 * 1024
 _recent_subagents: dict[str, dict[str, Any]] = {}
+
+
+def _retain_resume(record: dict, spec: dict) -> None:
+    """Caller holds the registry lock. Evict only resume specs, preserving attribution and stopping state.
+
+    Packed snapshots are ASCII, so len is the byte count. The existing continue path
+    claims the SQLite record when a spec has fallen out of the local FIFO.
+    """
+    record.setdefault("resume", spec)
+    if "fork" not in spec:
+        return
+    remaining = _RECENT_FORK_BYTES_CAP
+    for item in reversed(_recent_subagents.values()):
+        packed = item.get("resume", {}).get("fork")
+        if not isinstance(packed, str):
+            continue
+        if len(packed) > remaining:
+            item.pop("resume")
+        else:
+            remaining -= len(packed)
+
 
 def get_subagent_attribution(task_id: Optional[str]) -> Optional[dict[str, Any]]:
     """``{subagent_id, goal, delegation_id}`` for a process task_id that belongs to a live or recently-finished child
@@ -66,7 +89,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         sid = record.get("subagent_id")
         if not sid:
             return
-        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id", "owner_db_path")}
         owners = set()
         prev = _recent_subagents.get(sid)
         if prev is not None:
@@ -87,7 +110,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         _recent_subagents[sid] = retained
         resume = _resume_spec(record)
         if resume is not None:
-            _recent_subagents[sid]["resume"] = resume
+            _retain_resume(retained, resume)
         while len(_recent_subagents) > _RECENT_SUBAGENTS_CAP:
             _recent_subagents.pop(next(iter(_recent_subagents)), None)
         return retained
@@ -212,7 +235,7 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
 # Registry record fields never exposed to the TUI/RPC snapshot.
 _PRIVATE_RECORD_KEYS = frozenset({
     "agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer",
-    "goal_preview", "owner_profile_home",
+    "goal_preview", "owner_profile_home", "owner_db_path",
 })
 
 def list_active_subagents() -> list[dict[str, Any]]:
@@ -251,7 +274,7 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
         return sid
     try:
         resolved = persistence.lineage.resolve_resume_target(sid)
-        return str(resolved) if resolved else sid
+        return resolved if isinstance(resolved, str) and resolved else sid
     except Exception:
         return sid
 
@@ -268,6 +291,9 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     a weakref to the old one. Delivery routes by durable session id; control must
     use the same spine or running children go invisible/unsteerable.
     """
+    if record.get("owner_db_path") is not None:
+        if record["owner_db_path"] != _db_path_for(parent_agent):
+            return False
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
     owners = set(record.get("ancestor_owner_session_ids") or ())

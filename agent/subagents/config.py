@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 from utils import base_url_hostname, is_truthy_value
 from hermes_cli.config import resolve_turn_limit
+from hermes_cli.config_defaults import DEFAULT_CONFIG
 from hermes_cli.fallback_config import scoped_fallback_chain
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -115,10 +116,11 @@ def _get_report_batch_window_seconds() -> float:
 
 def _get_prefix_stagger_seconds() -> float:
     """delegation.prefix_stagger_seconds: longest a batch sibling waits for the first child's response to start so
-    its request reads the shared prompt cache (0 = off, the default). See agent/subagents/prefix_gate.py."""
+    its request reads the shared prompt cache (0 = off). See agent/subagents/prefix_gate.py."""
+    default = float(DEFAULT_CONFIG["delegation"]["prefix_stagger_seconds"])
     return _knob(
-        "prefix_stagger_seconds", lambda v: min(60.0, max(0.0, float(v))), 0.0,
-        "delegation.prefix_stagger_seconds=%r is not a number; the prompt-cache warm-up wait is off",
+        "prefix_stagger_seconds", lambda v: min(60.0, max(0.0, float(v))), default,
+        f"delegation.prefix_stagger_seconds=%r is not a number; using default {default}",
     )
 
 

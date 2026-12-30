@@ -20,6 +20,7 @@ from tools import context as tool_context, schemas
 from tools.connectors.run import CONNECTORS_UNAVAILABLE_IN_SESSION_MSG
 from tools.arg_coercion import coerce_tool_args, repair_tool_arg_keys_and_notify, unwrap_nested_arguments
 from tools.context import CallIds
+from agent.delegation_context import fork_tool_refusal
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
@@ -81,7 +82,7 @@ def _pre_route_refusal(
     function_name: str, *, session_key: Any, enabled_tools: Optional[list[str]],
 ) -> Optional[str]:
     """Refusal JSON for hosted allowlist or hidden-tool config before routing."""
-    if refusal := tool_context.hosted_tool_refusal(function_name):
+    if refusal := tool_context.hosted_tool_refusal(function_name) or fork_tool_refusal(function_name):
         return tool_error(refusal)
     if gate_refusal := direct_call_gate(
         function_name, session_key=session_key, enabled_tools=enabled_tools,
@@ -189,7 +190,7 @@ def _resolve_parked_bridge_call(
     server_name = lookup_parked_mcp_tool(name)
     if server_name is None:
         return None
-    if refusal := tool_context.hosted_tool_refusal(name):
+    if refusal := tool_context.hosted_tool_refusal(name) or fork_tool_refusal(name):
         return tool_error(refusal), None
     if not is_parked_mcp_tool_selected(name, server_name, enabled_toolsets, disabled_toolsets):
         return tool_error(ts.scope_block_reason(name)), None

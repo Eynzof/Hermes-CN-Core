@@ -928,7 +928,8 @@ def reconstruct_static_prefix(agent: Any, system_message: Optional[str] = None, 
     stored = getattr(agent, "_cached_system_prompt", None)
     existing = getattr(agent, "_cached_system_prompt_static", None)
     if (
-        not getattr(agent, "_use_prompt_caching", False)
+        isinstance(getattr(agent, "_delegate_fork_history", None), list)  # preserve even a deliberate single tier
+        or not getattr(agent, "_use_prompt_caching", False)
         or not isinstance(stored, str) or not stored
         or (isinstance(existing, str) and existing and stored.startswith(existing))
         or getattr(agent, "_static_rebuild_failed_for", None) == stored

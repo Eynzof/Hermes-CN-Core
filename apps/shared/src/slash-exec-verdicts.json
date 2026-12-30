@@ -88,8 +88,8 @@
   "/stop": false,
   "/suggest": true,
   "/suggestions": true,
-  "/sw": false,
-  "/swarm": false,
+  "/sw": true,
+  "/swarm": true,
   "/tasks": false,
   "/timestamps": false,
   "/title": true,
@@ -107,5 +107,6 @@
   "/wake": false,
   "/whoami": true,
   "/worktree": false,
-  "/yolo": true
+  "/yolo": true,
+  "/zerg": true
 }

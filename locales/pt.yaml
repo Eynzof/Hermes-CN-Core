@@ -52,6 +52,13 @@ approval:
     second_one: "{count} segundo"
     second_other: "{count} segundos"
 gateway:
+  swarm:
+    status_off: "Modo enxame: desativado"
+    status_swarm: "Modo enxame: Swarm"
+    status_zerg: "Modo enxame: Zerg"
+    trigger_manual: "manual"
+    trigger_task: "apenas neste turno"
+    trigger_tool: "ativado por uma ferramenta"
   approval_expired: "⚠️ A aprovação expirou (o agente já não está à espera). Peça ao agente para tentar novamente."
   draining: "⏳ A aguardar que {count} agente(s) ativo(s) terminem antes de reiniciar..."
   goal_cleared: "✓ Objetivo removido."

@@ -37,6 +37,7 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 | [`dsh`](../user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-dsh.md) | Delegate coding to DeepSeek Harness CLI (features, PRs). | `autonomous-ai-agents/dsh` |
 | [`gemini-cli`](../user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-gemini-cli.md) | Delegate coding to Google Gemini CLI (features, PRs). | `autonomous-ai-agents/gemini-cli` |
 | [`hermes-agent`](../user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent.md) | Use, configure, theme, extend, and orchestrate Hermes Agent. | `autonomous-ai-agents/hermes-agent` |
+| [`swarm-it`](../user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-swarm-it.md) | 蜂群模式将复杂任务拆分给多个子 Agent 并行处理（swarm it、zerg it、蜂群开火）. | `autonomous-ai-agents/swarm-it` |
 
 ## creative
 

@@ -88,8 +88,8 @@
   "/stop": null,
   "/suggest": null,
   "/suggestions": null,
-  "/sw": "terminal",
-  "/swarm": "terminal",
+  "/sw": null,
+  "/swarm": null,
   "/tasks": null,
   "/timestamps": null,
   "/title": null,
@@ -107,5 +107,6 @@
   "/wake": null,
   "/whoami": null,
   "/worktree": "terminal",
-  "/yolo": null
+  "/yolo": null,
+  "/zerg": null
 }

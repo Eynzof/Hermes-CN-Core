@@ -52,6 +52,13 @@ approval:
     second_one: "{count} ثانية"
     second_other: "{count} ثوانٍ"
 gateway:
+  swarm:
+    status_off: "وضع السرب: متوقف"
+    status_swarm: "وضع السرب: Swarm"
+    status_zerg: "وضع السرب: Zerg"
+    trigger_manual: "يدوي"
+    trigger_task: "لهذه الجولة فقط"
+    trigger_tool: "عبر أداة"
   approval_expired: "⚠️ انتهت صلاحية الموافقة (لم يعد الوكيل ينتظر). اطلب من الوكيل المحاولة مرة أخرى."
   draining: "⏳ جارٍ إنهاء {count} وكيل نشط قبل إعادة التشغيل..."
   goal_cleared: "✓ تم مسح الهدف."

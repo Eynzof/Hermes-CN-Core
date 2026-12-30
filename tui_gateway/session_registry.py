@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from .method_ctx import bind_module
 from .resume import read_with_retry as _resume_read_with_retry
+
+_apply_session_swarm: Callable[[str, dict, object], None]  # bound by method_ctx.bind_module
 
 def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
     ready = session.get("agent_ready")
@@ -171,6 +174,8 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     with _sessions_lock:
         if _sessions.get(sid) is not current:
             return False
+        # Re-read settings if the session changed during construction.
+        _apply_session_swarm(sid, current, agent)
         current["agent"] = agent
         current["agent_error_surface"] = None
     # A workspace move can land while construction is still in flight.

@@ -77,6 +77,11 @@ async def config_get(connection, ref, params):
     if key == 'voice':
         return _voice(connection, ref)
     agent = connection.authority.agent(ref) if ref.session_id else None
+    if key in ('swarm_mode', 'swarm') and ref.session_id:
+        from gateway.session_swarm import session_swarm_level
+        authority = connection.authority
+        state = authority.runner._peek_session_state(authority.sessions[ref.session_id].route)
+        return {'value': session_swarm_level(state, policy, agent)}
 
     def read():
         from gateway.run import _profile_runtime_scope
@@ -89,6 +94,9 @@ async def config_get(connection, ref, params):
         with _profile_runtime_scope(home):
             cfg = load_config()
             display = cfg.get('display') or {}
+            if key in ('swarm_mode', 'swarm'):
+                from agent.swarm_mode import default_swarm_level
+                return {'value': default_swarm_level(cfg)}
             getters = {
                 # The user's own settings, not DEFAULT_CONFIG: clients read an absent key as their
                 # own default (the TUI streams unless display.streaming is explicitly false).

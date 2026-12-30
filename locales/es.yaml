@@ -52,6 +52,13 @@ approval:
     second_one: "{count} segundo"
     second_other: "{count} segundos"
 gateway:
+  swarm:
+    status_off: "Modo enjambre: desactivado"
+    status_swarm: "Modo enjambre: Swarm"
+    status_zerg: "Modo enjambre: Zerg"
+    trigger_manual: "manual"
+    trigger_task: "solo este turno"
+    trigger_tool: "activado por una herramienta"
   approval_expired: "⚠️ La aprobación ha caducado (el agente ya no está esperando). Pida al agente que lo intente de nuevo."
   draining: "⏳ Esperando a que terminen {count} agente(s) activo(s) antes de reiniciar..."
   goal_cleared: "✓ Objetivo eliminado."

@@ -79,27 +79,66 @@ def test_fixed_target_does_not_follow(client, monkeypatch, code, status):
     assert client.post(ROOT + "/probe", json={"target": "duckduckgo"}).json()["status"] == "bypassed_direct"
 
 
-def test_existing_frozen_cli_runs_packaged_ddgs_worker(monkeypatch):
-    import argparse
-    import io
+@pytest.mark.parametrize("mode", ["direct", "manual"])
+def test_frozen_ddgs_worker_keeps_sanitized_parent_environment(monkeypatch, tmp_path, mode):
+    import os
+    import subprocess
     import sys
-    from pathlib import Path
-    from hermes_cli.main import _register_internal_worker_subcommands
-    from plugins.web.ddgs import provider
 
-    parser = argparse.ArgumentParser()
-    _register_internal_worker_subcommands(parser.add_subparsers())
-    worker = Path(provider.__file__).resolve().with_name("_search_worker.py")
-    args = parser.parse_args(["__run-script", str(worker)])
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(sys, "argv", [sys.executable])
-    monkeypatch.setattr(sys, "stdin", io.StringIO('{"test_hook":"empty"}'))
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    monkeypatch.setenv("HERMES_DDGS_ALLOW_TEST_HOOKS", "1")
-    with pytest.raises(SystemExit) as completed:
-        args.func(args)
-    assert completed.value.code == 0
-    assert '"ok": true' in sys.stdout.getvalue()
+    from agent.web_search_provider import web_worker_env
+    from plugins.web.ddgs import provider
+    from terminal_backends.local import _sanitize_subprocess_env
+
+    isolate(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", mode)
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_BYPASS", "bypass.test,[::1]")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    if mode == "manual":
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "socks5h://127.0.0.1:1080")
+    (tmp_path / ".env").write_text(
+        "NO_PROXY=[::1],internal.corp\nDDGS_PROXY=http://ddgs:9999\n"
+        "HTTPS_PROXY=http://u:SECRET@corp:8080\nOPENAI_API_KEY=sk-test-leak\n",
+        encoding="utf-8",
+    )
+    expected = web_worker_env(_sanitize_subprocess_env(dict(os.environ)))
+    assert expected["HERMES_HOME"] == str(tmp_path)
+    assert not {"OPENAI_API_KEY", "DDGS_PROXY"}.intersection(expected)
+    if mode == "direct":
+        assert expected["NO_PROXY"] == "*" and "HTTPS_PROXY" not in expected
+    else:
+        assert expected["HTTPS_PROXY"] == "socks5h://127.0.0.1:1080"
+        assert "bypass.test" in expected["NO_PROXY"] and "127.0.0.1" in expected["NO_PROXY"]
+
+    # Only replace the bootloader and the network call. Check the environment at
+    # DDGS.text inside the real worker, returning changed names and never values.
+    bootstrap = """
+import os, runpy, sys, types
+from contextlib import nullcontext
+sys.frozen = True
+before = dict(os.environ)
+def text(*args, **kwargs):
+    keys = before.keys() | os.environ.keys()
+    watched = [k for k in keys if k.upper().endswith('_PROXY') or
+               k.startswith('HERMES_MANAGED_PROXY_') or k == 'OPENAI_API_KEY']
+    changed = sorted(k for k in watched if before.get(k) != os.environ.get(k))
+    return [{'title': 'offline', 'body': ','.join(changed)}]
+ddgs = sys.modules['ddgs'] = types.ModuleType('ddgs')
+ddgs.DDGS = lambda **kwargs: nullcontext(types.SimpleNamespace(text=text))
+runpy.run_module('hermes_cli._frozen_main', run_name='__main__')
+"""
+    popen = subprocess.Popen
+
+    def frozen_popen(argv, **kwargs):
+        sent = kwargs["env"]
+        changed = {k for k in expected.keys() | sent.keys() if expected.get(k) != sent.get(k)}
+        assert changed <= {"PYTHONPATH"}  # _spawn_worker adds the live package directory
+        return popen([argv[0], "-c", bootstrap, *argv[1:]], **kwargs)
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", frozen_popen)
+    hits = provider._run_ddgs_search_bounded("offline", 1)
+    assert hits[0]["description"] == ""
 
 
 @pytest.mark.parametrize(("exc", "status"), [

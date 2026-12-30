@@ -168,6 +168,39 @@ def test_anthropic_and_openai_use_real_local_model(monkeypatch):
         assert len(calls) == 2 and not leaked
 
 
+@pytest.mark.parametrize("mode", ["manual", "direct", None])
+def test_anthropic_bearer_refresh_and_local_bypass(monkeypatch, mode):
+    from agent.anthropic_adapter import build_anthropic_client
+
+    with listener(407) as (port, leaked), listener() as (dest, calls):
+        proxy = f"http://127.0.0.1:{port}"
+        monkeypatch.setenv("HTTP_PROXY", proxy)
+        if mode:
+            monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", mode)
+            monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", proxy)
+        tokens = iter(["first", "second"])
+        with build_anthropic_client(lambda: next(tokens), base_url=f"http://127.0.0.1:{dest}") as client:
+            for _ in range(2):
+                assert client.models.list().data[0].id == "test"
+        assert [auth for _, auth in calls] == ["Bearer first", "Bearer second"]
+        assert client.is_closed() and not leaked
+
+
+def test_anthropic_bearer_uses_managed_proxy(monkeypatch):
+    import httpx
+    from agent.anthropic_adapter import build_anthropic_client
+
+    with listener(407) as (port, requests):
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+        monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", f"http://127.0.0.1:{port}")
+        with build_anthropic_client(lambda: "temporary", base_url="https://foundry.invalid") as client:
+            assert not client._client.follow_redirects
+            with pytest.raises(httpx.ProxyError):
+                client._client.get("https://foundry.invalid/v1/models")
+        assert requests == [("foundry.invalid:443", None)]
+        assert client.is_closed()
+
+
 def test_untrusted_snapshot_rejected_even_with_environment_proxy(monkeypatch):
     from agent.network_proxy import current_policy, ProxyConfigurationError
 

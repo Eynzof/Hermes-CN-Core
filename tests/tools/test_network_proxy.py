@@ -80,10 +80,7 @@ def test_frozen_worker_argv_has_no_user_script(monkeypatch):
         pass
 
     def capture(args, **kwargs):
-        from pathlib import Path
-
-        worker = Path(provider.__file__).resolve().with_name("_search_worker.py")
-        assert args == [provider.sys.executable, "__run-script", str(worker)]
+        assert args == [provider.sys.executable, "-m", "plugins.web.ddgs._search_worker"]
         raise Stop
 
     monkeypatch.setattr(provider.sys, "frozen", True, raising=False)

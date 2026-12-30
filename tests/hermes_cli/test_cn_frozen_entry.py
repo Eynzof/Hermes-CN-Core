@@ -42,6 +42,7 @@ def run(monkeypatch):
     ("-c", "from tools.skills_sync import sync_skills\nsync_skills()"),
     ("-m", "hermes_cli.default_plugins"),
     ("-P", "-m", "pip", "install", "x"),
+    ("-I", "-m", "plugins.web.ddgs.provider"),
     ("-m", "pip", "install", "x"),
     ("-m", "playwright", "install-deps", "chromium"),
     ("-I", "/somewhere/script.py"),
@@ -68,6 +69,8 @@ def test_listed_modules_run_and_the_cli_module_is_the_cli(run):
         0,
         [("cron.script_reader", ["job.sh", "1048576"])],
     )
+    worker = "plugins.web.ddgs._search_worker"
+    assert run("-m", worker) == (0, [(worker, [])])
     assert run("-P", "-m", "hermes_cli.plugin_host_child") == (0, [("hermes_cli.plugin_host_child", [])])
     assert run("-P", "-m", "hermes_cli.main", "update", "--check") == (["update", "--check"], [])
 

@@ -31,8 +31,20 @@ def handlers(connection):
         'process.kill': partial(kill_process, connection), 'reload.mcp': partial(reload_mcp, connection),
         'file.attach': partial(attach_file, connection), 'tools.show': partial(show_tools, connection),
         'skills.reload': partial(reload_skills, connection),
+        'subagent.interrupt_all': partial(interrupt_all, connection),
         **{name: partial(subagent_control, connection, steer=name == 'subagent.steer')
            for name in ('subagent.steer', 'subagent.interrupt')}}
+
+
+async def interrupt_all(connection, ref, params):
+    from agent.interrupt_compat import interrupt_owned_subagents
+    if ref.session_id not in connection.authority.sessions:
+        raise RuntimeStoreError('not_found')
+    authorize(connection, ref, params, 'session:control')
+    with connection.authority.sessions[ref.session_id].event_stream.lock:
+        _require_current_route(connection.authority, ref)
+        records = _owner_objects(connection.authority, ref)[1]
+    return await asyncio.to_thread(interrupt_owned_subagents, records)
 
 
 async def subagent_control(connection, ref, params, *, steer):

@@ -317,8 +317,6 @@ class AIAgent(
                           "no longer sleep between executions.", DeprecationWarning, stacklevel=2)
         from agent.agent_init import init_agent
         init_agent(self, **init_kwargs)
-        # Swarm mode for parallel subagent execution
-        self.swarm_mode = None  # Initialized lazily on first use
 
     def _init_swarm_mode(self):
         """Lazy-init swarm mode to keep constructor fast."""
@@ -1491,7 +1489,7 @@ class AIAgent(
         # unless the session's delegate_task is the joined variant (one-shot, delegation.gateway_mode inline).
         # An ORCHESTRATOR SUBAGENT (depth > 0) stays synchronous — it needs results in-turn and owns no gateway
         # session. The schema-level `background` param is intentionally ignored.
-        return _delegate_task(
+        result = _delegate_task(
             goal=function_args.get("goal"), context=function_args.get("context"),
             tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),
             max_iterations=function_args.get("max_iterations"), role=function_args.get("role"),
@@ -1499,6 +1497,12 @@ class AIAgent(
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
         )
+        mode = getattr(self, "swarm_mode", None)
+        if mode and mode.is_active and (function_args.get("action") or "spawn").strip().lower() in ("spawn", "continue"):
+            from tools.delegate_tool_results import _looks_like_error_output
+            if not _looks_like_error_output(result):
+                self._swarm_delegated_this_turn = True
+        return result
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")
 

@@ -37,7 +37,7 @@ def _watch_reviewer(cli, _arg):
 _VERBATIM = frozenset({"toolsets"})
 GATEWAY_SETTINGS = {"personality": None, "busy": _mirror_busy, "approvals": None, "footer": None, "fast": None,
                     "refine": None, "review": _watch_reviewer, "cron": None,
-                    "toolsets": None}
+                    "toolsets": None, "swarm": None, "zerg": None}
 
 
 def _unbounded(canonical, arg):
@@ -84,6 +84,8 @@ def run(cli, canonical, cmd):
         return True
     for line in str((reply or {}).get("output") or "").splitlines():
         _cprint(f"  {line}" if line and canonical not in _VERBATIM else line)
+    if (reply or {}).get("type") == "send":
+        cli._pending_agent_seed = reply["message"]
     mirror = GATEWAY_SETTINGS[canonical]
     if mirror is not None:
         mirror(cli, arg)

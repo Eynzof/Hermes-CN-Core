@@ -83,6 +83,7 @@ class SessionLiveInfo(OpenModel):
     service_tier: str = ""
     fast: bool = False
     yolo: bool = False
+    swarm_mode: str = "off"
     approval_mode: str = "manual"
     tools: dict[str, list[str]] = Field(default_factory=dict)
     skills: dict[str, list[str]] = Field(default_factory=dict)

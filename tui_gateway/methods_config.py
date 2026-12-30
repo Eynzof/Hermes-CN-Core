@@ -224,6 +224,18 @@ def _cfg_get_reasoning(params):
     return {"value": effort, "display": display}
 
 
+def _swarm_session_matches(params, session):
+    profile = str(params.get("profile") or "").strip()
+    return session is not None and (not profile or _live_profile_matches(session, _profile_home(profile)))
+
+
+def _cfg_get_swarm_mode(params):
+    from agent.swarm_mode import default_swarm_level
+    session = _sessions.get(params.get("session_id", ""))
+    return {"value": _session_swarm_level(session) if _swarm_session_matches(params, session)
+            else default_swarm_level(_load_cfg())}
+
+
 def _cfg_get_fast(params):
     # `config.set fast` is session-scoped: prefer the session's live/pinned value over the
     # global key (a pre-build session keeps its pin in create_service_tier_override).
@@ -268,6 +280,7 @@ _CONFIG_GETTERS = {
     "personality": _cfg_get_personality,
     "reasoning": _cfg_get_reasoning,
     "fast": _cfg_get_fast,
+    "swarm_mode": _cfg_get_swarm_mode, "swarm": _cfg_get_swarm_mode,
     "daybreak": lambda params: {"value": (_load_cfg().get("agent") or {}).get("daybreak") is True},
     "busy": lambda params: {"value": _load_busy_input_mode()},
     "approval_mode": lambda params: {"value": _load_approval_mode()},

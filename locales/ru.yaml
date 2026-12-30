@@ -42,6 +42,13 @@ approval:
     second_one: "{count} секунда"
     second_other: "{count} сек"
 gateway:
+  swarm:
+    status_off: "Режим роя: выключен"
+    status_swarm: "Режим роя: Swarm"
+    status_zerg: "Режим роя: Zerg"
+    trigger_manual: "вручную"
+    trigger_task: "только на этот ход"
+    trigger_tool: "включён инструментом"
   approval_expired: "⚠️ Срок одобрения истёк (агент больше не ожидает). Попросите агента повторить попытку."
   draining: "⏳ Ожидание завершения {count} активных агент(ов) перед перезапуском..."
   goal_cleared: "✓ Цель очищена."

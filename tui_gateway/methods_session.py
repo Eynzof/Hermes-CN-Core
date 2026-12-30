@@ -104,7 +104,7 @@ def _cwd_info(session: dict, cwd: str, branch=None) -> dict:
         return _session_info(agent, session)
     return {"cwd": cwd, "branch": git_probe.branch(cwd) if branch is None else branch,
             "project": _project_info_for_cwd(cwd), "lazy": True,
-            "desktop_contract": DESKTOP_BACKEND_CONTRACT}
+            "desktop_contract": DESKTOP_BACKEND_CONTRACT, "swarm_mode": _session_swarm_level(session)}
 
 
 def _session_row_summary(row: dict, *, tip_row: dict | None = None, resolved_id=None, db=None) -> dict:
@@ -727,7 +727,7 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
     return _ok(ctx.rid, _attach_todo_state({
         "session_id": live_sid, "stored_session_id": str(live.get("session_key") or ""),
         "message_count": len(messages), "messages": messages,
-        "info": {"model": model, "provider": provider, "lazy": True,
+        "info": {"model": model, "provider": provider, "lazy": True, "swarm_mode": _session_swarm_level(live),
                  "desktop_contract": DESKTOP_BACKEND_CONTRACT,
                  "profile_name": profile_name_for_home(live.get("profile_home")) or _response_profile_name(ctx.profile)}}, live))
 

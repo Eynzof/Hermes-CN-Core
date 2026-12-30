@@ -45,6 +45,13 @@ approval:
     second_other: "{count} seconds"
 
 gateway:
+  swarm:
+    status_off: "Swarm mode: off"
+    status_swarm: "Swarm mode: swarm"
+    status_zerg: "Swarm mode: zerg"
+    trigger_manual: "manual"
+    trigger_task: "task"
+    trigger_tool: "tool"
   approval_expired: "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again."
   draining: "⏳ Draining {count} active agent(s) before restart..."
   goal_cleared: "✓ Goal cleared."

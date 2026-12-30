@@ -229,11 +229,7 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> None:
     _register_session_cwd(session)
     _persist_session_cwd_and_schedule_git_meta(session, resolved)
     try:
-        agent = session.get("agent")
-        info = _session_info(agent, session) if agent is not None else {
-            "cwd": resolved, "branch": git_probe.branch(resolved),
-            "project": _project_info_for_cwd(resolved), "lazy": True,
-            "desktop_contract": DESKTOP_BACKEND_CONTRACT}
+        info = _cwd_info(session, resolved)
         _emit("session.info", sid, info)
     except Exception:
         logger.debug("failed to emit session.info after project workspace move", exc_info=True)

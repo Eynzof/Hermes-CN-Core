@@ -170,6 +170,8 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     with _sessions_lock:
         if _sessions.get(sid) is not current:
             return False
+        # A session switch can race the deferred build after _make_agent read its settings.
+        _apply_session_swarm(sid, current, agent)
         current["agent"] = agent
     # A workspace move can land while construction is still in flight.
     _register_session_cwd(current)

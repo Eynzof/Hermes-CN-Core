@@ -334,6 +334,9 @@ class ComputeHost:
                 session["explicit_cwd"] = bool(frame["explicit_cwd"])
         else:
             session = self._build_server_session(server, frame, sid)
+        if "swarm_mode" in frame:
+            session.update(swarm_mode=frame["swarm_mode"], swarm_task=frame.get("swarm_task"))
+            server._apply_session_swarm(sid, session, session["agent"])
         if isinstance(frame.get("attached_images"), list):
             session["attached_images"] = list(frame.get("attached_images") or [])
         # A model switch queued on the host side while this session was busy rides

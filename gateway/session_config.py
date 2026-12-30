@@ -76,6 +76,11 @@ async def config_get(connection, ref, params):
         raise RuntimeStoreError('invalid_params')
     if key == 'voice':
         return _voice(connection, ref)
+    if key in ('swarm_mode', 'swarm') and ref.session_id:
+        from gateway.session_swarm import session_swarm_level
+        authority = connection.authority
+        state = authority.runner._peek_session_state(authority.sessions[ref.session_id].route)
+        return {'value': session_swarm_level(state, policy, authority.agent(ref))}
     agent = connection.authority.agent(ref) if ref.session_id else None
 
     def read():
@@ -84,11 +89,14 @@ async def config_get(connection, ref, params):
         from hermes_cli.config_backend import config_version_or_none, version_token
         from hermes_cli.config_effective import load_user_config_effective
         from hermes_constants import DEFAULT_INDICATOR_STYLE
+        from agent.swarm_mode import default_swarm_level
         from tools.approval_context import _get_approval_mode
         home = Path(connection.authority.profile_id)
         with _profile_runtime_scope(home):
             cfg = load_config()
             display = cfg.get('display') or {}
+            if key in ('swarm_mode', 'swarm'):
+                return {'value': default_swarm_level(cfg)}
             getters = {
                 # The user's own settings, not DEFAULT_CONFIG: clients read an absent key as their
                 # own default (the TUI streams unless display.streaming is explicitly false).

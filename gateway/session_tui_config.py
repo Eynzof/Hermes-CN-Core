@@ -186,6 +186,9 @@ _VOICE_CHAT_MODES = frozenset({'chained', 'gpt-live'})
 
 async def config_set(connection, ref, params):
     key = params.get('key')
+    if key in ('swarm_mode', 'swarm'):
+        from gateway.session_swarm import set_swarm_config
+        return await set_swarm_config(connection, ref, params)
     if key == 'reasoning' or (key == 'yolo' and 'scope' in params):
         return await _set_command_setting(connection, ref, params)
     if key in _SESSION_CONTROL_KEYS or not isinstance(key, str):

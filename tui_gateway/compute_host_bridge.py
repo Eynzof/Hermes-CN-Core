@@ -76,6 +76,8 @@ def _compute_host_turn_frame(
         "pending_model_switch": session.get("pending_model_switch"),
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
+        **({"swarm_mode": level, "swarm_task": bool(session.get("swarm_task"))}
+           if (level := _session_swarm_setting(session)) is not None else {}),
         "source": _session_source(session), "attached_images": attached_images,
         "auth_user_id": _session_auth_user_id(session),
         "queued_prompt_generation": queued_prompt_generation,
@@ -295,6 +297,9 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
 def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
+        # Only the child runs the reminder registry. A manual switch mid-turn cleared this marker.
+        if session.pop("swarm_task", None):
+            session["swarm_mode"] = "off"
         session["running"] = False
         session["last_active"] = time.time()
         _clear_inflight_turn(session)

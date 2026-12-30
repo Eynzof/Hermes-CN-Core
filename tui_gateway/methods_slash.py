@@ -575,6 +575,30 @@ def _mirror_slash_side_effects(sid: str, session: dict, command: str) -> str:
         return f"live session sync failed: {e}"
 
 
+def _slash_worker_for(rid, sid: str, session: dict):
+    """(worker, None) — the session's slash worker, spawned on first use — or (None, 5030 error)."""
+    if worker := session.get("slash_worker"):
+        return worker, None
+    # slash.exec runs on the RPC pool: two concurrent commands could both see slash_worker=None
+    # and each fork a full MCP-fleet worker (the loser leaks). Serialize first-use spawn.
+    with _sessions_lock:
+        spawn_lock = session.setdefault("_slash_spawn_lock", threading.Lock())
+    with spawn_lock:
+        if worker := session.get("slash_worker"):
+            return worker, None
+        agent = session.get("agent")
+        try:
+            worker = _SlashWorker(
+                session["session_key"], getattr(agent, "model", _resolve_model()),
+                profile_home=session.get("profile_home"), provider=getattr(agent, "provider", None) or None,
+                base_url=getattr(agent, "base_url", None) or None)
+            _attach_worker(sid, session, worker)
+        except Exception as e:
+            logger.warning("slash worker start failed for %s", sid, exc_info=True)
+            return None, _err(rid, 5030, f"slash worker start failed: {e}")
+    return worker, None
+
+
 def register(server) -> None:
     """Publish this module's helpers + handlers onto ``server``, rebound to its globals."""
     bind_module(globals(), server, skip=("_",))

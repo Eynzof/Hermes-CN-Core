@@ -1855,7 +1855,8 @@ def run_conversation(
     agent._turn_user_intervened = False
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
+    from agent.swarm_mode import swarm_turn_context
+    with native_turn_images(user_message), swarm_turn_context(agent):
         try:
             result = _run_conversation_turn(
                 agent,
@@ -1875,6 +1876,8 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            if (registry := getattr(agent, "_reminder_registry", None)) is not None:
+                registry.on_turn_end(agent)
             end_voice_turn_route(agent)
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.

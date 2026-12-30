@@ -53,3 +53,18 @@ def request_hard_interrupt(
     else:
         interrupt(message, **kwargs)
     return True
+
+
+def interrupt_owned_subagents(records: list[dict]) -> dict:
+    """Use the authorized object snapshot, never re-resolve a recyclable child id."""
+    import logging
+
+    stopped = []
+    for record in records:
+        sub = record["subagent_id"]
+        try:
+            if request_hard_interrupt(record.get("agent"), f"Interrupted via TUI ({sub})"):
+                stopped.append(sub)
+        except Exception:
+            logging.getLogger(__name__).debug("subagent interrupt failed", exc_info=True)
+    return {"interrupted": len(stopped), "total": len(records), "subagent_ids": stopped}

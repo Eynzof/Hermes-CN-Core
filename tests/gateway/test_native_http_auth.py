@@ -86,7 +86,7 @@ async def reject_ws(origin, token):
 @pytest.mark.platforms("linux")
 def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
     with daemon(tmp_path) as (home, descriptor), httpx.Client(
-            base_url=descriptor['api_origin'], trust_env=False) as client:
+            base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
         assert client.get('/api/config').status_code == 401
         normal = {'Authorization': 'Bearer normal-http-owner'}
         assert client.get('/api/config', headers=normal).status_code == 200

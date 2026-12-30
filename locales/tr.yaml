@@ -42,6 +42,13 @@ approval:
     second_one: "{count} saniye"
     second_other: "{count} saniye"
 gateway:
+  swarm:
+    status_off: "Sürü modu: kapalı"
+    status_swarm: "Sürü modu: Swarm"
+    status_zerg: "Sürü modu: Zerg"
+    trigger_manual: "elle"
+    trigger_task: "yalnızca bu tur"
+    trigger_tool: "araçla etkinleştirildi"
   approval_expired: "⚠️ Onay süresi doldu (ajan artık beklemiyor). Ajanın tekrar denemesini isteyin."
   draining: "⏳ Yeniden başlatmadan önce {count} aktif ajan bekleniyor..."
   goal_cleared: "✓ Hedef temizlendi."

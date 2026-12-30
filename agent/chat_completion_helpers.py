@@ -1402,13 +1402,10 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     from agent.codex_responses_adapter import classify_responses_route
     from agent.native_compaction import native_compaction_context_management
     is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
-    # Native server-side compaction (gpt-5.6 on direct OpenAI / ChatGPT Codex routes
-    # only) — None on every other route/model, leaving the request unchanged.
+    # Native compaction is None off supported direct OpenAI and ChatGPT Codex routes.
     context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
         is_xai_responses=is_xai_responses, endpoint=endpoint)
-    # xAI's /responses endpoint 400s on ``pattern``/``format`` schema keywords and on
-    # ``enum`` values containing ``/`` — strip them (#27197). Deep-copy first: the
-    # sanitizers mutate in place and tools_for_api aliases agent.tools (#27907).
+    # xAI rejects pattern, format and slash enums (#27197). Sanitize a copy to preserve agent.tools (#27907).
     if is_xai_responses:
         try:
             import copy as _copy
@@ -1421,7 +1418,9 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     ephemeral_out = _consume_ephemeral_max_output(agent)
     return agent._get_transport().build_kwargs(model=agent.model,
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
-        reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
+        reasoning_config=reasoning_config,
+        # Codex also keys its prefix by the HTTP session_id. Only the wire inherits it.
+        session_id=(is_codex_backend and getattr(agent, "_delegate_codex_session", None)) or getattr(agent, "session_id", None),
         cache_scope_id=cache_scope_id, base_url=agent.base_url,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,

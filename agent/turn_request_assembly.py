@@ -122,6 +122,14 @@ def assemble_api_request(
         estimate_tokens_rough,
     )
 
+    # A persistent delegate owns only its own turns. Replay the frozen parent at
+    # the request boundary, before sanitization, cache markers and token pricing.
+    raw_messages = messages  # turn_usage anchored the child transcript, including the replay cost in prompt_tokens
+    prefix = getattr(agent, "_delegate_fork_history", None)
+    if isinstance(prefix, list):
+        messages = prefix + messages
+        if current_turn_user_idx >= 0:
+            current_turn_user_idx += len(prefix)
     api_messages, effective_system = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx,
         ext_prefetch_cache=_ext_prefetch_cache, plugin_user_context=_plugin_user_context,
@@ -278,7 +286,7 @@ def assemble_api_request(
     )
     # Usage-anchored override: real prompt_tokens (incl. system + tool schemas) +
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.
-    _anchored_pressure = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
+    _anchored_pressure = anchored_context_tokens(raw_messages, getattr(agent, "_usage_anchor", None))
     agent._request_pressure_anchored = _anchored_pressure is not None
     if _anchored_pressure is not None:
         request_pressure_tokens = _anchored_pressure + estimate_tokens_rough(_empty_retry_suffix)

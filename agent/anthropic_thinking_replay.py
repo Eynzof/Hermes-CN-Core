@@ -91,6 +91,12 @@ def _rejected(agent: Any) -> set[str]:
     return rejected
 
 
+def inherit_rejected_thinking(agent: Any, fingerprints: list[str]) -> None:
+    """Seed a fork's own set without dropping rejections persisted on an earlier child turn."""
+    if fingerprints:
+        _rejected(agent).update(fingerprints)
+
+
 def _persist(agent: Any, rejected: set[str]) -> None:
     if getattr(agent, "_persist_disabled", False):
         return

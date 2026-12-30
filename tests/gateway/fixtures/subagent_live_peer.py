@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 import threading
 import time
 import traceback
@@ -35,10 +36,19 @@ class Peer(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = request.get('messages', [])
         system, answered = json.dumps(messages[:1]), any(m.get('role') == 'tool' for m in messages)
+        if '--fork' in sys.argv:
+            self.server.requests.append(request)
         if any(m.get('content') == 'LEAF_FOLLOWUP' for m in messages):
             reply = ('FOLLOWUP_DONE', None)
+        elif '--fork' in sys.argv and any('LEAF_GOAL' in str(m.get('content'))
+                                         for m in messages if m.get('role') == 'user'):
+            done = any(m.get('role') == 'tool' and 'LEAF_TOOL_DONE' in str(m.get('content')) for m in messages)
+            reply = ('LEAF_FINAL', None) if done else (None, ('terminal', {'command': self.server.command}))
         elif ORCHESTRATOR in system:
-            reply = ('CHILD_FINAL', None) if answered else (None, ('delegate_task', {'tasks': [{'goal': 'LEAF_GOAL'}]}))
+            task = {'goal': 'LEAF_GOAL'}
+            if '--fork' in sys.argv:
+                task['mode'] = 'fork'
+            reply = ('CHILD_FINAL', None) if answered else (None, ('delegate_task', {'tasks': [task]}))
         elif SUBAGENT in system:
             reply = ('LEAF_FINAL', None) if answered else (None, ('terminal', {'command': self.server.command}))
         else:
@@ -177,6 +187,7 @@ def main():
     home = Path(os.environ['HERMES_HOME'])
     release, started = home / 'release', home / 'leaf-started'
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+    peer.requests = []
     peer.command = (f'touch {shlex.quote(str(started))}; '
                     f'for i in $(seq 1 600); do [ -f {shlex.quote(str(release))} ] && break; sleep 0.05; done; '
                     'echo LEAF_TOOL_DONE')
@@ -189,6 +200,8 @@ def main():
         'auxiliary:\n  title_generation:\n    enabled: false\n')
     try:
         asyncio.run(probe(release, started))
+        if '--fork' in sys.argv:
+            (home / 'requests.json').write_text(json.dumps(peer.requests), encoding='utf-8')
     finally:
         peer.shutdown()
 

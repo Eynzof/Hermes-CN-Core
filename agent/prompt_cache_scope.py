@@ -108,6 +108,16 @@ def _conversation_generation(session_key: str, source: str, session_db: Any) -> 
     return "" if generation is None else str(int(generation))
 
 
+def _inherited_scope(agent: Any) -> Optional[str]:
+    """Recheck both affinity and body keys on every call, including after a route switch."""
+    scope = getattr(agent, "_inherited_cache_scope", None)
+    if (is_sibling_cache_scope(scope) or isinstance(getattr(agent, "_delegate_fork_history", None), list)) and (
+        is_slot_keyed_cache_route(getattr(agent, "provider", ""), getattr(agent, "model", ""), getattr(agent, "base_url", ""))
+    ):
+        return None
+    return scope
+
+
 def declared_conversation_scope(agent: Any) -> Optional[str]:
     """Host-declared logical conversation scope (``gwk_<sha256[:24]>``), or None.
 
@@ -124,9 +134,13 @@ def declared_conversation_scope(agent: Any) -> Optional[str]:
     scope; a physical lineage root stays out of the affinity header so the fork publishes
     exactly what its parent publishes (None → consumers fall back to the conversation root).
     """
-    inherited = getattr(agent, "_inherited_cache_scope", None)
+    inherited = _inherited_scope(agent)
     if isinstance(inherited, str) and inherited.startswith(_DECLARED_SCOPE_PREFIX):
         return inherited
+    if isinstance(getattr(agent, "_delegate_fork_history", None), list):
+        # A slot-keyed fork must not reconstruct the parent's gateway key before
+        # its own row exists (or when the session runs without a DB).
+        return None
     key = str(getattr(agent, "_gateway_session_key", "") or "").strip()
     if not key or getattr(agent, "_persist_disabled", False):
         return None
@@ -169,13 +183,7 @@ def resolve_prompt_cache_scope(agent: Any) -> str:
     """Rotation-stable cache-scope id: the inherited parent scope of a same-model cache-parity
     fork, else the declared scope, else the compression-lineage root of ``agent.session_id``
     (the physical id without ancestry/DB). Memoized on the agent."""
-    inherited = getattr(agent, "_inherited_cache_scope", None)
-    # Two sibling streams under one key evict each other on a slot-keyed route. Read per call:
-    # a child can fall back onto such a route after it was built.
-    if is_sibling_cache_scope(inherited) and is_slot_keyed_cache_route(
-        getattr(agent, "provider", ""), getattr(agent, "model", ""), getattr(agent, "base_url", ""),
-    ):
-        inherited = None
+    inherited = _inherited_scope(agent)
     if isinstance(inherited, str) and inherited:
         return _apply_fork_tag(agent, inherited)
     sid = str(getattr(agent, "session_id", None) or "")

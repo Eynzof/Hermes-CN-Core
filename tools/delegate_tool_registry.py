@@ -24,7 +24,29 @@ _active_subagents: dict[str, dict[str, Any]] = {}
 # after the summary was delivered); their completion notifications reach the parent via the shared completion_queue
 # and need delegation attribution even though the live registry entry is gone.
 _RECENT_SUBAGENTS_CAP = 200
+_RECENT_FORK_BYTES_CAP = 8 * 1024 * 1024
 _recent_subagents: dict[str, dict[str, Any]] = {}
+
+
+def _retain_resume(record: dict, spec: dict) -> None:
+    """Caller holds the registry lock. Evict only resume specs, preserving attribution and stopping state.
+
+    Packed snapshots are ASCII, so len is the byte count. The existing continue path
+    claims the SQLite record when a spec has fallen out of the local FIFO.
+    """
+    record.setdefault("resume", spec)
+    if "fork" not in spec:
+        return
+    remaining = _RECENT_FORK_BYTES_CAP
+    for item in reversed(_recent_subagents.values()):
+        packed = item.get("resume", {}).get("fork")
+        if not isinstance(packed, str):
+            continue
+        if len(packed) > remaining:
+            item.pop("resume")
+        else:
+            remaining -= len(packed)
+
 
 def get_subagent_attribution(task_id: Optional[str]) -> Optional[dict[str, Any]]:
     """``{subagent_id, goal, delegation_id}`` for a process task_id that belongs to a live or recently-finished child
@@ -87,7 +109,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         _recent_subagents[sid] = retained
         resume = _resume_spec(record)
         if resume is not None:
-            _recent_subagents[sid]["resume"] = resume
+            _retain_resume(retained, resume)
         while len(_recent_subagents) > _RECENT_SUBAGENTS_CAP:
             _recent_subagents.pop(next(iter(_recent_subagents)), None)
         return retained

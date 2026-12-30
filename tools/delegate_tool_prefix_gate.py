@@ -6,7 +6,7 @@ every child's first request misses the provider cache and pays the full prefix. 
 readable once the writing response starts streaming, so the gate lets the batch's first child (the leader)
 run at once and holds the siblings that share its route until the leader's first response has started, it
 has finished, or the cap elapses, whichever comes first. The wait is gone the moment the cache can be read,
-so the cost of opting in is one time-to-first-token, not a fixed per-child sleep.
+so the wait normally lasts one time-to-first-token. Set the cap to zero to opt out.
 """
 
 from __future__ import annotations

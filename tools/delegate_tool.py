@@ -429,6 +429,10 @@ def _build_child_agent(
         child_checkpoint_required = checkpoint_required_from_config()
         with delegated_child_context():
             try:
+                # A root can resume a grandchild, including a compressed segment. Keep its
+                # original delegation edge on disk while routing this run to the live caller.
+                delegated_from = (child_session_db.get_session_model_config_value(session_id, "_delegate_from")
+                                  if session_id and child_session_db is not None else None)
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
@@ -489,7 +493,7 @@ def _build_child_agent(
     # has forgotten the child (``delegate_tool_sessions``).
     if parent_sid and getattr(child, "_session_init_model_config", None) is not None:
         from tools.delegate_tool_sessions import SUBAGENT_ID_KEY
-        child._session_init_model_config["_delegate_from"] = parent_sid
+        child._session_init_model_config["_delegate_from"] = delegated_from or parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'

@@ -53,6 +53,15 @@ def test_the_cursor_then_brings_the_result_and_the_answer(receipt):
     assert _shown(receipt['child_done'])[-1] == ('assistant', 'CHILD_FINAL'), receipt['child_done']
 
 
+def test_continued_leaf_appends_to_its_transcript_and_wakes_the_live_desktop_parent(receipt):
+    original, continued = receipt['leaf_done'], receipt['continued']
+    result = continued['result']
+    assert result['subagent_id'] == original['subagent_id'] and result['delegation_id'] and result['error'] is None
+    assert continued['parent'] == receipt['session_id'] and continued['outcome'] == 'completed'
+    assert continued['transcript']['child_session_id'] == original['child_session_id']
+    assert _shown(continued['transcript']) == _shown(original) + [('user', 'LEAF_FOLLOWUP'), ('assistant', 'FOLLOWUP_DONE')]
+
+
 def test_parent_viewers_get_subagent_frames_and_another_session_gets_none(receipt):
     child, leaf = receipt['list']
     seen = {(f['subagent_id'], f['type']) for f in receipt['frames']}

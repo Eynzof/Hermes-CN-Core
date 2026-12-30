@@ -148,9 +148,17 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
     return stored_child_session(db, sid, [session_id]) or session_id
 
 
+def _discard_unstarted_child(parent_agent: Any, child: Any) -> None:
+    """Leave the claim to continue_subagent so it restores the in-memory spec before releasing the row."""
+    from tools.delegate_tool_child_run import _close_child, _detach_child
+    child._delegate_claim = None
+    _detach_child(parent_agent, child)
+    _close_child(child, "Failed to close an unstarted continue's child")
+
+
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
-    record: Optional[dict[str, Any]] = None, run_origin: str = "continue",
+    record: Optional[dict[str, Any]] = None, run_origin: str = "continue", *, detached_only: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
     """Rebuild, hydrate and dispatch the continued child: ``(tool result JSON, None)`` or ``(None, error)`` when
     it was refused before anything ran."""
@@ -158,11 +166,11 @@ def _start(
         DEFAULT_MAX_ITERATIONS, _build_children, _get_max_concurrent_children, _load_config, _oneshot_spawn_budget,
         _parent_live_home,
     )
-    from tools.delegate_tool_dispatch import _Batch, _capture_origin, _run_batch
+    from tools.delegate_tool_dispatch import _Batch, _capture_origin, _DetachRefused, _run_batch
     from tools.delegation_live_log import create_live_transcripts
 
     route = spec["route"]
-    if run_origin == "auto":  # the scheduler has no turn to join a result into: it only ever detaches
+    if detached_only:  # Neither the scheduler nor a control RPC has a turn to join a result into.
         from tools.delegate_tool_dispatch import _resolve_async_wake_sid
         origin = _capture_origin()
         if _resolve_async_wake_sid(origin[0], origin[4]) is None:
@@ -201,25 +209,27 @@ def _start(
             from tools.delegate_tool_auto_resume import confirm_start
             from tools.delegate_tool_resumable import _db_path_for
             if cancelled := confirm_start(_db_path_for(parent_agent), sid):
-                from tools.delegate_tool_child_run import _close_child, _detach_child
-                children[0][2]._delegate_claim = None
-                _detach_child(parent_agent, children[0][2])
-                _close_child(children[0][2], "Failed to close a cancelled continue's child")
+                _discard_unstarted_child(parent_agent, children[0][2])
                 return None, cancelled
     batch = _Batch(
         task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds, None, "leaf",
         _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
-        detached_only=run_origin == "auto",
+        detached_only=detached_only,
     )
-    return _run_batch(batch, background), None
+    try:
+        return _run_batch(batch, background), None
+    except _DetachRefused as exc:
+        _discard_unstarted_child(parent_agent, children[0][2])
+        return None, str(exc)
 
 
 def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool,
-                      auto: bool = False) -> str:
+                      auto: bool = False, detached_only: bool = False) -> str:
     """delegate_task(action='continue'): validate ownership and finished state, then run ``message`` as the
     child's next turn. Returns the usual dispatch handle (new delegation_id, same subagent_id) or, where the
     session joins children inline, the joined result. ``auto``: the ``delegation.auto_resume`` scheduler's
-    continue (``delegate_tool_auto_resume``), the same claim and dispatch on a stand-in for the parent."""
+    continue (``delegate_tool_auto_resume``), the same claim and dispatch on a stand-in for the parent.
+    ``detached_only`` refuses an off-turn control when no background slot or delivery route is available."""
     sid, text = (subagent_id or "").strip(), (message or "").strip()
     if not sid or not text:
         return tool_error("action='continue' requires subagent_id (a finished child of yours) and a non-empty "
@@ -231,7 +241,8 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     if spec is None:
         return tool_error(err or _NOT_FOUND.format(sid=sid))
     try:
-        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue")
+        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue",
+                             detached_only=auto or detached_only)
     except Exception as exc:
         logger.warning("delegate_task continue of %s failed before dispatch", sid, exc_info=True)
         result, err = None, f"Could not continue subagent '{sid}': {exc}"

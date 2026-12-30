@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from openai import OpenAI
+from openai import Omit, OpenAI
 
 from agent import auxiliary_client as aux
 from agent import chat_completion_helpers as chat
@@ -112,6 +113,11 @@ def test_anthropic_iteration_summary_uses_the_same_session(monkeypatch):
     ({_HEADER.lower(): "configured"}, {}, "configured"),
     ({_HEADER.lower(): "configured"}, {"X-Trace": "trace"}, "configured"),
     ({_HEADER.lower(): "configured"}, {_HEADER: "manual", "X-Trace": "trace"}, "manual"),
+    ({_HEADER.lower(): "  "}, {"X-Trace": "trace"}, "session-1"),
+    ({_HEADER.lower(): Omit()}, {}, "session-1"),
+    ({_HEADER.lower(): "configured"}, {_HEADER: ""}, "configured"),
+    ({}, {_HEADER: Omit()}, "session-1"),
+    ({}, {_HEADER.lower(): "a", _HEADER: "b", "X-Trace": "trace"}, "b"),
 ])
 def test_aux_headers_reach_the_sdk_once(monkeypatch, defaults, extra, expected):
     sent = []
@@ -174,3 +180,55 @@ def test_auxiliary_task_with_inline_key_keeps_commandcode_on_override_host(monke
     resolved, model, base, _, _ = aux._resolve_task_provider_model("title_generation")
     kwargs = aux._build_call_kwargs(resolved, model, _MESSAGES, base_url=base)
     assert kwargs["extra_headers"][_HEADER].startswith("oneshot-")
+
+
+@pytest.mark.parametrize("session", ["   ", "\t\r\n"])
+def test_whitespace_sessions_are_independent_oneshots(session):
+    def request():
+        return merge_session_affinity_headers({}, "commandcode", _BASE, session)["extra_headers"][_HEADER]
+
+    first = request()
+    assert re.fullmatch("oneshot-[0-9a-f]{16}", first)
+    assert request() != first
+
+
+@pytest.mark.parametrize("value", ["", "   ", Omit(), "会话", "a\r\nb", "a\x7f", "a" * 257])
+@pytest.mark.parametrize("source", ["extra_headers", "model.default_headers"])
+def test_invalid_manual_sessions_fall_back_to_the_conversation(monkeypatch, value, source):
+    headers = {_HEADER.lower(): value}
+    kwargs = {}
+    if source == "extra_headers":
+        kwargs["extra_headers"] = headers
+    else:
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: {"model": {"default_headers": headers}})
+    merged = merge_session_affinity_headers(kwargs, "custom", _BASE, "valid-session")
+    assert httpx.Headers(merged["extra_headers"]).get_list(_HEADER) == ["valid-session"]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_unavailable_primary_falls_back_to_commandcode_relay(monkeypatch, async_mode):
+    entry = {"provider": "commandcode", "base_url": "https://relay.example/v1", "api_key": "test-key", "model": "m"}
+    config = {"provider": "unavailable", "model": "other", "fallback_chain": [entry]}
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config", lambda task: config)
+    monkeypatch.setattr(aux, "_get_cached_client", lambda *a, **k: (None, None))
+    sent = []
+
+    def record(client, request, **kwargs):
+        sent.append(request)
+        return httpx.Response(200, request=request, json={"id": "test", "object": "chat.completion", "model": "m",
+            "created": 0, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                                       "finish_reason": "stop"}]})
+
+    async def record_async(client, request, **kwargs):
+        return record(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "send", record)
+    monkeypatch.setattr(httpx.AsyncClient, "send", record_async)
+    args = dict(task="title_generation", messages=_MESSAGES, main_runtime={"provider": "custom", "model": "m",
+                                                                          "session_id": "main-session"})
+    if async_mode:
+        asyncio.run(aux.async_call_llm(**args))
+    else:
+        aux.call_llm(**args)
+    assert [str(request.url) for request in sent] == ["https://relay.example/v1/chat/completions"]
+    assert sent[0].headers.get_list(_HEADER) == ["main-session"]

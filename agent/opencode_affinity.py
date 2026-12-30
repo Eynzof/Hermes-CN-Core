@@ -35,6 +35,7 @@ from utils.urls import base_url_host_matches
 
 OPENCODE_SESSION_HEADER = "x-opencode-session"
 COMMANDCODE_SESSION_HEADER = "CommandCode-Session-Id"
+_COMMANDCODE_ID = re.compile(r"[!-~]{1,256}")
 COMMANDCODE_PROVIDERS = frozenset({"commandcode", "commandcode-chat", "commandcode-anthropic", "commandcode-claude"})
 
 
@@ -137,58 +138,64 @@ def commandcode_session_headers(
     if not is_commandcode_target(provider, base_url):
         return {}
     key = resolve_affinity_key(session_id)
-    if not key:
+    if not key.strip():
         key = f"oneshot-{uuid.uuid4().hex[:16]}"
-    elif not re.fullmatch(r"[!-~]{1,256}", key):
+    elif not _COMMANDCODE_ID.fullmatch(key):
         key = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()
     return {COMMANDCODE_SESSION_HEADER: key}
 
 
-def _commandcode_key(headers: Any) -> Optional[str]:
-    if isinstance(headers, Mapping):
-        return next((k for k in headers if str(k).lower() == COMMANDCODE_SESSION_HEADER.lower()), None)
+def _commandcode_fields(headers: Any) -> dict[str, Any]:
+    if not isinstance(headers, Mapping):
+        return {}
+    return {k: v for k, v in headers.items() if str(k).lower() == COMMANDCODE_SESSION_HEADER.lower()}
+
+
+def _commandcode_pin(fields: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """Last usable spelling wins. SDK omission sentinels are not session IDs."""
+    for name, value in reversed(fields.items()):
+        if isinstance(value, str) and _COMMANDCODE_ID.fullmatch(value):
+            return name, value
     return None
 
 
-def _commandcode_default(generated: dict[str, str]) -> dict[str, str]:
-    # Messages and direct HTTP callers do not inherit model.default_headers. Only forward this field.
-    from agent.auxiliary_client import _apply_user_default_headers
-
-    headers = _apply_user_default_headers(None) or {}
-    pin = _commandcode_key(headers)
-    return {pin: headers[pin]} if pin else generated
-
-
-def commandcode_request_headers(base_url: str, headers: dict[str, str]) -> dict[str, str]:
-    """Apply CommandCode affinity to a direct inference POST outside the agent/auxiliary builders."""
-    generated = commandcode_session_headers(None, base_url)
-    if not generated or _commandcode_key(headers):
-        return headers
-    return {**headers, **_commandcode_default(generated)}
-
-
 def _merge_commandcode_header(
-    kwargs: dict[str, Any], generated: dict[str, str], client: Any, request_headers: Any, default_headers: Any,
-) -> None:
+    headers: dict[str, Any], generated: dict[str, str], *, defaults: dict[str, Any], request_headers: Any = None,
+) -> dict[str, Any]:
+    extra = dict(headers)
+    supplied = _commandcode_fields(extra)
+    for key in supplied:
+        del extra[key]
+    pin = _commandcode_pin(supplied) or _commandcode_pin(_commandcode_fields(request_headers))
+    if not pin:
+        if _commandcode_pin(defaults):
+            return extra  # The SDK already sends this value.
+        # Messages and direct probes do not inherit model.default_headers. Only forward this field.
+        from agent.auxiliary_client import _apply_user_default_headers
+
+        pin = _commandcode_pin(_commandcode_fields(_apply_user_default_headers(None)))
+    name, value = pin or (COMMANDCODE_SESSION_HEADER, generated[COMMANDCODE_SESSION_HEADER])
+    # SDKs merge case-sensitive dictionaries before constructing HTTP headers. Replace even
+    # an unusable default under its exact spelling or it can reach the wire alongside the new ID.
+    extra[next(iter(defaults), name)] = value
+    return extra
+
+
+def commandcode_request_headers(
+    base_url: str, headers: dict[str, str], *, provider: Optional[str] = None,
+) -> dict[str, str]:
+    """Apply CommandCode affinity to a direct inference POST outside the agent/auxiliary builders."""
+    generated = commandcode_session_headers(provider, base_url)
+    return _merge_commandcode_header(headers, generated, defaults={}) if generated else headers
+
+
+def _client_session_defaults(client: Any) -> dict[str, Any]:
     # Auxiliary Responses and Messages shims expose the SDK client through _real_client.
     sdk = getattr(client, "_real_client", client)
     defaults = getattr(sdk, "_custom_headers", None)
     if defaults is None:
         defaults = getattr(sdk, "default_headers", None)
-    default_key = _commandcode_key(defaults) or _commandcode_key(default_headers) or _commandcode_key(kwargs.get("default_headers"))
-    extra = dict(kwargs.get("extra_headers") or {})
-    key = _commandcode_key(extra)
-    override = _commandcode_key(request_headers)
-    if key or override:
-        # OpenAI merges dictionaries before constructing HTTP headers. Match its exact
-        # spelling or a mixed-case per-request override sends two session IDs.
-        value = extra.pop(key) if key else request_headers[override]
-        extra[default_key or key or override] = value
-    elif default_key:
-        return  # Already sent by the SDK, including named custom-provider extra_headers.
-    else:
-        extra.update(_commandcode_default(generated))
-    kwargs["extra_headers"] = extra
+    return _commandcode_fields(defaults)
 
 
 def custom_provider_session_affinity_headers(
@@ -228,9 +235,16 @@ def merge_session_affinity_headers(
     commandcode = commandcode_session_headers(provider, base_url, session_id)
     if commandcode:
         # A custom session_affinity_header can name the same field. Apply its wire bounds once.
-        if duplicate := _commandcode_key(headers):
+        for duplicate in _commandcode_fields(headers):
             del headers[duplicate]
-        _merge_commandcode_header(kwargs, commandcode, client, request_headers, default_headers)
+        defaults = (_client_session_defaults(client) or _commandcode_fields(default_headers)
+                    or _commandcode_fields(kwargs.get("default_headers")))
+        extra = _merge_commandcode_header(
+            kwargs.get("extra_headers") or {}, commandcode, defaults=defaults, request_headers=request_headers)
+        if extra:
+            kwargs["extra_headers"] = extra
+        else:
+            kwargs.pop("extra_headers", None)
     if headers:
         existing = kwargs.get("extra_headers")
         merged = dict(existing) if isinstance(existing, dict) else {}

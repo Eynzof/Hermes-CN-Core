@@ -7221,7 +7221,7 @@ def _resolve_call_client(
                 if async_mode:
                     client, final_model = _to_async_client(
                         fb_client, fb_model or "", is_vision=(task == "vision"))
-                resolved_provider = fb_label or resolved_provider
+                resolved_provider = _fallback_provider_from_label(fb_label) or resolved_provider
                 effective_provider = resolved_provider
             # Auto/custom with no credentials: walk the full auto chain (not just OpenRouter).
             # model=None so each provider uses its own default.

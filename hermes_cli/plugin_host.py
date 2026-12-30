@@ -385,7 +385,11 @@ class PluginHost:
         finally:
             self._loading = None
         if ref is not None:
-            ref["generation"] = self._generation
+            # A replacement can reuse this numeric id before the caller processes the reply.
+            with self._lock:
+                if channel is not self._channel or not self.alive:
+                    raise PluginHostUnavailable("plugin host exited while loading the object")
+                ref["generation"] = self._generation
         return ref
 
     def config_schema(self, path: Path) -> Any:
@@ -470,11 +474,12 @@ class PluginHost:
                           generation=generation)
 
     def obj_invoke(self, slot: _ObjectSlot, method: str, args: tuple, kwargs: dict, returns: Any = None) -> Any:
+        refs = self._callable_refs()
+        params = {"method": method, "args": encode(list(args), refs), "kwargs": encode(kwargs, refs)}
+        if method in {"initialize", "on_session_switch", "shutdown"}:
+            return slot.mutate("obj_invoke", params, returns)
         ref, generation = slot.live()
-        return self._call("obj_invoke", {"ref": ref, "method": method,
-                                         "args": encode(list(args), self._callable_refs()),
-                                         "kwargs": encode(kwargs, self._callable_refs())},
-                          generation=generation, returns=returns)
+        return self._call("obj_invoke", {"ref": ref, **params}, generation=generation, returns=returns)
 
     def _callable_refs(self) -> Callable[[Any], Optional[dict]]:
         """Refs for one ``obj_invoke``: a host-side callable in the call's arguments (``notice_callback``)
@@ -514,8 +519,7 @@ class PluginHost:
         return value
 
     def obj_setattr(self, slot: _ObjectSlot, name: str, value: Any) -> None:
-        ref, generation = slot.live()
-        self._call("obj_setattr", {"ref": ref, "name": name, "value": encode(value)}, generation=generation)
+        slot.mutate("obj_setattr", {"name": name, "value": encode(value)})
 
     # -- host -> parent -----------------------------------------------------------------------------
     def _context_for_origin(self, origin: Optional[int]) -> contextvars.Context:
@@ -727,21 +731,66 @@ class _ObjectSlot:
         self.ref, self.generation = int(ref["__object__"]), int(ref.get("generation") or host._generation)
         self._finalizer: Optional[weakref.finalize] = None
         self._proxy: Optional[weakref.ref] = None
+        self._lock = threading.RLock()
+        self._attrs: dict[str, dict] = {}
+        self._lifecycle: dict[str, dict] = {}
 
     def track(self, proxy: Any) -> None:
         self._proxy = weakref.ref(proxy)
         self._finalizer = weakref.finalize(proxy, self._host._release, self.generation, self.ref)
 
-    def live(self) -> tuple:
-        if (self.generation != self._host._generation or not self._host.alive) and self._reload is not None:
+    def _current(self) -> bool:
+        return self.generation == self._host._generation and self._host.alive
+
+    def mutate(self, op: str, params: dict, returns: Any = None) -> Any:
+        """Serialize lifecycle and attribute acknowledgements with replacement. Wire encoding
+        already copied the caller's containers, so retain exactly the payload the child saw."""
+        with self._lock:
+            method = params.get("method")
+            if method == "shutdown":
+                self._attrs.clear()
+                self._lifecycle.clear()
+                # Never start a new process just to tear down an object that already died.
+                if not self._current():
+                    return None
+                ref, generation = self.ref, self.generation
+            else:
+                ref, generation = self.live()
+            result = self._host._call(op, {"ref": ref, **params}, generation=generation, returns=returns)
+            if self._reload is not None:
+                if op == "obj_setattr":
+                    self._attrs[params["name"]] = params
+                elif method == "initialize":
+                    self._lifecycle = {"initialize": params}
+                elif method == "on_session_switch" and "initialize" in self._lifecycle:
+                    self._lifecycle[method] = params
+            return result
+
+    def live(self) -> tuple[int, int]:
+        with self._lock:
+            if self._reload is None or self._current():
+                return self.ref, self.generation
             fresh = self._reload()
-            if self._finalizer is not None:
-                self._finalizer.detach()
-            self.ref, self.generation = int(fresh["__object__"]), int(fresh["generation"])
-            proxy = self._proxy() if self._proxy is not None else None
-            if proxy is not None:
-                self.track(proxy)
-        return self.ref, self.generation
+            ref, generation = int(fresh["__object__"]), int(fresh["generation"])
+            try:
+                for params in self._attrs.values():
+                    self._host._call("obj_setattr", {"ref": ref, **params}, generation=generation)
+                for params in self._lifecycle.values():
+                    self._host._call("obj_invoke", {"ref": ref, **params}, generation=generation)
+            except Exception as exc:
+                self._host._release(generation, ref)
+                raise PluginHostUnavailable(f"plugin host object replay failed: {exc}") from exc
+            # No host lock across RPCs: plugins can call back into Hermes during a load.
+            with self._host._lock:
+                if generation != self._host._generation or not self._host.alive:
+                    raise PluginHostUnavailable("plugin host exited during object replay")
+                if self._finalizer is not None:
+                    self._finalizer.detach()
+                self.ref, self.generation = ref, generation
+                proxy = self._proxy() if self._proxy is not None else None
+                if proxy is not None:
+                    self.track(proxy)
+            return ref, generation
 
 
 class _StrongRef:

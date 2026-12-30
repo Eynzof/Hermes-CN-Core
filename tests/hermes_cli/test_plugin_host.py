@@ -384,6 +384,150 @@ def test_a_dead_receiver_releases_its_host_callable_and_an_async_one_still_fires
         host.shutdown()
 
 
+REPLAY_PLUGIN = '''
+import os
+from agent.memory_provider import MemoryProvider
+from hermes_constants import get_hermes_home
+
+class Probe(MemoryProvider):
+    options = None
+    def __init__(self):
+        self.events = []
+        with (get_hermes_home() / "loads").open("a") as log:
+            print(os.getpid(), file=log)
+    @property
+    def name(self): return "replayprobe"
+    def is_available(self): return True
+    def get_tool_schemas(self): return []
+    def initialize(self, session_id, **kw):
+        if (get_hermes_home() / "reject").exists():
+            raise ValueError("initialization refused")
+        self.events.append(["init", session_id, kw, self.options])
+    def on_session_switch(self, new_session_id, **kw):
+        if not new_session_id:
+            raise ValueError("missing session")
+        self.events.append(["switch", new_session_id, kw])
+    def get_runtime_status(self):
+        return {"pid": os.getpid(), "home": str(get_hermes_home()),
+                "events": self.events, "options": self.options}
+
+def register(ctx):
+    ctx.register_memory_provider(Probe())
+'''
+
+
+@pytest.fixture
+def replay_provider(tmp_path, monkeypatch):
+    from plugins.memory import load_memory_provider
+
+    home = _home_with_plugins(tmp_path, monkeypatch, {})
+    plugin = home / "plugins" / "replayprobe"
+    plugin.mkdir(parents=True)
+    (plugin / "__init__.py").write_text(REPLAY_PLUGIN, encoding="utf-8")
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    try:
+        provider = load_memory_provider("replayprobe")
+        assert provider.get_runtime_status()["pid"] == host.pid != os.getpid()
+        yield home, host, provider
+    finally:
+        host.shutdown()
+
+
+def _kill_host(host):
+    proc = host._proc
+    proc.kill()  # SIGKILL on POSIX
+    proc.wait(timeout=10)
+    assert not host.alive
+
+
+@pytest.mark.platforms("posix")
+def test_slot_replay_once_before_concurrent_calls_and_never_after_shutdown(replay_provider):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    home, host, provider = replay_provider
+    options = {"tags": ["original"]}
+    provider.options = options
+    provider.initialize("old")
+    provider.on_session_switch("obsolete")
+    provider.initialize(session_id="s1", hermes_home=str(home), agent_context="primary", data=options)
+    provider.on_session_switch("intermediate")
+    provider.on_session_switch(new_session_id="s2", data=options)
+    with pytest.raises(ValueError, match="missing session"):
+        provider.on_session_switch("")
+    options["tags"].append("changed by caller")
+    first = host.pid
+    _kill_host(host)
+    ready = Barrier(6, timeout=10)
+
+    def read(_):
+        ready.wait()
+        return provider.get_runtime_status()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(read, range(6)))
+    original = {"tags": ["original"]}
+    expected = [
+        ["init", "s1", {"hermes_home": str(home), "agent_context": "primary", "data": original}, original],
+        ["switch", "s2", {"data": original}],
+    ]
+    assert host.pid != first
+    assert (home / "loads").read_text().splitlines() == [str(first), str(host.pid)]
+    assert statuses == [{"pid": host.pid, "home": str(home), "events": expected, "options": original}] * 6
+
+    provider.shutdown()
+    _kill_host(host)
+    assert provider.get_runtime_status() == {"pid": host.pid, "home": str(home), "events": [], "options": None}
+
+
+@pytest.mark.platforms("posix")
+def test_slot_replay_failure_does_not_publish_and_can_recover(replay_provider):
+    from hermes_cli.plugin_host import PluginHostUnavailable
+
+    home, host, provider = replay_provider
+    provider.initialize("s1")
+    (home / "reject").touch()
+    with pytest.raises(ValueError, match="initialization refused"):
+        provider.initialize("not-acknowledged")
+    _kill_host(host)
+    for _ in range(2):
+        with pytest.raises(PluginHostUnavailable, match="initialization refused"):
+            provider.get_runtime_status()
+    (home / "reject").unlink()
+    assert provider.get_runtime_status()["events"] == [["init", "s1", {}, None]]
+    _kill_host(host)
+    provider.shutdown()
+    assert not host.alive
+    assert not provider.get_runtime_status()["events"]
+
+
+@pytest.mark.platforms("posix")
+def test_slot_replay_rejects_a_load_reply_from_a_replaced_host(replay_provider, monkeypatch):
+    from hermes_cli.plugin_host import PluginHostUnavailable
+    from plugins.memory import load_memory_provider
+
+    _, host, provider = replay_provider
+    provider.initialize("s1")
+    _kill_host(host)
+    channel = host.ensure_started()
+    call = channel.call
+    others = []
+
+    def replace_after_load(method, *args, **kwargs):
+        result = call(method, *args, **kwargs)
+        if method == "load_instance":
+            # The same numeric id now addresses another provider in the new process.
+            _kill_host(host)
+            others.append(load_memory_provider("replayprobe"))
+        return result
+
+    monkeypatch.setattr(channel, "call", replace_after_load)
+    with pytest.raises(PluginHostUnavailable):
+        provider.get_runtime_status()
+    assert not others[0].get_runtime_status()["events"]
+    assert provider.get_runtime_status()["events"] == [["init", "s1", {}, None]]
+
+
 @pytest.mark.platforms("any")
 def test_host_plugin_can_launch_status_and_steer_subagent(tmp_path, monkeypatch):
     import threading

@@ -66,7 +66,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         sid = record.get("subagent_id")
         if not sid:
             return
-        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id", "owner_db_path")}
         owners = set()
         prev = _recent_subagents.get(sid)
         if prev is not None:
@@ -210,7 +210,8 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
         return None, None
 
 # Registry record fields never exposed to the TUI/RPC snapshot.
-_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer"})
+_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record",
+                                  "owner_db_path", "accepting_steer"})
 
 def list_active_subagents() -> list[dict[str, Any]]:
     """Copy of the running subagent tree ({subagent_id, parent_id, depth, goal, model,
@@ -246,9 +247,14 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
     db = getattr(parent_agent, "_session_db", None)
     if not sid or db is None:
         return sid
+    # Gateway parents can carry AsyncSessionDB. This synchronous check needs the underlying
+    # store's actual lineage id, never a stringified coroutine.
+    from hermes_state import AsyncSessionDB
+    if isinstance(db, AsyncSessionDB):
+        db = db._db
     try:
         resolved = db.resolve_resume_session_id(sid)
-        return str(resolved) if resolved else sid
+        return resolved if isinstance(resolved, str) and resolved else sid
     except Exception:
         return sid
 
@@ -265,6 +271,10 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     a weakref to the old one. Delivery routes by durable session id; control must
     use the same spine or running children go invisible/unsteerable.
     """
+    if record.get("owner_db_path") is not None:
+        from tools.delegate_tool_resumable import _db_path_for
+        if record["owner_db_path"] != _db_path_for(parent_agent):
+            return False
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
     owners = set(record.get("ancestor_owner_session_ids") or ())

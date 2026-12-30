@@ -4129,6 +4129,24 @@
       }
     },
     {
+      "name": "subagent.continue",
+      "summary": "Dispatch the next instruction on an owned, finished child's saved conversation.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentContinueParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SubagentContinueResult"
+        }
+      }
+    },
+    {
       "name": "subagent.interrupt",
       "summary": "Hard-interrupt one owned child; ``found`` is false when it already finished.",
       "params": [
@@ -16088,6 +16106,14 @@
         ],
         "title": "ContextFileSource",
         "type": "object"
+      },
+      "ContinueStatus": {
+        "enum": [
+          "continued",
+          "rejected"
+        ],
+        "title": "ContinueStatus",
+        "type": "string"
       },
       "CorrectionStatus": {
         "enum": [
@@ -44713,6 +44739,87 @@
         "title": "StreamDeltaPayload",
         "type": "object"
       },
+      "SubagentContinueParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "pattern": "\\S",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "subagent_id": {
+            "pattern": "\\S",
+            "title": "Subagent Id",
+            "type": "string"
+          },
+          "text": {
+            "pattern": "\\S",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "subagent_id",
+          "text"
+        ],
+        "title": "SubagentContinueParams",
+        "type": "object"
+      },
+      "SubagentContinueResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ContinueStatus"
+          },
+          "subagent_id": {
+            "title": "Subagent Id",
+            "type": "string"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delegation Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "status",
+          "subagent_id"
+        ],
+        "title": "SubagentContinueResult",
+        "type": "object"
+      },
       "SubagentEventPayload": {
         "additionalProperties": false,
         "description": "``tool_progress._progress_subagent`` \u2014 every ``subagent.*`` frame; identity fields are optional\nbecause older emitters omit them and the TUI spawn tree falls back to flat rendering.",
@@ -51451,6 +51558,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ShellExecResult"
+        }
+      }
+    },
+    {
+      "name": "subagent.continue",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentContinueParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SubagentContinueResult"
         }
       }
     },

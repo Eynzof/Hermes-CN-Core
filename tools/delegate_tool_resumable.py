@@ -583,11 +583,15 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     state flip to ``claimed`` is one guarded UPDATE, so two continues never run one conversation twice."""
     from tools.delegate_tool_registry import _owns_subagent_record
     path = _db_path_for(parent_agent)
-    record = _write(path, lambda conn: (_apply_limits(conn), _row(conn, sid))[1])
+    record = _write(path, lambda conn: _row(conn, sid))
     if record is None:
         return None, None
     owned = {"owner_agent_session_id": None, "ancestor_owner_session_ids": record.get("owners") or ()}
     if not _owns_subagent_record(owned, parent_agent):
+        return None, None
+    # A lookup by an unrelated session must not expire, unpin or sweep the foreign row.
+    record = _write(path, lambda conn: (_apply_limits(conn), _row(conn, sid))[1])
+    if record is None:
         return None, None
     if record.get("state") in ("running", "claimed"):
         record = _reclaim_dead_owner(path, sid, record) or record

@@ -31,9 +31,55 @@ def handlers(connection):
         'process.kill': partial(kill_process, connection), 'reload.mcp': partial(reload_mcp, connection),
         'file.attach': partial(attach_file, connection), 'tools.show': partial(show_tools, connection),
         'skills.reload': partial(reload_skills, connection),
+        'subagent.continue': partial(subagent_continue, connection),
         'subagent.interrupt_all': partial(interrupt_all, connection),
         **{name: partial(subagent_control, connection, steer=name == 'subagent.steer')
            for name in ('subagent.steer', 'subagent.interrupt')}}
+
+
+async def subagent_continue(connection, ref, params):
+    from tui_gateway.contracts.billing_delegation_pets import SubagentContinueParams
+    try:
+        request = SubagentContinueParams.model_validate(params)
+    except ValueError:
+        raise RuntimeStoreError('invalid_params') from None
+    if request.session_id != ref.session_id:
+        raise RuntimeStoreError('invalid_params')
+    authority = connection.authority
+    if ref.session_id not in authority.sessions:
+        raise RuntimeStoreError('not_found')
+    authorize(connection, ref, params, 'session:control')
+    return await asyncio.to_thread(_continue_child, authority, authority.sessions[ref.session_id], ref, request)
+
+
+def _continue_child(authority, live, ref, request):
+    from gateway.session_authorities import owner_scope
+    from gateway.session_detached import session_env_source
+    from gateway.session_managed_worker import managed_policy
+    from gateway.session_subagent_continue import dispatch_continue, rejected
+
+    with owner_scope(authority, hydrate_secrets=True):
+        with live.event_stream.lock:
+            if authority.sessions.get(ref.session_id) is not live:
+                raise RuntimeStoreError('not_found')
+            target = _require_current_route(authority, ref)
+            if managed_policy(authority, ref) is not None:
+                return rejected(request.subagent_id, 'Continuation is unavailable in managed worker sessions.')
+            parent, route = authority.agent(ref), live.route
+            if parent is None or live.source is None:
+                return rejected(request.subagent_id, 'No live parent agent is attached. Send a message first.')
+            if getattr(parent, 'session_id', None) != target:
+                raise RuntimeStoreError('stale_generation')
+            source = session_env_source(authority.runner, live.source)
+        # The canonical completion watcher routes by the platform conversation key, even for
+        # local Desktop/TUI sessions. Child construction and transcript I/O must not hold the stream lock.
+        adapter = authority.runner._delivery_adapter_for(source)
+        return dispatch_continue(
+            request, parent, session_key=route, source=source.platform.value, platform=source.platform.value,
+            async_delivery=getattr(adapter, 'supports_async_delivery', True), chat_id=source.chat_id,
+            chat_type=source.chat_type, thread_id=source.thread_id or '', user_id=source.user_id or '',
+            user_name=source.user_name or '', scope_id=source.scope_id or '',
+            cwd=getattr(parent, 'session_cwd', None) or '')
 
 
 async def interrupt_all(connection, ref, params):
@@ -456,6 +502,7 @@ def _require_current_route(authority, ref):
         entry = store._entries.get(live.route)
         if entry is None or entry.session_id != target:
             raise RuntimeStoreError('stale_generation')
+    return target
 
 
 def _owner_objects(authority, ref, *, include_fallback_evicted=False):

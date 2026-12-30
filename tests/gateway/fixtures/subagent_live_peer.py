@@ -35,7 +35,9 @@ class Peer(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = request.get('messages', [])
         system, answered = json.dumps(messages[:1]), any(m.get('role') == 'tool' for m in messages)
-        if ORCHESTRATOR in system:
+        if any(m.get('content') == 'LEAF_FOLLOWUP' for m in messages):
+            reply = ('FOLLOWUP_DONE', None)
+        elif ORCHESTRATOR in system:
             reply = ('CHILD_FINAL', None) if answered else (None, ('delegate_task', {'tasks': [{'goal': 'LEAF_GOAL'}]}))
         elif SUBAGENT in system:
             reply = ('LEAF_FINAL', None) if answered else (None, ('terminal', {'command': self.server.command}))
@@ -95,6 +97,23 @@ class Viewer:
                 for e in self.events if e['type'].startswith('subagent.')]
 
 
+async def continue_leaf(runner, owner, sid, leaf):
+    """Drive the same completion admission as the idle watcher (this fixture runs only the API)."""
+    from gateway.session_automation import completion_admission
+    from tests.tools.test_delegate_continue import _completion
+
+    result = await owner.rpc('subagent.continue', session_id=sid, subagent_id=leaf['subagent_id'],
+                             text='LEAF_FOLLOWUP')
+    assert result.get('status') == 'continued', result
+    event = await asyncio.to_thread(_completion, result['delegation_id'])
+    runner._enrich_async_delegation_routing(event)
+    assert await runner._deliver_async_delegation_group([event]), event
+    admitted = await async_wait_until(lambda: (completion_admission(runner, event) or {}).get('outcome'),
+                                      timeout=30, what='the continued leaf to wake its parent')
+    return {'result': result, 'parent': event['parent_session_id'], 'outcome': admitted,
+            'transcript': await owner.rpc('session.transcript', session_id=sid, subagent_id=leaf['subagent_id'])}
+
+
 async def probe(release, started):
     import websockets
     from gateway.run import GatewayRunner
@@ -146,6 +165,7 @@ async def probe(release, started):
         receipt['foreign_frames'] = [e for e in foreign.events if e['type'].startswith('subagent.')
                                      or e.get('session_id') == sid]
         receipt['session_id'] = sid
+        receipt['continued'] = await continue_leaf(runner, owner, sid, leaf)
     finally:
         for v in viewers:
             await v.ws.close()

@@ -125,9 +125,19 @@ def test_manual_and_status(sessions, command, expected):
     agent = attach(session)
     for text in [command, "/swarm", "/zerg", "/swarm status", "/zerg status"]:
         result = call("slash.exec", session_id="s", command=text)["result"]
-        assert result["type"] == "exec" and expected in result["output"]
+        assert result == {"type": "exec", "output": f"Swarm mode: {expected}"}
         assert agent.swarm_mode.level_name() == expected
         assert not agent.swarm_mode.should_auto_exit
+
+
+def test_swarm_status_uses_the_session_language(sessions):
+    _, worker, _ = sessions
+    (worker / "config.yaml").write_text("display:\n  language: zh-CN\n")
+    for command, label in [("/swarm on", "Swarm"), ("/zerg on", "Zerg"), ("/swarm status", "Zerg"),
+                           ("/zerg off", "已关闭")]:
+        result = call("slash.exec", session_id="s", command=command)["result"]
+        assert result == {"type": "exec", "output": f"蜂群模式：{label}"}
+    assert call("slash.exec", session_id="other", command="/swarm")["result"]["output"] == "Swarm mode: off"
 
 
 @pytest.mark.parametrize("name", ["swarm", "zerg"])

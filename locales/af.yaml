@@ -42,6 +42,13 @@ approval:
     second_one: "{count} sekonde"
     second_other: "{count} sekondes"
 gateway:
+  swarm:
+    status_off: "Swermmodus: af"
+    status_swarm: "Swermmodus: Swarm"
+    status_zerg: "Swermmodus: Zerg"
+    trigger_manual: "handmatig"
+    trigger_task: "net hierdie beurt"
+    trigger_tool: "deur ’n hulpmiddel"
   approval_expired: "⚠️ Goedkeuring het verval (die agent wag nie meer nie). Vra die agent om weer te probeer."
   draining: "⏳ Wag vir {count} aktiewe agent(e) voor herbegin..."
   goal_cleared: "✓ Doelwit verwyder."

@@ -6,6 +6,7 @@ from contextlib import nullcontext
 
 from agent.swarm_mode import (
     SwarmLevel, SwarmMode, SwarmTrigger, default_swarm_level, normalize_swarm_level, parse_swarm_command,
+    swarm_status_text,
 )
 from hermes_state_runtime import RuntimeStoreError
 
@@ -105,7 +106,7 @@ def swarm_command(runner, event, source, route):
         value = default_swarm_level(load_config_readonly())
     else:
         value = session_swarm_level(state, policy_for_source(runner, source))
-    return True, f'Swarm mode: {value}'
+    return True, swarm_status_text(value)
 
 
 async def set_swarm_config(connection, ref, params):

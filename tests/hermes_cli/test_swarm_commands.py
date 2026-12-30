@@ -13,6 +13,9 @@ def test_local_and_gateway_cli(monkeypatch, name):
     from hermes_cli import gateway_setting_commands, gateway_side
 
     assert not resolve_command(name).cli_only
+    output = []
+    monkeypatch.setenv("HERMES_LANGUAGE", "zh")
+    monkeypatch.setattr("cli._cprint", output.append)
     mode = SwarmMode()
     cli = SimpleNamespace(agent=SimpleNamespace(_init_swarm_mode=lambda: mode), session_id="s")
     handle = getattr(CLICommandsMixin, f"_handle_{name}_command")
@@ -21,10 +24,13 @@ def test_local_and_gateway_cli(monkeypatch, name):
         assert mode.level_name() == name and mode.trigger is SwarmTrigger.MANUAL
         handle(cli, f"/{name} status")
         assert mode.trigger is SwarmTrigger.MANUAL
+        assert output[-1].strip() == f"蜂群模式：{name.capitalize()} (手动开启)"
         handle(cli, f"/{name} Fix Foo.C")
         assert cli._pending_agent_seed == "Fix Foo.C" and mode.trigger is SwarmTrigger.TASK
+        assert output[-1].strip() == f"蜂群模式：{name.capitalize()} (仅本轮)"
         handle(cli, f"/{name} off")
         assert not mode.is_active
+        assert output[-1].strip() == "蜂群模式：已关闭"
         cli._pending_agent_seed = None
 
         def call(method, **params):

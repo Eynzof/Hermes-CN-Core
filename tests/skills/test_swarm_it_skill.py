@@ -11,7 +11,8 @@ def test_swarm_skill_is_available_on_demand(tmp_path, monkeypatch):
     skills = tmp_path / "skills"
     path = Path("autonomous-ai-agents/swarm-it")
     shutil.copytree(Path(__file__).resolve().parents[2] / "skills" / path, skills / path)
-    assert "/swarm-it" in scan_skill_commands()
+    description = scan_skill_commands()["/swarm-it"]["description"]
+    assert description.startswith("蜂群") and "swarm it" in description and "zerg it" in description
     message = build_skill_invocation_message("/swarm-it", "Compare A and B")
     assert "delegate_task" in message and "Compare A and B" in message
     for _ in range(2):  # fresh scan and cold-start snapshot

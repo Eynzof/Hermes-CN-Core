@@ -31,6 +31,17 @@ def default_swarm_level(config: dict) -> str:
     return (normalize_swarm_level(section.get("default_mode")) if isinstance(section, dict) else None) or "off"
 
 
+def swarm_status_text(level: str, trigger: SwarmTrigger | None = None) -> str:
+    """Render the command reply in the current profile without changing the wire value."""
+    from agent.i18n import t
+
+    status = t(f"gateway.swarm.status_{level}")
+    if trigger is None:
+        return status
+    source = t(f"gateway.swarm.trigger_{trigger.value}")
+    return f"{status} ({source})"
+
+
 def parse_swarm_command(name: str, arg: str) -> tuple[SwarmLevel | None, str]:
     """A missing level is a status query. Match whole switches only, preserving prompt case."""
     prompt = arg.strip()

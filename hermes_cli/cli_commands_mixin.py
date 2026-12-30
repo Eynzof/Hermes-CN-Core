@@ -1429,7 +1429,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
 
     def _handle_swarm_command(self, cmd: str):
         """Local CLI fallback. Gateway-backed sessions use gateway_setting_commands."""
-        from agent.swarm_mode import SwarmTrigger, parse_swarm_command
+        from agent.swarm_mode import SwarmTrigger, parse_swarm_command, swarm_status_text
         from cli import _cprint
 
         parts = cmd.strip().split(maxsplit=1)
@@ -1453,7 +1453,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
             mode.set_level(level, SwarmTrigger.TASK if prompt else SwarmTrigger.MANUAL)
         if prompt:
             self._pending_agent_seed = prompt
-        _cprint(f"  Swarm mode: {mode.level_name()} ({mode.trigger_name()})")
+        _cprint(f"  {swarm_status_text(mode.level_name(), mode.trigger)}")
 
     _handle_zerg_command = _handle_swarm_command
 

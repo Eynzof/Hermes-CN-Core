@@ -42,6 +42,13 @@ approval:
     second_one: "{count} secondo"
     second_other: "{count} secondi"
 gateway:
+  swarm:
+    status_off: "Modalità sciame: disattivata"
+    status_swarm: "Modalità sciame: Swarm"
+    status_zerg: "Modalità sciame: Zerg"
+    trigger_manual: "manuale"
+    trigger_task: "solo per questo turno"
+    trigger_tool: "attivata da uno strumento"
   approval_expired: "⚠️ Approvazione scaduta (l'agente non è più in attesa). Chiedi all'agente di riprovare."
   draining: "⏳ Attendo il completamento di {count} agente/i attivo/i prima di riavviare..."
   goal_cleared: "✓ Obiettivo cancellato."

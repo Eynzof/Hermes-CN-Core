@@ -1,6 +1,6 @@
 ---
 name: swarm-it
-description: "Parallel tasks on swarm it, zerg it, 蜂群模式、蜂群开火、并行拆给子 agent."
+description: "蜂群模式将复杂任务拆分给多个子 Agent 并行处理（swarm it、zerg it、蜂群开火）."
 version: 1.0.0
 author: Enzo (@Eynzof) + Hermes Agent
 license: MIT

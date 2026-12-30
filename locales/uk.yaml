@@ -42,6 +42,13 @@ approval:
     second_one: "{count} секунда"
     second_other: "{count} секунд"
 gateway:
+  swarm:
+    status_off: "Режим рою: вимкнено"
+    status_swarm: "Режим рою: Swarm"
+    status_zerg: "Режим рою: Zerg"
+    trigger_manual: "вручну"
+    trigger_task: "лише на цей хід"
+    trigger_tool: "увімкнено інструментом"
   approval_expired: "⚠️ Час схвалення минув (агент більше не очікує). Попросіть агента спробувати ще раз."
   draining: "⏳ Очікування завершення {count} активних агент(ів) перед перезапуском..."
   goal_cleared: "✓ Ціль очищено."

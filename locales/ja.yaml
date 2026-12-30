@@ -42,6 +42,13 @@ approval:
     second_one: "{count} 秒"
     second_other: "{count} 秒"
 gateway:
+  swarm:
+    status_off: "スウォームモード：オフ"
+    status_swarm: "スウォームモード：Swarm"
+    status_zerg: "スウォームモード：Zerg"
+    trigger_manual: "手動"
+    trigger_task: "このターンのみ"
+    trigger_tool: "ツールから起動"
   approval_expired: "⚠️ 承認の有効期限が切れました（エージェントはもう待機していません）。エージェントに再試行を依頼してください。"
   draining: "⏳ 再起動前に {count} 個のアクティブエージェントの終了を待っています..."
   goal_cleared: "✓ 目標をクリアしました。"

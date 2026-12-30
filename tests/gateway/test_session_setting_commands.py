@@ -217,16 +217,16 @@ def test_swarm_native_session_before_and_after_one_shot(tmp_path):
         _set('global', 'swarm_mode', 'zerg', scope='global'), _get('kept', 'swarm_mode'),
         ('new', 'session.create', {}), _get('default', 'swarm_mode'), _turn('default wave', 'DefaultWave'),
         _exec('manual', '/swarm on'), _turn('manual wave', 'ManualWave'), _get('still pinned', 'swarm_mode'),
-    ], toolsets=['delegation'])
+    ], extra_config={'display': {'language': 'zh'}}, toolsets=['delegation'])
     assert out['initial']['value'] == 'off' and out['unknown code'] == 4002
     assert out['pin'] == {'key': 'swarm_mode', 'value': 'swarm', 'scope': 'session'}
-    assert out['pinned']['swarm_mode'] == 'swarm' and 'swarm' in out['status']
+    assert out['pinned']['swarm_mode'] == 'swarm' and out['status'] == '蜂群模式：Swarm'
     assert out['once']['type'] == 'send' and out['once']['message'] == 'CheckCase'
     assert out['armed']['value'] == 'zerg'
     user = next(m for m in reversed(out['wave']['messages']) if m['role'] == 'user')
     assert '[swarm_mode]' in user['content'] and '0 worker slots' in user['content']
     assert out['done']['value'] == out['after']['info']['swarm_mode'] == 'off'
-    assert 'zerg' in out['zerg'] and 'off' in out['off']
+    assert out['zerg'] == '蜂群模式：Zerg' and out['off'] == '蜂群模式：已关闭'
     assert out['global']['scope'] == 'global' and out['kept']['value'] == 'off'
     assert _yaml(home)['swarm']['default_mode'] == 'zerg'
     assert out['new']['info']['swarm_mode'] == out['default']['value'] == 'zerg'

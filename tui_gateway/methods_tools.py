@@ -978,7 +978,7 @@ def _cmd_skills(rid, params, session, name, arg):
 
 
 def _cmd_swarm(rid, params, session, name, arg):
-    from agent.swarm_mode import parse_swarm_command
+    from agent.swarm_mode import parse_swarm_command, swarm_status_text
 
     if not _swarm_session_matches(params, session):
         return _err(rid, 4001, "session not found")
@@ -990,7 +990,7 @@ def _cmd_swarm(rid, params, session, name, arg):
             _set_session_swarm(params["session_id"], session, level.value, task=bool(prompt))
         if prompt:
             return _ok(rid, {"type": "send", "message": prompt})
-        return _exec_out(rid, f"Swarm mode: {_session_swarm_level(session)}")
+        return _exec_out(rid, swarm_status_text(_session_swarm_level(session)))
 
 
 _SLASH_BUILTINS = {

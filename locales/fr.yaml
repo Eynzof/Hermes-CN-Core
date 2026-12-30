@@ -42,6 +42,13 @@ approval:
     second_one: "{count} seconde"
     second_other: "{count} secondes"
 gateway:
+  swarm:
+    status_off: "Mode essaim : désactivé"
+    status_swarm: "Mode essaim : Swarm"
+    status_zerg: "Mode essaim : Zerg"
+    trigger_manual: "manuel"
+    trigger_task: "ce tour uniquement"
+    trigger_tool: "activé par un outil"
   approval_expired: "⚠️ Approbation expirée (l'agent n'attend plus). Demandez à l'agent de réessayer."
   draining: "⏳ Vidage de {count} agent(s) actif(s) avant redémarrage..."
   goal_cleared: "✓ Objectif effacé."

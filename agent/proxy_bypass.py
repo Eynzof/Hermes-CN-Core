@@ -69,25 +69,64 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def is_loopback_host(host: str | None) -> bool:
-    """True for a host that must always bypass a proxy: ``localhost`` or any loopback IP literal
-    (``127.x.x.x``, ``::1``, ``::ffff:127.0.0.1``)."""
+    """Strict loopback identity, also used for listener and peer trust checks."""
     host = str(host or "").strip().lower().strip("[]")
     ip = _ip_or_none(host)
     return host == "localhost" or (ip is not None and ip.is_loopback)
+
+
+def is_direct_connect_host(host: str | None) -> bool:
+    """Outbound routing only. Wildcard bind addresses must never confer loopback trust."""
+    host = str(host or "").strip().lower().rstrip(".").strip("[]")
+    ip = _ip_or_none(host)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return host == "localhost" or host.endswith(".localhost") or (
+        ip is not None and (ip.is_loopback or ip.is_unspecified)
+    )
+
+
+_TAILSCALE_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def is_local_model_host(host: str) -> bool:
+    """DNS-free classification shared with metadata, including custom model ports."""
+    host = host.lower().rstrip(".")
+    # Unqualified hostnames (no dots) are local by definition — Docker Compose service names, /etc/hosts
+    # entries, mDNS — as is `*.local` (RFC 6762 mDNS, LAN-only). IPv6 literals have no dots either, so
+    # they are excluded here and classified by scope below (a global address is not local).
+    if is_direct_connect_host(host) or host.endswith((".docker.internal", ".containers.internal", ".lima.internal", ".local")) or (host and "." not in host and ":" not in host):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or (isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT):
+            return True
+    except ValueError:
+        pass
+    # Dotted quad that ipaddress rejected but still looks like a private range
+    # (e.g. 172.26.x.x for WSL) or Tailscale CGNAT (100.64.x.x–100.127.x.x).
+    parts = host.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        first, second = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False
+    return first == 10 or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168) or (first == 100 and 64 <= second <= 127)
 
 
 def loopback_connect_kwargs(url: str) -> dict:
     """``websockets.connect`` kwargs for an in-process dial: ``{"proxy": None}`` when ``url``
     targets loopback (skip the library's system-proxy auto-detection), else ``{}`` so remote
     endpoints keep the default proxy behaviour."""
-    return {"proxy": None} if is_loopback_host(split_host_port(url)[0]) else {}
+    return {"proxy": None} if is_direct_connect_host(split_host_port(url)[0]) else {}
 
 
 def loopback_request_kwargs(url: str) -> dict:
     """``requests.get`` kwargs for an in-process HTTP dial (CDP ``/json/version`` discovery /
-    readiness): ``{"proxies": {"http": None, "https": None}}`` when ``url`` targets loopback so
+    readiness): ``{"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False}`` when ``url`` targets loopback so
     ``requests`` skips ``getproxies()`` (env and macOS system proxy), else ``{}``."""
-    return {"proxies": {"http": None, "https": None}} if is_loopback_host(split_host_port(url)[0]) else {}
+    return {"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False} if is_direct_connect_host(split_host_port(url)[0]) else {}
 
 
 def add_loopback_no_proxy(env: dict) -> dict:

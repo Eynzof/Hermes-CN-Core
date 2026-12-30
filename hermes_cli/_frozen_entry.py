@@ -28,6 +28,7 @@ WORKER_MODULES = frozenset({
     "hermes_cli.local_runtime.devices",
     "hermes_cli.plugin_host_child",
     "hermes_constants_scratch_detach",
+    "plugins.web.ddgs._search_worker",  # [CN-fork] P-225: preserve the parent's sanitized worker environment
     "tui_gateway.compute_host",
     "tui_gateway.slash_worker",
 })

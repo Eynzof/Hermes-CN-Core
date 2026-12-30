@@ -26,10 +26,10 @@ from typing import Any, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import TypeGuard
 
-from agent.proxy_bypass import is_loopback_host
+from agent.proxy_bypass import is_direct_connect_host as is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
 from hermes_cli.route_identity import normalize_route_base_url
-from hermes_cli.urllib_security import open_credentialed_url
+from hermes_cli.urllib_security import open_model_catalog_url as _urlopen_model_catalog_request
 from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
     CuratedFallbackModels,
@@ -69,11 +69,6 @@ from hermes_cli.models_local import (
     fetch_ollama_cloud_models)
 
 logger = logging.getLogger(__name__)
-
-
-def _urlopen_model_catalog_request(req: urllib.request.Request, *, timeout: float, ssl_context=None):
-    """Open catalog requests without forwarding headers across origins."""
-    return open_credentialed_url(req, timeout=timeout, ssl_context=ssl_context)
 
 
 def _get_json(

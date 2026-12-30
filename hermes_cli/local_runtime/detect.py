@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import urllib.error
-import urllib.request
+
+from hermes_cli.urllib_security import open_local_url
 from dataclasses import dataclass
 
 # Always 127.0.0.1 — resolving localhost costs ~2s/request on Windows.
@@ -28,7 +29,7 @@ class DetectedServer:
 
 def _get(url: str, timeout_s: int = 3) -> tuple[int, dict | None]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as r:
+        with open_local_url(url, timeout=timeout_s) as r:
             raw = r.read()
             return r.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as exc:

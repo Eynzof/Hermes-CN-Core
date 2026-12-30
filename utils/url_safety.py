@@ -10,6 +10,7 @@ re-apply the policy at TCP connect and dial the validated IP while preserving Ho
 bypass is mitigated by response hooks re-validating each target (``redirect_target_from_response``).
 """
 
+import contextvars
 import ipaddress
 import logging
 import os
@@ -20,7 +21,9 @@ from contextlib import contextmanager
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
-from hermes_constants import get_hermes_home_override
+from hermes_constants import MANAGED_PROXY_MODE, get_hermes_home_override
+# health: allow HX018 -- Every redirect needs the same profile's route as its managed URL policy.
+from agent.httpx_clients import routed_transport
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -32,7 +35,8 @@ _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 def _proxy_is_configured() -> bool:
-    return any(os.environ.get(v) for v in _PROXY_ENV_VARS)
+    # Managed SOCKS DNS must not skip local address validation.
+    return MANAGED_PROXY_MODE not in os.environ and any(os.environ.get(v) for v in _PROXY_ENV_VARS)
 
 
 def normalize_url_for_request(url: str) -> str:
@@ -707,7 +711,6 @@ def _install_ssrf_guard_on_transport(transport: Any, schemes_by_origin_var: Any,
 
 def _install_ssrf_guard_on_client(client: Any, *, is_async: bool = False, public_only: bool = False) -> None:
     """Guard ``client._transport`` only; ``_mounts`` (env/explicit proxies) stay untouched."""
-    import contextvars
     var_name = "hermes_ssrf_async_origin_schemes" if is_async else "hermes_ssrf_origin_schemes"
     _install_ssrf_guard_on_transport(
         getattr(client, "__dict__", {}).get("_transport"), contextvars.ContextVar(var_name),
@@ -729,23 +732,49 @@ def _with_default_user_agent(kwargs: dict) -> dict:
     return {**kwargs, "headers": headers}
 
 
+def _safe_client(httpx, kwargs: dict, *, is_async: bool, public_only: bool = False):
+    factory = httpx.AsyncClient if is_async else httpx.Client
+    options = _with_default_user_agent(kwargs)
+    if (MANAGED_PROXY_MODE not in os.environ or not kwargs.get("trust_env", True)
+            or any(k in kwargs for k in ("transport", "mounts", "proxy"))):
+        client = factory(**options)
+        _install_ssrf_guard_on_client(client, is_async=is_async, public_only=public_only)
+        return client
+
+    def validate(url):
+        if not is_safe_url(url):
+            raise SSRFConnectionBlocked("Blocked unsafe web destination")
+        if public_only:
+            target = urlsplit(url)
+            _resolved_http_connect_ips(target.hostname, target.port or (443 if target.scheme == "https" else 80),
+                                       target.scheme, public_only=True)
+
+    transport_cls = httpx.AsyncHTTPTransport if is_async else httpx.HTTPTransport
+    config = {k: kwargs[k] for k in ("limits", "verify", "cert", "http1", "http2") if k in kwargs}
+    direct = transport_cls(**config)
+    _install_ssrf_guard_on_transport(
+        direct, contextvars.ContextVar("hermes_web_origin"), is_async=is_async, public_only=public_only,
+    )
+    options["transport"] = routed_transport(
+        httpx, async_mode=is_async, validate=validate, direct=direct, **config,
+    )
+    options["trust_env"] = False
+    return factory(**options)
+
+
 def create_ssrf_safe_async_client(**kwargs: Any) -> Any:
     """``httpx.AsyncClient`` with connect-time SSRF validation: direct HTTP(S) connections are
     resolved, validated, and dialed by IP while the hostname is preserved for Host, SNI, and
     certificate verification. Proxied requests delegate resolution to the proxy. Sends
     ``DEFAULT_USER_AGENT`` unless the caller sets a ``User-Agent``."""
     import httpx
-    client = httpx.AsyncClient(**_with_default_user_agent(kwargs))
-    _install_ssrf_guard_on_client(client, is_async=True)
-    return client
+    return _safe_client(httpx, kwargs, is_async=True)
 
 
 def create_ssrf_safe_client(*, public_only: bool = False, **kwargs: Any) -> Any:
     """Create an ``httpx.Client`` with connect-time SSRF validation (same UA default)."""
     import httpx
-    client = httpx.Client(**_with_default_user_agent(kwargs))
-    _install_ssrf_guard_on_client(client, public_only=public_only)
-    return client
+    return _safe_client(httpx, kwargs, is_async=False, public_only=public_only)
 
 
 def redirect_target_from_response(response: Any) -> Optional[str]:

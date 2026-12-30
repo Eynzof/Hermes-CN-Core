@@ -22,6 +22,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+from hermes_cli.urllib_security import open_local_url
 from pathlib import Path
 
 from hermes_cli.local_runtime.binaries import runtimes_root
@@ -201,7 +203,7 @@ class LlamaServerSupervisor:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self._url(route), headers=headers,
                                      data=json.dumps(body).encode() if body is not None else None)
-        return urllib.request.urlopen(req, timeout=timeout_s)
+        return open_local_url(req, timeout=timeout_s)
 
     def _request(self, route: str, body: dict | None = None, timeout_s: int = 30) -> dict:
         with self._open(route, body, timeout_s) as r:
@@ -301,7 +303,7 @@ class LlamaServerSupervisor:
                 raise RuntimeError(f"llama-server exited rc={self.proc.returncode} during startup "
                                    f"(log: {self.log_path})")
             with suppress(urllib.error.URLError, OSError, TimeoutError):
-                with urllib.request.urlopen(self._url("/health"), timeout=3) as r:
+                with open_local_url(self._url("/health"), timeout=3) as r:
                     if r.status == 200:
                         return
             time.sleep(1)

@@ -99,3 +99,58 @@ class WebSearchProvider(ProviderBase):
         raise NotImplementedError(
             f"{self.name} does not support extract (override supports_extract)"
         )
+
+
+def web_worker_env(env: dict[str, str]) -> dict[str, str]:
+    """Apply outbound routing to an already-sanitized search worker environment."""
+    from agent.network_proxy import current_policy
+
+    return current_policy().worker_env(env)
+
+
+def _web_routing_options(url: str) -> dict:
+    """Routing shared by HTTPX and Requests, each with its own CA handling."""
+    from agent.network_proxy import current_policy
+    from agent.proxy_bypass import is_local_model_host, split_host_port
+
+    if "://" in url and is_local_model_host(split_host_port(url)[0]):
+        return {"trust_env": False}
+    policy = current_policy()
+    if not policy.managed:
+        return {}
+    return {"trust_env": False, "proxy": policy.proxy_for(url)}
+
+
+def web_httpx_options(url: str) -> dict:
+    """Disabling environment proxy discovery also disables HTTPX's CA lookup."""
+    options = _web_routing_options(url)
+    if options:
+        from agent.httpx_clients import get_shared_ssl_context
+
+        options["verify"] = get_shared_ssl_context()
+    return options
+
+
+def web_request(method: str, url: str, **kwargs):
+    """Requests provider calls. Disable automatic .netrc and never replay API headers."""
+    import requests
+    from agent.ssl_verify import requests_verify
+
+    options = _web_routing_options(url)
+    if not options:
+        return getattr(requests, method.lower())(url, **kwargs)
+    with requests.Session() as session:
+        session.trust_env = False
+        if proxy := options.get("proxy"):
+            session.proxies = {"https": proxy, "http": proxy}
+        # Session.trust_env=False also disables Requests' CA lookup.
+        if kwargs.get("verify", True) is True:
+            kwargs["verify"] = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or requests_verify()
+        return session.request(method, url, allow_redirects=False, **kwargs)
+
+
+def use_managed_web_transport() -> bool:
+    """Use explicit REST only for SDKs which cannot accept a per-client transport."""
+    from agent.network_proxy import current_policy
+
+    return current_policy().mode in ("manual", "direct")

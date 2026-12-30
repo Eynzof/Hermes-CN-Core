@@ -7,6 +7,7 @@ Config: ``web.provider_tier.keenable: free|paid`` pins the tier (unset = auto).
 from __future__ import annotations
 
 import logging
+from agent.web_search_provider import web_request
 from typing import Any, Dict, List
 
 from agent.ssl_verify import requests_verify
@@ -43,12 +44,11 @@ class KeenableWebSearchProvider(BaseWebSearchProvider):
             api_key = provider_env("KEENABLE_API_KEY")
             if use_keyless("keenable", api_key):
                 return keyless_search("Keenable", "keenable", query, limit, logger)
-            import requests
 
             logger.info("Keenable search: '%s' (limit=%d)", query, limit)
             # requests freezes its default CA bundle path at its own import; a replaced
             # install environment leaves it dangling, so hand over a live bundle.
-            response = requests.post(
+            response = web_request("post",
                 f"{_KEENABLE_API_URL}/v1/search",
                 json={"query": query, "max_results": min(max(1, int(limit)), SEARCH_LIMIT_CAP)},
                 headers=_keenable_headers(api_key), timeout=30, verify=requests_verify(),
@@ -67,12 +67,11 @@ class KeenableWebSearchProvider(BaseWebSearchProvider):
             api_key = provider_env("KEENABLE_API_KEY")
             if use_keyless("keenable", api_key):
                 return keyless_extract("Keenable", "keenable", urls, logger)
-            import requests
             logger.info("Keenable extract: %d URL(s)", len(urls))
             results: list[dict[str, Any]] = []
             for url in urls:
                 try:
-                    response = requests.get(f"{_KEENABLE_API_URL}/v1/fetch", params={"url": url}, headers=_keenable_headers(api_key), timeout=30, verify=requests_verify())
+                    response = web_request("get", f"{_KEENABLE_API_URL}/v1/fetch", params={"url": url}, headers=_keenable_headers(api_key), timeout=30, verify=requests_verify())
                     if response.status_code >= 400:
                         if origin := keenable_origin_error(response.status_code, response.text):
                             results.append(page_error(url, origin))

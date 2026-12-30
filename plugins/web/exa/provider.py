@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 import logging
+from agent.web_search_provider import use_managed_web_transport, web_request
 from typing import Any, Dict, List
 
 from plugins.web._common import (
@@ -29,6 +30,30 @@ def _get_exa_client() -> Any:
     return cached_sdk_client("_exa_client", "EXA_API_KEY", _MISSING_KEY, "exa", _factory)
 
 
+def _rest(path: str, payload: dict) -> dict:
+    # The SDK uses module-level Requests calls, with no way to supply a Session.
+    key = provider_env("EXA_API_KEY")
+    if not key:
+        raise ValueError(_MISSING_KEY)
+    response = web_request("post", f"https://api.exa.ai/{path}", json=payload, timeout=60,
+                           headers={"x-api-key": key, "x-exa-integration": "hermes-agent"})
+    response.raise_for_status()
+    return response.json()
+
+
+def _rest_contents(urls: list[str]) -> list[dict]:
+    data = _rest("contents", {"urls": urls, "text": True})
+    results = [document(row.get("url") or "", row.get("title") or "", row.get("text") or "")
+               for row in data["results"]]
+    for item in data.get("statuses") or []:
+        if item.get("status") == "error":
+            error = item.get("error") or {}
+            tag = error.get("tag")
+            status = error.get("httpStatusCode") or exa_crawl_status(tag)
+            results.append(vendor_error_entry(item.get("id") or "", status=status, reason=tag))
+    return results
+
+
 def _crawl_status(error: Any) -> Any:
     """The origin status of a failed ``statuses[]`` entry: ``http_status_code``, else the one its tag names."""
     return getattr(error, "http_status_code", None) or exa_crawl_status(getattr(error, "tag", None))
@@ -48,6 +73,12 @@ class ExaWebSearchProvider(BaseWebSearchProvider):
             if use_keyless("exa", provider_env("EXA_API_KEY")):
                 return keyless_search("Exa", "exa", query, limit, logger)
             logger.info("Exa search: '%s' (limit=%d)", query, limit)
+            if use_managed_web_transport():
+                data = _rest("search", {"query": query, "numResults": limit, "contents": {"highlights": True}})
+                return search_ok([
+                    web_hit(row.get("url") or "", row.get("title") or "", " ".join(row.get("highlights") or []), i)
+                    for i, row in enumerate(data["results"], 1)
+                ])
             response = _get_exa_client().search(query, num_results=limit, contents={"highlights": True})
             return search_ok([
                 web_hit(r.url or "", r.title or "", " ".join(r.highlights or []), i + 1)
@@ -61,6 +92,8 @@ class ExaWebSearchProvider(BaseWebSearchProvider):
             if use_keyless("exa", provider_env("EXA_API_KEY")):
                 return keyless_extract("Exa", "exa", urls, logger)
             logger.info("Exa extract: %d URL(s)", len(urls))
+            if use_managed_web_transport():
+                return _rest_contents(urls)
             response = _get_exa_client().get_contents(urls, text=True)
             results = [document(r.url or "", r.title or "", r.text or "") for r in response.results or []]
             # A URL Exa could not fetch is absent from ``results``; its reason is in ``statuses``.

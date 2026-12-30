@@ -211,13 +211,13 @@ def test_prefill_progress_reads_busiest_processing_slot(monkeypatch):
         {"id": 1, "is_processing": True, "n_prompt_tokens_processed": 42},
         {"id": 2, "is_processing": True, "n_prompt_tokens_processed": 32768},
     ]
-    monkeypatch.setattr(lp.urllib.request, "urlopen",
+    monkeypatch.setattr("hermes_cli.local_runtime.endpoint.open_local_url",
                         lambda req, timeout=0: _Resp(slots))
     assert lp.get_prefill_progress("m") == {"processed": 32768}
 
     # Nothing processing -> None (idle slots' counters are leftovers).
     idle = [{"id": 0, "is_processing": False, "n_prompt_tokens_processed": 500}]
-    monkeypatch.setattr(lp.urllib.request, "urlopen",
+    monkeypatch.setattr("hermes_cli.local_runtime.endpoint.open_local_url",
                         lambda req, timeout=0: _Resp(idle))
     assert lp.get_prefill_progress("m") is None
 
@@ -225,7 +225,7 @@ def test_prefill_progress_reads_busiest_processing_slot(monkeypatch):
     def _boom(req, timeout=0):
         raise OSError("refused")
 
-    monkeypatch.setattr(lp.urllib.request, "urlopen", _boom)
+    monkeypatch.setattr("hermes_cli.local_runtime.endpoint.open_local_url", _boom)
     assert lp.get_prefill_progress("m") is None
 
 

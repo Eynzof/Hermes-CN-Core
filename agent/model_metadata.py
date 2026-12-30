@@ -6,7 +6,6 @@ and run_agent.py for pre-flight context checks.
 
 import contextlib
 import hashlib
-import ipaddress
 import json
 import logging
 import re
@@ -78,9 +77,6 @@ _PROVIDER_PREFIXES: frozenset[str] = frozenset({
     for value in (profile.name, *profile.aliases)
 )
 _OLLAMA_TAG_PATTERN = re.compile(r"^(\d+\.?\d*b|latest|stable|q\d|fp?\d|instruct|chat|coder|vision|text)", re.IGNORECASE)
-# Tailscale CGNAT (RFC 6598): `ipaddress.is_private` excludes it, yet Ollama
-# reached over Tailscale must count as local (timeout auto-bumps).
-_TAILSCALE_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 def _strip_provider_prefix(model: str) -> str:
@@ -455,9 +451,6 @@ _CONTEXT_LENGTH_KEYS = ("context_length", "context_window", "context_size", "max
 # Hosts whose plain /models omits every window but publishes it on request (NanoGPT: ?detailed=true).
 _MODELS_QUERY_BY_HOST = {"nano-gpt.com": {"detailed": "true"}}
 _MAX_COMPLETION_KEYS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
-_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
-# Docker / Podman / Lima DNS names that resolve to the host machine
-_CONTAINER_LOCAL_SUFFIXES = (".docker.internal", ".containers.internal", ".lima.internal")
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -723,27 +716,9 @@ def is_local_endpoint(base_url: str) -> bool:
         return False
     if host is None:
         return False
-    # Unqualified hostnames (no dots) are local by definition — Docker Compose service names, /etc/hosts
-    # entries, mDNS — as is `*.local` (RFC 6762 mDNS, LAN-only). IPv6 literals have no dots either, so
-    # they are excluded here and classified by scope below (a global address is not local).
-    if host in _LOCAL_HOSTS or host.endswith(_CONTAINER_LOCAL_SUFFIXES) or host.endswith(".local") or (host and "." not in host and ":" not in host):
-        return True
-    try:
-        addr = ipaddress.ip_address(host)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or (isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT):
-            return True
-    except ValueError:
-        pass
-    # Dotted quad that ipaddress rejected but still looks like a private range
-    # (e.g. 172.26.x.x for WSL) or Tailscale CGNAT (100.64.x.x–100.127.x.x).
-    parts = host.split(".")
-    if len(parts) != 4:
-        return False
-    try:
-        first, second = int(parts[0]), int(parts[1])
-    except ValueError:
-        return False
-    return first == 10 or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168) or (first == 100 and 64 <= second <= 127)
+    from agent.proxy_bypass import is_local_model_host
+
+    return is_local_model_host(host)
 
 
 def _localhost_to_ipv4(url: str) -> str:
@@ -788,7 +763,8 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
     )
     result: Optional[str] = None
     try:
-        with httpx.Client(timeout=2.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url)) as client:
+        with httpx.Client(timeout=2.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url),
+                          **model_metadata_http.routing(base_url)) as client:
             for name, urls, check in waterfall:
                 try:
                     for url in urls:
@@ -1412,7 +1388,8 @@ def _ollama_show(server_url: str, api_key: str, bare_model: str, timeout: float 
     """Ollama ``/api/show`` JSON for ``bare_model``, or None on any failure (``note_blackhole``: connect timeouts condemn the host)."""
     import httpx
     try:
-        with httpx.Client(timeout=timeout, headers=_auth_headers(api_key, auth_url or server_url), verify=model_metadata_http.resolve_verify(server_url)) as client:
+        with httpx.Client(timeout=timeout, headers=_auth_headers(api_key, auth_url or server_url), verify=model_metadata_http.resolve_verify(server_url),
+                          **model_metadata_http.routing(server_url)) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             return resp.json() if resp.status_code == 200 else None
     except Exception as exc:
@@ -1621,7 +1598,8 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
     }.get(server_type)
     probes = ([typed] if typed else []) + [_model_detail_ctx, lambda client: _openai_models_list_context(client, server_url, model)]
     try:
-        with httpx.Client(timeout=3.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url)) as client:
+        with httpx.Client(timeout=3.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url),
+                          **model_metadata_http.routing(base_url)) as client:
             return next((ctx for ctx in (probe(client) for probe in probes) if ctx is not None), None)
     except Exception as exc:
         _note_if_connect_timeout(exc, server_url)

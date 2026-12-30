@@ -1010,10 +1010,10 @@ class _ChildRun:
         from tools.delegate_tool_progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else fork_brief(child, _brief)
-        if task_text != _brief and not resume and not _images:
-            # The framing lives on the wire and in api_content. Viewers see the actual brief.
-            resume["persist_user_message"] = _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        if task_text != _brief and not resume:
+            from tools.delegate_tool_fork import visible_fork_brief
+            resume["persist_user_message"] = visible_fork_brief(user_message)
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()

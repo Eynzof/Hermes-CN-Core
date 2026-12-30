@@ -396,3 +396,302 @@ def test_pinned_delegation_model_reports_isolation_in_the_dispatch_and_completio
     assert expected.items() <= result.items()
     assert len(turns) == 1 and turns[0][0] == "answer from the brief"
     assert not turns[0][1] and not turns[0][2]
+
+
+def test_orchestrator_isolated_and_forked_grandchildren_get_distinct_scopes(parent, monkeypatch):
+    from agent.delegation_context import fork_tool_refusal
+    from tools.registry import registry
+    from tools.thread_context import _get_tool_whitelist
+
+    dt._load_config().update(max_spawn_depth=2, orchestrator_enabled=True)
+    outer = _child(parent)
+    assert outer._delegate_role == "orchestrator" and "delegate_task" in outer._delegate_allowed_tools
+    # The outer fork froze a smaller surface than the file toolset available at the next spawn.
+    outer._delegate_allowed_tools -= {"read_file"}
+    invoked, observations = [], {}
+    monkeypatch.setattr(registry.get_entry("read_file"), "handler",
+                        lambda *a, **kw: invoked.append("read_file") or '{"ok":true}')
+
+    def run(child, user_message, **kw):
+        if child is outer:
+            child._session_messages = [{"role": "user", "content": user_message}]
+            result = json.loads(dt.delegate_task(parent_agent=child, tasks=[
+                {"goal": "use file tools", "mode": "isolated"}, {"goal": "use inherited tools", "mode": "fork"}]))
+            observations["outer"] = (result, _get_tool_whitelist()[0], fork_tool_refusal("read_file"))
+        else:
+            scope = _get_tool_whitelist()
+            observations[child._delegate_resume["mode"]] = (
+                scope[0] if scope else None, fork_tool_refusal("read_file"), registry.dispatch("read_file", {}))
+        return {"final_response": "ok", "completed": True, "api_calls": 1}
+
+    monkeypatch.setattr(type(parent), "run_conversation", run)
+    result = dt._run_single_child(0, "delegate two tasks", outer, parent)
+    assert result["status"] == "completed", result
+    children, restored, refusal = observations["outer"]
+    assert [r["status"] for r in children["results"]] == ["completed"] * 2
+    assert restored == outer._delegate_allowed_tools and refusal
+    assert observations["isolated"] == (None, None, '{"ok":true}')
+    tools, refusal, response = observations["fork"]
+    assert tools and "read_file" not in tools and "delegate_task" not in tools
+    assert refusal and "denied" in response and invoked == ["read_file"]
+
+
+def test_nested_worker_restores_preexisting_tls_and_context_even_on_exception():
+    from types import SimpleNamespace
+    from agent.delegation_context import fork_tool_refusal
+    from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
+    from tools.delegate_tool_fork import child_tool_scope
+    from tools.thread_context import _get_tool_whitelist
+
+    set_thread_tool_whitelist({"read_file", "terminal"}, "outer")
+    try:
+        with child_tool_scope(SimpleNamespace(_delegate_allowed_tools=frozenset({"read_file", "patch"}))):
+            assert _get_tool_whitelist()[0] == {"read_file"} and fork_tool_refusal("patch")
+            with pytest.raises(RuntimeError), child_tool_scope(SimpleNamespace()):
+                assert _get_tool_whitelist() is None and fork_tool_refusal("patch") is None
+                raise RuntimeError("grandchild exited")
+            assert _get_tool_whitelist()[0] == {"read_file"} and fork_tool_refusal("patch")
+        assert _get_tool_whitelist() == ({"read_file", "terminal"}, "outer")
+        assert fork_tool_refusal("patch") is None
+    finally:
+        clear_thread_tool_whitelist()
+
+
+@pytest.mark.parametrize("static", ["parent system", None])
+def test_fork_compaction_keeps_parent_layout_and_defers_first_request(parent, monkeypatch, static):
+    from agent.conversation_compression import _rebuild_system_prompt_at_boundary
+    from agent.turn_context import _review_fork_first_request_pending
+
+    dt._load_config()["compression_threshold_tokens"] = 16_000
+    parent._cached_system_prompt_static = static
+    parent._session_messages[0]["content"] += " large context" * 24_000
+    monkeypatch.setattr("agent.system_prompt.build_system_prompt_parts",
+                        lambda *a, **k: {"stable": "parent system", "context": "", "volatile": "local prompt"})
+    child = _child(parent)
+    try:
+        child._use_prompt_caching = True
+        assert _rebuild_system_prompt_at_boundary(child, "different brief") == parent._cached_system_prompt
+        assert child._cached_system_prompt_static == static
+        assert child.tools == parent.tools and child.context_compressor.pin_task_turn
+        assert child.context_compressor.threshold_tokens_cap != 16_000
+        assert _review_fork_first_request_pending(child)
+        child._turn_received_provider_response = True
+        assert not _review_fork_first_request_pending(child)
+    finally:
+        child.close()
+
+
+def test_fork_second_model_request_uses_provider_anchor_despite_inherited_history(parent, monkeypatch):
+    from tests.agent.test_plugin_session_fork import _reply, _call
+
+    child = _child(parent)
+    anchors = []
+
+    def model(request, *a, **kw):
+        anchors.append((getattr(child, "_usage_anchor", None), child._request_pressure_anchored))
+        if len(anchors) == 1:
+            return _reply(tool_calls=[_call("check", "memory")])
+        return _reply("ok")
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", model)
+    result = dt._run_single_child(0, "work on this", child, parent)
+    assert result["status"] == "completed", result
+    anchor, used = anchors[1]
+    assert anchor["base_count"] == 1 and anchor["prompt_tokens"] == 900 and used
+
+
+@pytest.mark.parametrize("tool_id", ["read_file", " read_file |output "])
+def test_snapshot_limits_display_fields_and_pairs_trimmed_tool_ids(parent, tool_id):
+    from agent.message_metadata import WITHHELD_PROMPT, stamped_reasoning_tokens
+    from tools.delegate_tool_fork import _restore
+
+    parent._session_messages[1]["display_metadata"] = {
+        "inline_diff": "UI_ONLY", WITHHELD_PROMPT: "VETOED_TEXT", "reasoning_tokens": 345}
+    parent._session_messages[-1]["tool_call_id"] = tool_id
+    original = copy.deepcopy(parent._session_messages)
+    child = _child(parent)
+    try:
+        assert child._delegate_resume["mode"] == "fork"
+        saved = _restore(child._delegate_resume["fork"])
+        assert "UI_ONLY" not in str(saved) and "VETOED_TEXT" not in str(saved)
+        assert stamped_reasoning_tokens(saved["messages"][1]) == 345
+        assert sum(m.get("content") == "partial result" for m in saved["messages"]) == 1
+        assert parent._session_messages == original
+    finally:
+        child.close()
+
+
+def test_oversized_fork_never_sends_or_persists_a_partial_snapshot(parent, monkeypatch):
+    import base64
+    import random
+    import sqlite3
+    from contextlib import closing
+
+    data = base64.b64encode(random.Random(17).randbytes(2 * 1024 * 1024)).decode()
+    parent._session_messages[0]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}]
+    turns = []
+
+    def run(child, user_message, **kwargs):
+        turns.append((user_message, getattr(child, "_delegate_fork_history", None), child.prefill_messages))
+        return {"final_response": "ok", "completed": True, "api_calls": 1}
+
+    monkeypatch.setattr(type(parent), "run_conversation", run)
+    task = {"goal": "work from the brief", "mode": "fork"}
+    result = json.loads(dt.delegate_task(parent_agent=parent, tasks=[task]))["results"][0]
+    assert (result["mode"], result.get("fork_fallback_reason")) == ("isolated", "snapshot_too_large")
+    assert len(turns) == 1 and turns[0][:2] == (task["goal"], None) and not turns[0][2]
+    with closing(sqlite3.connect(parent._session_db.db_path)) as db:
+        raw, = db.execute("SELECT record_json FROM resumable_subagents WHERE subagent_id=?",
+                          (result["subagent_id"],)).fetchone()
+    assert len(raw) < 64_000 and "fork" not in json.loads(raw)
+
+
+def test_evicted_recent_fork_can_still_continue_from_sqlite(parent, monkeypatch):
+    from tests.agent.test_plugin_session_fork import _reply
+    from tools import delegate_tool_registry as registry
+
+    monkeypatch.setattr(registry, "_RECENT_FORK_BYTES_CAP", 1, raising=False)
+    requests = []
+
+    def model(request, *a, **kw):
+        requests.append(copy.deepcopy(request))
+        return _reply("done")
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", model)
+    result = json.loads(dt.delegate_task(parent_agent=parent, tasks=[{"goal": "do one", "mode": "fork"}]))["results"][0]
+    sid = result["subagent_id"]
+    with registry._active_subagents_lock:
+        retained = registry._recent_subagents[sid]
+        assert "fork" not in retained.get("resume", {})
+    assert registry.get_subagent_attribution(sid)["goal"] == "do one"
+    parent._session_messages.clear()
+    result = json.loads(dt.delegate_task(parent_agent=parent, action="continue", subagent_id=sid, message="do two"))
+    assert result["results"][0]["mode"] == "fork"
+    assert len(requests) == 2 and "first question" in str(requests[1]) and "do one" in str(requests[1])
+
+
+def test_recent_forks_share_one_byte_budget_even_when_a_claim_is_returned(monkeypatch):
+    from tools import delegate_tool_registry as registry
+    from tools.delegate_tool_continue import _release_resume
+
+    records = {"old": {"goal": "one"}, "normal": {}, "new": {"state": "stopping"}}
+    monkeypatch.setattr(registry, "_recent_subagents", records)
+    monkeypatch.setattr(registry, "_RECENT_FORK_BYTES_CAP", 10)
+    _release_resume("old", {"fork": "a" * 6})
+    _release_resume("normal", {"mode": "isolated"})
+    _release_resume("new", {"fork": "b" * 6})
+    assert records["old"] == {"goal": "one"}
+    assert records["normal"]["resume"] == {"mode": "isolated"}
+    assert records["new"] == {"state": "stopping", "resume": {"fork": "b" * 6}}
+
+
+def test_fork_carries_rejected_thinking_and_retired_images_on_its_own_session(parent, monkeypatch):
+    from agent import anthropic_thinking_replay as replay
+    from agent.context_compressor import evict_stale_outbound_tool_images
+    from agent.image_eviction_policy import outbound_retired_image_ids
+    from tools.delegate_tool_fork import _restore
+
+    monkeypatch.setattr(replay, "tracks_rejected_thinking", lambda a: True)
+    msg = parent._session_messages[1]
+    msg["reasoning_details"] = [{"type": "thinking", "thinking": "old", "signature": "rejected"}]
+    assert replay.remember_rejected_thinking(parent, [copy.deepcopy(msg)]) == 1
+    rejected = replay.session_rejected_thinking(parent, parent._session_db, parent.session_id)
+    parent._session_messages[-1]["content"] = [
+        {"type": "text", "text": "shot"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "Q" * 1000}}]
+    outbound_retired_image_ids(parent).add("read_file")
+    child = _child(parent)
+    try:
+        saved = _restore(child._delegate_resume["fork"])
+        messages = saved["messages"]
+        assert replay.apply_rejected_thinking_suppression(child, messages) == 1
+        assert "rejected" not in str(messages) and "rejected" in str(parent._session_messages)
+        assert child.context_compressor._anthropic_rejected_thinking == (child.session_id, rejected)
+        assert child._anthropic_rejected_thinking[1] is not rejected
+        assert evict_stale_outbound_tool_images(messages, outbound_retired_image_ids(child)) == 1
+        assert "image_url" not in str(messages)
+        outbound_retired_image_ids(child).add("another")
+        assert outbound_retired_image_ids(parent) == {"read_file"}
+    finally:
+        child.close()
+
+
+def test_fork_keeps_parent_request_overrides_tier_and_disabled_ttl_even_after_route_pin(parent):
+    from tools.delegate_tool_routes import route_for_config
+    from tools.delegate_tool_fork import _restore
+
+    parent._cache_ttl = None
+    parent.service_tier = "priority"
+    parent.request_overrides = {"extra_body": {"speed": "fast"}, "extra_headers": {"x-test": "only-in-memory"}}
+    route = route_for_config({"request_overrides": {"extra_body": {"speed": "normal"}}}, parent)
+    route.creds.update(task_tier_overrides={}, service_tier="default")
+    children, err = dt._build_children(
+        [{"goal": "one", "mode": "fork"}, {"goal": "two", "mode": "isolated"}],
+        [None, None], [route, route], top_role="leaf", max_iterations=2, parent_agent=parent,
+        live_deleg_id=None, live_writers=[])
+    assert err is None and len(children) == 2
+    fork, isolated = [row[2] for row in children]
+    try:
+        assert fork.request_overrides == parent.request_overrides
+        assert fork.request_overrides["extra_body"] is not parent.request_overrides["extra_body"]
+        assert fork.service_tier == parent.service_tier and fork._cache_ttl is None
+        assert "only-in-memory" not in str(_restore(fork._delegate_resume["fork"]))
+        assert isolated.request_overrides != parent.request_overrides
+    finally:
+        fork.close()
+        isolated.close()
+
+
+@pytest.mark.parametrize("image_mode", ["native", "tool"])
+def test_fork_image_transcript_is_clean_and_continue_replays_the_framed_message(parent, monkeypatch, image_mode):
+    from tests.agent.test_plugin_session_fork import _reply
+    from tools.delegate_tool_sessions import stored_child_session
+
+    requests = []
+
+    def model(request, *a, **kw):
+        requests.append(copy.deepcopy(request))
+        return _reply("ok")
+
+    monkeypatch.setattr("agent.image_routing.decide_image_input_mode", lambda *a, **kw: image_mode)
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", model)
+    task = {"mode": "fork", "goal": "read chart", "context": "chart notes", "images": ["https://example.org/example.png"]}
+    result = json.loads(dt.delegate_task(parent_agent=parent, tasks=[task]))["results"][0]
+    assert result["status"] == "completed", result
+    sid = result["subagent_id"]
+    db = parent._session_db
+    child_sid = stored_child_session(db, sid, [parent.session_id])
+    brief = db.get_messages_as_conversation(child_sid)[0]["content"]
+    assert "forked subagent" not in str(brief)
+    assert "read chart" in str(brief) and "example.png" in str(brief)
+    assert ("[screenshot]" in brief) == (image_mode == "native")
+    result = json.loads(dt.delegate_task(parent_agent=parent, action="continue", subagent_id=sid, message="and next?"))
+    assert result["results"][0]["status"] == "completed", result
+    from agent.prompt_caching import strip_anthropic_cache_control
+    first, second = (strip_anthropic_cache_control(r["messages"]) for r in requests)
+    # Remote URLs expire. The established session replay policy projects them to screenshot markers.
+    from agent.session_persistence import _durable_content
+    assert "forked subagent" in str(first[-1])
+    assert _durable_content(first[-1]["content"]) == second[-3]["content"]
+    assert "forked subagent" not in str(db.get_messages_as_conversation(child_sid)[0]["content"])
+
+
+def test_older_record_keeps_permission_ceiling_and_sheds_ui_hints_when_resumed_by_another_route(parent):
+    from types import SimpleNamespace
+    from agent.message_metadata import WITHHELD_PROMPT
+    from tools.delegate_tool_fork import _pack, _restore, prepare_mode
+
+    earlier = _child(parent)
+    try:
+        fork = _restore(earlier._delegate_resume["fork"])
+        fork["allowed"] = ["read_file"]
+        fork["messages"][0]["display_metadata"] = {WITHHELD_PROMPT: "discard-on-resume"}
+        caller = SimpleNamespace(provider="different", request_overrides={"extra_headers": {"x-test": "other"}})
+        rt = {"model": parent.model, "api_mode": parent.api_mode, "provider": parent.provider,
+              "base_url": parent.base_url, "request_overrides": {"extra_body": {"speed": "fast"}}}
+        state = prepare_mode(caller, rt, None, "fork", {"fork": _pack(fork)})
+        assert state["_seed"]["allowed"] == ["read_file"]
+        assert "discard-on-resume" not in str(_restore(state["fork"]))
+        assert rt["request_overrides"] == {"extra_body": {"speed": "fast"}}
+    finally:
+        earlier.close()

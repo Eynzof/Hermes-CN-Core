@@ -193,12 +193,18 @@ _FORK_TOOLS: ContextVar[frozenset[str] | None] = ContextVar("delegate_fork_tools
 _DENIED = "Tool '{tool_name}' denied: unavailable to this delegated subagent."
 
 
-@contextmanager
-def fork_tool_permissions(allowed: frozenset[str]) -> Iterator[str]:
+def effective_fork_tools(allowed: frozenset[str]) -> frozenset[str]:
     outer = _FORK_TOOLS.get()
-    token = _FORK_TOOLS.set(allowed if outer is None else allowed & outer)
+    return allowed if outer is None else allowed & outer
+
+
+@contextmanager
+def fork_tool_permissions(allowed: frozenset[str] | None) -> Iterator[tuple[frozenset[str] | None, str]]:
+    """An isolated child starts a fresh scope even when copy_context carried a fork into its worker."""
+    effective = None if allowed is None else effective_fork_tools(allowed)
+    token = _FORK_TOOLS.set(effective)
     try:
-        yield _DENIED
+        yield effective, _DENIED
     finally:
         _FORK_TOOLS.reset(token)
 

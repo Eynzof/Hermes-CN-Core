@@ -194,6 +194,10 @@ def _apply_child_compression_cap(child, delegation_cfg: dict) -> None:
     if not isinstance(cc, ContextCompressor):
         return
     cc.pin_task_turn = True  # the brief (goal, context, output contract) is the first user turn
+    # A fork can only compact its own tail. The delegated absolute cap can be
+    # smaller than the frozen prefix alone. Keep the model's normal window policy.
+    if isinstance(getattr(child, "_delegate_fork_history", None), list):
+        return
     cap = _child_compression_cap_tokens((delegation_cfg or {}).get("compression_threshold_tokens"))
     if cap is None:
         return
@@ -422,7 +426,8 @@ def _build_child_agent(
             request_overrides = dict(override_request_overrides)
         else:
             request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
-        rt.update(prefill_messages=getattr(parent_agent, "prefill_messages", None), ephemeral_system_prompt=child_prompt)
+        rt.update(prefill_messages=getattr(parent_agent, "prefill_messages", None), ephemeral_system_prompt=child_prompt,
+                  request_overrides=request_overrides)
         mode_state = prepare_mode(parent_agent, rt, profile_home, mode, resume_mode_state)
         parent_sid = getattr(parent_agent, "session_id", None)
         child_session_db = _open_child_session_db(parent_agent)
@@ -449,7 +454,7 @@ def _build_child_agent(
                         (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
                         if child_progress_cb else None
                     ),
-                    session_db=child_session_db, parent_session_id=parent_sid, request_overrides=request_overrides,
+                    session_db=child_session_db, parent_session_id=parent_sid,
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
@@ -477,7 +482,7 @@ def _build_child_agent(
         try:
             verify_fork_route(child, rt)
             with delegated_child_context(child.session_id):
-                install_fork(child, mode_state)
+                install_fork(child, mode_state, rt)
         except BaseException:
             _close_child(child, "Failed to close an unstarted fork")
             raise

@@ -44,6 +44,20 @@ def test_spawned_children_resolve_by_subagent_id_only_under_their_conversation(t
         seed_session(db, "elsewhere", "cli")
         assert stored_child_session(db, mid._subagent_id, ["elsewhere"]) is None
         assert stored_child_session(db, "sa-0-00000000", ["parent"]) is None
+
+        # A root may continue its grandchild after a rotation. The tip still carries the
+        # original delegator, distinct from both its compression predecessor and its live caller.
+        db.sessions.end(worker.session_id, "compression")
+        seed_session(db, "worker-tip", "subagent", parent_session_id=worker.session_id,
+                          model_config={"_delegate_from": mid.session_id, "_subagent_id": worker._subagent_id})
+        rebuilt = dt._build_child_agent(task_index=0, goal="worker", context=None, toolsets=["file"], model=None,
+                                        max_iterations=4, task_count=1, parent_agent=parent,
+                                        subagent_id=worker._subagent_id, session_id="worker-tip")
+        agents.append(rebuilt)
+        rebuilt._ensure_db_session()
+        assert db.sessions.get_model_config_value("worker-tip", "_delegate_from") == mid.session_id
+        assert stored_child_session(db, worker._subagent_id, ["parent"]) == "worker-tip"
+        assert rebuilt._parent_session_id == parent.session_id
     finally:
         for agent in reversed(agents):
             agent.close()

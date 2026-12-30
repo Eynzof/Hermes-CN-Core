@@ -2,9 +2,9 @@
 """
 Delegate Tool -- Subagent Architecture
 
-Spawns child AIAgent instances with a fresh conversation, their own task_id
+Spawns child AIAgent instances with their own conversation and task_id
 (terminal session, file-ops cache), the parent's toolsets minus child-blocked
-tools, and a focused system prompt (goal and context are the first user turn). Single-task and
+tools, and an optional read-only fork of the parent prompt and conversation. Single-task and
 batch (parallel) modes; top-level model calls run in the background while
 orchestrator children wait for their own workers. The parent only ever sees
 the delegation call and the summary result, never the child's intermediate
@@ -24,7 +24,10 @@ logger = logging.getLogger(__name__)
 # The delegate_tool_* siblings hold the pieces split out of this module; the names this module's code uses, and the
 # ones callers reach as ``agent.subagents.spawn.<name>``, are imported here. Config readers are patched in their owner,
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
+import persistence_assembly
 from agent.subagents import config as delegate_tool_config
+from agent.subagents.fork import install_fork, prepare_mode, verify_fork_route
+from agent.subagents.sessions import parent_store_scope
 from agent.subagents.child_run import (
     _ChildRun, _attach_child, _build_child_goal_message, _close_child, _detach_child, _build_result_entry, _dump_subagent_timeout_diagnostic, _fabricated_entry,
     _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _Heartbeat, _validate_child_output_schema,
@@ -131,24 +134,14 @@ def _open_child_session_db(parent_agent) -> Any:
     if parent_session_db is None:
         return None
     with _quiet("subagent: failed to open dedicated session store; child persistence disabled", exc_info=True):
-        from persistence_assembly import Persistence, open_persistence, profile_scope
-        parent_persistence = getattr(parent_agent, "persistence", None)
-        if isinstance(parent_session_db, Persistence):
-            scope = parent_session_db.scope
-        elif isinstance(parent_persistence, Persistence):
-            # A wrapper with no db_path (the hermes_state stand-in) beside the handle it forwards to.
-            scope = parent_persistence.scope
-        else:
-            _parent_db_path = getattr(parent_session_db, "db_path", None)
-            scope = profile_scope(home=Path(_parent_db_path).parent) if _parent_db_path is not None else profile_scope()
-        return open_persistence(scope, eager=True)
+        scope = parent_store_scope(parent_agent) or persistence_assembly.profile_scope()
+        return persistence_assembly.open_persistence(scope, eager=True)
     return None
 
 def _open_child_persistence(child_session_db) -> Any:
     """The storage interface handle of a dedicated child store, which is the store itself; None beside a worker
     child's owner-reserved store, which has no store of its own."""
-    from persistence_assembly import Persistence
-    return child_session_db if isinstance(child_session_db, Persistence) else None
+    return child_session_db if isinstance(child_session_db, persistence_assembly.Persistence) else None
 
 
 def _apply_child_cache_ttl(child) -> None:
@@ -191,6 +184,10 @@ def _apply_child_compression_cap(child, delegation_cfg: dict) -> None:
     if not isinstance(cc, ContextCompressor):
         return
     cc.pin_task_turn = True  # the brief (goal, context, output contract) is the first user turn
+    # A fork can only compact its own tail. The delegated absolute cap can be
+    # smaller than the frozen prefix alone. Keep the model's normal window policy.
+    if isinstance(getattr(child, "_delegate_fork_history", None), list):
+        return
     cap = _child_compression_cap_tokens((delegation_cfg or {}).get("compression_threshold_tokens"))
     if cap is None:
         return
@@ -233,6 +230,8 @@ def _build_child_agent(
     # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    resume_mode_state: Optional[dict] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
@@ -299,6 +298,9 @@ def _build_child_agent(
             request_overrides = dict(override_request_overrides)
         else:
             request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
+        rt.update(prefill_messages=getattr(parent_agent, "prefill_messages", None), ephemeral_system_prompt=child_prompt,
+                  request_overrides=request_overrides)
+        mode_state = prepare_mode(parent_agent, rt, profile_home, mode, resume_mode_state)
         parent_sid = getattr(parent_agent, "session_id", None)
         child_session_db = _open_child_session_db(parent_agent)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
@@ -310,10 +312,14 @@ def _build_child_agent(
         child_persistence = _open_child_persistence(child_session_db)
         with delegated_child_context():
             try:
+                # A root can resume a grandchild, including a compressed segment. Keep its
+                # original delegation edge on disk while routing this run to the live caller.
+                delegated_from = (child_persistence.sessions.get_model_config_value(session_id, "_delegate_from")
+                                  if session_id and child_persistence is not None else None)
                 child = AIAgent(
-                    **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
+                    **rt, max_iterations=max_iterations,
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
-                    ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
+                    log_prefix=f"[subagent-{task_index}]", platform="subagent",
                     side_agent=True,
                     skip_context_files=True, skip_memory=not child_checkpoint_required,
                     memory_agent_context="subagent", clarify_callback=None,
@@ -322,7 +328,6 @@ def _build_child_agent(
                         if child_progress_cb else None
                     ),
                     session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
-                    request_overrides=request_overrides,
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
@@ -347,20 +352,30 @@ def _build_child_agent(
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
-    _apply_child_cache_ttl(child)
+    child._delegate_depth, child._delegate_role = child_depth, effective_role
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent
+    if "fork" in mode_state:
+        try:
+            verify_fork_route(child, rt)
+            with delegated_child_context(getattr(child, "session_id", None)):
+                install_fork(child, mode_state, rt)
+        except BaseException:
+            _close_child(child, "Failed to close an unstarted fork")
+            raise
+    else:
+        _apply_child_cache_ttl(child)
     _reserve_child_transcript(child)
     # Ownership transfer for the dedicated handle: the child's close() must release it (nothing else holds a
     # reference), and no parent teardown can close it out from under a background child (#81267).
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
-    child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
     child._delegate_context = context  # rides the first user turn, not the system prompt
-    child._inherited_cache_scope = sibling_cache_scope(parent_agent)
+    if "fork" not in mode_state:
+        child._inherited_cache_scope = sibling_cache_scope(parent_agent)
     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
     _apply_child_compression_cap(child, delegation_cfg)
     delegate_tool_config.attach_child_budget(child)
@@ -376,11 +391,11 @@ def _build_child_agent(
     # has forgotten the child (``sessions``).
     if parent_sid and getattr(child, "_session_init_model_config", None) is not None:
         from agent.subagents.sessions import SUBAGENT_ID_KEY
-        child._session_init_model_config["_delegate_from"] = parent_sid
+        child._session_init_model_config["_delegate_from"] = delegated_from or parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets),
+        **mode_state, "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
@@ -541,7 +556,8 @@ def _build_children(
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
-                **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
+                **{"toolsets": None, "model": route.creds["model"], "mode": t.get("mode"),
+                   **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.

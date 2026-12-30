@@ -6,7 +6,7 @@ every child's first request misses the provider cache and pays the full prefix. 
 readable once the writing response starts streaming, so the gate lets the batch's first child (the leader)
 run at once and holds the siblings that share its route until the leader's first response has started, it
 has finished, or the cap elapses, whichever comes first. The wait is gone the moment the cache can be read,
-so the cost of opting in is one time-to-first-token, not a fixed per-child sleep.
+so the wait normally lasts one time-to-first-token. Set the cap to zero to opt out.
 """
 
 from __future__ import annotations
@@ -26,7 +26,9 @@ def _route_key(child: Any) -> tuple:
 
 def _caches_prompts(child: Any) -> bool:
     """Only routes Hermes marks for prompt caching benefit; for the rest the wait would be pure latency."""
-    return getattr(child, "_use_prompt_caching", False) is True
+    # Forks extend the already warm parent, never the isolated siblings' cold prefix.
+    return (getattr(child, "_use_prompt_caching", False) is True
+            and not isinstance(getattr(child, "_delegate_fork_history", None), list))
 
 
 def _first_response_started(child: Any) -> bool:

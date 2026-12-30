@@ -18,6 +18,7 @@ from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
 from tools.builtin.files import state as file_state
 from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
+from agent.subagents.fork import child_mode, child_tool_scope, fork_brief
 from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
 from agent.subagents.registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
@@ -112,7 +113,7 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""
     entry = {
-        "task_index": idx, "status": status, "summary": None, "error": error, "api_calls": 0,
+        **child_mode(child), "task_index": idx, "status": status, "summary": None, "error": error, "api_calls": 0,
         "duration_seconds": duration, "_child_role": getattr(child, "_delegate_role", None),
     }
     route = _route_report(child)
@@ -494,11 +495,13 @@ def _register_child(
     if owner_session_id and (owner_transport is None or owner_session_record is None):
         owner_transport, owner_session_record = _capture_gateway_steer_authority(owner_session_id)
     _raw_depth = getattr(child, "_delegate_depth", 1)
+    from agent.subagents.resumable import _db_path_for
     # Precompute preview and explicit profile ownership outside _active_subagents_lock so 10 s roster
     # polls never rescan prompts or run Path.resolve() while holding the registry lock.
     goal_preview = _preview_goal(goal)
     owner_profile_home = _derive_owner_profile_home(child, parent_agent, owner_session_record)
     _register_subagent({
+        **child_mode(child),
         "subagent_id": _subagent_id,
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
@@ -507,6 +510,9 @@ def _register_child(
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
         "model": _str_or_none(getattr(child, "model", None)),
         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child,
+        # Session ids are profile-local. A child can run on a different profile's model route,
+        # so use the parent's transcript store, never the child's ambient home.
+        "owner_db_path": _db_path_for(parent_agent),
         # Owning conversation's durable session id (same lineage completion delivery routes by), sourced from the
         # child's stamp so it survives a parent_agent rebuild between dispatch and run; used for list/steer/stop
         # ownership when the weakref chain breaks.
@@ -644,7 +650,8 @@ def _validate_child_output_schema(
         # unmarked turn is misread as the dispatcher-owned worker by every HERMES_KANBAN_* gate.
         from agent.delegation_context import delegated_child_context
         from agent.subagents.routes import child_profile_scope
-        with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+        with (child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")),
+              child_tool_scope(child)):
             _retry_result = child.run_conversation(
                 user_message=append_output_contract(build_retry_message(_schema_errors), _output_schema),
                 task_id=child_task_id,
@@ -756,6 +763,7 @@ def _build_result_entry(
         exit_reason = "budget_exhausted"
     # Result entry contract: see the _run_single_child docstring.
     entry: dict[str, Any] = {
+        **child_mode(child),
         "task_index": task_index,
         "status": status,
         "summary": summary,
@@ -1114,7 +1122,7 @@ class _ChildRun:
         # sent bare. Building the brief still registers its context prefix: the saved first turn starts with
         # it, so the rebuilt child keeps the cache breakpoint its first run wrote.
         _history = getattr(child, "_delegate_continue_history", None)
-        resume = {"conversation_history": _history} if isinstance(_history, list) else {}
+        resume: dict[str, Any] = {"conversation_history": _history} if isinstance(_history, list) else {}
         from agent.subagents.progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else _brief
@@ -1125,12 +1133,19 @@ class _ChildRun:
         else:
             user_message = _apply_child_brief(task_text, child)
 
+        if not resume and isinstance(getattr(child, "_delegate_fork_history", None), list):
+            # Frame only the model copy, after the user words, constraint ledger and image hints
+            # have been assembled. The transcript keeps the regular task caption.
+            resume["persist_user_message"] = user_message
+            user_message = fork_brief(user_message)
+
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from agent.subagents.routes import child_profile_scope
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+            with (child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")),
+                  child_tool_scope(child)):
                 return child.run_conversation(
                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                 )

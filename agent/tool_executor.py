@@ -7,7 +7,6 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 """
 from __future__ import annotations
 
-
 import concurrent.futures
 import contextlib
 import importlib
@@ -21,6 +20,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from agent.delegation_context import fork_tool_refusal
 from agent.display import (
     KawaiiSpinner,
     build_tool_preview as _build_tool_preview,
@@ -694,13 +694,11 @@ def _dispatch_authorized_once(
         elif callback is not None:
             callback()
 
-    # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
-    # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
-    # engine, registry) only through here.
+    # Every executor (inline, provider, registry) passes scope checks before plugins and guardrails.
     from tools.context import hosted_tool_refusal
     block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
-        block_message, block_error_type = scope_block, "tool_scope_block"
+        block_message, block_error_type = fork_tool_refusal(ref.name) or scope_block, "tool_scope_block"
     if block_message is None:
         block_error_type = "plugin_block"
         resolve = lambda: _pre_tool_block(agent, ref)
@@ -782,9 +780,8 @@ def _run_agent_tool_execution_middleware(
     trace = middleware_trace if middleware_trace is not None else []
     state = _ManagedToolResult(result=None, args=function_args, middleware_trace=trace, blocked=False, dispatched=False)
     from tools.context import hosted_tool_refusal
-    if hosted_tool_refusal(function_name) is not None:
-        # Refused in a hosted scope before Relay and every request/execution middleware: no
-        # host-side callback sees, rewrites or acts on a call that will not run.
+    if hosted_tool_refusal(function_name) or fork_tool_refusal(function_name):
+        # No Relay or middleware callback can act on an out-of-scope call.
         state.dispatched = True
         state.result = _dispatch_authorized_once(
             agent, state, _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, trace),

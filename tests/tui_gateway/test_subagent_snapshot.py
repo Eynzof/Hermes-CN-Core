@@ -87,6 +87,45 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         assert finished.wait(10)
 
 
+def test_queued_continue_cannot_follow_a_reused_ui_session_id(runtime, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+
+    server, owner, transport, call = runtime
+    replies = Queue()
+    transport.write = replies.put
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(server, "_pool", pool)
+        pool.submit(release.wait, 10)
+        try:
+            assert call("subagent.continue", subagent_id="finished", text="next") is None
+            server._sessions["ui-owner"] = dict(owner)
+        finally:
+            release.set()
+        assert replies.get(timeout=10)["error"]["code"] == 4001
+
+
+def test_continue_rechecks_finalization_after_profile_hydration(runtime, monkeypatch):
+    from contextlib import contextmanager
+    from queue import Queue
+
+    server, owner, transport, call = runtime
+    replies = Queue()
+    transport.write = replies.put
+    original = server._session_profile_runtime_scope
+
+    @contextmanager
+    def finalize_during_hydration(session):
+        with original(session):
+            owner["_finalized"] = True
+            yield
+
+    monkeypatch.setattr(server, "_session_profile_runtime_scope", finalize_during_hydration)
+    assert call("subagent.continue", subagent_id="finished", text="next") is None
+    assert replies.get(timeout=10)["error"]["code"] == 4001
+
+
 def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
     from run_agent import AIAgent
     from agent.subagents.child_run import _register_child

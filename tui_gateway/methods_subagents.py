@@ -4,7 +4,23 @@ Async projection adapted from JoaoMarcos44's PR #70899; controls reuse the
 existing subagent.steer RPC rather than introducing a second steering runtime.
 """
 
+from typing import TYPE_CHECKING
+
 from .method_ctx import HandlerRegistry, bind_module
+
+if TYPE_CHECKING:
+    # bind_module supplies these globals from the owning server at registration.
+    from collections.abc import Callable
+    from contextlib import AbstractContextManager
+    from contextvars import ContextVar
+    from typing import Any
+
+    _current_runtime_session_record: ContextVar[dict | None]
+    _current_session_steer_authority: Callable[[str], tuple[object | None, dict | None]]
+    _err: Callable[..., dict]
+    _ok: Callable[[Any, dict], dict]
+    _session_profile_runtime_scope: Callable[[dict], AbstractContextManager]
+    _session_source: Callable[[dict], str]
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -190,6 +206,34 @@ def _failed_delegations(session_id, owner):
     except Exception:
         logger.debug("subagent.list: failed-delegation read failed for %s", session_id, exc_info=True)
         return []
+
+
+@method("subagent.continue")
+def _(rid, params):
+    from gateway.live_sessions.continuation import dispatch_continue
+    from hermes_cli.profiles import profile_matches_home
+    from tui_gateway.contracts.billing_delegation_pets import SubagentContinueParams
+
+    try:
+        request = SubagentContinueParams.model_validate(params)
+    except ValueError:
+        return _err(rid, 4000, "Expected non-empty session_id, subagent_id and text strings and an optional profile")
+    transport, owner = _current_session_steer_authority(request.session_id)
+    if transport is None or owner is None or owner.get("_finalized"):
+        return _err(rid, 4001, "session not found")
+    with _session_profile_runtime_scope(owner):
+        if request.profile and not profile_matches_home(request.profile):
+            return _err(rid, 4001, "profile_mismatch")
+        # Hydrating the profile can block on external sources while this transport detaches.
+        if _current_session_steer_authority(request.session_id)[1] is not owner or owner.get("_finalized"):
+            return _err(rid, 4001, "session not found")
+        token = _current_runtime_session_record.set(owner)
+        try:
+            return _ok(rid, dispatch_continue(
+                request, owner.get("agent"), session_key=owner.get("session_key"),
+                source=_session_source(owner), cwd=owner.get("cwd") or "", async_delivery=True))
+        finally:
+            _current_runtime_session_record.reset(token)
 
 
 @method("subagent.interrupt")

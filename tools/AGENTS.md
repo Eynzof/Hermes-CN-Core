@@ -148,18 +148,18 @@ it is never the first signal a live parent receives.
 
 ## Delegation (`agent/subagents/`)
 
-Spawns a subagent with isolated context + terminal session. A top-level model call returns a delegation id and
-re-enters the result via the async-delegation completion queue where the session can receive it and does not join
-inline (`delegation.gateway_mode`); elsewhere, or while the background pool is full, the parent waits for the
-summary (a model-sent `background` arg is ignored; direct Python callers default to synchronous). Shapes: single
-(`goal` + optional `context`, `toolsets`) or batch (`tasks: [...]`, concurrency capped by
-`delegation.max_concurrent_children`, default 10). A background batch returns as ONE
-completion by default; with `delegation.independent_completions` it is split into completion **units**
-(`batch._units_of`): tasks sharing a `group` join and report together; each ungrouped
-task reports alone as it finishes. That variant's schema marks `group` required per task (`_build_dynamic_schema_overrides`)
-so the model states the delivery choice in every call; the handler never enforces it. Units of one call share ONE pool slot (`slot_key` in
-`background._dispatch`) — never count units against capacity; the executor is sized by live UNITS
-and the stall clock arms when the runner starts, so a queued unit is never judged stalled. Roles: `leaf` (default;
+Children have their own terminal and default to isolation. `tasks[].mode="fork"` replays a compatible parent
+prefix on requests and continuation, with parent schemas and child permissions. Cacheable siblings wait up to
+`delegation.prefix_stagger_seconds` (default 10, ≤0 disables).
+Top-level model calls return a delegation id for async completion on supported sessions unless
+`delegation.gateway_mode` joins inline. Otherwise the parent waits. Full pools queue up to
+`max_queued_children` before sync fallback. Off-turn continuations require immediate capacity.
+Models cannot set `background`. Python defaults to sync. Pass `goal` with optional `context` and `toolsets`,
+or `tasks` (concurrency cap `delegation.max_concurrent_children`, default 10).
+Background batches report once unless `delegation.independent_completions` splits them by `group` with
+ungrouped tasks reporting alone (`batch._units_of`). Only that schema requires `group`. The handler does
+not enforce it. Units share one pool slot (`background._dispatch`), the executor sizes by live units and
+stall detection starts at execution. Roles: `leaf` (default;
 no `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`; keeps `execute_code`) and
 `orchestrator` (keeps `delegate_task`; gated by `delegation.orchestrator_enabled`, bounded by
 `delegation.max_spawn_depth`, default 1). Config knobs under `delegation:`:

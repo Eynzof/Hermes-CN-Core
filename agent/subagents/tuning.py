@@ -76,6 +76,6 @@ def pin_child_service_tier(child, creds: dict[str, Any]) -> None:
     """Re-apply a task's speed tier to the built child: construction can merge a custom provider's ``extra_body``
     (and its tier) back into ``request_overrides``. No-op for tasks that set no tier."""
     fast = creds.get("task_tier_overrides")
-    if fast is None:
+    if fast is None or isinstance(getattr(child, "_delegate_fork_history", None), list):
         return
     child.request_overrides = {**without_service_tier(getattr(child, "request_overrides", None)), **fast}

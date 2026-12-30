@@ -17,7 +17,10 @@ from tests.gateway.fixtures.local_recovery_probe import child_env
 
 @pytest.fixture(scope='module')
 def receipt(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp('subagent-live')
+    return _run_probe(tmp_path_factory.mktemp('subagent-live'))
+
+
+def _run_probe(tmp_path, *args):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir()
@@ -25,10 +28,10 @@ def receipt(tmp_path_factory):
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
-    result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/subagent_live_peer.py')],
+    result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/subagent_live_peer.py'), *args],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=150, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads((home / 'receipt.json').read_text())
+    return json.loads((home / 'receipt.json').read_text(encoding='utf-8'))
 
 
 def _shown(reply):
@@ -75,3 +78,26 @@ def test_parent_viewers_get_subagent_frames_and_another_session_gets_none(receip
     assert next(f for f in receipt['frames'] if f['subagent_id'] == leaf['subagent_id'])['parent_id'] == child['subagent_id']
     assert receipt['foreign_frames'] == []
     assert receipt['foreign_read']['available'] is False and receipt['foreign_read']['rows'] == []
+
+
+def test_forked_leaf_replays_orchestrator_request_and_continues_on_its_own_rows(tmp_path):
+    result = _run_probe(tmp_path, '--fork')
+    requests = json.loads((tmp_path / 'state' / 'requests.json').read_text(encoding='utf-8'))
+    turns = [r for r in requests if any(m['role'] == 'user' and 'CHILD_GOAL' in str(m.get('content'))
+                                       for m in r.get('messages', []))]
+    parent, leaf = turns[:2]
+    prefix = parent['messages']
+    assert leaf['messages'][:len(prefix)] == prefix and leaf['tools'] == parent['tools']
+    assert 'forked subagent' in leaf['messages'][-1]['content'] and 'LEAF_GOAL' in leaf['messages'][-1]['content']
+    assert leaf['messages'][-1]['role'] == 'user'
+    calls = [call['id'] for msg in leaf['messages'] for call in msg.get('tool_calls') or ()]
+    assert calls and calls == [msg['tool_call_id'] for msg in leaf['messages'] if msg['role'] == 'tool']
+    follow = next(r for r in turns if r['messages'][-1].get('content') == 'LEAF_FOLLOWUP')
+    assert follow['messages'][:len(leaf['messages'])] == leaf['messages']
+    assert follow['messages'][-2]['content'] == 'LEAF_FINAL'
+    assert _shown(result['leaf_running']) == [('user', 'LEAF_GOAL')]
+    assert _shown(result['continued']['transcript']) == [
+        ('user', 'LEAF_GOAL'), ('tool', 'terminal'), ('assistant', 'LEAF_FINAL'),
+        ('user', 'LEAF_FOLLOWUP'), ('assistant', 'FOLLOWUP_DONE')]
+    assert result['continued']['transcript']['child_session_id'] == result['leaf_done']['child_session_id']
+    assert result['foreign_read']['available'] is False

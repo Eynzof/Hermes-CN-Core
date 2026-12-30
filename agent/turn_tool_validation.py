@@ -120,6 +120,9 @@ def validate_tool_calls(
         for msg in messages if msg.get("role") == "assistant"
         for tc in msg.get("tool_calls") or ()
     }
+    prefix = getattr(agent, "_delegate_fork_history", None)
+    if isinstance(prefix, list):
+        taken.update(coalesce_tool_call_id(tc) for msg in prefix for tc in msg.get("tool_calls") or ())
     agent._uniquify_tool_call_ids(tool_calls, taken=taken)
     normalize_provider_tool_call_ids(tool_calls)
 

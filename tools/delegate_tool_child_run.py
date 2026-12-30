@@ -16,6 +16,7 @@ from agent.compression_marker import elide
 from agent.interrupt_compat import request_hard_interrupt
 from dataclasses import dataclass, field
 from tools import file_state
+from tools.delegate_tool_fork import child_mode, child_tool_scope, fork_brief
 from tools.delegate_tool_progress import _quiet, _safe_progress
 from tools.delegate_tool_registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
@@ -97,7 +98,7 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""
     entry = {
-        "task_index": idx, "status": status, "summary": None, "error": error, "api_calls": 0,
+        **child_mode(child), "task_index": idx, "status": status, "summary": None, "error": error, "api_calls": 0,
         "duration_seconds": duration, "_child_role": getattr(child, "_delegate_role", None),
     }
     route = _route_report(child)
@@ -431,6 +432,7 @@ def _register_child(
     _raw_depth = getattr(child, "_delegate_depth", 1)
     from tools.delegate_tool_resumable import _db_path_for
     _register_subagent({
+        **child_mode(child),
         "subagent_id": _subagent_id,
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
@@ -578,7 +580,7 @@ def _validate_child_output_schema(
         # unmarked turn is misread as the dispatcher-owned worker by every HERMES_KANBAN_* gate.
         from agent.delegation_context import delegated_child_context
         from tools.delegate_tool_routes import child_profile_scope
-        with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+        with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")), child_tool_scope(child):
             _retry_result = child.run_conversation(
                 user_message=append_output_contract(build_retry_message(_schema_errors), _output_schema),
                 task_id=child_task_id,
@@ -682,6 +684,7 @@ def _build_result_entry(
     _cost_status = getattr(child, "session_cost_status", None)
     # Result entry contract: see the _run_single_child docstring.
     entry: dict[str, Any] = {
+        **child_mode(child),
         "task_index": task_index,
         "status": status,
         "summary": summary,
@@ -1006,15 +1009,18 @@ class _ChildRun:
         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
         from tools.delegate_tool_progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
-        task_text = self.goal if resume else _brief
+        task_text = self.goal if resume else fork_brief(child, _brief)
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        if task_text != _brief and not resume:
+            from tools.delegate_tool_fork import visible_fork_brief
+            resume["persist_user_message"] = visible_fork_brief(user_message)
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from tools.delegate_tool_routes import child_profile_scope
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")), child_tool_scope(child):
                 return child.run_conversation(
                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                 )

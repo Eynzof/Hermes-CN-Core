@@ -52,11 +52,11 @@ def _claim_resume(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]]
 
 def _release_resume(sid: str, spec: dict[str, Any]) -> None:
     """Hand an unused spec back (the continue was refused before anything ran)."""
-    from tools.delegate_tool_registry import _active_subagents_lock, _recent_subagents
+    from tools.delegate_tool_registry import _active_subagents_lock, _recent_subagents, _retain_resume
     with _active_subagents_lock:
         record = _recent_subagents.get(sid)
         if record is not None:
-            record.setdefault("resume", spec)
+            _retain_resume(record, spec)
 
 
 @contextlib.contextmanager
@@ -194,6 +194,7 @@ def _start(
             max_iterations=_load_config().get("max_iterations", DEFAULT_MAX_ITERATIONS), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
             rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
+                      "mode": spec.get("mode"), "resume_mode_state": spec,
                       "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint")}],
         )
         if err:

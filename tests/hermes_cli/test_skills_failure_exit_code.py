@@ -44,7 +44,7 @@ def _scan_gate_env(monkeypatch, tmp_path, *, verdict="dangerous", installed=None
         verdict=verdict, findings=[finding, finding]))
     installs: list = []
 
-    def _install(q, name, category, b, result):
+    def _install(q, name, category, b, result, *, force=False):
         installs.append(name)
         d = tmp_path / "skills" / name
         d.mkdir(parents=True, exist_ok=True)

@@ -145,3 +145,29 @@ def test_failed_quarantine_write_leaves_no_partial_tree(hub_dirs, monkeypatch, e
     with pytest.raises(type(exc)):
         quarantine_bundle(bundle)
     assert list((hub_dir / "quarantine").iterdir()) == []
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_protected_target_requires_explicit_force(hub_dirs, marker):
+    from tools.skills_guard import ScanResult
+
+    skills_dir, _ = hub_dirs
+    target = skills_dir / "demo"
+    target.mkdir(parents=True)
+    (target / "SKILL.md").write_text("mine")
+    if marker:
+        (target / ".hermes-bundled-skill.json").write_text("{}")
+    # A lock for another category does not identify this directory.
+    hub.HubLockFile().record_install(
+        "demo", "official", "official/demo", "builtin", "safe", "old",
+        "demo" if marker else "nested/demo", ["SKILL.md"])
+    scan = ScanResult(skill_name="demo", source="official", trust_level="builtin", verdict="safe")
+    pending = quarantine_bundle(_bundle("replacement"))
+    with pytest.raises(ValueError, match="--force"):
+        install_from_quarantine(pending, "demo", "", _bundle(), scan)
+    assert (target / "SKILL.md").read_text() == "mine"
+    install_from_quarantine(pending, "demo", "", _bundle(), scan, force=True)
+    assert (target / "SKILL.md").read_text() == "replacement"
+    pending = quarantine_bundle(_bundle("tracked"))
+    install_from_quarantine(pending, "demo", "", _bundle(), scan)
+    assert (target / "SKILL.md").read_text() == "tracked"

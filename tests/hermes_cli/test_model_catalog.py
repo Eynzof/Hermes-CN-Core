@@ -855,3 +855,78 @@ class TestManifestMatchesInRepoLists:
             "website/static/api/model-catalog.json must be serialized from the "
             "same bytes as apps/docs/public/api/model-catalog.json"
         )
+
+
+@pytest.mark.parametrize("url", [
+    "", "http://models.example.org/", "https:///empty", "https://user@models.example.org/",
+    "https://a:b@models.example.org/", "https://models.example.org/\n", "https://bad host/",
+    "https://models.example.org:65536", "https://localhost/", "https://127.0.0.1/",
+    "https://[::1]/", "https://models.example.org/\x7f", "https://bad\\host.example.org/",
+])
+def test_invalid_catalog_override_keeps_default(isolated_home, monkeypatch, url):
+    from hermes_cli import model_catalog as catalog
+    monkeypatch.setenv("HERMES_MODEL_CATALOG_URL", url)
+    assert catalog._load_catalog_config()["url"] == catalog.DEFAULT_CATALOG_URL
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_override_order_and_bundled_fallback(isolated_home, monkeypatch, background):
+    from hermes_cli import model_catalog as catalog
+
+    override = "https://models.example.org/catalog.json"
+    monkeypatch.setenv("HERMES_MODEL_CATALOG_URL", override)
+    (isolated_home / "config.yaml").write_text(
+        f"model_catalog:\n  url: {catalog.DEFAULT_CATALOG_URL}\n", encoding="utf-8")
+    bundled = isolated_home / "bundled.json"
+    bundled.write_text(json.dumps(_valid_manifest()), encoding="utf-8")
+    monkeypatch.setattr(catalog, "_bundled_catalog_candidates", lambda: [bundled])
+    calls = []
+    monkeypatch.setattr(catalog, "_fetch_manifest", lambda url, timeout: calls.append(url))
+    assert catalog.get_catalog(cache_only=background) == _valid_manifest()
+    TestSwrRefreshProfileScope._join_swr_threads()
+    assert calls == [override, catalog.DEFAULT_CATALOG_URL, *catalog.DEFAULT_CATALOG_FALLBACK_URLS]
+
+
+def test_user_catalog_wins_and_override_does_not_repeat_mirrors(isolated_home, monkeypatch):
+    from hermes_cli import model_catalog as catalog
+
+    first, *others = catalog.DEFAULT_CATALOG_FALLBACK_URLS
+    monkeypatch.setenv("HERMES_MODEL_CATALOG_URL", first)
+    calls = []
+    monkeypatch.setattr(catalog, "_fetch_manifest", lambda url, timeout: calls.append(url))
+    catalog.get_catalog(force_refresh=True)
+    assert calls == [first, catalog.DEFAULT_CATALOG_URL, *others]
+
+    calls.clear()
+    (isolated_home / "config.yaml").write_text(
+        "model_catalog:\n  url: https://custom.example.org/\n", encoding="utf-8")
+    catalog.get_catalog(force_refresh=True)
+    assert calls == ["https://custom.example.org/"]
+
+
+@pytest.mark.parametrize("proxy_variable", ["HTTPS_PROXY", "https_proxy"])
+def test_override_proxy_refusal_retries_direct_before_failover(isolated_home, monkeypatch, proxy_variable):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from hermes_cli import model_catalog as catalog
+
+    override = "https://models.example.org/catalog.json"
+    monkeypatch.setenv("HERMES_MODEL_CATALOG_URL", override)
+    monkeypatch.setenv(proxy_variable, "http://proxy.example.org:3128")
+    attempts = []
+
+    class Opener:
+        def __init__(self, *handlers):
+            self.direct = any(isinstance(h, urllib.request.ProxyHandler) and not h.proxies for h in handlers)
+
+        def open(self, req, timeout):
+            attempts.append((req.full_url, self.direct))
+            if not self.direct:
+                raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+            return io.BytesIO(json.dumps(_valid_manifest()).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", Opener)
+    assert catalog.get_catalog(force_refresh=True) == _valid_manifest()
+    assert attempts == [(override, False), (override, True)]

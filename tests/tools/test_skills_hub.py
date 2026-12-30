@@ -1612,10 +1612,8 @@ class TestInstallPathSafety:
         assert (category / "bravo" / "SKILL.md").exists()
         assert (category / "charlie" / "SKILL.md").exists()
 
-    def test_install_from_quarantine_allows_existing_skill_overwrite(self, tmp_path):
-        """Installing over an existing skill directory (containing SKILL.md) is
-        still allowed — that scenario is already guarded by the lock-file check
-        in do_install()."""
+    def test_install_from_quarantine_requires_force_for_manual_skill(self, tmp_path):
+        """SKILL.md by itself is not evidence of a Hub-managed install."""
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
 
@@ -1651,17 +1649,16 @@ class TestInstallPathSafety:
 
         with patch.object(hub, "SKILLS_DIR", skills_dir), \
              patch.object(hub, "QUARANTINE_DIR", quarantine_root):
-            installed = install_from_quarantine(
-                q_dir, "my-skill", "", bundle, scan_result,
-            )
+            with pytest.raises(ValueError, match="--force"):
+                install_from_quarantine(q_dir, "my-skill", "", bundle, scan_result)
+            assert (existing / "refs" / "guide.md").read_text() == "old guide"
+            installed = install_from_quarantine(q_dir, "my-skill", "", bundle, scan_result, force=True)
 
         # The old directory was replaced by the new one.
         assert installed.exists()
         assert (installed / "SKILL.md").read_text().strip() == "---\nname: my-skill\n---\nnew"
 
-    def test_install_from_quarantine_allows_empty_category_dir(self, tmp_path):
-        """Installing into an existing but empty category directory is allowed
-        (no sibling skills to destroy)."""
+    def test_install_from_quarantine_requires_force_for_empty_untracked_dir(self, tmp_path):
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
 
@@ -1692,9 +1689,9 @@ class TestInstallPathSafety:
 
         with patch.object(hub, "SKILLS_DIR", skills_dir), \
              patch.object(hub, "QUARANTINE_DIR", quarantine_root):
-            installed = install_from_quarantine(
-                q_dir, "research", "", bundle, scan_result,
-            )
+            with pytest.raises(ValueError, match="--force"):
+                install_from_quarantine(q_dir, "research", "", bundle, scan_result)
+            installed = install_from_quarantine(q_dir, "research", "", bundle, scan_result, force=True)
 
         assert installed.exists()
         assert (installed / "SKILL.md").exists()

@@ -27,6 +27,10 @@ from agent.subagents.results import _finalize_child_results
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
 
+class _DetachRefused(Exception):
+    """No child started. The continue caller still owns the resume spec and durable claim."""
+
+
 @dataclass
 class _Batch:
     """One delegate_task call's built children plus everything needed to run them
@@ -55,8 +59,7 @@ class _Batch:
     # Result entries of tasks their backend refused (no child): joined into a sync result, listed in a background
     # call's dispatch payload. Units carved for async dispatch never carry them.
     refused: list = field(default_factory=list)
-    # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
-    # caller is not a turn, so a joined result would never reach the parent).
+    # Scheduler and RPC continuations have no parent turn to receive a joined result.
     detached_only: bool = False
 
     def owner_kwargs(self) -> dict[str, Any]:
@@ -407,6 +410,7 @@ _BACKGROUND_NOTES = {
 
 def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]], *, queued_ids=None) -> dict:
     """Model-facing handle for an accepted background call: one entry per async unit."""
+    from agent.subagents.fork import child_mode
     goals = [t["goal"] for t in batch.task_list]
     n = len(batch.children)  # running children; refused tasks are listed under "refused"
     payload = {
@@ -414,6 +418,9 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]], *, queue
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
         "note": _BACKGROUND_NOTES["one"] if n == 1 else _BACKGROUND_NOTES["many"].format(n=n, k=len(units)),
     }
+    modes = [{"task_index": i, **info} for i, _, child in batch.children if (info := child_mode(child))]
+    if modes:
+        payload["task_modes"] = modes
     if queued_ids:
         payload["queued"] = sorted(queued_ids)
         payload["note"] += " " + _BACKGROUND_NOTES["queued"]
@@ -475,7 +482,8 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
                           and unit.live_writers[i].path is not None},
         progress_fn=lambda: _batch_progress_token(child_agents),
-        max_queued_children=_get_max_queued_children(),
+        # Off-turn callers must be able to retry with the original claim when the pool is full.
+        max_queued_children=0 if unit.detached_only else _get_max_queued_children(),
         release_slot_on_human_wait=_get_release_slot_on_human_wait(),
         **routing,
     )
@@ -495,7 +503,9 @@ def _dispatch_background(batch: _Batch) -> str:
         batch.origin_wake_sid, batch.origin_session_history_delivery,
         oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
     )
-    if wake_sid is None:  # (a detached-only continue checked this before building its child)
+    if wake_sid is None:
+        if batch.detached_only:
+            raise _DetachRefused("Not continued: this session cannot receive a detached result.")
         logger.info("delegate_task: async delivery unsupported on this session runtime; running the batch synchronously instead.")
         return _run_sync_with_note(batch, "no_async")
 
@@ -531,7 +541,7 @@ def _dispatch_background(batch: _Batch) -> str:
             continue
         _restore_parent_cancellation(unit)
         if not dispatched and batch.detached_only:
-            return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
+            raise _DetachRefused(f"Not continued: the background pool is at capacity ({dispatch.get('error', 'rejected')}).")
         if not dispatched:
             logger.info(
                 "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
@@ -546,14 +556,6 @@ def _dispatch_background(batch: _Batch) -> str:
     if inline_results:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)
-
-def _refuse_detached_only(batch: _Batch, why: str) -> str:
-    """A detached-only batch that cannot detach: nothing ran, its children are released."""
-    from tools.registry import tool_error
-    for _, _, child in batch.children:
-        _release_unstarted_child(batch, child)
-    return tool_error(f"Not continued: {why}.")
-
 
 def _run_batch(batch: _Batch, background: bool) -> str:
     """Tool result JSON: a dispatch handle (background) or the joined combined results."""

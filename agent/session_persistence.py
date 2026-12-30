@@ -186,6 +186,11 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     timestamp = msg.get("timestamp")
     if is_current_turn_user and role == "user":
         content, api_content = durable_user_row_content(agent, msg, content, api_content)
+        # A native image fork has a clean caption in content. Keep its wire framing
+        # in the text sidecar for continue, using the same screenshot markers as the row.
+        if (api_content is None and isinstance(content, list) and content is not msg.get("content")
+                and isinstance(getattr(agent, "_delegate_fork_history", None), list)):
+            api_content = _durable_content(msg["content"])
         ov_timestamp = getattr(agent, "_persist_user_message_timestamp", None)
         timestamp = timestamp if ov_timestamp is None else ov_timestamp
     if api_content == content:

@@ -9,9 +9,31 @@ still finds the child's stored transcript afterwards.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from persistence import ProfileScope
+from persistence_assembly import Persistence, profile_scope
+
 SUBAGENT_ID_KEY = "_subagent_id"
+
+
+def parent_store_scope(parent: Any) -> ProfileScope | None:
+    """One canonical owner for spawn, in-memory control, the ledger and transcript replay.
+
+    Gateway wrappers may expose only a path or defer to a paired handle. ProfileScope resolves
+    directory aliases and compares by the same home key as the persistence backend.
+    """
+    db = getattr(parent, "_session_db", None)
+    if db is None:
+        return None
+    if isinstance(db, Persistence):
+        return db.scope
+    handle = getattr(parent, "persistence", None)
+    if isinstance(handle, Persistence):
+        return handle.scope
+    path = getattr(db, "db_path", None)
+    return profile_scope(home=Path(path).parent) if isinstance(path, (str, Path)) else None
 
 
 def stored_child_session(store: Any, subagent_id: str, conversation_ids: Iterable[str]) -> Optional[str]:

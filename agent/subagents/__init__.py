@@ -7,6 +7,7 @@
 - ``routes``: per-task routes from the active delegation provider.
 - ``tuning``: a child's speed tier.
 - ``toolsets``: which tools a child may use.
+- ``fork``: freeze a parent request prefix and enforce the delegated tool scope during replay.
 - ``prefix_gate``: holds sibling children until the prompt cache they share is warm.
 - ``worktree``: a git worktree per child.
 - ``registry``: live children, and the list, steer and stop actions on them.

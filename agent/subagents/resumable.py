@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from agent.subagents.sessions import parent_store_scope
+from persistence import ProfileScope
 from utils.git import run_git
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -81,20 +83,13 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
 _CAS_TRIES = 8
 
 
-def _db_path_for(parent_agent: Any = None) -> Any:
-    """The profile store the parent's children write their transcripts to (its ``state.db`` path, or the scope of a
-    storage handle), else this scope's profile; None in a managed worker, which owns no ledger."""
+def _db_path_for(parent_agent: Any = None) -> ProfileScope | None:
+    """The parent's transcript scope or the current profile. Managed workers own no ledger."""
     from agent.runtime_session_store import is_worker_process
     if is_worker_process():
         return None
-    from persistence_assembly import Persistence, profile_scope
-    db = getattr(parent_agent, "_session_db", None)
-    if isinstance(db, Persistence):
-        return db.scope
-    path = getattr(db, "db_path", None)
-    if isinstance(path, (str, Path)):
-        return Path(path)
-    return profile_scope()
+    from persistence_assembly import profile_scope
+    return parent_store_scope(parent_agent) or profile_scope()
 
 
 def _write(target: Any, fn) -> Any:
@@ -102,7 +97,6 @@ def _write(target: Any, fn) -> Any:
     None when there is no store to write or the write failed."""
     if target is None:
         return None
-    from persistence import ProfileScope
     from persistence_assembly import open_persistence, profile_scope
     scope = target if isinstance(target, ProfileScope) else profile_scope(home=Path(target).parent)
     try:
@@ -263,7 +257,8 @@ def _spec(child: Any) -> Optional[dict[str, Any]]:
     if not isinstance(build, dict) or not isinstance(session_id, str) or not session_id:
         return None
     route = build.get("route")
-    return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
+    return {**{k: build[k] for k in ("mode", "fork", "fork_allowed", "fork_fallback_reason") if k in build},
+            "goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
             "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
             "session_id": session_id, "route_request": getattr(route, "request", None)}
 
@@ -624,11 +619,15 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     state flip to ``claimed`` is one guarded UPDATE, so two continues never run one conversation twice."""
     from agent.subagents.registry import _owns_subagent_record
     path = _db_path_for(parent_agent)
-    record = _write(path, lambda ledger: _as_record(ledger.apply_subagent_limits(limits=_limits(), subagent_id=sid)))
+    record = _write(path, lambda ledger: _row(ledger, sid))
     if record is None:
         return None, None
     owned = {"owner_agent_session_id": None, "ancestor_owner_session_ids": record.get("owners") or ()}
     if not _owns_subagent_record(owned, parent_agent):
+        return None, None
+    # An unrelated conversation may not expire or unpin another owner's record.
+    record = _write(path, lambda ledger: _as_record(ledger.apply_subagent_limits(limits=_limits(), subagent_id=sid)))
+    if record is None:
         return None, None
     if record.get("state") in ("running", "claimed"):
         record = _reclaim_dead_owner(path, sid, record) or record
@@ -652,14 +651,13 @@ def _hand_back(ledger, sid: str, state: str, *, promised: Optional[bool] = None,
 
 def release(parent_agent: Any, sid: str, record: dict[str, Any]) -> None:
     """Hand a claimed record back (the continue was refused before anything ran), with the debt it had."""
-    _write(_db_path_for(parent_agent), lambda ledger: _hand_back(ledger, sid, record["state"],
-                                                                 promised=bool(record.get("auto_promised"))))
+    _hand_back_or_queue((_db_path_for(parent_agent), sid, record["state"], bool(record.get("auto_promised"))))
 
 
 def hold_claim(child: Any, parent_agent: Any, sid: str, record: dict[str, Any]) -> None:
     """The continued child carries its claim until its run records itself (``record_start``), so a run that fails
     before that hands the row back (``release_unstarted``) instead of leaving it ``claimed`` by a live process."""
-    child._delegate_claim = (_db_path_for(parent_agent), sid, record["state"])
+    child._delegate_claim = (_db_path_for(parent_agent), sid, record["state"], bool(record.get("auto_promised")))
 
 
 def release_unstarted(child: Any) -> bool:
@@ -669,27 +667,32 @@ def release_unstarted(child: Any) -> bool:
     durable = getattr(child, "_delegate_durable", None)
     if not isinstance(claim, tuple) or (isinstance(durable, dict) and durable.get("pending") is None):
         return True
-    path, sid, state = claim
+    path, sid, state, promised = claim
     # A stop that reached this registered child before it ran (an automatic run failing closed) is the parent's
     # decision: the row ends ``stopped``, never handed back for the scheduler to resume.
     stopped = (getattr(child, "_delegate_run_origin", None) == "auto"
                and getattr(child, "_delegate_stop_requested", False) is True)
-    pending = (path, sid, "stopped" if stopped else state, False if stopped else None)
-    committed = _hand_back_pending(pending)
-    if not committed:  # the store is busy: the queue owns the claim now, and the scheduler's tick retries it
-        with _PENDING_HAND_BACKS_LOCK:
-            _PENDING_HAND_BACKS.append(pending)
+    pending = (path, sid, "stopped" if stopped else state, False if stopped else promised)
     child._delegate_claim = None
-    return committed
+    return _hand_back_or_queue(pending)
 
 
-# Hand-backs whose write failed (``release_unstarted``): a row left ``claimed`` by this live process is invisible to
+# A row left ``claimed`` by this live process after a failed hand-back is invisible to
 # the scheduler and to boot recovery, so a promised child would never report while the process lives.
-_PENDING_HAND_BACKS: list[tuple[Optional[Path], str, str, Optional[bool]]] = []
+_HandBack = tuple[ProfileScope | None, str, str, bool]
+_PENDING_HAND_BACKS: list[_HandBack] = []
 _PENDING_HAND_BACKS_LOCK = threading.Lock()
 
 
-def _hand_back_pending(pending: tuple[Optional[Path], str, str, Optional[bool]]) -> bool:
+def _hand_back_or_queue(pending: _HandBack) -> bool:
+    if _hand_back_pending(pending):
+        return True
+    with _PENDING_HAND_BACKS_LOCK:
+        _PENDING_HAND_BACKS.append(pending)
+    return False
+
+
+def _hand_back_pending(pending: _HandBack) -> bool:
     """One hand-back attempt; True once it committed (a row no longer ``claimed`` by this process counts)."""
     path, sid, state, promised = pending
     return _write(path, lambda ledger: (_hand_back(ledger, sid, state, promised=promised, owner_pid=os.getpid()),

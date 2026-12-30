@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field, RootModel
 
 from .base import JsonValue, Params, Result
+from .billing_delegation_pets import SubagentContinueParams, SubagentContinueResult
 from .common import (
     ApprovalBoundary, ApprovalFileDiff, CanonicalClientIdentity, ProfileParams, RuleProposal, TranscriptMessage,
     VoiceAside,
@@ -450,6 +451,7 @@ for _name, _params, _result in (
     ('session.interrupt', CanonicalInterruptParams, CanonicalSessionHandle),
     ('session.retry_now', CanonicalSessionParams, SessionRetryNowResult),
     ('session.steer', CanonicalCorrectionParams, CanonicalCorrectionResult),
+    ('subagent.continue', SubagentContinueParams, SubagentContinueResult),
     ('session.redirect', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.events.since', CanonicalEventsParams, CanonicalEventsResult),
     ('prompt.submit', CanonicalSubmitParams, CanonicalSubmitResult),

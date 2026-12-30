@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from hermes_constants import hermes_home_key, normalize_scope
+from agent.delegation_context import fork_tool_refusal
 from tools.context import hosted_tool_refusal, run_async
 
 logger = logging.getLogger(__name__)
@@ -1022,7 +1023,7 @@ class ToolRegistry:
         self, name: str, args: dict, *, scope: Optional[str] = None, **kwargs) -> str | dict:
         """Execute a tool handler by name: async handlers bridged via ``run_async()``,
         results normalized, every exception returned as ``{"error": ...}``."""
-        if refusal := hosted_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
+        if refusal := hosted_tool_refusal(name) or fork_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
             return tool_error(refusal)
         entry = self.get_entry(name, scope=scope)
         if not entry:

@@ -434,6 +434,28 @@ method("subagent.steer", params=SubagentSteerParams, result=SubagentSteerResult,
        doc="Queue steering text into a live delegated child owned by this session.")
 
 
+class SubagentContinueParams(SessionParams):
+    session_id: str = Field(pattern=r"\S")
+    subagent_id: str = Field(pattern=r"\S")
+    text: str = Field(pattern=r"\S")
+
+
+class ContinueStatus(WireEnum):
+    continued = "continued"
+    rejected = "rejected"
+
+
+class SubagentContinueResult(Result):
+    status: ContinueStatus
+    subagent_id: str
+    delegation_id: str | None = None
+    error: str | None = None
+
+
+method("subagent.continue", params=SubagentContinueParams, result=SubagentContinueResult,
+       doc="Dispatch the next instruction on an owned, finished child's saved conversation.")
+
+
 # ── handoff ───────────────────────────────────────────────────────────────────────────────────
 
 

@@ -60,7 +60,7 @@ _DESCRIPTION_DELIVERY = (
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
-    "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final "
+    "Spawn subagents (isolated by default). Each gets its own conversation, terminal session, and toolset, and only its final "
     "summary returns to you.\n\n"
     + _DESCRIPTION_DELIVERY +
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
@@ -72,7 +72,7 @@ _DESCRIPTION_HEAD = (
     "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
     "'interrupted' completion with partial output.\n\n"
     "RULES:\n"
-    "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
+    "- Isolated children have no conversation history: pass everything needed via 'context', including any required "
     "output language, tone, or style (e.g. \"respond in Chinese\").\n"
     "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or "
     "\"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a "
@@ -125,7 +125,7 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
     # _build_dynamic_schema_overrides() so the model sees the user's actual max_concurrent_children / max_spawn_depth.
     # Lazy (not at import) so cli.CLI_CONFIG isn't forced to load before the test conftest redirects HERMES_HOME.
     "description": (
-        "Spawn one or more subagents in isolated contexts. "
+        "Spawn one or more subagents (isolated by default). "
         "Description is rebuilt at every get_definitions() call to reflect the user's current delegation limits."
     ),
     "parameters": {
@@ -148,8 +148,15 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                         ),
                         "context": _p(
                             "string",
-                            "Background THIS child needs: file paths, error messages, constraints. Each child "
-                            "sees only its own context — repeat shared background in every task that needs it.",
+                            "Additional background for this child: file paths, errors, constraints. "
+                            "Repeat shared background for each isolated task.",
+                        ),
+                        "mode": _p(
+                            "string",
+                            "Use isolated (default) for self-contained tasks. Use fork only when a same-model child "
+                            "needs the full conversation: reuse the parent's cached prefix instead of copying it "
+                            "into context. Incompatible routes run isolated and report fork_fallback_reason.",
+                            enum=["isolated", "fork"],
                         ),
                         "output_schema": _p(
                             "object",

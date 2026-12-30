@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .method_ctx import bind_module
 from .methods_projects import _TREE_RPC_METHODS, _tree_pool
+
+if TYPE_CHECKING:
+    # bind_module supplies these globals from the owning server at registration.
+    from collections.abc import Callable
+    from contextvars import ContextVar
+
+    _current_runtime_session_record: ContextVar[dict | None]
+    _current_session_steer_authority: Callable[[str], tuple[object | None, dict | None]]
 
 
 def handle_request(req: dict) -> dict | None:
@@ -78,6 +88,12 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
             return _err(req.get("id"), 5035, "backend is retiring; reconnect to continue")
         try:
             ctx = contextvars.copy_context()  # the pool worker must see the bound transport
+            if normalized[1] == "subagent.continue":
+                # Pin the exact record before queueing. A reused id must not grant control to a
+                # delayed call, including one that had no attached record when it arrived.
+                sid = normalized[2].get("session_id")
+                _, record = _current_session_steer_authority(sid if isinstance(sid, str) else "")
+                ctx.run(_current_runtime_session_record.set, record if record is not None else {})
             owner = normalized[2].get("owner")
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])

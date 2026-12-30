@@ -43,6 +43,8 @@ def _validate_batch_tasks(task_list: list[dict[str, Any]]) -> Optional[str]:
     See #81141.
     """
     for i, task in enumerate(task_list):
+        if task.get("mode", "isolated") not in ("isolated", "fork"):
+            return f"Task {i} has invalid 'mode'. Use 'isolated' (default) or 'fork'."
         goal = str(task.get("goal", "")).strip()
         if _PLACEHOLDER_GOAL_RE.match(" ".join(goal.lower().split())):
             return (

@@ -52,6 +52,13 @@ approval:
     second_one: "{count} 秒"
     second_other: "{count} 秒"
 gateway:
+  swarm:
+    status_off: "蜂群模式：已關閉"
+    status_swarm: "蜂群模式：Swarm"
+    status_zerg: "蜂群模式：Zerg"
+    trigger_manual: "手動開啟"
+    trigger_task: "僅本輪"
+    trigger_tool: "工具觸發"
   approval_expired: "⚠️ 批准已逾期（代理不再等待）。請讓代理重試。"
   draining: "⏳ 正在等待 {count} 個活躍代理結束後重新啟動..."
   goal_cleared: "✓ 目標已清除。"

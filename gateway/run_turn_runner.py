@@ -685,6 +685,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.session_usage import idle_usage_publisher  # kept past the turn: keep-alives fire between turns
         agent.prompt_cache_callback = idle_usage_publisher(self._approval_owner, agent) if local_viewer_turn(self) else None
         agent.reasoning_config, agent.service_tier = reasoning_config, turn_route.get("service_tier")
+        from gateway.session_swarm import bind_turn_swarm
+        bind_turn_swarm(runner, ctx, agent, self._approval_owner)
         _load_daybreak = getattr(runner, "_load_daybreak", None)  # absent on minimal test runners
         agent.daybreak = callable(_load_daybreak) and _load_daybreak(ctx.source) is True
         _surface = getattr(runner, "_daybreak_surface", None)  # read by Daybreak delegation routes

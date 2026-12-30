@@ -64,6 +64,9 @@ async def probe():
                 receipt[name] = {'steer': steer.get('result', steer.get('error')),
                                  'stop': stop.get('result', stop.get('error'))}
             receipt['delivered'] = {name: [child.steered, len(child.stopped)] for name, child in children.items()}
+            batch = await rpc(ws, 'subagent.interrupt_all', session_id=sid)
+            receipt['all'] = batch.get('result', batch.get('error'))
+            receipt['stops'] = {name: len(child.stopped) for name, child in children.items()}
             # A child past its final steer drain refuses instead of dropping the text.
             _close_subagent_steering('owned', children['owned'])
             late = await rpc(ws, 'subagent.steer', session_id=sid, subagent_id='owned', text='too late')

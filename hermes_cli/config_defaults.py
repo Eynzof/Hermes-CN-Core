@@ -2698,8 +2698,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    # CN fork: swarm (multi-subagent fan-out, /swarm command).
     "swarm": {
+        "default_mode": "off",
         "enabled": True,
         "max_subagents": 128,
         "initial_burst": 5,

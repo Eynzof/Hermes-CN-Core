@@ -4,7 +4,17 @@ Async projection adapted from JoaoMarcos44's PR #70899; controls reuse the
 existing subagent.steer RPC rather than introducing a second steering runtime.
 """
 
+from typing import TYPE_CHECKING
+
 from .method_ctx import HandlerRegistry, bind_module
+
+if TYPE_CHECKING:  # method_ctx.bind_module supplies these globals on the live server.
+    from . import methods_session, server
+
+    _str_param = methods_session._str_param
+    _current_session_steer_authority = server._current_session_steer_authority
+    _err = server._err
+    _ok = server._ok
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -214,6 +224,17 @@ def _(rid, params):
         except Exception:
             logger.debug("subagent interrupt failed", exc_info=True)
     return _ok(rid, {"found": found, "subagent_id": subagent_id})
+
+
+@method("subagent.interrupt_all")
+def _(rid, params):
+    from agent.interrupt_compat import interrupt_owned_subagents
+
+    session_id = _str_param(params, "session_id")
+    transport, owner = _current_session_steer_authority(session_id)
+    if transport is None or owner is None:
+        return _err(rid, 4001, "session not found or not owned by this transport")
+    return _ok(rid, interrupt_owned_subagents(_owned_subagent_records(session_id, transport, owner)))
 
 
 @method("subagent.tail")

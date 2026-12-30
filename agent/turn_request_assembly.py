@@ -155,8 +155,11 @@ def _inject_system_reminders(agent: Any, api_messages: list, messages: Any, curr
     if not isinstance(target, dict) or target.get("role") != "user":
         return
     base = target.get("content", "")
+    suffix = "\n\n".join(injections)
     if isinstance(base, str):
-        target["content"] = base + "\n\n" + "\n\n".join(injections)
+        target["content"] = base + "\n\n" + suffix
+    elif isinstance(base, list):
+        target["content"] = [*base, {"type": "text", "text": suffix}]
 
 
 def assemble_api_request(

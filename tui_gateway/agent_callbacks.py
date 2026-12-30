@@ -8,8 +8,11 @@ import json
 
 import contextlib
 import threading
+from collections.abc import Callable
 
 from .method_ctx import bind_module
+
+_cwd_info: Callable[[dict, str], dict]  # bound by method_ctx.bind_module
 
 
 # Child-session live mirror: a delegated child's activity reaches the gateway only as
@@ -260,11 +263,7 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> bool:
     _register_session_cwd(session)
     _persist_session_cwd_and_schedule_git_meta(session, resolved)
     try:
-        agent = session.get("agent")
-        info = _session_info(agent, session) if agent is not None else {
-            "cwd": resolved, "branch": git_probe.branch(resolved),
-            "project": _project_info_for_cwd(resolved), "lazy": True,
-            "desktop_contract": DESKTOP_BACKEND_CONTRACT}
+        info = _cwd_info(session, resolved)
         _emit("session.info", sid, info)
     except Exception:
         logger.debug("failed to emit session.info after project workspace move", exc_info=True)

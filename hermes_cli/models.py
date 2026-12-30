@@ -27,7 +27,7 @@ from typing import Any, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import TypeGuard
 
-from agent.proxy_bypass import is_loopback_host
+from agent.proxy_bypass import is_direct_connect_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.urllib_security import open_model_catalog_url as _urlopen_model_catalog_request
@@ -400,7 +400,7 @@ def fetch_nous_recommended_models(
         _nous_recommended_cache[cache_key] = (data, now - age)
         return data
     parts = urllib.parse.urlsplit(base)
-    mirror = [] if is_loopback_host(parts.hostname) else [
+    mirror = [] if is_direct_connect_host(parts.hostname) else [
         (f"{NOUS_RECOMMENDED_MODELS_MIRROR}/{parts.netloc}", min(timeout, _NOUS_MIRROR_TIMEOUT))]
     for origin, origin_timeout in [*mirror, (base, timeout)]:  # the Portal itself when its mirror is missing (404) or failing
         try:

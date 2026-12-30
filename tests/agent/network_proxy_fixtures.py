@@ -39,7 +39,7 @@ def isolate(monkeypatch):
 
 
 @contextmanager
-def listener(status=200, *, socks=False, tls=None, reject_handshake=False):
+def listener(status=200, *, socks=False, tls=None, reject_handshake=False, redirect_to=None):
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -73,6 +73,8 @@ def listener(status=200, *, socks=False, tls=None, reject_handshake=False):
             body = json.dumps({"build_info": "test", "models": [{"name": "test"}],
                                "capabilities": ["thinking"], "data": [{"id": "test"}]}).encode()
             self.send_response(status)
+            if redirect_to:
+                self.send_header("Location", redirect_to)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

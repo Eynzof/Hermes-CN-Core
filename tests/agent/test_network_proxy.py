@@ -277,3 +277,64 @@ def test_managed_ollama_capability_uses_supplied_httpx_transport(monkeypatch):
     monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "http://127.0.0.1:9")
     assert ollama_model_supports_thinking("test", "http://localhost:11434/v1", lambda: "minted")
     assert requests[0].headers["Authorization"] == "Bearer minted"
+
+
+@pytest.mark.parametrize("probe", ["metadata", "client", "unbound"])
+def test_unmanaged_client_accepts_an_injected_transport(monkeypatch, probe):
+    import httpx
+    from agent import model_metadata_http
+    from agent.httpx_clients import build_httpx_client
+
+    original = httpx.Client
+    seen = []
+
+    def reply(request):
+        seen.append((request.url.host, request.headers["Authorization"]))
+        return httpx.Response(200, json={"data": []})
+
+    def client_with_transport(**options):
+        return original(**options, transport=httpx.MockTransport(reply))
+
+    monkeypatch.setattr(httpx, "Client", client_with_transport)
+    url = "http://127.0.0.1:8000/v1/models"
+    headers = {"Authorization": "Bearer local"}
+    if probe == "metadata":
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        assert model_metadata_http.get(url, headers=headers).status_code == 200
+    else:
+        with build_httpx_client(base_url=url if probe == "client" else None) as client:
+            assert client.get(url, headers=headers).status_code == 200
+    assert seen == [("127.0.0.1", "Bearer local")]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_metadata_redirect_reselects_direct_route_and_strips_auth(monkeypatch, managed):
+    from agent import model_metadata_http
+
+    with listener() as (port, local):
+        target = f"http://127.0.0.1:{port}/models"
+        with listener(302, redirect_to=target) as (proxy, proxied):
+            address = f"http://127.0.0.1:{proxy}"
+            if managed:
+                monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+                monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", address)
+            else:
+                monkeypatch.setenv("HTTP_PROXY", address)
+            url = "http://provider.example/models"
+            response = model_metadata_http.get(url, headers={"Authorization": "Bearer test"})
+            assert response.status_code == 200
+            assert [r.status_code for r in response.history] == [302]
+            assert proxied == [(url, "Bearer test")]
+            assert local == [("/models", None)]
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "[::]", "[::ffff:0.0.0.0]", "box.localhost", "localhost."])
+def test_direct_routing_does_not_grant_loopback_trust(monkeypatch, host):
+    from agent.network_proxy import current_policy
+    from agent.proxy_bypass import is_loopback_host, loopback_connect_kwargs
+
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_MODE", "manual")
+    monkeypatch.setenv("HERMES_MANAGED_PROXY_URL", "http://127.0.0.1:9")
+    assert not is_loopback_host(host)
+    assert current_policy().proxy_for(f"http://{host}:8080/v1", model=True) is None
+    assert loopback_connect_kwargs(f"ws://{host}:8080/") == {"proxy": None}

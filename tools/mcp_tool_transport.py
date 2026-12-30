@@ -10,7 +10,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from typing import Dict, Optional, Set
 from utils import normalize_proxy_url
-from agent.proxy_bypass import is_loopback_host, should_bypass_proxy
+from agent.proxy_bypass import is_direct_connect_host, should_bypass_proxy
 from agent import runtime_cwd as _runtime_cwd
 from tools.mcp_tool_errors import _MCP_HTTP_MAX_BODY_BYTES, NonMcpEndpointError, _apply_identity_header, _describe_http_failure, _handshake_answered_with_unsupported_version, _handshake_rejected_as_modern, _is_streamable_http_rejection, _make_http_rejection_recorder, _make_mcp_body_cap_transport, _make_redirect_header_stripper, _resolve_client_cert, _unwrap_exception_group
 from tools.mcp_tool_lifecycle import _filter_mcp_children, _leader_start_time, _orphan_stdio_pid_servers, _orphan_stdio_pids, _stdio_pgids, _stdio_pids, _stdio_starttimes
@@ -59,7 +59,7 @@ def _mcp_proxy_mounts(httpx_mod, url: str, ssl_verify, client_cert, server_name:
     transport and the gateway adapters use (CIDR ranges and ``*.host`` forms the stdlib check
     does not understand) — plus ``urllib.request.proxy_bypass`` for the OS bypass list
     (Windows ``ProxyOverride`` / macOS exceptions). Loopback is never dialed through a proxy
-    (``agent.proxy_bypass.is_loopback_host``), NO_PROXY or not.
+    (``agent.proxy_bypass.is_direct_connect_host``), NO_PROXY or not.
 
     A mount wins over ``transport=`` for the URLs it matches, so each proxy transport is wrapped in
     the same wire-body cap as the direct one. A proxy the installed httpx cannot build (e.g.
@@ -82,7 +82,7 @@ def _mcp_proxy_mounts(httpx_mod, url: str, ssl_verify, client_cert, server_name:
                                      validate=validate, **_present(cert=client_cert))
         return {"all://": _make_mcp_body_cap_transport(httpx_mod, transport)}
     host = urllib.parse.urlsplit(url).hostname or ""
-    if not host or is_loopback_host(host) or should_bypass_proxy(url) or urllib.request.proxy_bypass(host):
+    if not host or is_direct_connect_host(host) or should_bypass_proxy(url) or urllib.request.proxy_bypass(host):
         return None
     proxies = urllib.request.getproxies()
     mounts: dict = {}

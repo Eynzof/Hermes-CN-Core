@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from agent.proxy_bypass import (
-    LOOPBACK_HOSTS, is_local_model_host, is_loopback_host, no_proxy_entries,
+    LOOPBACK_HOSTS, is_local_model_host, is_direct_connect_host, no_proxy_entries,
     should_bypass_proxy, split_host_port,
 )
 from hermes_constants import MANAGED_PROXY_KEYS
@@ -177,7 +177,7 @@ class ProxyPolicy:
 
     def proxy_for(self, url: str, *, model: bool = False) -> str | None:
         host, _ = split_host_port(url)
-        if is_loopback_host(host) or host.endswith(".local") or (model and host and local_model_url(url)):
+        if is_direct_connect_host(host) or host.endswith(".local") or (model and host and local_model_url(url)):
             return None
         if self.invalid:
             raise ProxyConfigurationError("Invalid managed proxy settings")

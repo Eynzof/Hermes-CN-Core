@@ -69,8 +69,14 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def is_loopback_host(host: str | None) -> bool:
-    """True for a host that must always bypass a proxy: ``localhost`` or any loopback IP literal
-    (``127.x.x.x``, ``::1``, ``::ffff:127.0.0.1``)."""
+    """Strict loopback identity, also used for listener and peer trust checks."""
+    host = str(host or "").strip().lower().strip("[]")
+    ip = _ip_or_none(host)
+    return host == "localhost" or (ip is not None and ip.is_loopback)
+
+
+def is_direct_connect_host(host: str | None) -> bool:
+    """Outbound routing only. Wildcard bind addresses must never confer loopback trust."""
     host = str(host or "").strip().lower().rstrip(".").strip("[]")
     ip = _ip_or_none(host)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
@@ -89,7 +95,7 @@ def is_local_model_host(host: str) -> bool:
     # Unqualified hostnames (no dots) are local by definition — Docker Compose service names, /etc/hosts
     # entries, mDNS — as is `*.local` (RFC 6762 mDNS, LAN-only). IPv6 literals have no dots either, so
     # they are excluded here and classified by scope below (a global address is not local).
-    if is_loopback_host(host) or host.endswith((".docker.internal", ".containers.internal", ".lima.internal", ".local")) or (host and "." not in host and ":" not in host):
+    if is_direct_connect_host(host) or host.endswith((".docker.internal", ".containers.internal", ".lima.internal", ".local")) or (host and "." not in host and ":" not in host):
         return True
     try:
         addr = ipaddress.ip_address(host)
@@ -113,14 +119,14 @@ def loopback_connect_kwargs(url: str) -> dict:
     """``websockets.connect`` kwargs for an in-process dial: ``{"proxy": None}`` when ``url``
     targets loopback (skip the library's system-proxy auto-detection), else ``{}`` so remote
     endpoints keep the default proxy behaviour."""
-    return {"proxy": None} if is_loopback_host(split_host_port(url)[0]) else {}
+    return {"proxy": None} if is_direct_connect_host(split_host_port(url)[0]) else {}
 
 
 def loopback_request_kwargs(url: str) -> dict:
     """``requests.get`` kwargs for an in-process HTTP dial (CDP ``/json/version`` discovery /
     readiness): ``{"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False}`` when ``url`` targets loopback so
     ``requests`` skips ``getproxies()`` (env and macOS system proxy), else ``{}``."""
-    return {"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False} if is_loopback_host(split_host_port(url)[0]) else {}
+    return {"proxies": {"http": None, "https": None, "all": None}, "allow_redirects": False} if is_direct_connect_host(split_host_port(url)[0]) else {}
 
 
 def add_loopback_no_proxy(env: dict) -> dict:

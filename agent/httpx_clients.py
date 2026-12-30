@@ -126,13 +126,19 @@ def build_httpx_client(
     if headers is not None:
         kwargs["headers"] = headers
     kwargs["trust_env"] = False
-    if not base_url or managed_launch():
-        kwargs["transport"] = routed_transport(httpx, current_policy(), model=True,
+    # An unbound client needs per-request selection only if there is a
+    # routing decision to make. Leave the default HTTPX transport replaceable
+    # for ordinary clients, including direct local probes.
+    policy = current_policy() if not base_url or managed_launch() else None
+    if policy and (policy.managed or policy.http or policy.https or policy.invalid):
+        kwargs["transport"] = routed_transport(httpx, policy, model=True,
                                                verify=verify, socket_options=socket_options)
-    else:
+    elif socket_options is not None:
         kwargs["transport"] = httpx.HTTPTransport(
             verify=verify, socket_options=socket_options, proxy=proxy_for_base_url(base_url),
         )
+    elif base_url:
+        kwargs["proxy"] = proxy_for_base_url(base_url)
     return httpx.Client(**kwargs)
 
 

@@ -168,7 +168,8 @@ def test_task_dispatch_across_deferred_build_then_refresh(sessions, name):
 
 
 @pytest.mark.parametrize("manual", [True, False])
-def test_isolated_turn_transfers_task_and_preserves_a_later_switch(sessions, monkeypatch, manual):
+@pytest.mark.parametrize("already_emitted", [True, False])
+def test_isolated_turn_transfers_task_and_preserves_a_later_switch(sessions, monkeypatch, manual, already_emitted):
     import json
     import threading
 
@@ -190,6 +191,16 @@ def test_isolated_turn_transfers_task_and_preserves_a_later_switch(sessions, mon
     parent["running"] = True
     if manual:
         call("config.set", session_id="s", key="swarm_mode", value="zerg")
-    server._on_compute_host_turn_done("req", "s", parent, {"type": "turn.end", "session_info_emitted": True})
-    assert parent["swarm_mode"] == ("zerg" if manual else "off")
+    events.clear()
+    child_info = {"swarm_mode": mirror["swarm_mode"], "model": "host-model"}
+    server._on_compute_host_turn_done("req", "s", parent, {
+        "type": "turn.end", "session_info_emitted": already_emitted, "session_info": child_info,
+    })
+    expected = "zerg" if manual else "off"
+    assert parent["swarm_mode"] == expected
     assert not parent.get("swarm_task")
+    assert parent["_metadata_mirror"]["swarm_mode"] == expected
+    assert parent["_metadata_mirror"]["model"] == "host-model"
+    assert child_info["swarm_mode"] == "off"
+    levels = [info["swarm_mode"] for kind, sid, info in events if kind == "session.info" and sid == "s"]
+    assert levels == ([expected] if manual or not already_emitted else [])

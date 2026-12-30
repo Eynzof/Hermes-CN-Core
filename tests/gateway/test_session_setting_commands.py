@@ -230,6 +230,27 @@ def test_swarm_turn_inherits_profile_for_a_model_only_session():
     assert session_swarm_level(state, policy, agent) == agent.swarm_mode.level_name() == 'off'
 
 
+def test_swarm_task_does_not_publish_an_exit_after_the_session_pin_is_removed():
+    from agent.swarm_mode import SwarmLevel, SwarmMode, SwarmTrigger
+    from agent.swarm_reminder import SwarmReminderProvider
+    from gateway.config import Platform
+    from gateway.session_swarm import bind_turn_swarm
+
+    events = []
+    stream = SimpleNamespace(lock=threading.Lock(), publish=lambda *args, **kwargs: events.append(args))
+    live = SimpleNamespace(route='route', event_stream=stream)
+    authority = SimpleNamespace(sessions={'sid': live})
+    mode = SwarmMode(SwarmLevel.SWARM, SwarmTrigger.TASK)
+    state = SimpleNamespace(conversation=SimpleNamespace(swarm_mode=mode))
+    runner = SimpleNamespace(_peek_session_state={'route': state}.get)
+    ctx = SimpleNamespace(session_key='route', source=SimpleNamespace(platform=Platform.LOCAL))
+    agent = SimpleNamespace()
+    bind_turn_swarm(runner, ctx, agent, (authority, 'sid', 1))
+    del state.conversation.swarm_mode
+    SwarmReminderProvider().on_turn_end(agent)
+    assert not mode.is_active and not events
+
+
 def test_swarm_native_session_before_and_after_one_shot(tmp_path):
     out, home, _ = _run(tmp_path, [
         _get('initial', 'swarm_mode'), _set('unknown', 'swarm_mode', 'maybe'), _set('pin', 'swarm', 'on'),

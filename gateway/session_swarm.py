@@ -77,7 +77,8 @@ def bind_turn_swarm(runner, ctx, agent, owner):
                     return
                 agent._swarm_mode_changed = None
                 if (authority.sessions.get(sid) is live and live.event_stream is stream and live.route == route
-                        and peek(route) is state and state.conversation.swarm_mode is mode and not mode.is_active):
+                        and peek(route) is state and getattr(state.conversation, 'swarm_mode', None) is mode
+                        and not mode.is_active):
                     stream.publish(sid, {'swarm_mode': 'off'}, event_type='session.info')
 
         agent._swarm_mode_changed = settled

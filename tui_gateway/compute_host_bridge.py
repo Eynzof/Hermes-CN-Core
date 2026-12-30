@@ -13,6 +13,7 @@ from tui_gateway import user_device_sidecar
 from .method_ctx import HandlerRegistry, bind_module
 
 _session_swarm_setting: Callable[[dict], str | None]  # bound by method_ctx.bind_module
+_session_swarm_level: Callable[[dict], str]
 
 _registry = HandlerRegistry()
 
@@ -320,11 +321,19 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})
+    # A manual switch in the parent can supersede the child's one-shot reset.
+    child_info = frame.get("session_info")
+    correct_swarm = False
+    if isinstance(child_info, dict) and "swarm_mode" in child_info:
+        level = _session_swarm_level(session)
+        if child_info["swarm_mode"] != level:
+            frame = {**frame, "session_info": {**child_info, "swarm_mode": level}}
+            correct_swarm = True
     _apply_compute_host_metadata_mirror(session, frame)
     # Settlement of a turn whose session was closed mid-flight: the real lease was held for it.
     _release_deferred_active_session_lease(session)
-    info = _compute_host_session_info(session)
-    if not frame.get("session_info_emitted"):
+    if correct_swarm or not frame.get("session_info_emitted"):
+        info = _compute_host_session_info(session)
         _emit("session.info", sid, info)
     _drain_queued_prompt(rid, sid, session)
 

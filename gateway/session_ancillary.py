@@ -102,7 +102,7 @@ def _controlled_subagents(connection, ref, params):
 
 async def interrupt_all(connection, ref, params):
     from agent.interrupt_compat import interrupt_owned_subagents
-    if set(params) - {'session_id', 'profile'} or not ref.session_id:
+    if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal('invalid_params')
     records = _controlled_subagents(connection, ref, params)
     return await asyncio.to_thread(interrupt_owned_subagents, records)

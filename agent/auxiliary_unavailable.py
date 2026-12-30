@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from agent.i18n import t
 from hermes_constants import display_hermes_home, get_hermes_home, profile_name_for_home
@@ -24,6 +24,53 @@ logger = logging.getLogger(__name__)
 
 class AuxiliaryClientUnavailable(RuntimeError):
     """No auxiliary client could be built for the task (missing credentials / provider)."""
+
+
+class ResolvedAuxRoute(NamedTuple):
+    client: Any
+    final_model: Optional[str]
+    resolved_provider: str
+    effective_provider: str
+    fallback_label: str = ""
+
+
+def unavailable_client_route(
+    task: Optional[str], provider: str, model: Optional[str], base_url: Optional[str], *,
+    main_runtime: Optional[dict[str, Any]], async_mode: bool,
+) -> Optional[ResolvedAuxRoute]:
+    """Resolve a pre-request failure. A strict pin never becomes an auto selection."""
+    from agent import auxiliary_client as aux
+
+    explicit = (provider or "").strip().lower()
+    vision = task == "vision"
+    allow_main = aux._allow_main_fallback(task)
+    # Text auto resolution has already exhausted the task's chain at this point.
+    if not allow_main and explicit == "auto" and not vision:
+        return None
+    if not allow_main or (not vision and explicit not in {"", "auto", "openrouter", "custom"}):
+        client, resolved, label = aux._try_configured_fallback_chain(
+            task, explicit, reason="provider unavailable")
+        if client is None:
+            if explicit == "auto":
+                return None
+            detail = nous_credential_failure_detail() if explicit == "nous" else None
+            raise AuxiliaryClientUnavailable(detail or missing_provider_credentials_message(explicit))
+        if async_mode:
+            client, resolved = aux._to_async_client(client, resolved or "", is_vision=vision)
+        target = aux._fallback_provider_from_label(label)
+        return ResolvedAuxRoute(client, resolved, target, target, label)
+    if base_url or (vision and explicit == "auto"):
+        return None
+    if vision:
+        logger.warning("Vision provider %s unavailable, falling back to auto vision backends", provider)
+        effective, client, resolved = aux.resolve_vision_provider_client(
+            provider="auto", model=model, async_mode=async_mode, main_runtime=main_runtime)
+        provider = effective or provider
+    else:
+        logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain", task or "call", provider)
+        client, resolved = aux._get_cached_client("auto", async_mode=async_mode, main_runtime=main_runtime, task=task)
+        effective = aux._effective_provider_for_client(client, "auto")
+    return ResolvedAuxRoute(client, resolved, provider, effective, effective) if client is not None else None
 
 
 _lock = threading.Lock()

@@ -81,6 +81,37 @@ def _resolved_model(profile):
         return _get_auxiliary_task_config("side_task").get("model")
 
 
+def test_allow_main_fallback_round_trips_through_dashboard_and_cli(two_profile_homes):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hermes_cli import config
+    from hermes_cli.web_routers import config_env, models
+
+    app = FastAPI()
+    app.include_router(config_env.router)
+    app.include_router(models.router)
+    with TestClient(app) as client:
+        def policies():
+            reply = client.get("/api/model/auxiliary")
+            assert reply.status_code == 200
+            return {row["task"]: row["allow_main_fallback"] for row in reply.json()["tasks"]}
+
+        assert all(policies().values())
+        config.set_config_value("auxiliary.compression.allow_main_fallback", "false")
+        assert policies()["side_task"] is False  # unpinned, inherits compression
+        body = {"config": {"auxiliary": {"alpha_task": {"allow_main_fallback": False}}}}
+        assert client.put("/api/config", json=body).json() == {"ok": True}
+        assert policies()["alpha_task"] is False
+        assert _rows("b")["side_task"]["allow_main_fallback"] is True
+        saved = config.read_raw_config()
+        assert saved["auxiliary"]["alpha_task"]["allow_main_fallback"] is False
+        assert saved["auxiliary"]["compression"]["model"] == "vendor/model-a"
+        saved["auxiliary"]["alpha_task"]["allow_main_fallback"] = True
+        config.atomic_config_write(config.get_config_path(), saved)
+        assert policies()["alpha_task"] is True
+        assert policies()["compression"] is False
+
+
 def test_listing_is_per_profile_and_carries_inheritance(two_profile_homes):
     listing = get_auxiliary_models(profile=None)["tasks"]
     # Built-ins first, in their fixed order and pre-existing shape; plugin rows appended.

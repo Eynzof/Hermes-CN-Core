@@ -257,7 +257,7 @@ def get_recommended_default_model(provider: str = "", profile: Optional[str] = N
 @router.get("/api/model/auxiliary")
 def get_auxiliary_models(profile: Optional[str] = None):
     """Current auxiliary task assignments: ``{"tasks": [{task, provider, model,
-    base_url}, ...], "main": {provider, model}}``. ``profile`` scopes the read —
+    base_url, allow_main_fallback}, ...], "main": {provider, model}}``. ``profile`` scopes the read —
     without it the Models page would show the dashboard profile's pins while
     /api/model/set wrote the selected profile's.
 
@@ -274,8 +274,7 @@ def get_auxiliary_models(profile: Optional[str] = None):
             # Inside the scope on purpose: plugin discovery, the resolver and ``is_local_server``'s
             # provider lookup key on the same context-local home, so profile B's rows are B's.
             plugin_tasks = _plugin_aux_tasks()
-            effective = {entry["key"]: _get_auxiliary_task_config(entry["key"])
-                         for entry in plugin_tasks if entry.get("inherit_from")}
+            effective = {entry["key"]: _get_auxiliary_task_config(entry["key"]) for entry in plugin_tasks}
             aux_cfg = cfg.get("auxiliary", {})
             if not isinstance(aux_cfg, dict):
                 aux_cfg = {}
@@ -287,6 +286,7 @@ def get_auxiliary_models(profile: Optional[str] = None):
                 return {
                     "task": slot, "provider": provider,
                     "model": str(slot_cfg.get("model", "") or ""), "base_url": base_url,
+                    "allow_main_fallback": effective.get(slot, slot_cfg).get("allow_main_fallback") is not False,
                     "reasoning_effort": str(slot_cfg.get("reasoning_effort") or "") or None,
                     # Lets the UI tell a free local/LAN pin from a forgotten paid-provider pin.
                     "local_endpoint": is_local_server(base_url, provider),
@@ -301,7 +301,7 @@ def get_auxiliary_models(profile: Optional[str] = None):
                 "inherit_from": entry.get("inherit_from") or None,
                 **({"effective": {field: str(effective[entry["key"]].get(field) or "")
                                   for field in ("provider", "model", "base_url")}}
-                   if entry["key"] in effective else {}),
+                   if entry.get("inherit_from") else {}),
             } for entry in plugin_tasks)
 
         model, provider = _main_model_fields(cfg.get("model", {}))

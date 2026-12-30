@@ -103,8 +103,9 @@ def build_httpx_client(
     socket_options: Iterable[tuple] | None = None,
     verify=None,
     client_cls=None,
+    async_mode: bool = False,
 ):
-    """Build a sync httpx client using the shared SSL context.
+    """Build a sync or async httpx client using the shared SSL context.
 
     ``socket_options`` is used by the primary chat client to keep TCP
     keepalives.  Supplying a custom transport disables httpx's env-proxy
@@ -132,15 +133,17 @@ def build_httpx_client(
     # for ordinary clients, including direct local probes.
     policy = current_policy() if not base_url or managed_launch() else None
     if policy and (policy.managed or policy.http or policy.https or policy.invalid):
-        kwargs["transport"] = routed_transport(httpx, policy, model=True,
+        kwargs["transport"] = routed_transport(httpx, policy, model=True, async_mode=async_mode,
                                                verify=verify, socket_options=socket_options)
     elif socket_options is not None:
-        kwargs["transport"] = httpx.HTTPTransport(
+        transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
+        kwargs["transport"] = transport_cls(
             verify=verify, socket_options=socket_options, proxy=proxy_for_base_url(base_url),
         )
     elif base_url:
         kwargs["proxy"] = proxy_for_base_url(base_url)
-    return (client_cls or httpx.Client)(**kwargs)
+    factory = client_cls or (httpx.AsyncClient if async_mode else httpx.Client)
+    return factory(**kwargs)
 
 
 def build_openai_http_client():

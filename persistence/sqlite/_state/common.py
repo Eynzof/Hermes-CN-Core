@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from process_identity import persistent_record_pidns_checkable, pid_namespace_id
-from session_rules.previews import strip_ui_workspace_blocks
+from session_rules.previews import visible_preview_text
 from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
 
 
@@ -31,9 +31,19 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _preview_excerpt(raw: str) -> str:
+    """SQLite projection of structured/image rows. Keep one extra character for the ellipsis."""
+    try:
+        visible = visible_preview_text(raw).strip()
+    except (ValueError, RecursionError):
+        return ""  # a malformed imported JSON cell must not break the entire listing
+    # Escaped lone surrogates are valid JSON but cannot cross SQLite's UTF-8 boundary.
+    return visible[:_PREVIEW_MAX_CHARS + 1].encode("utf-8", "replace").decode("utf-8")
+
+
 def _shape_preview(raw: Any) -> str:
     """Turn a ``_preview_raw`` column into the short preview callers show."""
-    text = strip_ui_workspace_blocks(raw).strip()
+    text = visible_preview_text(raw).strip()
     if not text:
         return ""
     text = text.replace("\n", " ").replace("\r", " ")

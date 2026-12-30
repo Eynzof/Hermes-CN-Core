@@ -183,6 +183,13 @@ def declared_conversation_scope(agent: Any) -> Optional[str]:
             logger.debug("declared-scope fork check failed", exc_info=True)
             return None
     source = _agent_source(agent, sid, db, row_source, persistence=store)
+    # A Desktop session starts without a row or with session.create's "gui".
+    # The local peer stamp then writes "local" (gateway.session_a2a.storage_source).
+    # Use its generation from turn one, keeping adopted rows' historical labels.
+    if source == "gui" or (source == "desktop" and not row_source):
+        parts = key.split(":", 4)
+        if len(parts) == 5 and parts[0] == "agent" and parts[2:4] == ["local", "dm"]:
+            source = "local"
     if db is not None:
         try:
             generation = _conversation_generation(key, source, db, persistence=store)

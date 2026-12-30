@@ -326,3 +326,41 @@ def test_fast_version_reports_openai_sdk_from_hpkg_via_pth(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "OpenAI SDK: 2.54.0" in result.stdout, result.stdout
     assert "OpenAI SDK: Not installed" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize(("runtime", "distribution", "expected"), [
+    ("source", "metadata", "2.54.0"),
+    ("frozen", "metadata", "2.54.0"),
+    ("frozen", "module", "2.55.0"),
+    ("meipass", "module", "2.55.0"),
+    ("source", "absent", "Not installed"),
+    ("frozen", "absent", "Not installed"),
+])
+def test_openai_without_source(tmp_path, runtime, distribution, expected):
+    # -I -S keeps the installed SDK and its dist-info out of the test interpreter.
+    if distribution == "metadata":
+        info = tmp_path / "openai-2.54.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text("Metadata-Version: 2.1\nName: openai\nVersion: 2.54.0\n", encoding="utf-8")
+    if distribution in ("module", "metadata"):
+        package = tmp_path / "openai"
+        package.mkdir()
+        (package / "__init__.py").write_text('__version__ = "2.55.0"\n', encoding="utf-8")
+    probe = """
+import sys
+sys.path[:0] = sys.argv[1:3]
+if sys.argv[3] == 'frozen':
+    sys.frozen = True
+if sys.argv[3] == 'meipass':
+    sys._MEIPASS = sys.argv[1]
+from hermes_cli import _startup_fast
+_startup_fast.print_fast_version_info(check_updates=False)
+if sys.argv[4] == 'metadata':
+    assert 'openai' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", probe, str(tmp_path), str(REPO_ROOT), runtime, distribution],
+        capture_output=True, text=True, timeout=30, cwd=tmp_path,
+        env={**os.environ, **_OFFLINE, "HERMES_HOME": str(tmp_path / "home")}, check=False)
+    assert result.returncode == 0, result.stderr
+    assert f"OpenAI SDK: {expected}" in result.stdout.splitlines()

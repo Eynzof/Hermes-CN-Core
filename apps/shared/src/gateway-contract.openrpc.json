@@ -28207,6 +28207,56 @@
             ],
             "default": null,
             "title": "Reasoning Efforts"
+          },
+          "supports_tools": {
+            "default": false,
+            "title": "Supports Tools",
+            "type": "boolean"
+          },
+          "supports_vision": {
+            "default": false,
+            "title": "Supports Vision",
+            "type": "boolean"
+          },
+          "supports_pdf": {
+            "default": false,
+            "title": "Supports Pdf",
+            "type": "boolean"
+          },
+          "supports_audio": {
+            "default": false,
+            "title": "Supports Audio",
+            "type": "boolean"
+          },
+          "supports_video": {
+            "default": false,
+            "title": "Supports Video",
+            "type": "boolean"
+          },
+          "supports_reasoning": {
+            "default": false,
+            "title": "Supports Reasoning",
+            "type": "boolean"
+          },
+          "supports_reasoning_control": {
+            "default": false,
+            "title": "Supports Reasoning Control",
+            "type": "boolean"
+          },
+          "open_weights": {
+            "default": false,
+            "title": "Open Weights",
+            "type": "boolean"
+          },
+          "max_output_tokens": {
+            "default": 0,
+            "title": "Max Output Tokens",
+            "type": "integer"
+          },
+          "model_family": {
+            "default": "",
+            "title": "Model Family",
+            "type": "string"
           }
         },
         "required": [

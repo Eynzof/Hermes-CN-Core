@@ -13,7 +13,7 @@ import pytest
 
 
 @pytest.mark.parametrize(
-    "url, trusts_env",
+    "url, uses_proxy",
     [
         ("http://127.0.0.1:8080/v1/models", False),
         ("http://localhost:11434/v1/models", False),
@@ -21,13 +21,28 @@ import pytest
         ("https://api.example.com/v1/models", True),
     ],
 )
-def test_local_endpoint_probes_bypass_env_proxy(url, trusts_env, monkeypatch):
+@pytest.mark.asyncio
+async def test_local_endpoint_probes_bypass_env_proxy(url, uses_proxy, monkeypatch):
+    import httpx
     from hermes_cli.web_routers.config_env import _endpoint_probe_client
+    from tests.agent.network_proxy_fixtures import isolate
 
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
-    client = _endpoint_probe_client(url, 1.0)
-    assert client.trust_env is trusts_env
+    isolate(monkeypatch)
+    proxy = "http://127.0.0.1:1"
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("HTTP_PROXY", proxy)
+    requests = []
+
+    def transport(*, proxy=None, **kwargs):
+        def handle(request):
+            requests.append(proxy)
+            return httpx.Response(200)
+        return httpx.MockTransport(handle)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", transport)
+    async with _endpoint_probe_client(url, 1.0) as client:
+        await client.get(url)
+    assert requests == [proxy if uses_proxy else None]
 
 
 def test_openai_base_url_probe_names_the_http_status_instead_of_no_models(monkeypatch):

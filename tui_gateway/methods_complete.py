@@ -522,6 +522,8 @@ def _fetch_provider_model_ids(
     """
     import time
     import httpx
+    from agent.httpx_clients import build_httpx_client
+    from agent.network_proxy import ProxyConfigurationError
 
     if api_mode == "anthropic_messages":
         candidates = _build_anthropic_probe_url_candidates(base_url)
@@ -542,7 +544,8 @@ def _fetch_provider_model_ids(
     for url in candidates:
         try:
             start = time.monotonic()
-            resp = httpx.get(url, headers=headers, timeout=timeout_s)
+            with build_httpx_client(timeout=timeout_s) as client:
+                resp = client.get(url, headers=headers)
             latency_ms = int((time.monotonic() - start) * 1000)
 
             if resp.status_code == 200:
@@ -588,7 +591,7 @@ def _fetch_provider_model_ids(
                 "error": f"timed out after {timeout_ms}ms",
                 "error_kind": "timeout",
             }
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, ProxyConfigurationError) as e:
             last_error = str(e) or "network error"
 
     return {

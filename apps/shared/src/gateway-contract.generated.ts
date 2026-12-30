@@ -1421,6 +1421,16 @@ export interface ModelCapabilities {
   reasoning: boolean
   can_disable_reasoning?: boolean | null
   reasoning_efforts?: string[] | null
+  supports_tools?: boolean
+  supports_vision?: boolean
+  supports_pdf?: boolean
+  supports_audio?: boolean
+  supports_video?: boolean
+  supports_reasoning?: boolean
+  supports_reasoning_control?: boolean
+  open_weights?: boolean
+  max_output_tokens?: number
+  model_family?: string
 }
 /** ``hermes_cli/inventory.py::_apply_pricing`` — formatted $/Mtok strings (``""`` unknown, ``"free"``); the sale fields are Nous Portal-only. */
 export interface ModelPricing {

@@ -39,7 +39,7 @@ def isolate(monkeypatch):
 
 
 @contextmanager
-def listener(status=200, *, socks=False, tls=None, reject_handshake=False, redirect_to=None):
+def listener(status=200, *, socks=False, tls=None, reject_handshake=False, redirect_to=None, ipv6=False):
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -81,15 +81,18 @@ def listener(status=200, *, socks=False, tls=None, reject_handshake=False, redir
 
         do_CONNECT = do_POST = do_GET
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ipv6 else socket.AF_INET
+
+    with Server(("::1" if ipv6 else "127.0.0.1", 0), Handler) as server:
         if tls is not None:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-        _PORTS.add(server.server_address)
+        _PORTS.add(server.server_address[:2])
         thread.start()
         try:
             yield server.server_port, hits
         finally:
-            _PORTS.discard(server.server_address)
+            _PORTS.discard(server.server_address[:2])
             server.shutdown()
             thread.join(3)

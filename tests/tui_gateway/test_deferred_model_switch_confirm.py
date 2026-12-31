@@ -81,6 +81,10 @@ class TestGuardedPickAsksBeforeStashing:
             "dropped a turn later with no way to consent"
         )
         assert result["confirm_message"].strip()
+        assert result["warning"] == result["confirm_message"]
+        [warning] = result["confirm_warnings"]
+        assert warning["kind"] == "data_policy"
+        assert warning["details"]["policy_kind"] == "meta_contributor"
         assert result["deferred"] is False
 
     def test_leaves_the_session_untouched(self, running_session):
@@ -171,6 +175,7 @@ class TestLargeContextPickAsksBeforeStashing:
             "ask: the pick became an error toast and was dropped"
         )
         assert "LARGE CONTEXT MODEL SWITCH" in result["confirm_message"]
+        assert result["confirm_warnings"][0]["details"] == {"context_tokens": threshold, "threshold": threshold}
         assert result["deferred"] is False
         assert "pending_model_switch" not in running_session
 
@@ -205,6 +210,22 @@ class TestLargeContextPickAsksBeforeStashing:
         assert result["deferred"] is True
         assert result["confirm_required"] is False
         assert running_session["pending_model_switch"]["raw"] == UNGUARDED_MODEL
+
+def test_live_pick_keeps_preflight_message_and_each_guard(monkeypatch, threshold):
+    from hermes_cli.model_switch import ModelSwitchResult
+
+    session = _session()
+    _live_agent(session, threshold)
+    monkeypatch.setitem(server._sessions, "sid", session)
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **kw: ModelSwitchResult(
+        success=True, new_model=GUARDED_MODEL, target_provider="custom", warning_message="preflight"))
+    result = _config_set_model(GUARDED_MODEL)["result"]
+    assert result["confirm_required"] is True
+    policy, context = result["confirm_warnings"]
+    assert policy["kind"] == "data_policy" and policy["details"]["policy_kind"] == "meta_contributor"
+    assert context["kind"] == "context_cache" and context["details"]["context_tokens"] == threshold
+    assert result["warning"] == result["confirm_message"] == f"{policy['message']}\n\n{context['message']}\n\npreflight"
+
 
 def test_bare_pick_is_guarded_against_the_live_provider(running_session, monkeypatch):
     """A pick without --provider resolves against the live provider at turn start, so a
@@ -313,6 +334,7 @@ def test_busy_switch_selection_guard_never_fetches_pricing_on_cold_cache(
     assert expensive["confirm_required"] is True
     assert expensive["deferred"] is False
     assert "EXPENSIVE MODEL WARNING" in expensive["confirm_message"]
+    assert expensive["confirm_warnings"][0]["details"]["suggested_model"] == "openai/gpt-5.5"
     assert http_calls == []
 
     # Data-policy tier still prompts offline with 0 HTTP calls.

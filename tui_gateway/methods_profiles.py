@@ -403,13 +403,16 @@ def _(rid, params: dict) -> dict:
         write_meta = _lazy("hermes_cli.profiles", "write_profile_meta")
         applied["description"] = _best_effort(lambda: write_meta(
             profile_dir, description=params["description"].strip(), description_auto=False))
-    confirm_message = _configure_model(profile_dir, params, applied)
+    warning = _configure_model(profile_dir, params, applied)
     if any(isinstance(params.get(k), list) for k in ("disabled_skills", "enabled_toolsets", "enabled_mcp_servers")):
         _configure_cfg_sections(profile_dir, params, applied)
     # confirm_* is the shape config.set returns, so clients reuse one confirm handler.
-    return _ok(rid, {"ok": all(applied.values()) if applied else True, "applied": applied,
-                     **({"confirm_required": True, "confirm_message": confirm_message}
-                        if confirm_message is not None else {})})
+    result = {"ok": all(applied.values()) if applied else True, "applied": applied}
+    if warning is not None:
+        from hermes_cli.model_selection_guards import confirmation_warnings
+        result.update(confirm_required=True, confirm_message=warning.message,
+                      confirm_warnings=confirmation_warnings(warning))
+    return _ok(rid, result)
 
 
 @_profile_handler("profiles.set_asset", 5065)
@@ -582,12 +585,12 @@ def _profile_group_selection_context(profile_dir, target_model):
 
 
 def _configure_model(profile_dir, params, applied):
-    """Apply a ``model`` + ``provider`` pin, or return a confirm message and write NOTHING (client
+    """Apply a ``model`` + ``provider`` pin, or return a selection warning and write NOTHING (client
     resends with ``confirm_expensive_model``). A failing guard = no warning (as _apply_model_switch)."""
     model, provider = _model_provider_params(params)
     if not (model and provider):
         return None
-    confirm_message = None
+    warning = None
     # #95293 remainder: this is the Bots editor's model-switch path, and it used to write guarded
     # (data-policy / expensive) models silently — the ONE surface that bypassed the selection guard every
     # other switch path enforces. Same handshake contract as ``config.set model``: without
@@ -599,16 +602,10 @@ def _configure_model(profile_dir, params, applied):
         warn = _lazy("hermes_cli.model_selection_guards", "combined_selection_warning")
         context = _try(lambda: _profile_group_selection_context(profile_dir, model), None)
         with _hermes_home_scope(profile_dir):
-            confirm_message = _try(
-                lambda: getattr(
-                    warn(model, provider=provider, selection_context=context, allow_network=False),
-                    "message", None,
-                ),
-                None,
-            )
-    if confirm_message is None:
+            warning = _try(lambda: warn(model, provider=provider, selection_context=context, allow_network=False), None)
+    if warning is None:
         applied["model"] = _best_effort(lambda: _pin_profile_model(profile_dir, provider, model))
-    return confirm_message
+    return warning
 
 
 def _clean_names(values) -> set:

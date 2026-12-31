@@ -124,4 +124,9 @@ async def test_selection_guard_refusal_still_enforces_expensive_and_large_contex
     assert refusal["confirm_required"] is True
     kinds = {w["kind"] for w in refusal["warnings"]}
     assert {"cost", "context_cache"} <= kinds
+    details = {w["kind"]: w["details"] for w in refusal["warnings"]}
+    assert details["cost"]["input_cost_per_million"] == "50.00"
+    assert details["cost"]["output_cost_per_million"] == "200.00"
+    assert details["context_cache"] == {"context_tokens": 250_010, "threshold": 1000}
+    assert refusal["confirm_message"] == "\n\n".join(w["message"] for w in refusal["warnings"])
     assert "LARGE CONTEXT" in refusal["confirm_message"]

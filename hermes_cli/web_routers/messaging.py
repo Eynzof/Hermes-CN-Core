@@ -1362,9 +1362,11 @@ def _messaging_platform_posture(
         return _gate_env(name)
 
     if allow_all_env and gate_env(allow_all_env).lower() in ("true", "1", "yes"):
-        return {"posture": "open", "message": f"{entry['name']} is open: {allow_all_env} is set."}
+        return {"posture": "open", "message": f"{entry['name']} is open: {allow_all_env} is set.",
+                "detail": {"env_var": allow_all_env}}
     if gate_env("GATEWAY_ALLOW_ALL_USERS").lower() in ("true", "1", "yes"):
-        return {"posture": "open", "message": "Gateway is open: GATEWAY_ALLOW_ALL_USERS is set."}
+        return {"posture": "open", "message": "Gateway is open: GATEWAY_ALLOW_ALL_USERS is set.",
+                "detail": {"env_var": "GATEWAY_ALLOW_ALL_USERS"}}
 
     allowlists = {
         allowed_env: gate_env(allowed_env),
@@ -1378,10 +1380,12 @@ def _messaging_platform_posture(
             return {
                 "posture": "allowlist",
                 "message": f"Connected. {n} user{'s' if n != 1 else ''} allowlisted via {env_name}.",
+                "detail": {"env_var": env_name, "count": n},
             }
 
     if _platform_dm_policy(platform_id) == "allowlist":
-        return {"posture": "allowlist", "message": "Connected. Access restricted by the configured allow_from policy."}
+        return {"posture": "allowlist", "message": "Connected. Access restricted by the configured allow_from policy.",
+                "detail": {"policy": "allow_from"}}
 
     # Pairing grants: the profile's approved users (the gateway honors the store as a
     # union with any allowlist, gateway/authz_mixin.py `_pairing_store_for`).
@@ -1396,6 +1400,7 @@ def _messaging_platform_posture(
         return {
             "posture": "pairing",
             "message": f"Connected. {approved} user{'s' if approved != 1 else ''} paired.",
+            "detail": {"approved_count": approved, "pending_count": pending},
         }
 
     base = (
@@ -1404,7 +1409,8 @@ def _messaging_platform_posture(
     )
     if pending:
         base += f" {pending} pairing request{'s' if pending != 1 else ''} pending approval."
-    return {"posture": "deny_all", "message": base}
+    return {"posture": "deny_all", "message": base,
+            "detail": {"allowed_env": allowed_env, "pending_count": pending}}
 
 
 @router.post("/api/messaging/platforms/{platform_id}/test")
@@ -1424,28 +1430,28 @@ async def test_messaging_platform(platform_id: str, profile: Optional[str] = Non
 
     entry, payload, posture = await asyncio.to_thread(_run)
 
-    def result(ok: bool, message: str) -> dict[str, Any]:
-        return {"ok": ok, "state": payload["state"], "message": message}
+    def result(reason_code: str, message: str, **extra: Any) -> dict[str, Any]:
+        # [CN-fork] P-231: connection success is independent of who may send messages.
+        return {"ok": reason_code == "connected", "state": payload["state"], "message": message,
+                "reason_code": reason_code, **extra}
 
     if not payload["enabled"]:
-        return result(False, f"{entry['name']} is disabled. Enable it, then restart the gateway.")
+        return result("disabled", f"{entry['name']} is disabled. Enable it, then restart the gateway.")
     if not payload["configured"]:
         missing = [field["key"] for field in payload["env_vars"] if field["required"] and not field["is_set"]]
-        return result(False, f"Missing required setup: {', '.join(missing)}" if missing else "Platform setup is incomplete.")
+        message = f"Missing required setup: {', '.join(missing)}" if missing else "Platform setup is incomplete."
+        return result("incomplete_setup", message, missing_env_vars=missing)
     if not payload["gateway_running"]:
-        return result(False, "Gateway is not running. Restart the gateway to connect this platform.")
+        return result("gateway_not_running", "Gateway is not running. Restart the gateway to connect this platform.")
     if payload["state"] == "connected":
         # Non-breaking extension (#66030): keep ok=True (the connection is genuinely up)
         # but surface the platform's auth posture so the UI can render yellow on
         # connected-but-unreachable, and say exactly what to configure.
         if posture is None:
-            return result(True, f"{entry['name']} is connected.")
-        return {
-            "ok": True,
-            "state": payload["state"],
-            "message": posture["message"],
-            "auth_posture": posture["posture"],
-        }
+            return result("connected", f"{entry['name']} is connected.")
+        return result("connected", posture["message"], auth_posture=posture["posture"],
+                      auth_posture_detail=posture["detail"])
     if payload.get("error_message"):
-        return result(False, payload["error_message"])
-    return result(False, "Setup looks complete, but the gateway has not reported a connection yet. Restart the gateway.")
+        return result("platform_error", payload["error_message"])
+    return result("awaiting_connection",
+                  "Setup looks complete, but the gateway has not reported a connection yet. Restart the gateway.")

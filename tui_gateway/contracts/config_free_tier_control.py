@@ -79,6 +79,17 @@ class ConfigSetParams(ProfileParams):
     confirm_expensive_model: bool = False
 
 
+class ModelSelectionWarning(Result):
+    """[CN-fork] P-231: one guard in prompt order. Details depend on the guard kind."""
+
+    kind: str
+    title: str
+    message: str
+    model: str
+    provider: str
+    details: dict[str, JsonValue]
+
+
 class ConfigSetResult(Result):
     """``{key, value}`` plus the setter's extras: model switches add ``warning`` /
     ``confirm_required`` / ``confirm_message`` / ``scope`` / ``deferred``; ``focus`` adds
@@ -90,6 +101,7 @@ class ConfigSetResult(Result):
     warning: str | None = None
     confirm_required: bool | None = None
     confirm_message: str | None = None
+    confirm_warnings: list[ModelSelectionWarning] | None = None
     scope: str | None = None
     deferred: bool | None = None
     tool_progress: str | None = None

@@ -1,0 +1,72 @@
+# [CN-fork] P-231. Partial Simplified Chinese catalog, below user and plugin overrides.
+gateway:
+  errors:
+    no_credentials: "⚠️ 尚未配置可用的 AI 模型凭据，这条消息未被处理。请先登录模型服务或配置 API Key，也可以用 /model 切换模型。"
+    context_overflow: "⚠️ 这段对话的上下文已超出模型的长度限制。请用 /compress 压缩对话历史，或用 /new 开始新对话。"
+    auth_failed: "⚠️ AI 模型服务验证身份失败。请检查当前服务的 API Key，或重新登录后再试。"
+    history_unavailable: "⚠️ 暂时无法读取这段对话的历史记录，这条消息未被处理。请稍后重新发送。只有确定要重新开始时，才使用 /reset。"
+    connection_interrupted: "⚠️ 请求过程中，与 AI 模型服务的连接中断了。请用 /retry 重试。如果问题反复出现，请检查网络和模型服务状态。"
+    unreachable: "⚠️ 暂时无法连接 AI 模型服务。请稍后用 /retry 重试。如果仍然无法连接，请检查服务地址是否正确、服务是否已启动。"
+    connection_unknown: "⚠️ 未能连接到 AI 模型服务，原因暂时不明。请用 /retry 重试。如果问题持续，请检查网络和模型服务设置。"
+    provider_kept_failing: "⚠️ AI 模型服务连续多次请求失败。请稍后用 /retry 重试，或用 /model 切换模型。"
+    generic_failed: "⚠️ 这次回复未能完成。请用 /retry 重试，或用 /new 开始新对话。"
+    generic_failed_with_hint: |-
+      ⚠️ 这次回复未能完成。{hint}
+      请用 /retry 重试，或用 /new 开始新对话。
+    hint_auth: " 模型服务的登录可能已过期，或 API Key 有误。请检查 API Key 或重新登录。使用终端时可运行 `{relogin}`。"
+    launch_credentials_unavailable: "⚠️ 这段对话开始时使用的 API Key 已不可用{detail}。对话不会自动切换 API Key，使用 /retry 也无法恢复。请用 /new 开始新对话，使用当前的 API Key。"
+    cron_session_read_only: "⚠️ 这段对话仅用于运行定时任务，未处理你的消息。请新建对话后重新发送。"
+    workspace_unavailable: "⚠️ 这段对话的工作目录已不存在（{path}），未处理你的消息。请重新创建该目录，或在桌面端将对话移到其他项目后重新发送。"
+    workspace_recreated: "⚠️ 原工作树已不存在，Hermes 已在 {path} 为这段对话新建工作树。新工作树不包含原来未提交的更改。"
+  profile:
+    header: "👤 **档案：** `{profile}`"
+    plain: |-
+      档案：{profile}
+      主目录：{home}
+  model:
+    context_label: "上下文：{tokens} Token"
+    max_output_label: "最大输出：{tokens} Token"
+  context:
+    window: "上下文窗口：{total} Token"
+    headroom: "剩余空间：{headroom} Token"
+    estimated: "估算上下文：约 {count} Token，共 {messages} 条消息"
+    category_row: "{glyph} {label} 约 {tokens} Token，约占 {pct}%"
+    toolset_row: "  {toolset} {count} 个工具，约 {tokens} Token"
+    skill_row: "  {name} 索引约 {index_tokens} Token，SKILL.md {md_tokens} Token"
+    window_line: "上下文窗口：{mark}{used} / {max} Token（{mark}{pct}%）"
+  status:
+    context_used: "**上下文：** 约 {used} Token"
+    tokens: "**累计计费 Token：** {tokens} _（当前上下文用量请用 `/context` 查看）_"
+  usage:
+    header_session: "📊 **本次对话的 Token 用量**"
+    label_input_tokens: "输入 Token：{count}"
+    label_cache_read: "缓存读取 Token：{count}"
+    label_cache_write: "缓存写入 Token：{count}"
+    label_output_tokens: "输出 Token：{count}"
+    label_estimated_context: "估算上下文：约 {count} Token"
+  session:
+    info_context: "◆ 上下文：{tokens} Token（{source}）"
+  reload_mcp:
+    confirm_prompt: |-
+      ⚠️ **确认 /reload mcp**
+
+      重新加载 MCP 服务会重建本次对话的工具集，并**使模型服务的提示词缓存失效**。下一条消息会重新发送全部输入 Token。对话很长或模型推理强度较高时，费用可能较高。
+
+      • **批准一次** — 立即重新加载
+      • **始终批准** — 立即重新加载，以后不再询问
+      • **取消** — 保留当前 MCP 工具
+
+      _也可以回复 `/approve`、`/always` 或 `/cancel`。_
+cli:
+  commands:
+    profile:
+      profile: "档案：{profile}"
+    import:
+      imported: "✓ 已将档案“{name}”导入 {path}"
+slash:
+  profile:
+    description: "显示当前档案名称和主目录"
+  kanban:
+    description: "跨档案协作看板（任务、链接、评论）"
+  backup:
+    description: "状态快照和可分享的档案归档（snapshot、export、import）"

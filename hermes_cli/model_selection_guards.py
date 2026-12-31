@@ -6,8 +6,8 @@ tests and mock patch points remain valid; this module only aggregates them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
 
 from agent.models_dev import ModelInfo
 
@@ -21,6 +21,23 @@ class SelectionWarning:
     model: str
     provider: str
     message: str
+    details: dict[str, Any] = field(default_factory=dict, hash=False)
+    warnings: tuple[SelectionWarning, ...] = ()
+
+
+def warning_to_wire_dict(warning: SelectionWarning) -> dict[str, Any]:
+    """[CN-fork] P-231: expose only renderable fields, never the guard's inputs or credentials."""
+    return {
+        "kind": warning.kind, "title": warning.title, "message": warning.message,
+        "model": warning.model, "provider": warning.provider, "details": dict(warning.details),
+    }
+
+
+def confirmation_warnings(warning: SelectionWarning) -> list[dict[str, Any]]:
+    """Keep the prompt's order without asking a guard (or a pricing source) twice."""
+    if not isinstance(warning, SelectionWarning):  # legacy message-only payloads
+        return []
+    return [warning_to_wire_dict(item) for item in warning.warnings or (warning,)]
 
 
 @dataclass(frozen=True)
@@ -53,35 +70,52 @@ def selection_context_for_agent(agent: object) -> Optional[SelectionContext]:
     return SelectionContext(context_tokens=tokens, current_model=getattr(agent, "model", "") or None)
 
 
-def _wrap(kind: str, title: str, warning, model_name: str, provider: Optional[str]):
+def _wrap(kind: str, title: str, warning, model_name: str, provider: Optional[str], **details: Any):
     """Lift a raw guard payload into a :class:`SelectionWarning` (None passes through). Duck-typed:
     payloads may carry only ``.message``."""
     if warning is None:
         return None
     return SelectionWarning(
         kind=kind, title=title, model=getattr(warning, "model", model_name),
-        provider=getattr(warning, "provider", provider or ""), message=warning.message)
+        provider=getattr(warning, "provider", provider or ""), message=warning.message, details=details)
 
 
 def _cost_guard(
     model_name: str, provider: Optional[str], base_url: Optional[str], api_key: Optional[str],
     model_info: Optional[ModelInfo], ctx: Optional[SelectionContext] = None, *,
     allow_network: bool = True) -> Optional[SelectionWarning]:
-    from hermes_cli.model_cost_guard import expensive_model_warning
+    from hermes_cli.model_cost_guard import (
+        GPT55_PRO_OPENROUTER_ID, INPUT_COST_WARNING_THRESHOLD, OUTPUT_COST_WARNING_THRESHOLD,
+        expensive_model_warning,
+    )
 
     warning = expensive_model_warning(
         model_name, provider=provider, base_url=base_url, api_key=api_key, model_info=model_info,
         allow_network=allow_network)
-    return _wrap("cost", "Expensive Model Warning", warning, model_name, provider)
+    if warning is None:
+        return None
+    input_cost = getattr(warning, "input_cost_per_million", None)
+    output_cost = getattr(warning, "output_cost_per_million", None)
+    details = {
+        "input_cost_per_million": f"{input_cost:.2f}" if input_cost is not None else None,
+        "output_cost_per_million": f"{output_cost:.2f}" if output_cost is not None else None,
+        "input_threshold": str(INPUT_COST_WARNING_THRESHOLD),
+        "output_threshold": str(OUTPUT_COST_WARNING_THRESHOLD),
+        "source": getattr(warning, "source", "unknown"),
+    }
+    if model_name.strip().lower() == GPT55_PRO_OPENROUTER_ID:
+        details["suggested_model"] = "openai/gpt-5.5"
+    return _wrap("cost", "Expensive Model Warning", warning, model_name, provider, **details)
 
 
 def _data_policy_guard(
     model_name: str, provider: Optional[str], base_url: Optional[str], api_key: Optional[str],
     model_info: Optional[ModelInfo], ctx: Optional[SelectionContext] = None) -> Optional[SelectionWarning]:
-    from hermes_cli.model_data_policy_guard import data_training_warning
+    from hermes_cli.model_data_policy_guard import META_CONTRIBUTOR_DOCS_URL, data_training_warning
 
     warning = data_training_warning(model_name, provider=provider, base_url=base_url)
-    return _wrap("data_policy", "Data-Training Tier Warning", warning, model_name, provider)
+    return _wrap("data_policy", "Data-Training Tier Warning", warning, model_name, provider,
+                 policy_kind="meta_contributor", docs_url=META_CONTRIBUTOR_DOCS_URL)
 
 
 # Context-token threshold above which a mid-session switch asks for confirmation: providers key
@@ -130,7 +164,8 @@ def _context_cache_guard(
         "Confirm only if you intend to switch now."])
     return SelectionWarning(
         kind="context_cache", title="Large Context Switch Warning", model=target,
-        provider=(provider or "").strip(), message=message)
+        provider=(provider or "").strip(), message=message,
+        details={"context_tokens": tokens, "threshold": threshold})
 
 
 # Registry, evaluated in order. Add new guard classes here — never at the
@@ -190,4 +225,4 @@ def combined_selection_warning(
         return warnings[0]
     return SelectionWarning(
         kind="multiple", title="Model Selection Warning", model=warnings[0].model,
-        provider=warnings[0].provider, message=combined_message(warnings))
+        provider=warnings[0].provider, message=combined_message(warnings), warnings=tuple(warnings))

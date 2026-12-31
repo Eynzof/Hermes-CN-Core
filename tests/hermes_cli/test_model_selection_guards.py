@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 from hermes_cli.model_selection_guards import (
+    SelectionContext,
     SelectionWarning,
     combined_selection_warning,
     selection_warnings,
@@ -21,6 +22,9 @@ def test_data_policy_guard_fires_through_registry():
     assert "data_policy" in kinds
     w = next(w for w in warnings if w.kind == "data_policy")
     assert "train" in w.message.lower()
+    assert w.details["policy_kind"] == "meta_contributor"
+    assert w.details["docs_url"] == "https://dev.meta.ai/docs/pricing-rate-limits/"
+    assert w.details["docs_url"] in w.message
 
 
 def test_include_kinds_filters_guards():
@@ -63,6 +67,7 @@ def test_combined_selection_warning_merges_multiple():
     assert merged.kind == "multiple"
     assert "COST BLOCK" in merged.message
     assert "POLICY BLOCK" in merged.message
+    assert merged.warnings == (cost, policy)
 
 
 def test_misbehaving_guard_never_breaks_selection():
@@ -92,7 +97,34 @@ def test_cost_guard_still_fires_through_registry():
     warnings = selection_warnings(
         "pricey/model", provider="anthropic", model_info=info
     )
-    assert any(w.kind == "cost" for w in warnings)
+    from hermes_cli.model_cost_guard import INPUT_COST_WARNING_THRESHOLD, OUTPUT_COST_WARNING_THRESHOLD
+    from hermes_cli.model_selection_guards import warning_to_wire_dict
+
+    cost = next(w for w in warnings if w.kind == "cost")
+    data = warning_to_wire_dict(cost)
+    assert data["message"] == cost.message
+    assert data["details"] == {
+        "input_cost_per_million": "50.00", "output_cost_per_million": "200.00",
+        "input_threshold": str(INPUT_COST_WARNING_THRESHOLD),
+        "output_threshold": str(OUTPUT_COST_WARNING_THRESHOLD),
+        "source": "models.dev",
+    }
+
+
+def test_offline_warning_distinguishes_unknown_prices_from_free(monkeypatch):
+    monkeypatch.setattr("hermes_cli.model_selection_guards._context_cache_threshold", lambda: 1000)
+    warning = combined_selection_warning(
+        "openai/gpt-5.5-pro", provider="custom", allow_network=False,
+        selection_context=SelectionContext(context_tokens=2345, current_model="old"),
+    )
+    assert warning.kind == "multiple"
+    cost, context = warning.warnings
+    assert cost.details["suggested_model"] == "openai/gpt-5.5"
+    assert cost.details["input_cost_per_million"] is None
+    assert cost.details["output_cost_per_million"] is None
+    assert cost.details["source"] == "unknown"
+    assert context.details == {"context_tokens": 2345, "threshold": 1000}
+    assert warning.message == f"{cost.message}\n\n{context.message}"
 
 
 def test_offline_switch_surfaces_still_run_the_cost_guard():

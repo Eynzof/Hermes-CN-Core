@@ -17,7 +17,7 @@ from hermes_cli.profile_provision import ProfileCreateReceipt
 
 from .base import JsonValue, Params, Result, WireEnum
 from .common import OpenModel, ProfileParams, SessionParams, SubagentStatus
-from .config_free_tier_control import ModelOptionProvider
+from .config_free_tier_control import ModelOptionProvider, ModelSelectionWarning
 from .registry import method
 
 # ── completions / paste / model keys (methods_complete) ───────────────────────────────────────
@@ -320,6 +320,7 @@ class ProfilesConfigureResult(Result):
     applied: ProfilesConfigureApplied
     confirm_required: bool | None = None
     confirm_message: str | None = None
+    confirm_warnings: list[ModelSelectionWarning] | None = None
 
 
 method("profiles.configure", params=ProfilesConfigureParams, result=ProfilesConfigureResult,

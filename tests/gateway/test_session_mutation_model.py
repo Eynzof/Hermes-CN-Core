@@ -673,6 +673,8 @@ async def test_guarded_model_target_commits_only_with_its_confirmation_token(tmp
         before = state()
         refused, _ = await mutate({'model': 'pricey'})
         assert refused['status'] == 'confirmation_required' and 'pricey IS EXPENSIVE' in refused['confirm_message']
+        cost = next(w for w in refused['warnings'] if w['kind'] == 'cost')
+        assert cost['message'] == refused['confirm_message'] and cost['details']['source'] == 'test'
         # [CN-fork] P-209: the refusal names the active selection, never the guarded target.
         assert refused['model'] == refused['route']['model'] == before[2] == 'frozen'
         wrong, _ = await mutate({'model': 'pricey', 'confirm': '0' * 64})
@@ -735,6 +737,8 @@ async def test_large_context_guard_reads_the_persisted_anchor_with_no_resident_a
         result = response['result']
         assert result['status'] == 'confirmation_required', result
         assert 'LARGE CONTEXT' in result['confirm_message']
+        context = next(w for w in result['warnings'] if w['kind'] == 'context_cache')
+        assert context['details']['context_tokens'] == 250_010
         assert session_row(db, ref.session_id)['model'] == snap['model']
     finally:
         await owner.close()

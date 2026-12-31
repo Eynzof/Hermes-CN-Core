@@ -155,6 +155,32 @@ _CONTROL_WRAPPERS = tuple(
                 "local-command-stdout", "task-notification", "system-reminder", "ide_opened_file", "ide_selection")
 )
 
+# [CN-fork] P-236: Desktop-injected UI metadata blocks (aligned with sql_common.py / previews.py).
+# Unlike XML command wrappers, these carry pure machine context and must never fall back to their body.
+_UI_WORKSPACE_BLOCK_RE = re.compile(
+    r"\[Hermes UI Workspace\][\s\S]*?\[/Hermes UI Workspace\]",
+    re.IGNORECASE,
+)
+_UI_WORKSPACE_UNCLOSED_RE = re.compile(
+    r"^\s*\[Hermes UI Workspace\](?:\s*#\d+)?"
+    r"(?:[ \t]+(?:workspace|instruction)=[^\r\n]*)?"
+    r"[ \t]*(?:\r?\n[ \t]*\S[^\r\n]*)*[ \t]*(?:\r?\n|\Z)",
+    re.IGNORECASE,
+)
+_UI_IMAGE_BLOCK_RE = re.compile(
+    r"\[Hermes UI Image\][\s\S]*?\[/Hermes UI Image\]"
+    r"(?:\r?\n\[If you need a closer look, use vision_analyze with image_url:[^\r\n]*\])?",
+    re.IGNORECASE,
+)
+_UI_IMAGE_UNCLOSED_RE = re.compile(
+    r"\[Hermes UI Image\]\s+name=[^\r\n]*(?=[\r\n]| description:|\Z)[\s\S]*",
+    re.IGNORECASE,
+)
+_UI_IMAGE_UNCLOSED_LEADING_RE = re.compile(
+    r"^\s*\[Hermes UI Image\](?:\s*#\d+)?[ \t]*(?:\r?\n[ \t]*\S[^\r\n]*)*[ \t]*(?:\r?\n|\Z)",
+    re.IGNORECASE,
+)
+
 # Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.
 _MACHINE_PREFIXES = (
     "[CONTEXT COMPACTION", LEGACY_SUMMARY_PREFIX, "[Runtime note:", "[System note:", "[SYSTEM]",
@@ -269,11 +295,28 @@ def start_title_upgrade(upgrade: Optional[threading.Thread]) -> None:
     upgrade.start()
 
 
-def strip_control_wrappers(text: str) -> str:
-    """Remove leading control wrappers (nested too) so a slash-command turn reduces to the prose the user typed."""
+def _strip_ui_metadata_blocks(text: str) -> str:
+    """Strip Desktop-injected ``[Hermes UI Workspace]`` and ``[Hermes UI Image]`` metadata blocks."""
     current = (text or "").strip()
-    for _ in range(len(_CONTROL_WRAPPERS) * 2):  # bounded: each pass must remove a wrapper or we stop
-        stripped = _strip_one_wrapper(current)
+    if "[hermes ui " not in current.lower():
+        return current
+    current = _UI_WORKSPACE_BLOCK_RE.sub("", current)
+    current = _UI_IMAGE_BLOCK_RE.sub("", current)
+    current = _UI_IMAGE_UNCLOSED_RE.sub("", current).strip()
+    for _ in range(4):
+        updated = _UI_WORKSPACE_UNCLOSED_RE.sub("", current, count=1).strip()
+        updated = _UI_IMAGE_UNCLOSED_LEADING_RE.sub("", updated, count=1).strip()
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
+def strip_control_wrappers(text: str) -> str:
+    """Remove leading control wrappers (nested too) and Desktop UI metadata blocks so titling uses user prose."""
+    current = (text or "").strip()
+    for _ in range(len(_CONTROL_WRAPPERS) * 2 + 2):  # bounded: each pass must remove a wrapper or we stop
+        stripped = _strip_one_wrapper(_strip_ui_metadata_blocks(current))
         if stripped == current:
             break
         current = stripped
@@ -317,16 +360,19 @@ def _attachment_only_opener(message: str) -> bool:
 
 
 def _summarize_user_message(user_message: str) -> str:
-    """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
+    """Text worth titling: strip wrappers, describe a ``/skill`` invocation, then strip again."""
     if not user_message:
+        return ""
+    cleaned = strip_control_wrappers(user_message)
+    if not cleaned:
         return ""
     described = None
     try:
         from session_rules.turns import describe_skill_invocation
-        described = describe_skill_invocation(user_message)
+        described = describe_skill_invocation(cleaned)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
-    return strip_control_wrappers(user_message if described is None else described)
+    return strip_control_wrappers(cleaned if described is None else described)
 
 
 def build_title_input(user_message: str, title_preview: str | None = None) -> str:
@@ -357,19 +403,21 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
 
 def is_titleable_user_message(user_message: str) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
-            and bool(_summarize_user_message(user_message).strip())
+    if not isinstance(user_message, str) or not user_message.strip() or user_message.lstrip().startswith(_MACHINE_PREFIXES):
+        return False
+    summarized = _summarize_user_message(user_message)
+    return (bool(summarized.strip()) and not summarized.lstrip().startswith(_MACHINE_PREFIXES)
             # An attachment-only opener (manual attach, no paste preview) is a
             # file drop, not a request: deriving its "title" from the message
             # names the session after the truncated file path (#92068).
-            and not _attachment_only_opener(user_message))
+            and not _attachment_only_opener(summarized))
 
 
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
-    if not title_preview and _attachment_only_opener(user_message):
+    if not title_preview and _attachment_only_opener(_summarize_user_message(user_message)):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:

@@ -4890,6 +4890,11 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
         client = _wrap_transport(req, client, final_model, wrap_base or custom_base, custom_key, _hname)  # its headers too
         return _route_client(req, client, final_model)
+    # [CN-fork] P-236: custom/main fallback must honor a named custom main provider (custom:<slug>)
+    # declared under this profile's providers: or inline model: before falling through to bare custom.
+    named_result = _resolve_main_named_custom_fallback(req)
+    if named_result is not None:
+        return named_result
     # Try custom first, then API-key providers (Codex excluded here:
     # falling through to Codex with no model is a stale-constant trap).
     for try_fn in (_try_custom_endpoint, _resolve_api_key_provider):
@@ -4904,6 +4909,82 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
             return _route_client(req, client, final_model)
     logger.warning("resolve_provider_client: custom/main requested but no endpoint credentials found")
     return None, None
+
+
+def _configured_main_provider_raw() -> str:
+    """Raw ``model.provider`` from config.yaml (not masked by live runtime ``provider='custom'``)."""
+    with contextlib.suppress(Exception):
+        from hermes_cli.config import load_config_readonly
+        model_cfg = (load_config_readonly() or {}).get("model")
+        if isinstance(model_cfg, dict):
+            return str(model_cfg.get("provider") or "").strip().lower()
+    return ""
+
+
+def _resolve_inline_main_custom_fallback(req: _ResolveRequest, candidate: str) -> Optional[_ResolveResult]:
+    """Resolve legacy inline ``model:`` custom:<slug> credentials when no ``providers:`` entry exists."""
+    from hermes_cli.config import load_config
+    model_cfg = (load_config() or {}).get("model")
+    if not isinstance(model_cfg, dict):
+        return None
+    if str(model_cfg.get("provider") or "").strip().lower() != candidate:
+        return None
+    base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        return None
+    key_env = str(model_cfg.get("key_env") or model_cfg.get("api_key_env") or "").strip()
+    api_key = (_normalize_api_key(model_cfg.get("api_key") or model_cfg.get("api"))
+               or (_scoped_key_env(key_env) if key_env else ""))
+    if not api_key:
+        return None
+    api_mode = _canonical_api_mode(str(req.api_mode or model_cfg.get("api_mode") or "")).lower() or None
+    inline_req = _ResolveRequest(
+        "custom", candidate, req.model or str(model_cfg.get("default") or "").strip() or None,
+        req.async_mode, req.raw_codex, base_url, api_key, api_mode,
+        req.main_runtime, req.is_vision, req.task, req.pool_choice,
+    )
+    return _resolve_custom_branch(inline_req)
+
+
+def _resolve_main_named_custom_fallback(req: _ResolveRequest) -> Optional[_ResolveResult]:
+    """[CN-fork] P-236: resolve a main ``custom:<slug>`` provider when custom/main fallback hits bare custom."""
+    if req.original_provider in _LOCAL_SERVER_ALIASES:
+        return None
+    live = _normalize_main_runtime(None)
+    sources = (
+        req.main_runtime.get("requested_provider") if isinstance(req.main_runtime, dict) else "",
+        req.main_runtime.get("provider") if isinstance(req.main_runtime, dict) else "",
+        live.get("requested_provider"),
+        live.get("provider"),
+        _configured_main_provider_raw(),
+    )
+    seen: set[str] = set()
+    for raw in sources:
+        candidate = str(raw or "").strip().lower()
+        if not candidate or candidate in {"auto", "main", "custom", "custom:"} or candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate in _LOCAL_SERVER_ALIASES:
+            continue
+        normalized = candidate.split(":", 1)[1].strip() if candidate.startswith("custom:") else candidate
+        if not normalized:
+            continue
+        named_req = _ResolveRequest(
+            normalized, candidate, req.model, req.async_mode, req.raw_codex,
+            req.explicit_base_url, req.explicit_api_key, req.api_mode,
+            req.main_runtime or (live or None), req.is_vision, req.task, req.pool_choice,
+        )
+        try:
+            result = _resolve_named_custom_branch(named_req)
+        except ImportError:
+            result = None
+        if result is not None:
+            return result
+        if candidate.startswith("custom:"):
+            inline_result = _resolve_inline_main_custom_fallback(req, candidate)
+            if inline_result is not None:
+                return inline_result
+    return None
 
 
 def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_headers: Optional[dict[str, str]] = None):

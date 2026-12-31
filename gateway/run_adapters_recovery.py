@@ -15,9 +15,10 @@ import asyncio
 from dataclasses import dataclass, field
 import functools
 import logging
+import os
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, cast
 
 from agent.async_utils import consume_detached_task_result
 from gateway.config import Platform
@@ -25,6 +26,9 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.restart import is_foreign_startup_conflict
 from gateway.run_shutdown import _log_suppressed
+
+if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
 
 logger = logging.getLogger("gateway.run")
 # One adapter of each of these platforms per connect wave, in profile order, as the serial sweep connected
@@ -230,6 +234,32 @@ class GatewaySecondaryReconnectMixin:
             status_key, platform_state="retrying" if retrying else "fatal", error_code="adapter_unavailable",
             error_message=_adapter_unavailable_message(platform, retrying=retrying), needs_attention=needs_attention,
         )
+
+    def _report_open_policy_errors(self, config, profile_name: Optional[str] = None) -> None:
+        for name, reason in getattr(config, "open_policy_errors", {}).items():
+            self._report_open_policy_error(f"{profile_name}:{name}" if profile_name else name, reason)
+
+    def _report_open_policy_error(self, key: str, reason: str) -> None:
+        logger.error("Not connecting %s: %s", key, reason)
+        cast("GatewayRunner", self)._update_platform_runtime_status(
+            key, platform_state="error", error_code="open_policy_requires_allow_all",
+            error_message=reason, needs_attention=True, retrying_since=None,
+        )
+
+    def _retry_blocked_by_policy(self, platform, config, profile_name: Optional[str] = None) -> bool:
+        # A queued retry can see an edited profile before the config watcher does.
+        from gateway.run_startup import _open_policy_error
+        if os.environ.get("HERMES_DESKTOP_MANAGED") != "1":
+            return False
+        if reason := _open_policy_error(platform, config):
+            if not profile_name:
+                # A quick fix can restore the previous inputs before the next rescan. The old
+                # build print must not suppress the rebuild once this retry has stood down.
+                (getattr(self, "_primary_build_prints", None) or {}).pop(platform, None)
+            key = f"{profile_name}:{platform.value}" if profile_name else platform.value
+            self._report_open_policy_error(key, reason)
+            return True
+        return False
 
     def _stand_down_unbuilt_secondary(self, profile_name: str, platform: Platform, reason: str) -> None:
         """A never-built platform whose retry gave up for a config reason (disabled, credential removed): replace
@@ -527,6 +557,8 @@ class GatewaySecondaryReconnectMixin:
             if profile_config is None or not profile_config.enabled:
                 if predecessor is None:
                     self._stand_down_unbuilt_secondary(profile_name, platform, "disabled in config")
+                return None, None
+            if self._retry_blocked_by_policy(platform, profile_config, profile_name):
                 return None, None
             # Startup credential gate mirror: a removed credential must not rebuild.
             # Mirrors the startup credential gate (#84079): a credential removed from this profile's scope

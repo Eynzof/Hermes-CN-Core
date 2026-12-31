@@ -827,6 +827,9 @@ class GatewayConfig:
     # channels are disabled for this load and the runner reports ``channel_start_held``.
     channel_config_notice: Optional[str] = field(default=None, init=False, repr=False)
 
+    # [CN-fork] P-235: held only in this runtime snapshot, never saved to the user's profile.
+    open_policy_errors: dict[str, str] = field(default_factory=dict, init=False, compare=False, repr=False)
+
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
         "write_sessions_json", "always_log_local", "filter_silence_narration", "stt_enabled",

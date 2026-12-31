@@ -839,6 +839,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         if now < info["next_retry"]:
             return  # not time yet
         platform_config = info["config"]
+        if self._retry_blocked_by_policy(platform, platform_config):
+            self._drop_from_reconnect_queue(platform, "open policy requires consent")
+            return
         attempt = info["attempts"] + 1
         info.pop("retry_now", None)  # this attempt already sees whatever the request was for
         # Empty-token primary configs can never reconnect; drop them so multiplex setups
@@ -1409,6 +1412,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         configs[profile_name] = profile_cfg
         if rescan:  # retire what is no longer wanted or was built from inputs that changed since
             await self._retire_stale_profile_platforms(profile_name, profile_home, profile_cfg, claimed)
+        self._report_open_policy_errors(profile_cfg, profile_name)  # after retire writes "disabled"
         multiplex = self._multiplex_on()
         profile_map = self._profile_adapters.setdefault(profile_name, {})
         checkpoint = batch.checkpoint()

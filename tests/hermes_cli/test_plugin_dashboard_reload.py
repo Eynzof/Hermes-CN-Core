@@ -186,6 +186,31 @@ async def test_config_reload_binds_api_and_task_to_owning_profile(launch, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_host_rebinds_dashboard_after_linked_home_reenable(launch, tmp_path, monkeypatch):
+    linked = tmp_path / "linked-home"
+    linked.symlink_to(launch, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(linked))
+    name = "linkedprobe"
+    folder = _install_task_plugin(linked, name)
+    _plugins(linked, enabled=[name], isolation="host")
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", lambda **kw: SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="active"))]))
+    path = f"/api/plugins/{name}/ping"
+    async with _client() as client:
+        assert "probe_task" in await _tasks(client, {})
+        assert (await client.get(path)).json()["answer"] == "active"
+        for disabled in ([name], []):
+            reply = await client.put("/api/config", json={"config": {"plugins": {"disabled": disabled}}})
+            assert reply.json() == {"ok": True}
+            if disabled:
+                assert (folder / "unloaded").exists()
+                assert (await client.get(path)).status_code == 404
+        assert "probe_task" in await _tasks(client, {})
+        assert (await client.get(path)).json()["answer"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_config_refreshes_only_the_changed_profiles_plugin_hub(launch, monkeypatch):
     from hermes_cli import plugins_cmd
 

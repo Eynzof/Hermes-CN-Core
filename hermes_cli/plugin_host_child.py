@@ -158,6 +158,11 @@ class _ApiCache:
     candidate: Optional[_ApiRevision] = None
 
 
+def _dashboard_dir_key(directory: str | Path) -> Path:
+    """Registration and API requests can reach the same profile through different links."""
+    return Path(directory).resolve(strict=False)
+
+
 def _take_api_modules(params: dict) -> dict:
     from hermes_cli.web_server_plugin_remount import api_module_names
     names = api_module_names(str(params["plugin"]), params["dashboard_dir"])
@@ -340,7 +345,7 @@ class HostRuntime:
         self._run(register(RemotePluginContext(self, plugin_key, params)))
         # A dashboard request can precede register(), and the dashboard and plugin names can differ.
         if not params.get("entrypoint"):
-            self._dashboard_dirs[plugin_key] = Path(params["path"]) / "dashboard"
+            self._dashboard_dirs[plugin_key] = _dashboard_dir_key(Path(params["path"]) / "dashboard")
             self._rebind_dashboard_api(self._dashboard_dirs[plugin_key])
         return {"module": module_name}
 
@@ -402,7 +407,7 @@ class HostRuntime:
     def _asgi_app(self, params: dict[str, Any], *, strict: bool = False) -> Any:
         """Stage validated updates separately until a request carries the new revision.
         Delayed requests can still use the previous app without republishing it."""
-        key = (Path(params["dashboard_dir"]), str(params["api_file"]))
+        key = (_dashboard_dir_key(params["dashboard_dir"]), str(params["api_file"]))
         revision = str(params.get("revision") or "")
         cache = self.asgi_apps.get(key) or self.asgi_apps.setdefault(key, _ApiCache())
         active = cache.active

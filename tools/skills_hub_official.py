@@ -54,12 +54,12 @@ def _is_path_redirect(path: Path) -> bool:
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
-def _is_safe_catalog_skill_md(skill_md: Path, optional_root: Path, scan_root: Path) -> bool:
-    """True only when *skill_md* and every parent under *scan_root* are non-symlinks resolving inside *optional_root*."""
-    if _is_path_redirect(skill_md) or not skill_md.is_file():
+def _is_safe_catalog_file(file: Path, optional_root: Path, scan_root: Path) -> bool:
+    """True only when *file* and every parent under *scan_root* are non-symlinks resolving inside *optional_root*."""
+    if _is_path_redirect(file) or not file.is_file():
         return False
     try:
-        rel = skill_md.relative_to(scan_root)
+        rel = file.relative_to(scan_root)
     except ValueError:
         return False
     cur = scan_root
@@ -68,7 +68,7 @@ def _is_safe_catalog_skill_md(skill_md: Path, optional_root: Path, scan_root: Pa
         if _is_path_redirect(cur):
             return False
     try:
-        return skill_md.resolve().is_relative_to(optional_root)
+        return file.resolve().is_relative_to(optional_root)
     except OSError:
         return False
 
@@ -151,10 +151,13 @@ class OptionalSkillSource(SkillSource):
 
         # Else try by bare skill name; if still absent, the skill may have landed on main
         # after this install was cut — use the live repo.
-        skill_dir = resolved if resolved.is_dir() else self._find_skill_dir(rel.rsplit("/", 1)[-1])
+        skill_dir = self._optional_dir / rel if resolved.is_dir() else self._find_skill_dir(rel.rsplit("/", 1)[-1])
         if not skill_dir:
             return self._fetch_from_live_repo(rel)
-        rel_id = skill_dir.resolve().relative_to(optional_root).as_posix()
+        if not _is_safe_catalog_file(skill_dir / "SKILL.md", optional_root, self._optional_dir):
+            return None
+        skill_dir = skill_dir.resolve()
+        rel_id = skill_dir.relative_to(optional_root).as_posix()
 
         # Catalog stubs point at the real skill in an upstream-maintained repo
         # (metadata.hermes.upstream); install pulls the live content from there.
@@ -167,7 +170,7 @@ class OptionalSkillSource(SkillSource):
             return self._fetch_from_upstream(upstream, rel_id)
         files: dict[str, str | bytes] = {}
         for f in skill_dir.rglob("*"):
-            if f.is_file() and not _skip_bundle_file(f.relative_to(skill_dir).as_posix()):
+            if _is_safe_catalog_file(f, skill_dir, skill_dir) and not _skip_bundle_file(f.relative_to(skill_dir).as_posix()):
                 try:
                     # [CN-fork] as_posix: bundle keys are POSIX on every platform (bundle_content_hash symmetry).
                     files[f.relative_to(skill_dir).as_posix()] = f.read_bytes()
@@ -218,7 +221,7 @@ class OptionalSkillSource(SkillSource):
             raise OfflineOfficialSkillError(
                 "invalid_identifier", f"Official skill SKILL.md uses disallowed symlink/junction: '{ident}'."
             )
-        if _is_safe_catalog_skill_md(skill_md_path, optional_root, self._optional_dir) and not is_excluded_skill_path(
+        if _is_safe_catalog_file(skill_md_path, optional_root, self._optional_dir) and not is_excluded_skill_path(
             resolved.relative_to(optional_root) / "SKILL.md", root=optional_root
         ):
             return optional_root, resolved
@@ -241,7 +244,7 @@ class OptionalSkillSource(SkillSource):
         optional_root, skill_dir = self._resolve_local_skill_dir(identifier)
         rel_id = skill_dir.relative_to(optional_root).as_posix()
         skill_md_path = skill_dir / "SKILL.md"
-        if not _is_safe_catalog_skill_md(skill_md_path, optional_root, optional_root):
+        if not _is_safe_catalog_file(skill_md_path, optional_root, optional_root):
             raise OfflineOfficialSkillError(
                 "invalid_identifier", f"Official skill SKILL.md is not a regular file inside catalog: '{identifier}'."
             )
@@ -413,7 +416,7 @@ class OptionalSkillSource(SkillSource):
         return (
             md for md in sorted(root.rglob("SKILL.md"))
             if not is_excluded_skill_path(md.relative_to(root), root=root)
-            and _is_safe_catalog_skill_md(md, optional_root, root)
+            and _is_safe_catalog_file(md, optional_root, root)
         )
 
     def _find_skill_dir(self, name: str) -> Optional[Path]:

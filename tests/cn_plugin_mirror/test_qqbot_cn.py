@@ -139,10 +139,12 @@ def test_env_policy_and_markdown_override_config_and_export_schema(qq, monkeypat
         closed_grp = _adapter(qq)
         assert closed_grp._is_group_allowed("grp-1", "member") is False
 
-    # Startup guard honors QQ_DM_POLICY / QQ_GROUP_POLICY open refusal
+    # Group intake alone needs no allow-all consent. Open DMs still require it.
+    monkeypatch.setenv("QQ_GROUP_POLICY", "open")
+    cfg = GatewayConfig(platforms={Platform("qqbot"): PlatformConfig(enabled=True, extra={})})
+    assert _own_policy_open_startup_violation(cfg) is None
     monkeypatch.setenv("QQ_DM_POLICY", "open")
     monkeypatch.setenv("QQ_GROUP_POLICY", "pairing")
-    cfg = GatewayConfig(platforms={Platform("qqbot"): PlatformConfig(enabled=True, extra={})})
     assert _own_policy_open_startup_violation(cfg) is not None
     monkeypatch.setenv("QQ_ALLOW_ALL_USERS", "true")
     assert _own_policy_open_startup_violation(cfg) is None

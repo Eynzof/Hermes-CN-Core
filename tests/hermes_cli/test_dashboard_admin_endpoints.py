@@ -723,6 +723,65 @@ class TestSkillsHubPreviewEndpoint:
         # Binary file is masked, text files decode.
         assert "icon.png" in body["files"]
         assert sorted(body["files"]) == ["SKILL.md", "icon.png", "notes.txt"]
+        assert set(body) == {"name", "description", "identifier", "source", "trust_level",
+                             "repo", "tags", "skill_md", "files"}
+
+    @pytest.mark.parametrize(("data", "text", "binary", "truncated"), [
+        ("echo 你好\n", "echo 你好\n", False, False),
+        (b"", "", False, False),
+        (b"x\0y", None, True, False),
+        (b"\xff\xfe", None, True, False),
+        (b"x" * 262144, "x" * 262144, False, False),
+        (b"x" * 262143 + "图".encode(), "x" * 262143, False, True),
+        (b"x" * 262144 + b"\xff", None, True, True),
+    ], ids=["text", "empty", "nul", "invalid-utf8", "at-limit", "split-utf8", "binary-tail"])
+    def test_preview_selected_file(self, monkeypatch, data, text, binary, truncated):
+        bundle = _FakeBundle("github/owner/repo/x")
+        file = "scripts/sync_profile.sh"
+        bundle.files[file] = data
+        monkeypatch.setattr("hermes_cli.web_routers.skills._resolve_hub_skill",
+                            lambda ident, profile: (None, bundle, None))
+        response = self.client.get("/api/skills/hub/preview", params={"identifier": bundle.identifier, "file": file})
+        assert response.status_code == 200
+        assert response.json() == {
+            "file": file, "content": text, "size_bytes": len(data.encode() if isinstance(data, str) else data),
+            "truncated": truncated, "is_binary": binary,
+        }
+
+    @pytest.mark.parametrize("file", ["", "../notes.txt", "/tmp/x", "a/../b", "C:/test", r"..\test",
+                                      r"\\server\share", "a//b", "a/./b", "x\0y"])
+    def test_preview_rejects_unsafe_file_even_if_listed(self, monkeypatch, file):
+        bundle = _FakeBundle("github/owner/repo/x")
+        bundle.files[file] = "private"
+        monkeypatch.setattr("hermes_cli.web_routers.skills._resolve_hub_skill",
+                            lambda ident, profile: (None, bundle, None))
+        response = self.client.get("/api/skills/hub/preview", params={"identifier": bundle.identifier, "file": file})
+        assert response.status_code == 400
+        assert "private" not in response.text
+
+    @pytest.mark.platforms("posix")
+    def test_preview_only_serves_regular_files_in_official_bundle(self, monkeypatch, tmp_path):
+        from tools.skills_hub_official import OptionalSkillSource
+
+        root = tmp_path / "optional-skills"
+        skill = root / "sample"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: sample\ndescription: demo\n---\n", encoding="utf-8")
+        (skill / "run.sh").write_bytes(b"echo ok\n")
+        outside = tmp_path / "private.txt"
+        outside.write_bytes(b"not in the bundle")
+        (skill / "linked.txt").symlink_to(outside)
+        source = OptionalSkillSource()
+        monkeypatch.setattr(source, "_optional_dir", root)
+        monkeypatch.setattr("tools.skills_hub_search.create_source_router", lambda: [source])
+        url = "/api/skills/hub/preview"
+        params = {"identifier": "official/sample"}
+        assert self.client.get(url, params=params).json()["files"] == ["SKILL.md", "run.sh"]
+        assert self.client.get(url, params={**params, "file": "run.sh"}).json()["content"] == "echo ok\n"
+        for file in ("linked.txt", "private.txt"):
+            response = self.client.get(url, params={**params, "file": file})
+            assert response.status_code == 404
+            assert "not in the bundle" not in response.text
 
     def test_preview_404_when_unresolved(self, monkeypatch):
         monkeypatch.setattr(

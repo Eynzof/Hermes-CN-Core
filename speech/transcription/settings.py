@@ -71,7 +71,7 @@ RETIRED_GROQ_MODELS = frozenset({"distil-whisper-large-v3-en"})
 BUILTIN_STT_LABELS = {
     "local": "Local Whisper", "local_command": "Local command", "groq": "Groq", "openai": "OpenAI",
     "mistral": "Mistral Voxtral", "xai": "xAI", "elevenlabs": "ElevenLabs Scribe", "deepinfra": "DeepInfra",
-    "gemini": "Google Gemini"}
+    "gemini": "Google Gemini", "doubao": "Doubao Voice"}
 BUILTIN_STT_PROVIDERS = frozenset(BUILTIN_STT_LABELS)
 
 

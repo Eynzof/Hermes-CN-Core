@@ -208,6 +208,14 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "OpenAI API key for voice transcription (Whisper) and OpenAI TTS",
         "OpenAI API Key (for Whisper STT + TTS)", "https://platform.openai.com/api-keys",
         tools=["voice_transcription", "openai_tts"]),
+    "VOLCENGINE_VOICE_APP_ID": _tool(
+        "Volcengine Doubao speech App ID for live voice, recognition and synthesis",
+        "Doubao speech App ID", "https://console.volcengine.com/speech/service",
+        tools=["text_to_speech", "voice_transcription"]),
+    "VOLCENGINE_VOICE_ACCESS_TOKEN": _tool(
+        "Volcengine Doubao speech Access Token for live voice, recognition and synthesis",
+        "Doubao speech Access Token", "https://console.volcengine.com/speech/service",
+        tools=["text_to_speech", "voice_transcription"]),
     "ELEVENLABS_API_KEY": _tool(
         "ElevenLabs API key for premium text-to-speech voices and Scribe transcription",
         "ElevenLabs API key", "https://elevenlabs.io/",

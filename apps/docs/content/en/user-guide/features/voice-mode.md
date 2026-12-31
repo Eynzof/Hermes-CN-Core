@@ -342,6 +342,39 @@ GPT-Live on a ChatGPT subscription: with no OpenAI key, GPT-Live runs on the pro
 
 Not supported in these modes: the Nous-managed audio proxy (direct keys or the ChatGPT sign-in only), the CLI/TUI (`/voice` keeps the chained loop), and the `tts` tool (it keeps using `tts.provider`).
 
+### Doubao live voice, transcription and speech synthesis
+
+Add `VOLCENGINE_VOICE_APP_ID` and `VOLCENGINE_VOICE_ACCESS_TOKEN` to the active profile's
+`.env`. Enable the corresponding products on that application. Credentials stay on the
+host even when client-direct voice is enabled. Select each paid service explicitly.
+
+```yaml
+voice:
+  voice_chat_mode: doubao-live
+  barge_in: true
+  doubao_live:
+    model: "1.2.1.1"
+    resource_id: volc.speech.dialog
+    speaker: zh_female_vv_jupiter_bigtts
+    instructions: "Speak in short sentences."
+stt:
+  provider: doubao
+  streaming: true
+  doubao:
+    resource_id: volc.bigasr.sauc.duration
+tts:
+  provider: doubao
+  doubao:
+    resource_id: volc.service_type.10029
+    speaker: zh_female_shuangkuaisisi_moon_bigtts
+```
+
+Dialogue and synthesis use different speaker catalogs. Pick a voice supported by
+each resource. Use `chained` for Hermes tool execution with Doubao recognition and
+speech synthesis. The `doubao-live` relay handles the conversation directly.
+The Desktop connection test opens a session or sends a short synthesis request
+and may count against your service quota.
+
 ### Voice chat model
 
 Spoken turns can run on a different (usually faster) model than the one you type to. Set the `voice_chat` auxiliary slot, in Settings → Models → Auxiliary models on Desktop, in `hermes model` → Auxiliary models, or in config.yaml:

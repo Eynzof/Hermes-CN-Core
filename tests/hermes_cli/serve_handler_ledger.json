@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 413
+   "undecided": 414
   },
   "rpc": {
    "authority": 129,
@@ -243,6 +243,7 @@
   {"current_path": "hermes_cli.web_routers.ui_preferences:patch_ui_preferences; surface: ui_preferences", "decision": "undecided", "handler": "PATCH /api/ui-preferences", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.artifacts:publish_artifact", "decision": "undecided", "handler": "POST /api/artifacts", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.artifacts:reindex_artifacts", "decision": "undecided", "handler": "POST /api/artifacts/reindex", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.audio:probe_audio", "decision": "undecided", "handler": "POST /api/audio/probe", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:speak_text", "decision": "undecided", "handler": "POST /api/audio/speak", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:stt_lease", "decision": "undecided", "handler": "POST /api/audio/stt-lease", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:transcribe_audio_upload", "decision": "undecided", "handler": "POST /api/audio/transcribe", "kind": "http", "ref": ""},

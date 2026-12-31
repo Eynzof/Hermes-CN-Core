@@ -113,7 +113,7 @@ def test_auto_mounts_the_first_engine_with_a_key(keys, available, expected):
     assert status["mode"] == expected
     assert status["available"] is (expected != "chained")
     assert {mode: row["available"] for mode, row in status["engines"].items()} == {
-        mode: mode in available for mode in _ENGINES}
+        mode: mode in available for mode in live_engines.LIVE_ENGINES}
     assert not any(key in json.dumps(status) for key in _KEYS.values())
 
 

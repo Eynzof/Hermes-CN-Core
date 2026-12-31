@@ -9,6 +9,13 @@ import sys
 # products stage imports hermes_cli.config from a source subset without ``tools``.
 DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural" if getattr(sys, "frozen", False) else "en-US-AriaNeural"
 
+# [CN-fork] P-229: the three products share credentials but have distinct billing
+# resources and speaker catalogs. Keep paid voice opt-in, even when the keys exist.
+DOUBAO_STT = {"resource_id": "volc.bigasr.sauc.duration"}
+DOUBAO_TTS = {"resource_id": "volc.service_type.10029", "speaker": "zh_female_shuangkuaisisi_moon_bigtts"}
+DOUBAO_LIVE = {"resource_id": "volc.speech.dialog", "speaker": "zh_female_vv_jupiter_bigtts",
+               "model": "1.2.1.1", "instructions": ""}
+
 VOICE_DEFAULTS = {
     # How the Desktop voice conversation is wired (speech/voice/live_engines.py):
     #   auto        — the first live engine below whose key resolves for this profile
@@ -26,6 +33,7 @@ VOICE_DEFAULTS = {
     # work (tools, files, accounts, current information) to Hermes, which answers with the model
     # and tools you have selected. Existing configs keep "chained" (config migration v58).
     "voice_chat_mode": "auto",
+    "doubao_live": DOUBAO_LIVE,  # doubao-live uses the Core audio relay
     # The live voice greets you ("Hey, what can I do?") as soon as a call connects.
     "greeting": True,
     "gpt_live": {

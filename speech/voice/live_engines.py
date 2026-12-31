@@ -5,6 +5,7 @@
 * ``chained`` — STT → Hermes turn → TTS;
 * ``gpt-live`` / ``grok-live`` / ``gemini-live`` / ``elevenlabs-live`` — one full-duplex vendor
   voice model (the "mouth") holds the conversation and delegates real work to Hermes (the "brain");
+* ``doubao-live`` — Volcengine dialogue over the host audio relay, without tool delegation;
 * ``auto`` (the default for new configs) — the first engine in ``AUTO_ORDER`` whose credential
   resolves for the talked-to profile, else ``chained``.
 
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from speech.voice import elevenlabs_live, gemini_live, grok_live, live
+from speech.voice.doubao import live as doubao_live
 from speech.voice.live_policy import greeting_text, voice_section
 
 CHAINED_MODE = "chained"
@@ -73,12 +75,14 @@ LIVE_ENGINES: dict[str, LiveEngine] = {
                    grok_live.grok_live_status, _grok_live_session),
         LiveEngine("gemini-live", frozenset({"geminilive", "gemini"}),
                    gemini_live.resolve_gemini_live_status, _gemini_live_session),
+        LiveEngine(doubao_live.MODE, frozenset({"doubao", "volcengine", "volcengine-live"}),
+                   doubao_live.status, doubao_live.create_session),
         LiveEngine("elevenlabs-live", frozenset({"elevenlabs", "elevenlabslive", "eleven-live", "11labs"}),
                    elevenlabs_live.elevenlabs_live_status, _elevenlabs_live_session),
     )
 }
-# Auto picks the first engine the profile can start. ElevenLabs is opt-in only: its key is the
-# one many profiles already hold for TTS/STT, and auto must not start billing call minutes on it.
+# Doubao and ElevenLabs share STT/TTS credentials. Having them must never opt a profile
+# into metered live calls automatically.
 AUTO_ORDER = ("gpt-live", "grok-live", "gemini-live")
 VOICE_CHAT_MODES = (AUTO_MODE, CHAINED_MODE, *LIVE_ENGINES)
 _ALIASES = {alias: engine.mode for engine in LIVE_ENGINES.values() for alias in engine.aliases}

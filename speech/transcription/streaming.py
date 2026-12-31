@@ -11,6 +11,7 @@ Built-in wires (live-verified against each vendor except where noted):
 - ``openai``: Realtime ``type: transcription`` session (``stt.openai.streaming_model``, default
   ``gpt-live-transcribe``, the one model that emits deltas before the turn is committed). The
   endpoint requires >= 24 kHz input, so PCM is resampled 16 k -> 24 k here.
+- ``doubao``: binary SAUC packets over the profile-routed host socket (offline wire tests).
 - ``xai``: ``wss://api.x.ai/v1/stt`` with ``interim_results=true``.
 - ``elevenlabs``: ``wss://api.elevenlabs.io/v1/speech-to-text/realtime`` (``scribe_v2_realtime``),
   built from the vendor AsyncAPI schema.
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 INPUT_RATE = 16000  # the contract every caller feeds
 DEFAULT_OPENAI_STREAMING_MODEL = "gpt-live-transcribe"
 ELEVENLABS_REALTIME_MODEL = "scribe_v2_realtime"
-STREAMING_PROVIDERS = ("openai", "xai", "elevenlabs")
+STREAMING_PROVIDERS = ("openai", "xai", "elevenlabs", "doubao")
 _FINALIZE_TIMEOUT_S = 20.0
 _CONNECT_TIMEOUT_S = 10.0
 
@@ -498,6 +499,9 @@ def _builtin_session(provider: str, stt_config: dict[str, Any], language: Option
     from speech.transcription import transcriber as tt
     raw_section = stt_config.get(provider)
     section: dict[str, Any] = raw_section if isinstance(raw_section, dict) else {}
+    if provider == "doubao":
+        from speech.transcription.doubao import DoubaoSession  # health: allow PLC0415 -- subclass of StreamingSession
+        return DoubaoSession(section, on_partial)
     if provider == "openai":
         creds = _openai_credentials()
         if creds is None:

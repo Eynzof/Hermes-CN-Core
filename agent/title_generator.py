@@ -157,6 +157,9 @@ _CONTROL_WRAPPERS = tuple(
 
 # [CN-fork] P-236: Desktop-injected UI metadata blocks (aligned with sql_common.py / previews.py).
 # Unlike XML command wrappers, these carry pure machine context and must never fall back to their body.
+# 1:1 ASCII-only lowercase table keeps indices aligned with original text even under length-expanding
+# Unicode folds (e.g. U+0130 'İ'.lower() -> 'i\u0307').
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _UI_WORKSPACE_OPEN = "[hermes ui workspace]"
 _UI_WORKSPACE_CLOSE = "[/hermes ui workspace]"
 _UI_IMAGE_OPEN = "[hermes ui image]"
@@ -287,7 +290,7 @@ def _find_standalone_close(text: str, low: str, close_tag: str, start: int) -> t
         j = c + close_len
         while j < n and text[j] in " \t\r":
             j += 1
-        if j == n or text[j] == "\n":
+        if j >= n or text[j] == "\n":
             return c, j
         cursor = j
     return -1, -1
@@ -297,7 +300,7 @@ def _strip_closed_ui_blocks(
     text: str, open_tag: str, close_tag: str, *, strip_image_hint: bool = False,
 ) -> str:
     """Strip standalone closed Desktop UI blocks in strict O(N) time without touching mid-sentence prose."""
-    low = text.lower()
+    low = text.translate(_ASCII_LOWER_TABLE)
     open_len, n = len(open_tag), len(text)
     next_close, close_end = _find_standalone_close(text, low, close_tag, 0)
     if next_close == -1:
@@ -347,41 +350,45 @@ def _strip_closed_ui_blocks(
 
 def _strip_leading_unclosed_ui_blocks(text: str) -> str:
     """Strip leading unclosed ``[Hermes UI Workspace]`` / ``[Hermes UI Image]`` paragraphs up to a blank line."""
-    current = text.strip()
-    while current:
-        low = current.lower()
-        prefix_len = (
-            len(_UI_WORKSPACE_OPEN) if low.startswith(_UI_WORKSPACE_OPEN)
-            else len(_UI_IMAGE_OPEN) if low.startswith(_UI_IMAGE_OPEN)
-            else 0
-        )
-        if not prefix_len:
+    low = text.translate(_ASCII_LOWER_TABLE)
+    pos, n = 0, len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return ""
+        if low.startswith(_UI_WORKSPACE_OPEN, pos):
+            prefix_len = len(_UI_WORKSPACE_OPEN)
+        elif low.startswith(_UI_IMAGE_OPEN, pos):
+            prefix_len = len(_UI_IMAGE_OPEN)
+        else:
             break
-        nl = current.find("\n")
-        first_rest = (current[prefix_len:] if nl == -1 else current[prefix_len:nl]).strip(" \t\r")
+        nl = text.find("\n", pos + prefix_len)
+        line_end = n if nl == -1 else nl
+        first_rest = text[pos + prefix_len : line_end].strip(" \t\r")
         if first_rest and not (
             (first_rest.startswith("#") and first_rest[1:].isdigit())
-            or first_rest.lower().startswith(("workspace=", "instruction=", "name="))
+            or first_rest.translate(_ASCII_LOWER_TABLE).startswith(("workspace=", "instruction=", "name="))
         ):
             break
         if nl == -1:
             return ""
-        pos, n, cut = nl + 1, len(current), len(current)
-        while pos < n:
-            next_nl = current.find("\n", pos)
-            line_end = n if next_nl == -1 else next_nl
-            if not current[pos:line_end].strip(" \t\r"):
-                cut = line_end + 1 if next_nl != -1 else n
+        scan, cut = nl + 1, n
+        while scan < n:
+            next_nl = text.find("\n", scan)
+            end = n if next_nl == -1 else next_nl
+            if not text[scan:end].strip(" \t\r"):
+                cut = end + 1 if next_nl != -1 else n
                 break
-            pos = line_end + 1 if next_nl != -1 else n
-        current = current[cut:].strip()
-    return current
+            scan = end + 1 if next_nl != -1 else n
+        pos = cut
+    return text[pos:].strip()
 
 
 def _strip_ui_metadata_blocks(text: str) -> str:
     """Strip Desktop-injected ``[Hermes UI Workspace]`` and ``[Hermes UI Image]`` metadata blocks."""
     current = (text or "").strip()
-    if "[hermes ui " not in current.lower():
+    if "[hermes ui " not in current.translate(_ASCII_LOWER_TABLE):
         return current
     current = _strip_closed_ui_blocks(current, _UI_WORKSPACE_OPEN, _UI_WORKSPACE_CLOSE)
     current = _strip_closed_ui_blocks(current, _UI_IMAGE_OPEN, _UI_IMAGE_CLOSE, strip_image_hint=True)

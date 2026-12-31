@@ -214,14 +214,57 @@ class TestUiMetadataBlockStripping:
             "[Hermes UI Workspace]a[/Hermes UI Workspace] " + "[Hermes UI Workspace] " * 5000 + "hello",
             "[Hermes UI Image]a[/Hermes UI Image] " + "[Hermes UI Image] " * 5000 + "hello",
             "[Hermes UI Workspace]\n" * 5000 + "hello",
+            "[Hermes UI Workspace]\n\n" * 5000 + "hello",
         ],
-        ids=["workspace-5000-unclosed", "image-5000-unclosed", "workspace-5000-lines"],
+        ids=[
+            "workspace-5000-unclosed",
+            "image-5000-unclosed",
+            "workspace-5000-lines",
+            "workspace-5000-paragraphs",
+        ],
     )
     def test_repeated_unclosed_ui_markers_run_in_linear_time(self, payload):
-        """P1-1: adversarial repeated unclosed markers must strip in strictly O(N) (< 50ms)."""
+        """P1-1 / P2-R2: adversarial repeated unclosed markers must strip in strictly O(N) (< 50ms)."""
         import time
 
         start = time.perf_counter()
-        strip_control_wrappers(payload)
+        result = strip_control_wrappers(payload)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         assert elapsed_ms < 50.0, f"strip_control_wrappers took {elapsed_ms:.1f}ms (expected < 50ms)"
+        if payload.endswith("\n\nhello"):
+            assert result == "hello"
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            (
+                "[Hermes UI Workspace]\nworkspace=/Users/ali/İstanbul\ninstruction=Keep rooted.\n[/Hermes UI Workspace]\n修复构建脚本",
+                "修复构建脚本",
+            ),
+            (
+                f"İstanbul haritası\n\n{IMAGE_BLOCK}\n{IMAGE_HINT}",
+                "İstanbul haritası",
+            ),
+            (
+                f"İstanbul haritası\n\n{IMAGE_BLOCK}",
+                "İstanbul haritası",
+            ),
+            (
+                "[Hermes UI Workspace]\nworkspace=/Users/ali/İstanbul\n\n排查 İstatistik 接口",
+                "排查 İstatistik 接口",
+            ),
+        ],
+        ids=[
+            "workspace-unicode-dotted-I-path",
+            "prose-dotted-I-before-image-with-hint",
+            "prose-dotted-I-before-image-at-eof",
+            "unclosed-workspace-dotted-I-path",
+        ],
+    )
+    def test_unicode_length_expanding_lowercase_keeps_indices_aligned(self, message, expected):
+        """P1-R2: characters whose .lower() expands codepoints (e.g. U+0130 'İ') must not raise
+        IndexError or shift slice boundaries when stripping UI metadata blocks."""
+        assert strip_control_wrappers(message) == expected
+        assert build_title_input(message) == expected
+        assert derive_title(message) == expected
+        assert is_titleable_user_message(message) is True

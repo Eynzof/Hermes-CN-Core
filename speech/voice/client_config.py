@@ -104,6 +104,8 @@ def _resolve_stt_client_config() -> dict[str, Any]:
     # declared command providers, and anything plugin-registered.
     if tt._is_local_stt_provider(provider):
         return _relay("local provider")
+    if provider == "doubao":
+        return {**_relay("server-side credentials"), "provider": provider, "wire": "sauc"}
     if provider not in tc.BUILTIN_STT_PROVIDERS:
         return _relay("command/plugin provider")
 
@@ -174,6 +176,9 @@ def _resolve_tts_client_config() -> dict[str, Any]:
 
     tts_config = tts._load_tts_config()
     provider = tts._get_provider(tts_config)
+    if provider == "doubao":
+        return {**_relay("server-side credentials"), "provider": provider, "wire": "doubao-tts",
+                "streaming": tts.doubao_available()}
     if provider not in tts.BUILTIN_TTS_PROVIDERS:
         return _relay("command/plugin provider")
     # The desktop's client-direct sentence cutter honours the same tts.streaming.min_len as

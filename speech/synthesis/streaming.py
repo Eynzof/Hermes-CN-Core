@@ -23,6 +23,8 @@ from tools.tool_backend_helpers import resolve_openai_audio_api_key
 from tools.tts_tool import _get_provider, _load_tts_config
 from speech.synthesis.openai_compatible import (
     DEFAULT_OPENAI_MODEL, _openai_extra_body, default_openai_voice, openai_tts_instructions)
+from speech.synthesis.doubao import synthesize as doubao_synthesize
+from speech.voice.doubao.transport import available as doubao_available
 from speech.synthesis.plugins import _plugin_pcm_streaming_provider, _plugin_voice_kwargs
 from speech.synthesis.providers import DEFAULT_XAI_SAMPLE_RATE
 
@@ -215,6 +217,7 @@ def resolve_streaming_provider(
                 return inst
         return _plugin_streamer(_get_provider(tts_config), tts_config)
     name = pinned or (preferred or _get_provider(tts_config)).lower().strip()
+    name = "doubao" if name == "volcengine" else name
     return _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
 
 
@@ -227,6 +230,14 @@ def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
             logger.warning("%s exceeded %d bytes for one sentence; truncating", label, _STREAM_SENTENCE_BYTE_CAP)
             return
         yield chunk
+
+
+@register("doubao")
+class DoubaoStreamer(StreamingTTSProvider):
+    available = staticmethod(doubao_available)
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        yield from doubao_synthesize(text, self.tts_config, "pcm")
 
 
 @register("elevenlabs")

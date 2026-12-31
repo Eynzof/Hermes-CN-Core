@@ -2,7 +2,7 @@
 """Speech-to-text transcription used by the gateway for voice messages.
 
 Built-in providers: local (faster-whisper, default/free), local_command, groq, openai
-(also serves the managed ``nous`` selection), mistral, xai, elevenlabs, deepinfra, gemini; plus
+(also serves the managed ``nous`` selection), mistral, xai, elevenlabs, deepinfra, gemini, doubao; plus
 user-declared command providers and plugin providers. ``transcribe_audio(path)`` returns
 ``{"success", "transcript", "error"?, "provider"?}``. This module owns provider resolution,
 the dispatcher and the cached local model + idle-unload state; backends live in
@@ -43,6 +43,8 @@ from speech.transcription.cloud import (
     _has_xai_stt_credentials, _resolve_openai_audio_client_config, _transcribe_deepinfra,
     _transcribe_elevenlabs, _transcribe_gemini, _transcribe_groq, _transcribe_mistral, _transcribe_openai,
     _transcribe_xai, unset_openai_audio_route)
+from speech.transcription.doubao import _transcribe_doubao
+from speech.voice.doubao import transport as doubao_voice
 from speech.transcription.command import (
     _apply_pre_transcription_hook, _dispatch_to_plugin_provider, _enforce_prompt_length_limit,
     _resolve_command_stt_provider_config, _transcribe_command_stt, _unregistered_stt_provider_error)
@@ -246,7 +248,9 @@ _CLOUD_PROVIDER_SPECS = {
                   "No local STT available, using DeepInfra Whisper API"),
     "gemini": (_has_gemini_key, _has_gemini_key,
                f"Gemini speech-to-text needs GEMINI_API_KEY or GOOGLE_API_KEY. {_SETUP_HINT}",
-               "No local STT available, using Gemini Transcribe API")}
+               "No local STT available, using Gemini Transcribe API"),
+    # Sharing a TTS credential does not authorize automatically uploading recordings.
+    "doubao": (doubao_voice.available, lambda: False, doubao_voice.MISSING, "")}
 
 # Explicit selections whose resolution is more than a probe + warning.
 _EXPLICIT_RESOLVERS = {
@@ -276,6 +280,8 @@ def _explicit_stt_selection(stt_config: dict) -> Optional[str]:
     # The managed "Nous Subscription" selection is the OpenAI backend routed via the managed gateway.
     if isinstance(provider, str) and provider.strip().lower() == "nous":
         provider = "openai"
+    if isinstance(provider, str) and provider.strip().lower() in {"doubao", "volcengine"}:
+        return "doubao"
     if provider == "local":
         # Legacy DEFAULT_CONFIG seeded ``stt.provider: local`` on every install, so only a
         # raw config.yaml selection counts as explicit; otherwise autodetect (local-first anyway).
@@ -547,6 +553,7 @@ _BUILTIN_MODEL_KEYS = {
     "xai": ("xai", "model", "", True),  # blank -> normalize_xai_stt_model resolves env/default
     "elevenlabs": ("elevenlabs", "model_id", DEFAULT_ELEVENLABS_STT_MODEL, False),
     "deepinfra": ("deepinfra", "model", "", True),
+    "doubao": ("doubao", "model", "bigmodel", True),
     "gemini": ("gemini", "model", DEFAULT_GEMINI_STT_MODEL, True)}
 
 

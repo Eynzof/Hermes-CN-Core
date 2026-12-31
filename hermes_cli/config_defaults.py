@@ -7,7 +7,7 @@ docs of config.yaml.
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_budget import FILE_TOOLS_DEFAULTS, TOKEN_BUDGET_DEFAULTS
-from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE, VOICE_DEFAULTS
+from hermes_cli.config_defaults_voice import DEFAULT_EDGE_VOICE, DOUBAO_STT, DOUBAO_TTS, VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
 #: user pins one. LEGACY_SANDBOX_IMAGES are the plain defaults that preceded the desktop stack
@@ -1099,8 +1099,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 15000, MiniMax 10000, ElevenLabs 5k-40k model-aware, Gemini 32000, Edge 5000, Mistral 4000,
     # NeuTTS/KittenTTS 2000).
     "tts": {
-        # "edge" (free) | "elevenlabs" (premium) | "openai" | "xai" | "minimax" | "mistral" |
-        # "gemini" | "deepinfra" | "neutts" (local) | "kittentts" (local) | "piper" (local)
+        # See speech.command_provider.BUILTIN_TTS_PROVIDERS for supported engines.
+        "doubao": DOUBAO_TTS,
         "provider": "edge",
         # Seconds a local engine (Piper, KittenTTS) stays loaded after the last speech toggle
         # turns off, so a quick re-activation (wake word, voice-chat restart) skips the reload.
@@ -1183,11 +1183,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         # Echo the raw transcript of gateway voice messages back as a 🎙️ message.
         "echo_transcripts": True,
-        # No seeded "provider" (a stored value is an explicit pick; unset = autodetect): local | groq |
-        # openai | mistral | elevenlabs | deepinfra | xai | gemini. Global language hint unless a per-provider one
-        # overrides it; "en" because Whisper auto-detect misreads short clips; "" = auto; "es", ...
+        # No seeded provider (unset = autodetect). Per-provider language overrides the global hint.
+        "doubao": DOUBAO_STT,
         "language": "en",
-        "streaming": False,  # live partial text while speaking (openai/xai/elevenlabs); failure = file path
+        "streaming": False,  # live partial text while speaking (openai/xai/elevenlabs/doubao); failure = file path
         # Pre-upload ffmpeg silence trim (local whisper uses VAD); failure = raw upload.
         "cloud_trim_silence": True,
         "cloud_trim_threshold_db": -40,  # quieter than this counts as silence

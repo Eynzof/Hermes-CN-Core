@@ -32,7 +32,10 @@ from hermes_cli.web_models import (
     TTSLeaseRequest,
     VoiceLiveSessionRequest,
 )
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from speech.voice.doubao import live as doubao_live
+from speech.voice.doubao.probe import preview as doubao_preview, probe as doubao_probe
 
 _log = logging.getLogger("hermes_cli.web_server")
 router = APIRouter()
@@ -336,8 +339,33 @@ async def get_elevenlabs_voices(profile: Optional[str] = None):
     return {"available": True, "voices": voices}
 
 
+class AudioProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["doubao", "volcengine"]
+    capability: Literal["live", "stt", "tts"] = "live"
+    resource_id: str = Field(default="", pattern=r"^[A-Za-z0-9._-]{0,128}$")
+    speaker: str = Field(default="", max_length=128)
+
+
+@router.post("/api/audio/probe")
+async def probe_audio(body: dict, profile: Optional[str] = None):
+    """Test saved credentials. Reject accidental secret fields without echoing validation inputs."""
+    try:
+        payload = AudioProbeRequest.model_validate(body)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid audio probe request") from None
+    return await _run_config_scoped(profile, lambda: doubao_probe(
+        payload.capability, payload.resource_id, payload.speaker))
+
+
+class AudioSpeakRequest(TTSSpeakRequest):
+    provider: Optional[str] = None
+    speaker: str = Field(default="", max_length=128)
+    resource_id: str = Field(default="", pattern=r"^[A-Za-z0-9._-]{0,128}$")
+
+
 @router.post("/api/audio/speak")
-async def speak_text(payload: TTSSpeakRequest, profile: Optional[str] = None):
+async def speak_text(payload: AudioSpeakRequest, profile: Optional[str] = None):
     """Synthesize speech and return audio as base64 data URL.
 
     Used by the desktop voice-conversation mode to play back assistant
@@ -347,6 +375,19 @@ async def speak_text(payload: TTSSpeakRequest, profile: Optional[str] = None):
     text = (payload.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Text is required")
+
+    if getattr(payload, "provider", None) in ("doubao", "volcengine", doubao_live.MODE):
+        if len(text) > 200:
+            raise HTTPException(status_code=400, detail="Voice preview is limited to 200 characters")
+        provider = doubao_live.MODE if payload.provider == doubao_live.MODE else "doubao"
+        try:
+            audio_bytes, mime_type = await _run_config_scoped(
+                profile, lambda: doubao_preview(provider, text, payload.resource_id, payload.speaker))
+        except (ValueError, OSError, RuntimeError):
+            raise HTTPException(status_code=502, detail="Doubao voice preview failed") from None
+        encoded = base64.b64encode(audio_bytes).decode("ascii")
+        return {"ok": True, "data_url": f"data:{mime_type};base64,{encoded}", "mime_type": mime_type,
+                "provider": provider}
 
     # _config_profile_scope raises 400/404 for a bad profile — pass it
     # through instead of masking it as a 500 synthesis failure.
@@ -565,6 +606,20 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
     return {"ok": True, "lease": lease, "active": payload.active, **result}
 
 
+async def _doubao_relay(ws: WebSocket, grant, profile: Optional[str]) -> None:
+    try:
+        with grant_home_scope(grant), _config_profile_scope(profile):
+            await doubao_live.relay(ws)
+    except WebSocketDisconnect:
+        return
+    except (HTTPException, RuntimeError, ValueError, OSError, TypeError, KeyError):
+        with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.send_json({"type": "error", "message": "Doubao voice session failed"})
+    finally:
+        with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.close()
+
+
 @router.websocket("/api/audio/transcribe-stream")
 async def transcribe_stream_ws(ws: WebSocket) -> None:
     """Live STT for Desktop dictation: mic PCM in while the user speaks, partial + final text out.
@@ -590,6 +645,11 @@ async def transcribe_stream_ws(ws: WebSocket) -> None:
     # Voice Chat asks with ?purpose=conversation, which voice.streaming_stt gates instead of stt.streaming.
     purpose = "conversation" if ws.query_params.get("purpose") == "conversation" else "dictation"
     grant = getattr(ws, "_hermes_native_grant", None)
+    # Reuse the authenticated, profile-bound audio socket. Live additionally needs a
+    # one-use session issued under the very same home by /voice-live/session.
+    if ws.query_params.get("purpose") == doubao_live.MODE:
+        await _doubao_relay(ws, grant, profile)
+        return
     loop = asyncio.get_running_loop()
     partials: asyncio.Queue = asyncio.Queue()
 

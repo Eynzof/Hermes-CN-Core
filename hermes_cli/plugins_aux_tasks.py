@@ -50,7 +50,7 @@ def build_auxiliary_task_entry(
     # With inheritance the base supplies the shape, so only the plugin's own overrides go here.
     task_defaults = (dict(defaults or {}) if inherit_from else
                      {"provider": "auto", "model": "", "base_url": "", "api_key": "", "timeout": 60,
-                      "extra_body": {}, **(defaults or {})})
+                      "allow_main_fallback": True, "extra_body": {}, **(defaults or {})})
     entry = {
         "key": key, "display_name": display_name, "description": description,
         "defaults": task_defaults,

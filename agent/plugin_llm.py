@@ -59,7 +59,7 @@ class PluginLlmUsage:
 
 @dataclass
 class PluginLlmCompleteResult:
-    """Result of :meth:`PluginLlm.complete`."""
+    """Result of :meth:`PluginLlm.complete` with the serving route and fallback status."""
 
     text: str
     provider: str
@@ -67,6 +67,7 @@ class PluginLlmCompleteResult:
     agent_id: str
     usage: PluginLlmUsage = field(default_factory=PluginLlmUsage)
     audit: dict[str, Any] = field(default_factory=dict)
+    fallback_used: bool = False
 
 
 @dataclass
@@ -84,6 +85,7 @@ class PluginLlmStructuredResult:
     parsed: Optional[Any] = None
     content_type: str = "text"
     audit: dict[str, Any] = field(default_factory=dict)
+    fallback_used: bool = False
 
 
 @dataclass(frozen=True)
@@ -559,11 +561,11 @@ class PluginLlm:
                                timeout=timeout, extra_body=extra_body, task=eff_task)
 
     def _finish(
-        self, name: str, agent_id: Optional[str], kw: dict[str, Any], invoked: tuple[str, str, Any],
+        self, name: str, agent_id: Optional[str], kw: dict[str, Any], invoked: tuple[str, str, Any, bool],
         purpose: Optional[str], spec: Optional[dict[str, Any]] = None,
     ) -> Any:
         """Build the result object + audit dict and emit the INFO audit line."""
-        real_provider, real_model, response = invoked
+        real_provider, real_model, response, fallback_used = invoked
         text = _extract_text(response)
         usage = _extract_usage(response)
         eff_task = kw["task"] or ""
@@ -581,40 +583,39 @@ class PluginLlm:
             cls = PluginLlmStructuredResult
         audit["task"] = eff_task
         logger.info(fmt + "tokens=%d", *log_args, usage.total_tokens)
-        return cls(**fields, audit=audit)
+        return cls(**fields, audit=audit, fallback_used=fallback_used)
 
     @staticmethod
-    def _host_kwargs(kw: dict[str, Any]) -> tuple[dict[str, Any], Optional[dict[str, str]]]:
-        """Call kwargs → ``call_llm`` kwargs. The auth profile rides in
-        ``extra_body.metadata.auth_profile``; ``route_info`` is only requested when
-        routing through a task slot."""
+    def _host_kwargs(kw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+        """Pass the authorized task key intact. The host resolves its policy, including
+        allow_main_fallback, in the same profile as the route. Plugins cannot override it."""
         merged_extra = dict(kw["extra_body"] or {})
         if kw["profile_override"]:
             merged_extra.setdefault("metadata", {})["auth_profile"] = kw["profile_override"]
-        route_info: Optional[dict[str, str]] = {} if kw["task"] else None
+        route_info: dict[str, str] = {}
         return dict(task=kw["task"], provider=kw["provider_override"], model=kw["model_override"],
                     messages=kw["messages"], temperature=kw["temperature"], max_tokens=kw["max_tokens"],
                     timeout=kw["timeout"], extra_body=merged_extra or None, route_info=route_info), route_info
 
     @staticmethod
-    def _attributed(kw: dict[str, Any], response: Any, route_info: Optional[dict[str, str]]) -> tuple[str, str, Any]:
+    def _attributed(kw: dict[str, Any], response: Any, route_info: dict[str, str]) -> tuple[str, str, Any, bool]:
+        # The internal failure text may include request details. Publish only whether we switched.
         return (*_resolve_attribution(provider_override=kw["provider_override"], model_override=kw["model_override"],
-                                      response=response, route_info=route_info), response)
+                                      response=response, route_info=route_info), response, bool(route_info.get("fallback_label")))
 
-    def _invoke_sync(self, kw: dict[str, Any]) -> tuple[str, str, Any]:
+    def _invoke_sync(self, kw: dict[str, Any]) -> tuple[str, str, Any, bool]:
         """Host ``call_llm`` (lazy import: circular deps at plugin discovery) →
-        ``(provider, model, response)``. An injected ``sync_caller`` replaces the
-        whole path and receives the call kwargs."""
+        ``(provider, model, response, fallback_used)``. Injected callers still return a triple."""
         if self._sync_caller is not None:
-            return self._sync_caller(**kw)
+            return (*self._sync_caller(**kw), False)
         from agent.auxiliary_client import call_llm
         call_kw, route_info = self._host_kwargs(kw)
         return self._attributed(kw, call_llm(**call_kw), route_info)
 
-    async def _invoke_async(self, kw: dict[str, Any]) -> tuple[str, str, Any]:
+    async def _invoke_async(self, kw: dict[str, Any]) -> tuple[str, str, Any, bool]:
         """Async sibling of :meth:`_invoke_sync` (``async_call_llm`` / ``async_caller``)."""
         if self._async_caller is not None:
-            return await self._async_caller(**kw)
+            return (*await self._async_caller(**kw), False)
         from agent.auxiliary_client import async_call_llm
         call_kw, route_info = self._host_kwargs(kw)
         return self._attributed(kw, await async_call_llm(**call_kw), route_info)

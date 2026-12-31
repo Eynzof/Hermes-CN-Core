@@ -152,9 +152,15 @@ class _ApiRevision:
 class _ApiCache:
     # A validation can finish after its caller timed out. Only a request promotes it.
     lock: threading.Lock = field(default_factory=threading.Lock)
+    rebind: bool = False
     active: Optional[_ApiRevision] = None
     previous: Optional[_ApiRevision] = None
     candidate: Optional[_ApiRevision] = None
+
+
+def _dashboard_dir_key(directory: str | Path) -> Path:
+    """Registration and API requests can reach the same profile through different links."""
+    return Path(directory).resolve(strict=False)
 
 
 def _take_api_modules(params: dict) -> dict:
@@ -174,7 +180,8 @@ class HostRuntime:
         self.unload_callbacks: dict[str, list[Callable[[], Any]]] = {}
         self.modules: dict[str, str] = {}
         self.loads: dict[str, Optional[int]] = {}  # plugin_key -> its current load, as Hermes numbered it
-        self.asgi_apps: dict[str, _ApiCache] = {}
+        self.asgi_apps: dict[tuple[Path, str], _ApiCache] = {}
+        self._dashboard_dirs: dict[str, Path] = {}
         self.profiles: dict[str, dict[str, Any]] = {}
         self.instance_modules: dict[str, Any] = {}
         self.stopped = threading.Event()
@@ -336,6 +343,10 @@ class HostRuntime:
         self.modules[plugin_key] = str(module_name or "")
         self.loads[plugin_key] = params.get("load")
         self._run(register(RemotePluginContext(self, plugin_key, params)))
+        # A dashboard request can precede register(), and the dashboard and plugin names can differ.
+        if not params.get("entrypoint"):
+            self._dashboard_dirs[plugin_key] = _dashboard_dir_key(Path(params["path"]) / "dashboard")
+            self._rebind_dashboard_api(self._dashboard_dirs[plugin_key])
         return {"module": module_name}
 
     def op_load_instance(self, params: dict[str, Any]) -> Any:
@@ -386,18 +397,25 @@ class HostRuntime:
         args, kwargs = self._decode_args(params)
         return encode(self._run(target(*args, **kwargs)))
 
+    def _rebind_dashboard_api(self, directory: Path) -> None:
+        # A router can retain a previous register() context even at the same source revision.
+        # Detach pending imports, keep the per-API lock and the last good app for failed updates.
+        for key, cache in list(self.asgi_apps.items()):
+            if key[0] == directory:
+                self.asgi_apps[key] = _ApiCache(lock=cache.lock, rebind=True, active=cache.active)
+
     def _asgi_app(self, params: dict[str, Any], *, strict: bool = False) -> Any:
         """Stage validated updates separately until a request carries the new revision.
         Delayed requests can still use the previous app without republishing it."""
-        key = str(Path(str(params["dashboard_dir"])) / str(params["api_file"]))
+        key = (_dashboard_dir_key(params["dashboard_dir"]), str(params["api_file"]))
         revision = str(params.get("revision") or "")
         cache = self.asgi_apps.get(key) or self.asgi_apps.setdefault(key, _ApiCache())
         active = cache.active
-        if active and (not revision or revision == active.revision):
+        if active and not cache.rebind and (not revision or revision == active.revision):
             return active.app
         with cache.lock:
             active = cache.active
-            if active and (not revision or revision == active.revision):
+            if active and not cache.rebind and (not revision or revision == active.revision):
                 return active.app
             candidate = cache.candidate
             if not candidate or candidate.revision != revision:
@@ -415,7 +433,8 @@ class HostRuntime:
             else:
                 _take_api_modules(params)
                 sys.modules.update(candidate.modules)
-                cache.previous, cache.active, cache.candidate = active, candidate, None
+                cache.previous = None if cache.rebind else active
+                cache.active, cache.candidate, cache.rebind = candidate, None, False
             return candidate.app
 
     def _stage_asgi_app(self, params: dict, revision: str) -> _ApiRevision:
@@ -538,6 +557,8 @@ class HostRuntime:
                 self.refs.pop(ref, None)
                 self.owners.pop(ref, None)
         self.loads.pop(plugin_key, None)
+        if directory := self._dashboard_dirs.pop(plugin_key, None):
+            self._rebind_dashboard_api(directory)
         module_name = self.modules.pop(plugin_key, "")
         if module_name:
             _evict_module_tree(module_name)

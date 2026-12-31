@@ -29,11 +29,14 @@ from hermes_cli.web_server_config import (
     _denormalize_config_from_web, _normalize_config_for_web, _schema_with_dynamic_provider_options,
     _validated_main_model_selection,
 )
+from hermes_cli.web_server_dashboard import (
+    _invalidate_plugins_hub_cache, _plugin_enable_sets, _refresh_in_process_plugin_apis,
+)
 from hermes_cli.web_server_profiles import (
     _approval_mode_of, _broadcast_gateway_session_info, _is_other_profile, _parse_model_entries,
     _sync_gateway_compression_config,
 )
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, hermes_home_key
 from fastapi import HTTPException, Request
 from hermes_cli.config import DEFAULT_CONFIG, format_managed_message, is_managed, OPTIONAL_ENV_VARS, read_raw_config, require_readable_config_before_write, custom_endpoint_key_env, coerce_provider_id, find_provider_entry, get_compatible_custom_providers, _ENV_REF_RE, _deep_merge
 from hermes_cli.config_providers import (
@@ -308,12 +311,21 @@ async def update_config(
                     or _model_context_length(merged) != _model_context_length(existing)
                 )
                 target_home = get_hermes_home().resolve()
+                plugins_changed = _plugin_enable_sets(merged) != _plugin_enable_sets(existing)
                 # Explicit English must survive default stripping: an absent
                 # language lets the desktop follow the OS on its next launch.
                 # Ordinary settings saves include merged defaults, not a choice.
                 save_config(
                     merged, preserve_keys={("display", "language")} if preserve_language else None
                 )
+            if plugins_changed:
+                # Registration can call back into config. Release the writer lock first, but
+                # keep the owning profile bound until its host and task registry are ready.
+                from hermes_cli.plugins import discover_plugins
+
+                _invalidate_plugins_hub_cache(home_key=hermes_home_key())
+                discover_plugins(force=True)
+                _refresh_in_process_plugin_apis()
         # REST saves bypass the config.set RPC (which re-emits itself), so
         # refresh live sessions' cached approval/YOLO indicators after a mode
         # change. Own-profile saves only: a profile-scoped save targets a

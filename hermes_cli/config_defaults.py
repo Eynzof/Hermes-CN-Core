@@ -753,9 +753,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "trace": "disabled",         # "enabled" | "disabled" | "enabled_full"
         },
     },
-    # Auxiliary model config — provider/model per side task. provider "auto" = auto-detect;
-    # empty model = provider's default aux model; all tasks fall back to
-    # openrouter:google/gemini-3-flash-preview when the configured provider is unavailable.
+    # Auxiliary model config — provider/model per side task. An empty model uses the provider default.
+    # allow_main_fallback: false limits recovery to the task's own fallback_chain. The initial
+    # provider: auto selection still means the main model; pin a provider for a separate route.
     # extra_body is forwarded verbatim as request body fields for that task, e.g. OpenRouter
     # routing prefs / Pareto Code floor:
     #   auxiliary:
@@ -796,21 +796,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # /review reviewer: a full subagent on the async delegation rail, credentials resolved like
         # delegation.provider pins. "auto" + "" = main agent's model. api_mode forces transport:
         # chat_completions | anthropic_messages | codex_responses.
-        "review": {"provider": "auto", "model": "", "base_url": "", "api_key": "", "api_mode": ""},
+        "review": {"provider": "auto", "model": "", "base_url": "", "api_key": "", "api_mode": "",
+                   "allow_main_fallback": True},
         "mcp": _aux(30),
         # prefer_fast_model opts in to the provider fast tier; auto otherwise = main model.
         "title_generation": {
             "enabled": True,
             "model_upgrade_enabled": True,  # False = keep the instant derived title, never call a model
-            # session_search no longer uses an aux LLM (#27590); leftover auxiliary.session_search is ignored.
-            "provider": "auto",
-            "model": "",
+            **_aux(30),
             "prefer_fast_model": False,
-            "base_url": "",
-            "api_key": "",
-            "timeout": 30,
-            "extra_body": {},
-            "reasoning_effort": "",
             "language": "",
         },
         "memory_query_rewrite": _aux(8, reasoning_effort=False),

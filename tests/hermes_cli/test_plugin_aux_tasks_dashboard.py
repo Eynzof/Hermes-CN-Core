@@ -52,16 +52,18 @@ def _write_home(home: Path, plugins: dict, compression_model: str) -> None:
 _SIDE = ("register_auxiliary_task('side_task', display_name='Side model', "
          "description='side model for side', inherit_from='compression')")
 _ALPHA = ("register_auxiliary_task('alpha_task', display_name='Alpha side model', "
-          "description='side model for alpha_plugin', defaults={'timeout': 7})")
+          "description='side model for alpha_plugin', defaults={'timeout': 7, 'allow_main_fallback': False})")
+_BRAVO = ("register_auxiliary_task('bravo_task', display_name='Bravo side model', "
+          "description='side model for bravo_plugin', defaults={'allow_main_fallback': True})")
 
 
 @pytest.fixture
 def two_profile_homes(tmp_path, monkeypatch):
-    """Process home ``a`` (plugins side + alpha) and named profile ``b`` (plugin side only), each
+    """Process home ``a`` (side, alpha and bravo) and named profile ``b`` (plugin side only), each
     with its own ``auxiliary.compression`` model."""
     home_a = tmp_path / ".hermes"
     home_b = home_a / "profiles" / "b"
-    _write_home(home_a, {"side": _SIDE, "alpha_plugin": _ALPHA}, "vendor/model-a")
+    _write_home(home_a, {"side": _SIDE, "alpha_plugin": _ALPHA, "bravo_plugin": _BRAVO}, "vendor/model-a")
     _write_home(home_b, {"side": _SIDE}, "vendor/model-b")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home_a))
@@ -79,6 +81,64 @@ def _rows(profile):
 def _resolved_model(profile):
     with _profile_scope(profile):
         return _get_auxiliary_task_config("side_task").get("model")
+
+
+def test_allow_main_fallback_round_trips_through_dashboard_and_cli(two_profile_homes):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hermes_cli import config
+    from hermes_cli.web_routers import config_env, models
+
+    app = FastAPI()
+    app.include_router(config_env.router)
+    app.include_router(models.router)
+    with TestClient(app) as client:
+        def policies():
+            reply = client.get("/api/model/auxiliary")
+            assert reply.status_code == 200
+            return {row["task"]: row["allow_main_fallback"] for row in reply.json()["tasks"]}
+
+        initial = policies()
+        assert initial.pop("alpha_task") is False
+        assert all(initial.values())
+        config.set_config_value("auxiliary.compression.allow_main_fallback", "false")
+        assert policies()["side_task"] is False  # unpinned, inherits compression
+        body = {"config": {"auxiliary": {"alpha_task": {"allow_main_fallback": False}}}}
+        assert client.put("/api/config", json=body).json() == {"ok": True}
+        assert policies()["alpha_task"] is False
+        assert _rows("b")["side_task"]["allow_main_fallback"] is True
+        saved = config.read_raw_config()
+        assert saved["auxiliary"]["alpha_task"]["allow_main_fallback"] is False
+        assert saved["auxiliary"]["compression"]["model"] == "vendor/model-a"
+        saved["auxiliary"]["alpha_task"]["allow_main_fallback"] = True
+        config.atomic_config_write(config.get_config_path(), saved)
+        assert policies()["alpha_task"] is True
+        assert policies()["compression"] is False
+
+
+@pytest.mark.parametrize(("task", "default"), [("alpha_task", False), ("bravo_task", True)])
+@pytest.mark.parametrize("override", [False, True])
+def test_plugin_fallback_override_matches_runtime_and_dashboard(two_profile_homes, task, default, override):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hermes_cli import config
+    from hermes_cli.web_routers import models
+    from agent import auxiliary_client
+
+    app = FastAPI()
+    app.include_router(models.router)
+    with TestClient(app) as client:
+        def check(expected):
+            reply = client.get("/api/model/auxiliary")
+            assert reply.status_code == 200
+            row = next(row for row in reply.json()["tasks"] if row["task"] == task)
+            assert row["allow_main_fallback"] is expected
+            assert auxiliary_client._allow_main_fallback(task) is expected
+
+        check(default)
+        config.set_config_value(f"auxiliary.{task}.allow_main_fallback", str(override).lower())
+        assert config.read_raw_config()["auxiliary"][task]["allow_main_fallback"] is override
+        check(override)
 
 
 def test_listing_is_per_profile_and_carries_inheritance(two_profile_homes):

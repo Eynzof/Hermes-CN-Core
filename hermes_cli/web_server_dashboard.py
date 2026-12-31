@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import hermes_yaml as yaml
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -746,6 +747,13 @@ def _own_spellings(plugin_dir: Path, source: str, spellings: set, owners: _Plugi
     return frozenset(s for s in spellings if s == plugin_dir.name or not owners.others(s, plugin_dir, source))
 
 
+def _read_dashboard_manifest(manifest: Path) -> tuple[str, dict]:
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a dashboard manifest object")
+    return data.get("name", manifest.parent.parent.name), data
+
+
 def _discover_dashboard_plugins(search_dirs: Optional[list] = None) -> list:
     """Scan ``<plugins root>/*/dashboard/manifest.json`` across user, bundled and (opt-in)
     project plugin sources — same three sources as ``hermes_cli.plugins`` — or ``search_dirs``.
@@ -776,8 +784,7 @@ def _discover_dashboard_plugins(search_dirs: Optional[list] = None) -> list:
             try:
                 if not child.is_dir() or not manifest_file.exists():
                     continue
-                data = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
-                name = data.get("name", child.name)
+                name, data = _read_dashboard_manifest(manifest_file)
                 if name in seen_names:
                     continue
                 spellings = frozenset(plugin_spellings(child, child.name))
@@ -801,16 +808,23 @@ def _strip_dashboard_manifest(p: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in p.items() if not k.startswith("_")}
 
 
+@dataclass
+class _PluginsHubEntry:
+    payload: Optional[dict[str, Any]] = None
+    expires_at: float = 0.0
+
+
 _PLUGINS_HUB_CACHE_TTL_SECONDS = 5.0
-_plugins_hub_cache: dict[str, dict[str, Any]] = {}
-_plugins_hub_cache_expires_at: dict[str, float] = {}
+_plugins_hub_cache: dict[str, _PluginsHubEntry] = {}
 _plugins_hub_cache_lock = threading.Lock()
 
 
-def _invalidate_plugins_hub_cache() -> None:
+def _invalidate_plugins_hub_cache(*, home_key: Optional[str] = None) -> None:
     with _plugins_hub_cache_lock:
-        _plugins_hub_cache.clear()
-        _plugins_hub_cache_expires_at.clear()
+        if home_key is None:
+            _plugins_hub_cache.clear()
+        else:
+            _plugins_hub_cache.pop(home_key, None)
 
 
 _plugins_hub_probe_inflight: set = set()
@@ -896,11 +910,11 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
 
     cache_key = hermes_home_key(get_hermes_home())
     now = time.monotonic()
-    if not force_refresh:
-        with _plugins_hub_cache_lock:
-            cached = _plugins_hub_cache.get(cache_key)
-            if cached is not None and now < _plugins_hub_cache_expires_at.get(cache_key, 0.0):
-                return cached
+    with _plugins_hub_cache_lock:
+        # Invalidation detaches the entry so an older scan cannot repopulate the cache.
+        entry = _plugins_hub_cache.setdefault(cache_key, _PluginsHubEntry())
+        if not force_refresh and entry.payload is not None and now < entry.expires_at:
+            return entry.payload
 
     started_at = time.monotonic()
     from hermes_cli.plugins_cmd import (
@@ -994,8 +1008,8 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
             "plugins/hub rebuilt in %.3fs (plugins=%d memory_options=%d)", duration, len(rows), len(memory_providers)
         )
     with _plugins_hub_cache_lock:
-        _plugins_hub_cache[cache_key] = payload
-        _plugins_hub_cache_expires_at[cache_key] = time.monotonic() + _PLUGINS_HUB_CACHE_TTL_SECONDS
+        entry.payload = payload
+        entry.expires_at = time.monotonic() + _PLUGINS_HUB_CACHE_TTL_SECONDS
     return payload
 
 
@@ -1045,6 +1059,11 @@ def _plugin_enable_sets_here() -> tuple[set, set]:
         config = load_config_readonly()
     except Exception:  # health: allow BLE001 -- an unreadable config grants no consent (empty sets), as plugins_cmd reads it
         config = {}
+    return _plugin_enable_sets(config)
+
+
+def _plugin_enable_sets(config: dict) -> tuple[set, set]:
+    """The two consent lists as sets, independent of ordering and duplicate entries."""
     enabled, disabled = (cfg_get(config, "plugins", key, default=[]) for key in ("enabled", "disabled"))
     return (set(enabled) if isinstance(enabled, list) else set(),
             set(disabled) if isinstance(disabled, list) else set())
@@ -1253,9 +1272,7 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
     note_api_mounted(name, plugin["_dir"])  # sent with each request: the host reloads an updated API
 
     async def forward(request: Request, path: str = "") -> Response:
-        # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
-        # launch profile): gated by its own plugins.enabled, served by its own host. The copy is
-        # still the launch profile's (discovery scans only the launch home and the root).
+        # The route is mounted once. Resolve consent and the host in the requesting profile.
         target = await asyncio.to_thread(_hosted_plugin_for_request, name)
         if target is None:
             return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
@@ -1297,11 +1314,19 @@ def _hosted_plugin_for_request(name: str) -> Optional[tuple]:
             plugin = hosted_copy(_get_dashboard_plugins(force_rescan=True))
     if plugin is None or _plugin_api_mount_skip_reason(plugin, _get_enabled_set(), _get_disabled_set()):
         return None
+    directory = Path(plugin["_dir"])
+    try:
+        current_name, data = _read_dashboard_manifest(directory / "manifest.json")
+    except (OSError, ValueError):
+        return None
+    api = _safe_plugin_api_relpath(data.get("api"), dashboard_dir=directory)
+    if current_name != name or not api or api != plugin["_api_file"]:
+        return None
     # A profile-local copy was read through the process's own home name. Once that name leads elsewhere (the launch
     # profile renamed and its old name reused, or repointed while this lookup read through it), it is another
     # directory's plugin, whichever name the request came through: checked after the lookup's last read.
     refuse_moved_plugin_dir(plugin["_dir"])
-    return requested_plugin_host(), str(plugin["_dir"]), str(plugin["_api_file"])
+    return requested_plugin_host(), str(directory), api
 
 
 def _mount_plugin_api_routes():
@@ -1335,7 +1360,7 @@ def _mount_plugin_api_routes():
 
 
 def _try_hot_mount_plugin_api(name: str) -> bool:
-    """Mount plugin ``name``'s backend API on the running app; True when new routes went live.
+    """Return whether the router can retry this request, mounting the API if needed.
 
     A plugin installed or enabled after server start had no route until restart: the startup
     sweep is the only other caller of ``_mount_one_plugin_api``. Discovery is re-run (the plugin
@@ -1356,9 +1381,10 @@ def _try_hot_mount_plugin_api(name: str) -> bool:
     # own lists decide that one (PLG-3).
     secondary, own, requester_sets = secondary_profile_home() is not None, secondary_plugin(name), _plugin_enable_sets_here()
     with _launch_profile_scope(), _plugin_api_mount_lock:
+        # A sibling may have mounted it after this request missed the route table.
+        if _plugin_api_mounted(app, name):
+            return True
         enabled_set, disabled_set = _get_enabled_set(), _get_disabled_set()
-        if _plugin_api_mounted(app, name):  # a mounted plugin's unknown subpath: no disk rescan
-            return False
         plugin = next((p for p in _get_dashboard_plugins(force_rescan=True) if p.get("name") == name), None)
         if secondary:
             if own is None or own.get("source") != "bundled" or plugin_api_path(plugin) != plugin_api_path(own):
@@ -1373,6 +1399,7 @@ def _try_hot_mount_plugin_api(name: str) -> bool:
         # One slice assignment: a request iterating the list on the loop thread sees routes
         # shift right (re-checks one), never skips one.
         routes[:] = rest[:at] + fresh + rest[at:]
+        _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
         return True
 
 
@@ -1388,27 +1415,35 @@ def _plugin_api_mounted(app, name: str) -> bool:
     )
 
 
+def _refresh_in_process_plugin_apis() -> None:
+    """Rebind mounted routers after discovery replaces the modules their handlers captured."""
+    from hermes_cli.web_server_plugin_profiles import secondary_profile_home
+    from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
+    from hermes_cli.web_server_plugin_remount import remount_updated_plugin_apis
+
+    if secondary_profile_home() is None and isolation_mode() != ISOLATION_HOST:
+        remount_updated_plugin_apis(rebind_user_plugins=True)
+
+
 class _PluginApiHotMount:
     """ASGI fallback for ``/api/plugins/{name}/{path}`` requests no mounted router matched.
 
-    Registered after every startup router, so it only sees plugins that are not mounted yet
-    (auth and ``_plugin_api_runtime_gate`` already ran). On a successful hot mount the SAME
-    request is re-routed to the fresh routes in-process — no redirect: Desktop's transport
-    never follows a 3xx and would fail the first poll. A second miss lands back here, finds the
-    plugin mounted and gets the plain 404, so re-routing cannot loop. A class instance, not a
-    function: Starlette wraps plain functions as ``request -> response`` endpoints.
+    Auth and ``_plugin_api_runtime_gate`` already ran. Retry the same request once after a
+    mount by this request or a concurrent one (Desktop does not follow redirects). A genuine
+    subpath miss comes back here with the retry marker and gets a plain 404.
     """
 
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.web_server import app
         from hermes_cli.web_server_plugin_profiles import plugin_request_scope
-        name = str(scope.get("path_params", {}).get("name", ""))
-        with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
-            mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
-        if mounted:
-            _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
-            await app.router(dict(scope, path_params={}), receive, send)
-            return
+        if not scope.get("_hermes_plugin_hot_mount_retried"):
+            name = str(scope.get("path_params", {}).get("name", ""))
+            with plugin_request_scope(scope):  # ``?profile=`` decides its own cold mount (PLG-3)
+                mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
+            if mounted:
+                retry = dict(scope, path_params={}, _hermes_plugin_hot_mount_retried=True)
+                await app.router(retry, receive, send)
+                return
         await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
 
 

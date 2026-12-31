@@ -118,12 +118,13 @@ _aux_probe_state = threading.local()
 
 class _AuxProbeClientStub:
     """Non-functional placeholder returned while `aux_probe_mode` is active."""
-    __slots__ = ("_hermes_aux_backend_provider", "_hermes_aux_effective_provider", "api_key", "base_url")
+    __slots__ = ("_hermes_aux_backend_provider", "_hermes_aux_effective_provider",
+                 "_hermes_aux_fallback_label", "api_key", "base_url")
 
     def __init__(self, api_key: str = "", base_url: str = "") -> None:
         self.api_key = api_key
         self.base_url = base_url
-        self._hermes_aux_backend_provider = self._hermes_aux_effective_provider = ""
+        self._hermes_aux_backend_provider = self._hermes_aux_effective_provider = self._hermes_aux_fallback_label = ""
 
     def __getattr__(self, name: str) -> Any:
         # Loud failure if a probe stub ever leaks into a runtime call path.
@@ -166,8 +167,8 @@ from agent.auxiliary_health import (
     _custom_health_base_url, _unhealthy_cache_key, fallback_candidate_quarantine_ttl,
 )
 from agent.auxiliary_unavailable import (
-    AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
-    nous_credential_failure_detail, record_nous_credential_failure)
+    AuxiliaryClientUnavailable, ResolvedAuxRoute, clear_nous_credential_failure,
+    record_nous_credential_failure, unavailable_client_route)
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
 from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, normalize_proxy_env_vars
 
@@ -591,12 +592,15 @@ def _provider_alias_table() -> dict[str, str]:
         _ALIAS_TABLES[home] = cached
     return cached[1]
 
-def _normalize_aux_provider(provider: Optional[str]) -> str:
+def _normalize_aux_provider(provider: Optional[str], *, task: Optional[str] = None) -> str:
     normalized = (provider or "auto").strip().lower()
     if normalized.startswith("custom:"):
         suffix = normalized.split(":", 1)[1].strip()
         if not suffix:
             return "custom"
+        # An explicit endpoint named auto or main must reach named lookup, never the built-in route.
+        if suffix in {"auto", "main"} and not _allow_main_fallback(task):
+            return f"custom:{suffix}"
         normalized = suffix
     if normalized == "codex":
         return "openai-codex"
@@ -867,6 +871,11 @@ def _task_prefers_fast_model(task: Optional[str]) -> bool:
     """Return whether an eligible task explicitly opts into fast-model routing."""
     return task in _FAST_MODEL_TASKS and is_truthy_value(
         _get_auxiliary_task_config(task).get("prefer_fast_model"), default=False)
+
+
+def _allow_main_fallback(task: Optional[str]) -> bool:
+    """Only an explicit opt-out restricts recovery to the task's own configured chain."""
+    return not task or _get_auxiliary_task_config(task).get("allow_main_fallback") is not False
 
 
 # Dedicated vision models for direct providers whose main chat model differs. zai: glm-5.3-flash
@@ -2542,13 +2551,16 @@ def _set_relay_auxiliary_route(provider: str | None, model: str | None, api_mode
     context["api_mode"] = str(api_mode or "chat_completions")
 
 
-def _record_route_info(
-    route_info: Optional[dict[str, str]], provider: Optional[str], model: Optional[str]
-) -> None:
-    """Expose the concrete route selected for one auxiliary call."""
+def _record_route_info(route_info: Optional[dict[str, str]], client: Any, provider: str,
+                       model: Optional[str], fallback_label: str = "") -> None:
+    """Expose concrete attribution without changing the provider used for wire shaping."""
     if route_info is not None:
-        route_info["provider"] = provider or "auto"
+        backend = getattr(client, "_hermes_aux_backend_provider", None)
+        route_info["provider"] = (backend if isinstance(backend, str) and backend
+                                  else _fallback_provider_from_label(provider) or "auto")
         route_info["model"] = model or "default"
+        if fallback_label:
+            route_info["fallback_label"] = fallback_label
 
 
 def _relay_auxiliary_metadata(
@@ -4150,8 +4162,16 @@ def _context_too_small(
     return f"{label} (context too small: {fb_ctx}<{min_ctx})"
 
 
+def _implicit_main_fallback(provider: str) -> bool:
+    name = provider.lower()
+    alias = name.removeprefix("custom:").strip()
+    if alias not in {"auto", "main"}:
+        return False
+    return name == alias or not _named_custom_provider_present(f"custom:{alias}")
+
+
 def _try_configured_fallback_chain(
-    task: str, failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
+    task: Optional[str], failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
     failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Try auxiliary.<task>.fallback_chain entries in order (each needs ``provider``; model/base_url/api_key optional).
@@ -4159,9 +4179,12 @@ def _try_configured_fallback_chain(
     model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label)."""
     if not task:
         return None, None, ""
-    chain = _get_auxiliary_task_config(task).get("fallback_chain")
+    config = _get_auxiliary_task_config(task)
+    chain = config.get("fallback_chain")
     if not chain or not isinstance(chain, list):
         return None, None, ""
+    strict = config.get("allow_main_fallback") is False
+    resolve = functools.partial(_resolve_fallback_entry, task=task) if strict else _resolve_fallback_entry
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
     tried = []
@@ -4170,7 +4193,7 @@ def _try_configured_fallback_chain(
         if not isinstance(entry, dict):
             continue
         fb_provider = str(entry.get("provider", "")).strip()
-        if not fb_provider:
+        if not fb_provider or (strict and _implicit_main_fallback(fb_provider)):
             continue
         fb_model_raw = str(entry.get("model", "")).strip()
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
@@ -4183,7 +4206,7 @@ def _try_configured_fallback_chain(
         fb_model = fb_model_raw or None
         label = f"fallback_chain[{i}]({fb_provider})"
         try:
-            fb_client, resolved_model = _resolve_fallback_entry(entry)
+            fb_client, resolved_model = resolve(entry)
         except Exception:
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, label) not in skip_lanes:
@@ -4219,13 +4242,14 @@ def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
     return resolve_entry_api_key(entry)
 
 
-def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optional[str]]:
+def _resolve_fallback_entry(entry: dict[str, Any], *, task: Optional[str] = None) -> tuple[Optional[Any], Optional[str]]:
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
     model = str(entry.get("model") or "").strip() or None
     if not provider or not model:
         return None, None
-    client, resolved_model = resolve_provider_client(
+    resolve = functools.partial(resolve_provider_client, task=task) if task else resolve_provider_client
+    client, resolved_model = resolve(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
@@ -4429,11 +4453,7 @@ def _try_discovery_chain() -> tuple[Optional[OpenAI], Optional[str], str]:
 def _resolve_auto_route(
     main_runtime: Optional[dict[str, Any]] = None, task: Optional[str] = None
 ) -> tuple[Optional[OpenAI], Optional[str], str]:
-    """Full auto-detection chain, including the selected provider identity. Priority: (1) main provider +
-    main model, regardless of provider type ("auto" means "my main model for side tasks too"; explicit
-    per-task overrides still win); (2) configured fallback policy — task chain, then the main agent's
-    top-level chain; (3) OpenRouter → Nous → custom → Codex → API-key providers, only with no policy
-    and no working main client."""
+    """Select the task route, respecting the policy on main fallback and provider discovery."""
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
@@ -4444,14 +4464,24 @@ def _resolve_auto_route(
         fb_client, fb_model, fb_label = _try_configured_fallback_chain(
             task, main_provider or "auto", reason="main provider unavailable")
         if fb_client is not None:
-            return fb_client, fb_model, _fallback_provider_from_label(fb_label)
+            return _auto_fallback(fb_client, fb_model, fb_label)
+        if not _allow_main_fallback(task):
+            return None, None, ""
     fb_client, fb_model, fb_label = _try_main_fallback_chain(
         task, main_provider or "auto", reason="main provider unavailable")
     if fb_client is not None:
-        return fb_client, fb_model, fb_label
+        return _auto_fallback(fb_client, fb_model, fb_label)
     if not _discovery_chain_allowed(main_provider, task):
         return None, None, ""
-    return _try_discovery_chain()
+    return _auto_fallback(*_try_discovery_chain())
+
+
+def _auto_fallback(client: Any, model: Optional[str], label: str) -> tuple[Any, Optional[str], str]:
+    """Auto resolution may pick a fallback before the first request. Keep that fact on cache hits."""
+    if client is not None:
+        with contextlib.suppress(AttributeError, TypeError):
+            client._hermes_aux_fallback_label = label
+    return client, model, _fallback_provider_from_label(label)
 
 
 def _effective_provider_for_client(client: Any, fallback: str) -> str:
@@ -4752,6 +4782,8 @@ def _resolve_auto_branch(req: _ResolveRequest) -> _ResolveResult:
     if client is None:
         return None, None
     model = req.model
+    if getattr(client, "_hermes_aux_fallback_label", "") and not _allow_main_fallback(req.task):
+        model = None  # the allowed chain entry supplies its own model
     # An OpenRouter-format model override won't work on a non-OpenRouter provider (e.g. local
     # server); drop it for the provider's default.
     if model and "/" in model and resolved and "/" not in resolved:
@@ -4764,6 +4796,7 @@ def _resolve_auto_branch(req: _ResolveRequest) -> _ResolveResult:
             routed_client._hermes_aux_effective_provider = effective_provider
             if routed_client is not client:  # the async rebuild keeps the provider discovery built the client for
                 _tag_backend(routed_client, getattr(client, "_hermes_aux_backend_provider", None))
+                routed_client._hermes_aux_fallback_label = getattr(client, "_hermes_aux_fallback_label", "")
         except (AttributeError, TypeError):
             logger.debug("Auxiliary client %s cannot retain effective provider %s",
                          type(routed_client).__name__, effective_provider)
@@ -4865,6 +4898,9 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         if not custom_base:
             logger.warning("resolve_provider_client: explicit custom endpoint requested but base_url is empty")
             return None, None
+    elif not _allow_main_fallback(req.task):
+        # An unbound custom pin would borrow the main endpoint or discover an unrelated account.
+        return None, None
     elif main_runtime:
         # Reuse main_runtime's concrete base_url + api_key (and its name, which binds its entry's headers) for a
         # named custom provider: re-resolving from bare "custom" loses the name and lands on the wrong provider (#45472).
@@ -5275,7 +5311,7 @@ def resolve_provider_client(
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
     original_provider = (provider or "").strip().lower()
-    provider = _normalize_aux_provider(provider)
+    provider = _normalize_aux_provider(provider, task=task)
     api_mode = _canonical_api_mode(str(api_mode or "")).lower() or None
     # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
     # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.
@@ -5296,34 +5332,11 @@ def resolve_provider_client(
             logger.warning("resolve_provider_client: %s requested but no local llama.cpp server is running", original_provider)
             return None, None
         explicit_base_url, explicit_api_key = local
-    # Model for concrete providers: caller ``model`` → catalog default (empty for OAuth-gated providers whose
-    # lists drift) → configured main model (MoA → aggregator), keeping OAuth aux tasks off the Step-2 fallback.
-    # Excluded: ``auto`` (a stale main slug could pair with any picked provider) and Nous + vision (the
-    # Portal's tier-aware vision recommendation must win over a text-only model).
+    # Auto pairs the runtime model with its chosen provider. Nous vision selects a
+    # tier-appropriate model. Pre-filling either can send a text-only slug to the wrong route.
     if not model and provider != "auto" and not (provider == "nous" and is_vision):
-        # ``auto`` is intentionally excluded: `_resolve_auto_route(main_runtime=...)` returns the model paired
-        # with the provider it actually selected. Pre-filling an auto call from `_read_main_model()` can
-        # leak a stale process-global runtime into a different provider (for example Claude model slug on
-        # Codex OAuth) and override that correctly resolved model. 1. ``model`` argument (caller knew what
-        # they wanted) 2. Provider's catalog default — cheap/fast model the provider registered via
-        # ``ProviderProfile.default_aux_model`` or the legacy ``_API_KEY_PROVIDER_AUX_MODELS_FALLBACK``
-        # dict. 3. User's main model from ``model.model`` in config.yaml. This is the load-bearing step for
-        # OAuth providers: an xai-oauth user with grok-4.3 configured gets grok-4.3 for title generation
-        # instead of silently dropping to whatever Step-2 fallback (#31845). When the main provider is MoA,
-        # ``_read_main_model_for_aux()`` substitutes the preset's aggregator model — the preset NAME is
-        # never a valid wire model id, so unset aux models default to the preset's acting model instead.
-        # Each provider branch below sees a non-empty ``model`` whenever the user has *anything* configured
-        # — no provider-specific empty-model guards needed. When the user has NOTHING configured (fresh
-        # install, main_model also empty), the branches still hit their own missing-credentials returns and
-        # ``_resolve_auto_route`` falls through to the Step-2 chain as before. Do NOT pre-fill a blank ``auto``
-        # request from the config/main default here. Claude model sent to Codex after the main lane fell
-        # back to gpt-5.5). Let _resolve_auto_route() return the actual current runtime model when the caller did
-        # not explicitly request one. (# compression-current-model) Nous + vision is the one carve-out: the
-        # branch below resolves its model from the Portal's tier-aware vision recommendation
-        # (``_try_nous(vision= True)``), and ``final_model = model or default`` means anything pre-filled
-        # here wins over that. The main chat model is routinely text-only (e.g. a ``:free`` chat SKU), so
-        # pre-filling it sends the image to a model that cannot accept one and the Portal 404s. Leave
-        # ``model`` unset and let the Portal slot through; only an explicit caller model may override it.
+        # OAuth providers with drifting model lists may lack a catalog default (#31845).
+        # MoA's main slug is its acting aggregator, not the name of the preset.
         model = _get_aux_model_for_provider(provider) or _read_main_model_for_aux() or model
     req = _ResolveRequest(
         provider, original_provider, model, async_mode, raw_codex,
@@ -5355,7 +5368,7 @@ def get_text_auxiliary_client(task: str = "", *, main_runtime: Optional[dict[str
     provider, model, base_url, api_key, api_mode = _resolve_task_provider_model(task or None)
     return resolve_provider_client(
         provider, model=model, explicit_base_url=base_url, explicit_api_key=api_key,
-        api_mode=api_mode, main_runtime=main_runtime,
+        api_mode=api_mode, main_runtime=main_runtime, task=None if _allow_main_fallback(task) else task,
     )
 
 
@@ -5526,6 +5539,8 @@ def _vision_auto_route(
         client, default_model = _vision_main_provider_client(main_provider, main_model, runtime, resolved_model, resolved_api_mode)
         if client is not None:
             return _finalize_vision_client(main_provider, client, default_model, resolved_model, async_mode)
+    if not _allow_main_fallback("vision"):
+        return None, None, None
     # Aggregators use their dedicated vision model, not the user's main model.
     for candidate in _VISION_AUTO_PROVIDER_ORDER:
         if candidate == main_provider:
@@ -5582,7 +5597,7 @@ def resolve_vision_provider_client(
                 return _finalize_vision_client(requested, client, final_model, resolved_model, async_mode)
         # Fallback: try without explicit base_url (old behavior)
     client, final_model = _get_cached_client(
-        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True,
+        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True, task="vision",
     )
     return requested, client, (final_model if client is not None else None)
 
@@ -5649,7 +5664,8 @@ def _client_cache_key(
     runtime = _normalize_main_runtime(main_runtime)
     # `auto` resolves through the main runtime and task-specific policy, so both join the key.
     runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
-    task_key = (task or "", _task_prefers_fast_model(task)) if provider == "auto" else ""
+    policy_bound = provider == "auto" or (not base_url and _normalize_aux_provider(provider) == "custom")
+    task_key = (task or "", _task_prefers_fast_model(task), _allow_main_fallback(task)) if policy_bound else ""
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would
     # share an entry, and the second builder's _store_cached_client would close the first's client.
@@ -5931,6 +5947,10 @@ def _get_cached_client(
         # next probe dies in _compat_model() on stub attribute access, so check_fns flip to
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
+    # A strict fallback is authorized only while its chain entry is present. Re-resolve it
+    # on the next call instead of keeping it as a cached primary after the operator removes it.
+    if provider == "auto" and getattr(client, "_hermes_aux_fallback_label", "") and not _allow_main_fallback(task):
+        return client, default_model
     if client is not None:
         with _client_cache_lock:
             if cache_key not in _client_cache:
@@ -7238,34 +7258,20 @@ async def _acreate_with_progress(
 # only in how a request is awaited, so route resolution and the ordered recovery ladder are
 # written once. The ladder is a generator yielding ``_LadderStep`` requests and receiving the
 # response (or thrown exception), so rung ORDER and accept/re-raise contracts match on both wires.
-class _ResolvedAuxRoute(NamedTuple):
-    client: Any
-    final_model: Optional[str]
-    resolved_provider: str
-    effective_provider: str
-
-
 def _resolve_call_client(
     task: Optional[str], *, provider: Optional[str], model: Optional[str], base_url: Optional[str],
     api_key: Optional[str], resolved_provider: str, resolved_model: Optional[str],
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], main_runtime: Optional[dict[str, Any]], async_mode: bool,
-) -> _ResolvedAuxRoute:
+) -> ResolvedAuxRoute:
     """Resolve the client for one aux call: vision chain, or cached text client with the
     explicit-provider fallback_chain / auto-chain rescue; RuntimeError when nothing is configured."""
-    effective_provider = resolved_provider
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
             provider=resolved_provider if resolved_provider != "auto" else provider,
             model=resolved_model or model, base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
-        if client is None and resolved_provider != "auto" and not resolved_base_url:
-            logger.warning("Vision provider %s unavailable, falling back to auto vision backends",
-                           resolved_provider)
-            effective_provider, client, final_model = resolve_vision_provider_client(
-                provider="auto", model=resolved_model, async_mode=async_mode,
-                main_runtime=main_runtime)
         if client is not None:
             resolved_provider = effective_provider or resolved_provider
     else:
@@ -7274,35 +7280,16 @@ def _resolve_call_client(
             api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
             task=task)
         effective_provider = _effective_provider_for_client(client, resolved_provider)
-        if client is None:
-            # Explicit provider with no credentials: honor the task fallback_chain before
-            # raising (fallback entries may use OAuth / credential-pool auth).
-            _explicit = (resolved_provider or "").strip().lower()
-            if _explicit and _explicit not in {"auto", "openrouter", "custom"}:
-                fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
-                    task, _explicit)
-                if fb_client is None:
-                    nous_detail = nous_credential_failure_detail() if _explicit == "nous" else None
-                    raise AuxiliaryClientUnavailable(
-                        nous_detail or missing_provider_credentials_message(_explicit))
-                client, final_model = fb_client, fb_model
-                if async_mode:
-                    client, final_model = _to_async_client(
-                        fb_client, fb_model or "", is_vision=(task == "vision"))
-                resolved_provider = _fallback_provider_from_label(fb_label) or resolved_provider
-                effective_provider = resolved_provider
-            # Auto/custom with no credentials: walk the full auto chain (not just OpenRouter).
-            # model=None so each provider uses its own default.
-            if client is None and not resolved_base_url:
-                logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
-                            task or "call", resolved_provider)
-                client, final_model = _get_cached_client(
-                    "auto", async_mode=async_mode, main_runtime=main_runtime, task=task)
-                effective_provider = _effective_provider_for_client(client, "auto")
-    if client is None:
+    if client is not None:
+        label = getattr(client, "_hermes_aux_fallback_label", "")
+        return ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider or resolved_provider,
+                                label if isinstance(label, str) else "")
+    rescue = unavailable_client_route(task, resolved_provider, resolved_model, resolved_base_url,
+                                      main_runtime=main_runtime, async_mode=async_mode)
+    if rescue is None:
         raise AuxiliaryClientUnavailable(f"No LLM provider configured for task={task} "
                                          f"provider={resolved_provider}. Run: hermes setup")
-    return _ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider)
+    return rescue
 
 
 class _PreparedAuxRequest(NamedTuple):
@@ -7337,7 +7324,7 @@ def _prepare_aux_request(
         resolved_api_mode = api_mode
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
-    client, final_model, resolved_provider, effective_provider = _resolve_call_client(
+    client, final_model, resolved_provider, effective_provider, fallback_label = _resolve_call_client(
         task, provider=provider, model=model, base_url=base_url, api_key=api_key,
         resolved_provider=resolved_provider, resolved_model=resolved_model,
         resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
@@ -7360,7 +7347,7 @@ def _prepare_aux_request(
             extra_body=effective_extra_body,
         )
     _set_relay_auxiliary_route(request_provider, final_model, resolved_api_mode)
-    _record_route_info(route_info, _fallback_provider_from_label(request_provider), final_model)
+    _record_route_info(route_info, client, request_provider, final_model, fallback_label)
     if async_mode:
         base_info = str(getattr(client, "base_url", "") or "")
     else:
@@ -7726,7 +7713,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     is_auto = resolved_provider in {"auto", "", None}
     reason = aux_errors.fallback_label(failure, rung_spent=rung_spent)
     is_capacity_error = reason not in (None, aux_errors.AUTH_ERROR)
-    task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
+    task_config = _get_auxiliary_task_config(task) if task else {}
+    task_chain = task_config.get("fallback_chain")
     has_task_fallback_chain = isinstance(task_chain, list) and bool(task_chain)
     explicit_auth_with_task_chain = (
         reason == aux_errors.AUTH_ERROR and not is_auto and has_task_fallback_chain
@@ -7763,21 +7751,20 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
+    task_chain_only = explicit_auth_with_task_chain or task_config.get("allow_main_fallback") is False
+    walk: dict[str, Any] = dict(reason=reason, failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
     fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-        task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-        failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
-    if fb_client is None and is_auto:
-        fb_client, fb_model, fb_label = _try_main_fallback_chain(
-            task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
-        if fb_client is None:
-            fb_client, fb_model, fb_label = _try_payment_fallback(
-                resolved_provider, task, reason=reason, failed_base_url=route.base_info,
-                failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
-    elif fb_client is None and not explicit_auth_with_task_chain:
-        fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-            resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+        task, resolved_provider or "auto", failed_model=_chain_failed_model, **walk)
+    if fb_client is None and not task_chain_only:
+        if is_auto:
+            fb_client, fb_model, fb_label = _try_main_fallback_chain(
+                task, resolved_provider or "auto", failed_model=_chain_failed_model, **walk)
+            if fb_client is None:
+                fb_client, fb_model, fb_label = _try_payment_fallback(
+                    resolved_provider, task, main_runtime=route.main_runtime, **walk)
+        else:
+            fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+                resolved_provider, task, failed_model=_chain_failed_model, **walk)
     # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
     # a quota 429), so re-walking the CONFIGURED chains first lands on the next entry, then discovery where the
     # selection policy allows it (#106367). The selectors pass over tried lanes, so an entry whose refresh moved
@@ -7790,7 +7777,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if lane in tried_lanes:
             break
         tried_lanes.add(lane)
-        _record_route_info(route.route_info, _fallback_provider_from_label(fb_label), fb_model)
+        _record_route_info(route.route_info, fb_client, fb_label, fb_model)
         fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
         if fb_resp is not None:
             if route.route_info is not None:  # tell the caller its own route failed, not only where it landed
@@ -7799,10 +7786,10 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
             return fb_resp
         fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
-            task_chain_only=explicit_auth_with_task_chain, skip_lanes=tried_lanes)
+            task_chain_only=task_chain_only, skip_lanes=tried_lanes)
     # All fallback layers exhausted: one user-visible warning (#26882), then the caller re-raises.
     logger.warning("Auxiliary %s%s: %s on %s and all fallbacks exhausted "
-                   "(fallback_chain + main agent model). Raising the primary error.",
+                   "for this task. Raising the primary error.",
                    task or "call", tag, reason, resolved_provider)
     if primary_route is not None and route.route_info is not None:
         route.route_info.update(primary_route)

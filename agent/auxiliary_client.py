@@ -4890,9 +4890,17 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
         client = _wrap_transport(req, client, final_model, wrap_base or custom_base, custom_key, _hname)  # its headers too
         return _route_client(req, client, final_model)
+    # [CN-fork] P-236: explicit main fallback or live custom:<slug> runtime prefers the named main
+    # custom provider; bare custom tries explicit custom endpoint first and only falls back if unset.
+    live_rt = _normalize_main_runtime(req.main_runtime)
+    prefer_named = req.original_provider == "main" or str(live_rt.get("requested_provider") or "").startswith("custom:")
+    if prefer_named and (named_result := _resolve_main_named_custom_fallback(req, live_rt)) is not None:
+        return named_result
     # Try custom first, then API-key providers (Codex excluded here:
     # falling through to Codex with no model is a stale-constant trap).
-    for try_fn in (_try_custom_endpoint, _resolve_api_key_provider):
+    for idx, try_fn in enumerate((_try_custom_endpoint, _resolve_api_key_provider)):
+        if idx == 1 and not prefer_named and (named_result := _resolve_main_named_custom_fallback(req, live_rt)) is not None:
+            return named_result
         client, default = try_fn()
         if client is not None:
             final_model = _normalize_resolved_model(model or default, provider)
@@ -4904,6 +4912,65 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
             return _route_client(req, client, final_model)
     logger.warning("resolve_provider_client: custom/main requested but no endpoint credentials found")
     return None, None
+
+
+def _load_config_readonly_safe() -> dict[str, Any]:
+    with contextlib.suppress(Exception):
+        from hermes_cli.config import load_config_readonly
+        if isinstance(cfg := load_config_readonly(), dict):
+            return cfg
+    return {}
+
+
+def _configured_main_provider_raw(cfg: Optional[dict[str, Any]] = None) -> str:
+    model_cfg = (_load_config_readonly_safe() if cfg is None else cfg).get("model")
+    return str(model_cfg.get("provider") or "").strip().lower() if isinstance(model_cfg, dict) else ""
+
+
+def _resolve_inline_main_custom_fallback(req: _ResolveRequest, candidate: str, cfg: dict[str, Any]) -> Optional[_ResolveResult]:
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict) or str(model_cfg.get("provider") or "").strip().lower() != candidate:
+        return None
+    base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+    key_env = str(model_cfg.get("key_env") or model_cfg.get("api_key_env") or "").strip()
+    api_key = _normalize_api_key(model_cfg.get("api_key") or model_cfg.get("api")) or (_scoped_key_env(key_env) if key_env else "")
+    if not base_url or not api_key:
+        return None
+    api_mode = _canonical_api_mode(str(req.api_mode or model_cfg.get("api_mode") or model_cfg.get("transport") or "")).lower() or None
+    return _resolve_custom_branch(_ResolveRequest(
+        "custom", candidate, req.model or str(model_cfg.get("default") or "").strip() or None,
+        req.async_mode, req.raw_codex, base_url, api_key, api_mode, req.main_runtime, req.is_vision, req.task, req.pool_choice,
+    ))
+
+
+def _resolve_main_named_custom_fallback(req: _ResolveRequest, live: Optional[dict[str, Any]] = None) -> Optional[_ResolveResult]:
+    """[CN-fork] P-236: resolve a main ``custom:<slug>`` provider when custom/main fallback hits bare custom."""
+    if req.original_provider in _LOCAL_SERVER_ALIASES:
+        return None
+    live_rt = _normalize_main_runtime(req.main_runtime) if live is None else live
+    cfg = _load_config_readonly_safe()
+    for raw in dict.fromkeys((live_rt.get("requested_provider"), live_rt.get("provider"), _configured_main_provider_raw(cfg))):
+        candidate = str(raw or "").strip().lower()
+        if not candidate.startswith("custom:") or not (normalized := candidate.split(":", 1)[1].strip()):
+            continue
+        has_named = False
+        with contextlib.suppress(Exception):
+            from hermes_cli.runtime_provider import _get_named_custom_provider
+            has_named = bool(
+                _get_named_custom_provider(candidate, config=cfg, resolve_credentials=False)
+                or _get_named_custom_provider(normalized, config=cfg, resolve_credentials=False)
+            )
+        if has_named:
+            named_req = _ResolveRequest(
+                normalized, candidate, req.model, req.async_mode, req.raw_codex, req.explicit_base_url,
+                req.explicit_api_key, req.api_mode, req.main_runtime or (live_rt or None), req.is_vision, req.task, req.pool_choice,
+            )
+            with contextlib.suppress(ImportError):
+                if (result := _resolve_named_custom_branch(named_req)) is not None:
+                    return result
+        if (inline_result := _resolve_inline_main_custom_fallback(req, candidate, cfg)) is not None:
+            return inline_result
+    return None
 
 
 def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_headers: Optional[dict[str, str]] = None):
@@ -5604,7 +5671,8 @@ def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_ke
         return ()
     if not base_url:
         # This shape takes the runtime's endpoint and key even when an explicit key was passed.
-        return (runtime.get("base_url", ""), _runtime_cache_discriminator("api_key", runtime.get("api_key", "")))
+        req_prov = runtime.get("requested_provider", "") or _configured_main_provider_raw()
+        return (runtime.get("base_url", ""), _runtime_cache_discriminator("api_key", runtime.get("api_key", "")), req_prov)
     # Same normalization as the client build, which treats a blank explicit key as keyless.
     if _normalize_api_key(api_key):
         return ()

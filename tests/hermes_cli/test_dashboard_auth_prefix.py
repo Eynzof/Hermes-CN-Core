@@ -646,7 +646,7 @@ class TestPostLoginLandingPrefix:
 
 # ---------------------------------------------------------------------------
 # Whole-class coverage: every root-absolute URL the server-rendered auth
-# pages emit (auth links, font URLs, logout landing) honours the prefix
+# pages emit (auth links, logout landing) honours the prefix
 # ---------------------------------------------------------------------------
 
 
@@ -655,14 +655,15 @@ class TestLoginPageWholeClassPrefix:
     must stay inside the proxy mount, and the empty-prefix deploy must be
     byte-identical to today's output."""
 
-    def test_login_page_fonts_need_no_prefix_behind_proxy(self, gated_app_proxied):
-        """The page's fonts are absolute Google Fonts URLs: nothing under the
-        mount to rewrite, and no root-absolute ``/fonts/`` URL to escape it."""
+    def test_login_page_uses_only_local_links_behind_proxy(self, gated_app_proxied):
+        """No remote assets or root-absolute links outside the proxy mount."""
         r = gated_app_proxied.get(
             "/login", headers={"X-Forwarded-Prefix": "/hermes"})
         assert r.status_code == 200
         assert "/fonts/" not in r.text
-        assert "https://fonts.googleapis.com/css2?" in r.text
+        assert "https://" not in r.text and "http://" not in r.text
+        assert '<main data-prefix="/hermes">' in r.text
+        assert '<a class="provider-btn" href="/hermes/auth/login?provider=stub">' in r.text
 
     def test_login_page_byte_identical_without_prefix(self, gated_app_direct):
         # No X-Forwarded-Prefix: no data-prefix, bare-root hrefs — the
@@ -689,6 +690,7 @@ class TestLoginPageWholeClassPrefix:
                 "/login", headers={"X-Forwarded-Prefix": "/hermes"})
             assert r.status_code == 200
             html = r.text
+            assert '<main data-prefix="/hermes">' in html
             assert "getAttribute('data-prefix')" in html
             assert "fetch(prefix + '/auth/password-login'" in html
         finally:

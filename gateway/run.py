@@ -1964,7 +1964,7 @@ os.environ["HERMES_QUIET"] = "1"  # gateway runs quiet: no debug output, cwd use
 from gateway.cwd_placeholder import CWD_PLACEHOLDERS, resolve_placeholder_terminal_cwd
 
 from gateway.config import (
-    ChannelOverride, Platform, GatewayConfig, PlatformConfig, _getenv, load_gateway_config)
+    ChannelOverride, Platform, GatewayConfig, PlatformConfig, load_gateway_config)
 from gateway.session import (
     AsyncSessionStore, SessionStore, SessionSource, SessionContext, build_session_key,
     profile_from_session_key_namespace)
@@ -1989,7 +1989,7 @@ from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_verdict
 from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_config_loaders import GatewayConfigLoadersMixin
-from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
+from gateway.run_startup import GatewayStartupMixin, _open_policy_error
 from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
@@ -2048,31 +2048,26 @@ def _best_effort(fn: Callable[[], Any], debug_msg: Optional[str] = None) -> Any:
 _EXECUTOR_QUIESCE_TIMEOUT = 2.0
 
 
+def _record_open_policy_error(config, platform, reason: str) -> None:
+    """Keep startup and retry holds visible until the next reconcile, even on custom configs."""
+    if getattr(config, "open_policy_errors", None) is None:
+        config.open_policy_errors = {}
+    config.open_policy_errors[platform.value] = reason
+
+
 def _own_policy_open_startup_violation(config) -> Optional[str]:
-    """Return a startup-abort reason when open policy lacks allow-all opt-in."""
+    """Refuse the first unsafe policy, or hold every affected adapter on a Desktop-owned host."""
     with suppress(Exception):  # idempotent; callers may hand in a config load_gateway_config never built
         from hermes_cli.plugins import discover_plugins
         discover_plugins()
     for platform, platform_config in getattr(config, "platforms", {}).items():
         if not getattr(platform_config, "enabled", False):
             continue
-        open_env = _own_policy_envs(platform)
-        if not open_env:
-            continue
-        dm_env, group_env, allow_all_env = open_env
-        extra = getattr(platform_config, "extra", None) or {}
-        dm_policy = str(extra.get("dm_policy")
-                        or (_getenv(dm_env, "pairing") if dm_env else "pairing")).strip().lower()
-        group_policy = str(
-            extra.get("group_policy") or (_getenv(group_env, "pairing") if group_env else "pairing")
-        ).strip().lower()
-        if dm_policy != "open" and group_policy != "open":
-            continue
-        gateway_allow_all = _getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}
-        if gateway_allow_all or (
-                allow_all_env and _getenv(allow_all_env, "").lower() in {"true", "1", "yes"}):
-            continue
-        return f"{platform.value}: open policy without allow-all opt-in"
+        if reason := _open_policy_error(platform, platform_config):
+            if os.environ.get("HERMES_DESKTOP_MANAGED") != "1":
+                return f"{platform.value}: open policy without allow-all opt-in"
+            platform_config.enabled = False
+            _record_open_policy_error(config, platform, reason)
     return None
 
 

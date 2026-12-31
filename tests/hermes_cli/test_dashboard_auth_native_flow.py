@@ -210,7 +210,10 @@ def test_repeated_native_callback_points_back_to_the_app_without_redeeming_again
 
     repeat = gated_client.get("/auth/callback", params=params)
     assert repeat.status_code == 200, repeat.text
-    assert "return to the app" in repeat.text.lower() and "signed in" not in repeat.text.lower()
+    assert "可以返回应用了" in repeat.text
+    assert "一次性授权码" in repeat.text
+    assert "signed in" not in repeat.text.lower() and "已登录" not in repeat.text
+    assert "登录成功" not in repeat.text and "<script" not in repeat.text
     assert "location" not in repeat.headers and "hermes_session_at" not in repeat.headers.get("set-cookie", "")
 
     gw_code = parse_qs(urlparse(first.headers["location"]).query)["code"][0]

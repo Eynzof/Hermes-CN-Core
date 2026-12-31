@@ -12,6 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
+from agent import image_routing, model_metadata_http, models_dev
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_config import (
     _AUX_TASK_SLOTS, _UNSET, _apply_model_assignment_sync, _dashboard_code_skew_guard,
@@ -65,11 +66,8 @@ def _free_tier_pins_main_model(profile: Optional[str]) -> bool:
         return free_tier_route()
 
 
-# Blocking budget for /api/model/info's context-length resolution. The resolver
-# chain (agent.model_metadata.get_model_context_length) runs several sequential
-# provider probes, each with its own multi-second timeout, so an unreachable or
-# blackholed model.base_url can hold this response for tens of seconds — and the
-# Desktop Model Settings page waits on it (#63214).
+# Bound even offline context resolution: the credential pool can be locked
+# by an OAuth refresh while Desktop waits on the settings response (#63214).
 _MODEL_INFO_PROBE_BUDGET_S = 5.0
 
 
@@ -97,9 +95,8 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
     and wait up to ``AUTH_LOCK_TIMEOUT_SECONDS`` for its lock, which an OAuth refresh holds
     across its network call.
 
-    On timeout the abandoned probe keeps running in its worker thread (bounded
-    by its own per-request timeouts) while the response degrades to
-    ``auto_context_length = 0`` ("auto-detected: unknown").
+    On timeout the worker finishes independently and the response degrades
+    to ``auto_context_length = 0`` ("auto-detected: unknown").
     """
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-info-probe")
     try:
@@ -121,41 +118,79 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
         pool.shutdown(wait=False)
 
 
+def _model_info_catalog(raw: str, canonical: str, model: str, cfg: dict) -> Optional[models_dev.ModelCapabilities]:
+    """Match image routing's catalog identity without rewriting the configured model or its vision override."""
+    if canonical == "openai-codex":
+        from agent.model_metadata import strip_codex_context_variant_suffix
+        model = strip_codex_context_variant_suffix(model)
+
+    alias = raw if raw and raw != canonical else None
+    mc = models_dev.get_model_capabilities(
+        provider=canonical or raw, model=model, allow_network=False, config=cfg, override_provider=alias,
+    )
+    if mc is None and alias:
+        # A named relay's providers.<name>.catalog_provider key can be case-sensitive.
+        return models_dev.get_model_capabilities(provider=raw, model=model, allow_network=False, config=cfg)
+    return mc
+
+
+def _model_info_capabilities(provider: str, model: str, cfg: dict) -> dict:
+    """[CN-fork] P-233: share the image router's catalog and config rules, skipping live probes."""
+    raw = str(provider or "").strip()
+    canonical = image_routing._canonical_provider(raw)
+    mc = _model_info_catalog(raw, canonical, model, cfg)
+    caps = {name: getattr(mc, name) for name in _CAPABILITY_FIELDS} if mc is not None else {}
+    if canonical and canonical != "nous" and caps.get("supports_vision") is None:
+        vendor = image_routing._first_party_capabilities(raw, model, cfg, log_fallback=False)
+        if vendor is not None:
+            # A partial model_overrides entry already owns the relay's limits and other flags.
+            fields = _CAPABILITY_FIELDS if mc is None else ("supports_vision",)
+            caps.update((name, getattr(vendor, name)) for name in fields)
+
+    vision = image_routing._supports_vision_override(cfg, raw, model)
+    if vision is None and canonical and canonical != raw:
+        vision = image_routing._supports_vision_override(cfg, canonical, model)
+    if vision is not None:
+        caps["supports_vision"] = vision
+    return caps
+
+
 @router.get("/api/model/info")
 def get_model_info(profile: Optional[str] = None):
     """Resolved metadata for the model a new session runs on: auto-detected vs configured
     context length (so the UI can show "Auto-detected: 200K" beside the
     override) plus models.dev capabilities when available."""
     try:
-        model_cfg = _load_config_scoped(profile).get("model", "")
+        cfg = _load_config_scoped(profile)
+        model_cfg = cfg.get("model", "")
         model_name, provider = _main_model_fields(model_cfg)
         base_url = model_cfg.get("base_url", "") if isinstance(model_cfg, dict) else ""
         if _free_tier_pins_main_model(profile):
             from hermes_cli.anon_auth import GUEST_MODEL
             model_name, provider, base_url = GUEST_MODEL, "nous", ""
+            # The configured model's vision flag belongs to the route the free tier replaced.
+            cfg = {**cfg, "model": {"provider": provider, "default": model_name}}
         config_ctx = model_cfg.get("context_length") if isinstance(model_cfg, dict) else None
 
         if not model_name:
             return dict(_EMPTY_MODEL_INFO, provider=provider)
 
-        try:
-            # config_context_length=None: ignore the override — we want the auto value.
-            # Bounded: the resolver's provider probes can hang for tens of seconds
-            # when model.base_url is unreachable (#63214).
-            auto_ctx = _bounded_context_length_probe(model_name, model_cfg, base_url, provider, profile)
-        except Exception:
-            auto_ctx = 0
+        # The worker inherits offline mode via copy_context(). The vendor fallback
+        # also reads this profile's model_overrides through offline_config().
+        with _config_profile_scope(profile), model_metadata_http.offline(cfg):
+            try:
+                auto_ctx = _bounded_context_length_probe(model_name, model_cfg, base_url, provider, profile)
+            except Exception:
+                logging.getLogger(__name__).debug("Model context length unavailable", exc_info=True)
+                auto_ctx = 0
+
+            try:
+                caps = _model_info_capabilities(provider, model_name, cfg)
+            except Exception:
+                logging.getLogger(__name__).debug("Model capabilities unavailable", exc_info=True)
+                caps = {}
 
         config_ctx_int = config_ctx if isinstance(config_ctx, int) and config_ctx > 0 else 0
-
-        caps = {}
-        try:
-            from agent.models_dev import get_model_capabilities
-            mc = get_model_capabilities(provider=provider, model=model_name)
-            if mc is not None:
-                caps = {name: getattr(mc, name) for name in _CAPABILITY_FIELDS}
-        except Exception:
-            pass
 
         return {
             "model": model_name, "provider": provider, "auto_context_length": auto_ctx,

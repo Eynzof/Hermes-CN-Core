@@ -11,13 +11,19 @@ import asyncio
 import time
 import urllib.parse
 from fastapi import APIRouter
+import hermes_yaml as yaml
+from utils.files import read_legacy_text
 from agent.httpx_clients import build_httpx_client
 from agent.opencode_affinity import commandcode_request_headers
 from hermes_cli.web_routers._common import (
-    REDACTED_CREDENTIAL_WRITE_DETAIL, config_scoped_to_thread, http_failure,
+    REDACTED_CREDENTIAL_WRITE_DETAIL, client_error, config_scoped_to_thread, http_failure,
     is_redacted_credential_preview, redacted_credential_preview, scoped_to_thread,
 )
-from hermes_cli.config_backend import CONFIG_MUTATION_LOCK, ConfigBackendUnavailable, refusing_locked_omissions
+from hermes_cli.config_backend import (
+    CONFIG_MUTATION_LOCK, ConfigBackendUnavailable, config_version_or_none, read_config_doc_readonly,
+    refusing_locked_omissions, supports_file_tooling, user_config_ignored,
+)
+from hermes_cli.config_value_checks import FieldIssue, validate_source_fields
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_config import (
     _denormalize_config_from_web, _normalize_config_for_web, _schema_with_dynamic_provider_options,
@@ -102,6 +108,68 @@ async def get_config(profile: Optional[str] = None, include_defaults: bool = Tru
     return {k: v for k, v in config.items() if not k.startswith("_")}
 
 
+def _field_line(doc: Any, path: str) -> int | None:
+    """Follow just this validator-owned path, never search comments or similarly named fields."""
+    try:
+        for part in path.replace("[", ".").replace("]", "").split("."):
+            if isinstance(doc, list):
+                index = int(part)
+                line = doc.lc.item(index)[0]
+                doc = doc[index]
+            elif isinstance(doc, dict):
+                line = doc.lc.key(part)[0]
+                doc = doc[part]
+            else:
+                return None
+        return line + 1
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        return None  # missing key, inherited setting or no source mark
+
+
+def _config_issue_rows() -> list[dict]:
+    from hermes_cli.config import get_config_path, validate_config_structure
+
+    path = get_config_path()
+    version = config_version_or_none(path) if supports_file_tooling() and not user_config_ignored() else None
+    raw = None
+    if version is not None:
+        try:
+            # The effective loader can fall back to an earlier, valid document.
+            raw = read_config_doc_readonly(path)
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            line = getattr(getattr(exc, "problem_mark", None), "line", None)
+            return [{"severity": "error", "message": "Invalid YAML in config.yaml",
+                     "hint": "Check YAML syntax and indentation", "field_path": None,
+                     "line": line + 1 if isinstance(line, int) else None}]
+        except OSError:
+            return [{"severity": "error", "message": "Could not read config.yaml",
+                     "hint": "Check file access and permissions", "field_path": None, "line": None}]
+        if raw is not None and (not isinstance(raw, dict) or any(not isinstance(k, str) for k in raw)):
+            return [{"severity": "error", "message": "Invalid config.yaml root",
+                     "hint": "Use a mapping with string keys", "field_path": None, "line": None}]
+
+    issues = validate_config_structure()
+    doc = None
+    if raw:
+        validate_source_fields(raw, issues)
+        if issues:
+            # Only local file tooling has source marks. Never guess a location if
+            # the editor saved a different revision or a mark isn't available.
+            with contextlib.suppress(OSError, yaml.YAMLError, ValueError, RecursionError):
+                marked = yaml.roundtrip_yaml().load(read_legacy_text(path))  # config-reader: ok — gated file positions only
+                if config_version_or_none(path) == version:
+                    doc = marked
+    rows = []
+    for issue in issues:
+        if isinstance(issue, FieldIssue):
+            rows.append({"severity": issue.severity, "message": issue.public_message, "hint": issue.public_hint,
+                         "field_path": issue.field_path, "line": _field_line(doc, issue.field_path)})
+        else:
+            rows.append({"severity": issue.severity, "message": client_error(issue.message),
+                         "hint": client_error(issue.hint), "field_path": None, "line": None})
+    return rows
+
+
 @config_router.get("/api/config/issues")
 async def get_config_issues(profile: Optional[str] = None):
     """The startup config.yaml warnings (``print_config_warnings``) for clients that never see stderr.
@@ -109,13 +177,10 @@ async def get_config_issues(profile: Optional[str] = None):
     The gateway and classic CLI print these at launch; Desktop and the dashboard read them here so a
     section Hermes ignores (a custom provider missing its URL, a bad timezone) is not silent there.
     """
-    from hermes_cli.config import validate_config_structure
-
     try:
-        issues = await scoped_to_thread(profile, validate_config_structure)
+        return {"issues": await scoped_to_thread(profile, _config_issue_rows)}
     except ConfigBackendUnavailable as exc:  # a SystemExit: `except Exception` below the route misses it
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {"issues": [{"severity": i.severity, "message": i.message, "hint": i.hint} for i in issues]}
+        raise HTTPException(status_code=503, detail=client_error(exc)) from exc
 
 
 @config_router.get("/api/config/defaults")

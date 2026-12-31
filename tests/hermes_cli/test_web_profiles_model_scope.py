@@ -74,6 +74,31 @@ def client(homes):
         yield c
 
 
+def test_model_set_returns_each_guard_before_writing(client, homes, monkeypatch):
+    from decimal import Decimal
+    from hermes_cli import model_cost_guard
+
+    home, _ = homes
+    before = (home / "config.yaml").read_bytes()
+    model = "example-contributor"
+
+    def high_cost(name, *, provider, **kw):
+        return model_cost_guard.ExpensiveModelWarning(name, provider, Decimal(30), None, "local", "High input cost")
+
+    monkeypatch.setattr(model_cost_guard, "expensive_model_warning", high_cost)
+    resp = client.post("/api/model/set", json={"scope": "main", "provider": "custom", "model": model})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False and body["confirm_required"] is True
+    assert body["model"] == model and body["provider"] == "custom"
+    cost, policy = body["confirm_warnings"]
+    assert cost["kind"] == "cost" and cost["details"]["input_cost_per_million"] == "30.00"
+    assert cost["details"]["output_cost_per_million"] is None
+    assert policy["kind"] == "data_policy" and policy["details"]["policy_kind"] == "meta_contributor"
+    assert body["confirm_message"] == f"{cost['message']}\n\n{policy['message']}"
+    assert (home / "config.yaml").read_bytes() == before
+
+
 def test_model_pick_resolves_key_env_from_profile_scope(client, homes, probe):
     """Multiplexed dashboard: the named profile's ``.env`` authenticates the pick."""
     secret_scope.set_multiplex_active(True)

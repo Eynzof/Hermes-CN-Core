@@ -108,6 +108,10 @@ cache break — keep it the only one. Full detail:
 
 ## i18n (`agent/i18n.py` + `i18n_layers.py` + `i18n_languages.py`)
 
+[CN-fork] P-231: `locales/_cn_zh.yaml` overrides bundled `zh` below user and plugin layers.
+Managed Desktop falls back to `zh` only without a scoped language or explicit user/managed setting.
+`save_config()` resets language caches after a language change or an explicit language save.
+
 `t(key)` resolves plugin packs (last registered wins) → user overlay `<home>/locales/<lang>.yaml`
 (profile-scoped) → bundled `locales/<lang>.yaml` → the same for `en` → bare key; every layer is flat
 dotted keys and may be partial. One merged dict per `(home, lang)` is cached; `reset_language_cache()`

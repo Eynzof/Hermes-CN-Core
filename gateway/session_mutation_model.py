@@ -469,4 +469,5 @@ async def _selection_guard_refusal(authority, live, payload, snapshot, current, 
     return {'status': 'confirmation_required', 'confirm_required': True, 'confirm': token,
             'target_model': result.new_model, 'target_provider': result.target_provider,
             'confirm_message': combined_message(warnings),
-            'warnings': [{'kind': w.kind, 'title': w.title, 'message': w.message} for w in warnings]}
+            'warnings': [{'kind': w.kind, 'title': w.title, 'message': w.message,
+                          'details': dict(w.details)} for w in warnings]}

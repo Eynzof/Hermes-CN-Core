@@ -7,8 +7,12 @@ from __future__ import annotations
 import contextlib
 import copy
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .method_ctx import HandlerRegistry, bind_module
+
+if TYPE_CHECKING:
+    from hermes_cli.model_selection_guards import SelectionWarning
 
 _session_swarm_level: Callable[[dict], str]  # bound by method_ctx.bind_module
 
@@ -370,7 +374,7 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
     ``agent``, the switch itself — large cached context), else None."""
     try:
         from hermes_cli.model_selection_guards import (
-            combined_selection_warning, selection_context_for_agent)
+            combined_selection_warning, confirmation_warnings, selection_context_for_agent)
         from hermes_cli.runtime_provider_missing_key import switch_probe_key
         warning = combined_selection_warning(
             result.new_model, provider=result.target_provider, base_url=result.base_url or current_base_url,
@@ -383,7 +387,8 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
         return None
     msg = f"{warning.message}\n\n{result.warning_message}" if result.warning_message else warning.message
     # Same contract as _set_model's deferred branch: confirm_message is canonical, warning legacy.
-    return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg}
+    return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg,
+            "confirm_warnings": confirmation_warnings(warning)}
 
 
 def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot,
@@ -673,8 +678,8 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
 
 
-def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None) -> str | None:
-    """Selection-guard message for a model queued mid-turn, or ``None``. Runs BEFORE the pick is
+def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None) -> SelectionWarning | None:
+    """Selection warning for a model queued mid-turn, or ``None``. Runs BEFORE the pick is
     stashed (the client can still turn the response into a confirm prompt); only pre-resolution
     inputs exist for the model guards, so they can only under-fire — ``_apply_model_switch`` is the
     backstop. The live ``agent`` supplies the context-cache guard's session size here, since at turn
@@ -684,12 +689,11 @@ def _pending_switch_selection_warning(model: str, provider: str, agent: Any = No
     try:
         from hermes_cli.model_selection_guards import (
             combined_selection_warning, selection_context_for_agent)
-        warning = combined_selection_warning(
+        return combined_selection_warning(
             model, provider=provider or None, selection_context=selection_context_for_agent(agent),
             allow_network=False)  # [CN-fork] P-028 / P-213: never block busy model switch on live pricing HTTP
     except Exception:
         return None
-    return warning.message if warning is not None else None
 
 
 def register(server) -> None:

@@ -15148,6 +15148,21 @@
             "default": null,
             "title": "Confirm Message"
           },
+          "confirm_warnings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ModelSelectionWarning"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Confirm Warnings"
+          },
           "scope": {
             "anyOf": [
               {
@@ -28872,6 +28887,47 @@
         "title": "ModelSaveKeyResult",
         "type": "object"
       },
+      "ModelSelectionWarning": {
+        "additionalProperties": false,
+        "description": "[CN-fork] P-231: one guard in prompt order. Details depend on the guard kind.",
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "message",
+          "model",
+          "provider",
+          "details"
+        ],
+        "title": "ModelSelectionWarning",
+        "type": "object"
+      },
       "NoticePayload": {
         "additionalProperties": false,
         "description": "``tui_gateway/model_switch.py`` capability-refresh notice.",
@@ -35225,6 +35281,21 @@
             ],
             "default": null,
             "title": "Confirm Message"
+          },
+          "confirm_warnings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ModelSelectionWarning"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Confirm Warnings"
           }
         },
         "required": [

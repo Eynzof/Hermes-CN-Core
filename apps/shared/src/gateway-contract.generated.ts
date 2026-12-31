@@ -1041,6 +1041,7 @@ export interface ConfigSetResult {
   warning?: string | null
   confirm_required?: boolean | null
   confirm_message?: string | null
+  confirm_warnings?: ModelSelectionWarning[] | null
   scope?: string | null
   deferred?: boolean | null
   tool_progress?: string | null
@@ -1048,6 +1049,15 @@ export interface ConfigSetResult {
   branch?: string | null
   history_reset?: boolean | null
   info?: SessionLiveInfo | null
+}
+/** [CN-fork] P-231: one guard in prompt order. Details depend on the guard kind. */
+export interface ModelSelectionWarning {
+  kind: string
+  title: string
+  message: string
+  model: string
+  provider: string
+  details: Record<string, unknown>
 }
 /** ``tui_gateway/server.py::_session_info`` — the ``session.info`` event and the ``info`` field of ``session.create`` / ``session.resume`` / ``session.activate`` results. */
 export interface SessionLiveInfo {
@@ -2934,6 +2944,7 @@ export interface ProfilesConfigureResult {
   applied: ProfilesConfigureApplied
   confirm_required?: boolean | null
   confirm_message?: string | null
+  confirm_warnings?: ModelSelectionWarning[] | null
 }
 /** Per-section outcome; only the sections the request carried are present. */
 export interface ProfilesConfigureApplied {

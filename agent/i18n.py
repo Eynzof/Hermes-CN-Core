@@ -4,13 +4,13 @@ Catalogs are flat dotted-key mappings resolved through layers, top first:
 
 1. plugin language packs (``PluginContext.register_locale``; last registered wins) — ``agent.i18n_layers``
 2. the user overlay ``$HERMES_HOME/locales/<lang>.yaml`` of the current profile home
-3. the bundled ``locales/<lang>.yaml``
+3. the bundled ``locales/<lang>.yaml`` with the CN fork overlay for Simplified Chinese
 4. the same chain for ``en``
 5. the bare key
 
 Every layer may be partial. Language resolution: explicit ``lang=`` > ``HERMES_LANGUAGE`` >
-``display.language`` > ``en``; any id that some layer supplies is accepted, so a pack-only language
-(``pl``) works the moment its plugin loads. ``t()`` is a hot path: one cached merged dict per
+``display.language`` > managed Desktop ``zh`` > ``en``. Any id supplied by any layer is accepted, so a
+pack-only language works the moment its plugin loads. ``t()`` is a hot path: one cached merged dict per
 ``(home, lang)``, invalidated by :func:`reset_language_cache` (which every pack registration calls).
 """
 
@@ -178,6 +178,8 @@ def _load_catalog(lang: str, home: str | None = None) -> dict[str, str]:
         if cached is not None:
             return cached
     merged = _load_bundled(lang)
+    if lang == "zh":
+        merged.update(_load_bundled("_cn_zh"))
     merged.update(i18n_layers.overlay_layer(home, lang))
     merged.update(i18n_layers.pack_layer(lang))
     with _catalog_lock:
@@ -204,12 +206,15 @@ def _config_language_cached(hermes_home: str) -> str | None:
     """``display.language`` from config.yaml, read once per profile home (``t()`` is a hot path).
     Keyed by home so a multiplexed gateway serving several profiles doesn't freeze the first
     profile's language for every other profile."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
-        from hermes_cli.config import load_config_readonly
-        lang = (load_config_readonly().get("display") or {}).get("language")
-        return _normalize_lang(lang, hermes_home) if lang else None
-    except Exception as exc:
-        logger.debug("Could not read display.language from config: %s", exc)
+        from hermes_cli.config_effective import load_user_config_effective
+        # [CN-fork] P-231: merged defaults would make an unset language look like explicit English.
+        display = load_user_config_effective(backup=False).get("display")
+        lang = display.get("language") if isinstance(display, dict) else None
+        return _normalize_lang(lang, hermes_home) if isinstance(lang, str) and lang.strip() else None
+    except (Exception, ConfigBackendUnavailable):
+        logger.debug("Could not read display.language from config", exc_info=True)
         return None
 
 
@@ -231,7 +236,11 @@ def _resolve_language(home: str) -> str:
         env_lang = get_secret("HERMES_LANGUAGE")
     except UnscopedSecretError:
         env_lang = os.environ.get("HERMES_LANGUAGE")  # unscoped default-profile path: environ IS its own value
-    return _normalize_lang(env_lang, home) if env_lang else _config_language_cached(home) or DEFAULT_LANGUAGE
+    if env_lang:
+        return _normalize_lang(env_lang, home)
+    if configured := _config_language_cached(home):
+        return configured
+    return "zh" if os.environ.get("HERMES_DESKTOP_MANAGED") == "1" else DEFAULT_LANGUAGE
 
 
 def get_language() -> str:

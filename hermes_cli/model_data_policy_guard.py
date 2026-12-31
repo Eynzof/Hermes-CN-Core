@@ -29,6 +29,7 @@ def _is_meta_contributor(model_lower: str, provider_lower: str) -> bool:
     return model_lower.endswith("-contributor") or "contributor" in model_lower.split("-")
 
 
+META_CONTRIBUTOR_DOCS_URL = "https://dev.meta.ai/docs/pricing-rate-limits/"
 _META_CONTRIBUTOR_MESSAGE = (
     "!!! CONTRIBUTOR TIER — TRAINS ON YOUR DATA !!!\n"
     "\n"
@@ -36,7 +37,7 @@ _META_CONTRIBUTOR_MESSAGE = (
     "prompts and completions to train future Meta models.\n"
     "\n"
     "See current pricing and rate limits for the Meta Model API here:\n"
-    "  https://dev.meta.ai/docs/pricing-rate-limits/\n"
+    f"  {META_CONTRIBUTOR_DOCS_URL}\n"
     "\n"
     "It lowers the barrier to entry for prototyping, testing integrations, and\n"
     "scaling experiments where training on your data is acceptable. Do NOT use it\n"

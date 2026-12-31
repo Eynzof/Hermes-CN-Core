@@ -154,6 +154,9 @@ def test_profile_switch_uses_the_largest_affected_group_context(home, group_toke
     assert bool(result.get("confirm_required")) is expect_warning
     if expect_warning:
         assert "LARGE CONTEXT MODEL SWITCH" in result["confirm_message"]
+        [warning] = result["confirm_warnings"]
+        assert warning["kind"] == "context_cache"
+        assert warning["details"] == {"context_tokens": group_tokens, "threshold": 100_000}
         assert f"{group_tokens:,} tokens" in result["confirm_message"]
         assert _profile_model(home) == old_model
         assert _configure({**target, "confirm_expensive_model": True})["applied"]["model"] is True
@@ -192,5 +195,6 @@ def test_profiles_configure_guard_enforces_allow_network_false_on_cold_cache(hom
     # Known expensive model still prompts offline with 0 HTTP calls.
     expensive = _configure({"model": "openai/gpt-5.5-pro", "provider": "openrouter"})
     assert expensive.get("confirm_required") is True
+    assert expensive["confirm_warnings"][0]["details"]["suggested_model"] == "openai/gpt-5.5"
     assert "EXPENSIVE MODEL WARNING" in (expensive.get("confirm_message") or "")
     assert http_calls == []

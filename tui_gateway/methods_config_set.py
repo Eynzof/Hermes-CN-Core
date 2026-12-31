@@ -179,7 +179,9 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed):
         guard_provider = pending_provider or (getattr(agent, "provider", "") or "").strip()
         pending_warning = _pending_switch_selection_warning(pending_model, guard_provider, agent)
         if pending_warning is not None:
-            return _cfgset_model_ok(rid, key, pending_model, pending_warning, pending_warning, deferred=False)
+            from hermes_cli.model_selection_guards import confirmation_warnings
+            return _cfgset_model_ok(rid, key, pending_model, pending_warning.message, pending_warning.message,
+                                    confirm_warnings=confirmation_warnings(pending_warning), deferred=False)
     # display_*: _session_info shows the user's pick while pending, not the live old model.
     session["pending_model_switch"] = {
         "raw": value, "confirm_expensive_model": confirmed,
@@ -311,6 +313,7 @@ def _set_model(rid, params, key, value, session):
     return _kv(rid, key, result["value"], warning=result["warning"],
                confirm_required=result.get("confirm_required", False),
                confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"),
+               **({"confirm_warnings": result["confirm_warnings"]} if "confirm_warnings" in result else {}),
                **({"deferred": True} if result.get("deferred") else {}))
 
 

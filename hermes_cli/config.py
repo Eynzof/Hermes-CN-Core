@@ -2185,14 +2185,14 @@ def save_config(
         _secure_file(config_path)
         _RAW_CONFIG_CACHE.pop(str(config_path), None)
         _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
-        # [CN-fork] New sessions must see newly configured providers immediately. Existing agents
-        # keep their bound tools/prompt; only the discovery caches expire.
-        registry_module = sys.modules.get("tools.registry")
-        if registry_module is not None and hasattr(registry_module, "invalidate_check_fn_cache"):
-            registry_module.invalidate_check_fn_cache()
-        model_tools_module = sys.modules.get("model_tools")
-        if model_tools_module is not None and hasattr(model_tools_module, "_clear_tool_defs_cache"):
-            model_tools_module._clear_tool_defs_cache()
+        # [CN-fork] Expire discovery caches for new sessions without changing live agents' tools.
+        for module, hook in (("tools.registry", "invalidate_check_fn_cache"), ("model_tools", "_clear_tool_defs_cache")):
+            if invalidate := getattr(sys.modules.get(module), hook, None):
+                invalidate()
+        reset = getattr(sys.modules.get("agent.i18n"), "reset_language_cache", None)
+        if reset and (("display", "language") in (preserve_keys or ()) or
+                      _get_nested(_raw_for_paths, "display.language") != _get_nested(current_normalized, "display.language")):
+            reset()
     from hermes_cli.observability.shared_metrics_disabled import record_config_saved
     record_config_saved(_raw_for_paths, current_normalized)
 

@@ -473,7 +473,7 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
         # coroutine interleaving on the event-loop thread could cross-restore module globals).
         if model and not body.confirm_expensive_model:
             try:
-                from hermes_cli.model_selection_guards import combined_selection_warning
+                from hermes_cli.model_selection_guards import combined_selection_warning, confirmation_warnings
 
                 # Pricing lookup can hit models.dev / a /models endpoint on a cache miss — off the loop.
                 # CN fork (P-028): cache/bundled snapshot only — never block a model-set on the network.
@@ -483,7 +483,8 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
                 warning = None
             if warning is not None:
                 return {"ok": False, "scope": scope, "provider": provider, "model": model,
-                        "confirm_required": True, "confirm_message": warning.message}
+                        "confirm_required": True, "confirm_message": warning.message,
+                        "confirm_warnings": confirmation_warnings(warning)}
 
         reasoning_effort = body.reasoning_effort if "reasoning_effort" in body.model_fields_set else _UNSET
 

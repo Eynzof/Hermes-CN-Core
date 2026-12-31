@@ -27,7 +27,7 @@ def _clean_aux_state(tmp_path: Path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
+    for key in ("CUSTOM_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     ac.clear_runtime_main()
     ac._client_cache.clear()
@@ -267,3 +267,137 @@ def test_local_server_alias_does_not_hijack_named_custom_main_provider(_clean_au
 
     client, model = resolve_provider_client("ollama", "llama3")
     assert client is None and model is None
+
+
+def test_bare_custom_prefers_explicit_openai_base_url_and_never_hijacks_builtin_main(
+    _clean_aux_state: Path, monkeypatch,
+):
+    """P1-3: bare 'custom' with an explicit custom endpoint (CUSTOM_BASE_URL + OPENAI_BASE_URL +
+    OPENAI_API_KEY) must hit that endpoint rather than being hijacked by model.provider
+    (custom:<slug> or builtin); explicit 'main' or a live requested_provider='custom:<slug>' still
+    resolves the named main provider."""
+    from agent.auxiliary_client import resolve_provider_client, scoped_runtime_main
+
+    home = _clean_aux_state
+    monkeypatch.setenv("CUSTOM_BASE_URL", "https://explicit-custom.example/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://explicit-custom.example/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-explicit-custom")
+    _write_cfg(home, {
+        "model": {"provider": "custom:relay_grok", "default": "grok-4"},
+        "providers": {
+            "relay_grok": {
+                "name": "Relay Grok",
+                "base_url": "https://relay-grok.example/v1",
+                "api_key": "sk-relay-grok",
+            },
+        },
+    })
+
+    # 1. Bare "custom" without live main-fallback context must use explicit custom endpoint.
+    bare_client, _ = resolve_provider_client("custom", "grok-4")
+    assert bare_client is not None
+    assert str(bare_client.base_url).rstrip("/") == "https://explicit-custom.example/v1"
+    assert bare_client.api_key == "sk-explicit-custom"
+
+    # 2. Explicit "main" or live requested_provider="custom:<slug>" still resolves providers.relay_grok.
+    main_client, _ = resolve_provider_client("main", "grok-4")
+    assert main_client is not None
+    assert str(main_client.base_url).rstrip("/") == "https://relay-grok.example/v1"
+    assert main_client.api_key == "sk-relay-grok"
+
+    with scoped_runtime_main({"provider": "custom", "requested_provider": "custom:relay_grok", "model": "grok-4"}):
+        live_client, _ = resolve_provider_client("custom", "grok-4")
+    assert live_client is not None
+    assert str(live_client.base_url).rstrip("/") == "https://relay-grok.example/v1"
+    assert live_client.api_key == "sk-relay-grok"
+
+    # 3. Built-in main provider (non custom:*) with a providers.deepseek block must NEVER be matched
+    # by bare "custom", even when no explicit custom endpoint is set.
+    monkeypatch.delenv("CUSTOM_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    _write_cfg(home, {
+        "model": {"provider": "deepseek", "default": "deepseek-chat"},
+        "providers": {
+            "deepseek": {
+                "name": "Custom DeepSeek",
+                "base_url": "https://ds-relay.example/v1",
+                "api_key": "sk-ds-relay",
+            },
+        },
+    })
+    ds_bare_client, _ = resolve_provider_client("custom", "deepseek-chat")
+    assert ds_bare_client is None
+
+
+def test_cached_custom_client_switches_between_named_custom_main_providers(_clean_aux_state: Path):
+    """P1-4: _borrowed_main_credential_key must include requested_provider / configured main
+    provider so _get_cached_client('custom', model) never serves relay_a after switching to relay_b."""
+    from agent import auxiliary_client as ac
+
+    home = _clean_aux_state
+    providers = {
+        "relay_a": {"name": "Relay A", "base_url": "https://relay-a.example/v1", "api_key": "sk-relay-a"},
+        "relay_b": {"name": "Relay B", "base_url": "https://relay-b.example/v1", "api_key": "sk-relay-b"},
+    }
+
+    # 1. Config-driven switch between custom:relay_a and custom:relay_b.
+    _write_cfg(home, {"model": {"provider": "custom:relay_a", "default": "grok-4"}, "providers": providers})
+    client_a, _ = ac._get_cached_client("custom", "grok-4")
+    _write_cfg(home, {"model": {"provider": "custom:relay_b", "default": "grok-4"}, "providers": providers})
+    client_b, _ = ac._get_cached_client("custom", "grok-4")
+
+    assert client_a is not None and client_b is not None
+    assert client_a is not client_b
+    assert str(client_a.base_url).rstrip("/") == "https://relay-a.example/v1"
+    assert str(client_b.base_url).rstrip("/") == "https://relay-b.example/v1"
+
+    # 2. Live-runtime requested_provider switch between custom:relay_a and custom:relay_b.
+    ac._client_cache.clear()
+    with ac.scoped_runtime_main({"provider": "custom", "requested_provider": "custom:relay_a", "model": "grok-4"}):
+        live_a, _ = ac._get_cached_client("custom", "grok-4")
+    with ac.scoped_runtime_main({"provider": "custom", "requested_provider": "custom:relay_b", "model": "grok-4"}):
+        live_b, _ = ac._get_cached_client("custom", "grok-4")
+
+    assert live_a is not None and live_b is not None
+    assert live_a is not live_b
+    assert str(live_a.base_url).rstrip("/") == "https://relay-a.example/v1"
+    assert str(live_b.base_url).rstrip("/") == "https://relay-b.example/v1"
+
+
+def test_inline_model_custom_fallback_honors_transport_and_uses_readonly_config(
+    _clean_aux_state: Path, monkeypatch,
+):
+    """P2-2: inline model fallback reads via load_config_readonly (no migration write) and honors
+    both model.api_mode and model.transport."""
+    from agent.auxiliary_client import (
+        AnthropicAuxiliaryClient,
+        resolve_provider_client,
+        scoped_runtime_main,
+    )
+    from hermes_cli import config as cfg_mod
+
+    home = _clean_aux_state
+    _write_cfg(home, {
+        "model": {
+            "provider": "custom:relay_inline_anthropic",
+            "default": "claude-sonnet-4-6",
+            "base_url": "https://inline-claude.example",
+            "api_key": "sk-inline-claude",
+            "transport": "anthropic_messages",
+        },
+    })
+    monkeypatch.setattr(
+        cfg_mod, "load_config",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("inline fallback must use load_config_readonly")),
+    )
+
+    with scoped_runtime_main({
+        "provider": "custom",
+        "requested_provider": "custom:relay_inline_anthropic",
+        "model": "claude-sonnet-4-6",
+    }):
+        client, model = resolve_provider_client("custom", "claude-sonnet-4-6")
+
+    assert isinstance(client, AnthropicAuxiliaryClient)
+    assert model == "claude-sonnet-4-6"

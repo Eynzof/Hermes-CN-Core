@@ -157,29 +157,11 @@ _CONTROL_WRAPPERS = tuple(
 
 # [CN-fork] P-236: Desktop-injected UI metadata blocks (aligned with sql_common.py / previews.py).
 # Unlike XML command wrappers, these carry pure machine context and must never fall back to their body.
-_UI_WORKSPACE_BLOCK_RE = re.compile(
-    r"\[Hermes UI Workspace\][\s\S]*?\[/Hermes UI Workspace\]",
-    re.IGNORECASE,
-)
-_UI_WORKSPACE_UNCLOSED_RE = re.compile(
-    r"^\s*\[Hermes UI Workspace\](?:\s*#\d+)?"
-    r"(?:[ \t]+(?:workspace|instruction)=[^\r\n]*)?"
-    r"[ \t]*(?:\r?\n[ \t]*\S[^\r\n]*)*[ \t]*(?:\r?\n|\Z)",
-    re.IGNORECASE,
-)
-_UI_IMAGE_BLOCK_RE = re.compile(
-    r"\[Hermes UI Image\][\s\S]*?\[/Hermes UI Image\]"
-    r"(?:\r?\n\[If you need a closer look, use vision_analyze with image_url:[^\r\n]*\])?",
-    re.IGNORECASE,
-)
-_UI_IMAGE_UNCLOSED_RE = re.compile(
-    r"\[Hermes UI Image\]\s+name=[^\r\n]*(?=[\r\n]| description:|\Z)[\s\S]*",
-    re.IGNORECASE,
-)
-_UI_IMAGE_UNCLOSED_LEADING_RE = re.compile(
-    r"^\s*\[Hermes UI Image\](?:\s*#\d+)?[ \t]*(?:\r?\n[ \t]*\S[^\r\n]*)*[ \t]*(?:\r?\n|\Z)",
-    re.IGNORECASE,
-)
+_UI_WORKSPACE_OPEN = "[hermes ui workspace]"
+_UI_WORKSPACE_CLOSE = "[/hermes ui workspace]"
+_UI_IMAGE_OPEN = "[hermes ui image]"
+_UI_IMAGE_CLOSE = "[/hermes ui image]"
+_UI_IMAGE_HINT_PREFIX = "[if you need a closer look, use vision_analyze with image_url:"
 
 # Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.
 _MACHINE_PREFIXES = (
@@ -295,21 +277,115 @@ def start_title_upgrade(upgrade: Optional[threading.Thread]) -> None:
     upgrade.start()
 
 
+def _find_standalone_close(text: str, low: str, close_tag: str, start: int) -> tuple[int, int]:
+    """Next ``close_tag`` at or after ``start`` with only horizontal whitespace before line end."""
+    close_len, n, cursor = len(close_tag), len(text), start
+    while cursor < n:
+        c = low.find(close_tag, cursor)
+        if c == -1:
+            return -1, -1
+        j = c + close_len
+        while j < n and text[j] in " \t\r":
+            j += 1
+        if j == n or text[j] == "\n":
+            return c, j
+        cursor = j
+    return -1, -1
+
+
+def _strip_closed_ui_blocks(
+    text: str, open_tag: str, close_tag: str, *, strip_image_hint: bool = False,
+) -> str:
+    """Strip standalone closed Desktop UI blocks in strict O(N) time without touching mid-sentence prose."""
+    low = text.lower()
+    open_len, n = len(open_tag), len(text)
+    next_close, close_end = _find_standalone_close(text, low, close_tag, 0)
+    if next_close == -1:
+        return text
+    parts: list[str] = []
+    pos = line_start = scan_cursor = 0
+    line_has_text = False
+    while pos < n:
+        idx = low.find(open_tag, pos)
+        if idx == -1:
+            break
+        nl = text.rfind("\n", scan_cursor, idx)
+        if nl != -1:
+            line_start = nl + 1
+            line_has_text = bool(text[line_start:idx].strip(" \t\r"))
+        elif not line_has_text:
+            line_has_text = bool(text[scan_cursor:idx].strip(" \t\r"))
+        body_start = idx + open_len
+        if next_close < body_start:
+            next_close, close_end = _find_standalone_close(text, low, close_tag, body_start)
+            if next_close == -1:
+                break
+        is_block = False
+        if not line_has_text:
+            body = text[body_start:next_close]
+            is_block = "\n" in body or "\r" in body or not body.strip()
+        if not is_block:
+            parts.append(text[pos:body_start])
+            pos = scan_cursor = body_start
+            line_has_text = True
+            continue
+        parts.append(text[pos:line_start])
+        pos = close_end + 1 if close_end < n else n
+        if strip_image_hint and pos < n:
+            hint_nl = text.find("\n", pos)
+            hint_end = n if hint_nl == -1 else hint_nl
+            hint_line = low[pos:hint_end].strip(" \t\r")
+            if hint_line.startswith(_UI_IMAGE_HINT_PREFIX) and hint_line.endswith("]"):
+                pos = hint_end + 1 if hint_end < n else n
+        line_start = scan_cursor = pos
+        line_has_text = False
+    if not parts:
+        return text
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _strip_leading_unclosed_ui_blocks(text: str) -> str:
+    """Strip leading unclosed ``[Hermes UI Workspace]`` / ``[Hermes UI Image]`` paragraphs up to a blank line."""
+    current = text.strip()
+    while current:
+        low = current.lower()
+        prefix_len = (
+            len(_UI_WORKSPACE_OPEN) if low.startswith(_UI_WORKSPACE_OPEN)
+            else len(_UI_IMAGE_OPEN) if low.startswith(_UI_IMAGE_OPEN)
+            else 0
+        )
+        if not prefix_len:
+            break
+        nl = current.find("\n")
+        first_rest = (current[prefix_len:] if nl == -1 else current[prefix_len:nl]).strip(" \t\r")
+        if first_rest and not (
+            (first_rest.startswith("#") and first_rest[1:].isdigit())
+            or first_rest.lower().startswith(("workspace=", "instruction=", "name="))
+        ):
+            break
+        if nl == -1:
+            return ""
+        pos, n, cut = nl + 1, len(current), len(current)
+        while pos < n:
+            next_nl = current.find("\n", pos)
+            line_end = n if next_nl == -1 else next_nl
+            if not current[pos:line_end].strip(" \t\r"):
+                cut = line_end + 1 if next_nl != -1 else n
+                break
+            pos = line_end + 1 if next_nl != -1 else n
+        current = current[cut:].strip()
+    return current
+
+
 def _strip_ui_metadata_blocks(text: str) -> str:
     """Strip Desktop-injected ``[Hermes UI Workspace]`` and ``[Hermes UI Image]`` metadata blocks."""
     current = (text or "").strip()
     if "[hermes ui " not in current.lower():
         return current
-    current = _UI_WORKSPACE_BLOCK_RE.sub("", current)
-    current = _UI_IMAGE_BLOCK_RE.sub("", current)
-    current = _UI_IMAGE_UNCLOSED_RE.sub("", current).strip()
-    for _ in range(4):
-        updated = _UI_WORKSPACE_UNCLOSED_RE.sub("", current, count=1).strip()
-        updated = _UI_IMAGE_UNCLOSED_LEADING_RE.sub("", updated, count=1).strip()
-        if updated == current:
-            break
-        current = updated
-    return current
+    current = _strip_closed_ui_blocks(current, _UI_WORKSPACE_OPEN, _UI_WORKSPACE_CLOSE)
+    current = _strip_closed_ui_blocks(current, _UI_IMAGE_OPEN, _UI_IMAGE_CLOSE, strip_image_hint=True)
+    return _strip_leading_unclosed_ui_blocks(current)
 
 
 def strip_control_wrappers(text: str) -> str:
@@ -401,23 +477,28 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     return message[:message_budget] + _PASTE_PREVIEW_LABEL + preview[:preview_budget]
 
 
-def is_titleable_user_message(user_message: str) -> bool:
+def is_titleable_user_message(user_message: str, title_preview: str | None = None) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
     if not isinstance(user_message, str) or not user_message.strip() or user_message.lstrip().startswith(_MACHINE_PREFIXES):
         return False
+    has_preview = isinstance(title_preview, str) and bool(title_preview.strip())
     summarized = _summarize_user_message(user_message)
-    return (bool(summarized.strip()) and not summarized.lstrip().startswith(_MACHINE_PREFIXES)
-            # An attachment-only opener (manual attach, no paste preview) is a
-            # file drop, not a request: deriving its "title" from the message
-            # names the session after the truncated file path (#92068).
-            and not _attachment_only_opener(summarized))
+    if not summarized.strip():
+        return has_preview
+    if summarized.lstrip().startswith(_MACHINE_PREFIXES):
+        return False
+    # An attachment-only opener (manual attach, no paste preview) is a
+    # file drop, not a request: deriving its "title" from the message
+    # names the session after the truncated file path (#92068).
+    return has_preview or not _attachment_only_opener(summarized)
 
 
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
-    if not title_preview and _attachment_only_opener(_summarize_user_message(user_message)):
+    has_preview = isinstance(title_preview, str) and bool(title_preview.strip())
+    if not has_preview and _attachment_only_opener(_summarize_user_message(user_message)):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
@@ -834,7 +915,7 @@ def apply_instant_title(
     if not session_db or not session_id:
         return None
     try:
-        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message) else None
+        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
         persisted = _persist_session_title(
             session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
         ) if title else None
@@ -991,7 +1072,7 @@ def maybe_auto_title(
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
-    if not is_titleable_user_message(user_message):
+    if not is_titleable_user_message(user_message, title_preview):
         return None
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")

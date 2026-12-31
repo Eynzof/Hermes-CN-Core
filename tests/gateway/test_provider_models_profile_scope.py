@@ -280,3 +280,148 @@ def test_unknown_profile_fails_closed_with_4064(multi_profile_homes, monkeypatch
     })
     assert resp["error"]["code"] == 4064
     assert called == []
+
+
+@pytest.mark.parametrize("method", ["provider.probe", "provider.models"])
+def test_disabled_builtin_override_never_leaks_credentials_across_hosts(
+    multi_profile_homes, monkeypatch, method,
+):
+    """P0-1: disabled providers.<builtin> overrides must be ignored, and saved custom
+    relay credentials vs built-in env credentials must never cross hosts."""
+    server, _launch, secondary, _empty_sec = multi_profile_homes
+    (secondary / "config.yaml").write_text(
+        yaml.safe_dump({
+            "providers": {
+                "deepseek": {
+                    "enabled": False,
+                    "base_url": "https://disabled-relay.test/v1",
+                    "api_key": "sk-disabled-relay",
+                },
+                "zai-coding-cn": "malformed-non-dict",
+            },
+        }),
+        encoding="utf-8",
+    )
+    seen: list[tuple[str, dict]] = []
+
+    def fake_get(url, **kw):
+        seen.append((url, dict(kw.get("headers") or {})))
+        return _FakeResponse(200, _models_payload("deepseek-chat"))
+
+    monkeypatch.setattr(httpx.Client, "get", staticmethod(fake_get))
+
+    # 1. Explicit official DeepSeek base_url must use official .env key, never disabled relay's key.
+    resp_official_explicit = server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": method,
+        "params": {
+            "provider": "deepseek",
+            "profile": "secondary",
+            "base_url": "https://api.deepseek.com/v1",
+        },
+    })
+    assert resp_official_explicit["result"]["ok"] is True
+
+    # 2. Omitted base_url must hit official preset URL with official .env key, never disabled relay URL.
+    resp_official_default = server.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": method,
+        "params": {"provider": "deepseek", "profile": "secondary"},
+    })
+    assert resp_official_default["result"]["ok"] is True
+
+    # 3. Targeting the disabled relay host must send NO key (neither official key nor disabled key).
+    resp_disabled_host = server.handle_request({
+        "jsonrpc": "2.0", "id": 3, "method": method,
+        "params": {
+            "provider": "deepseek",
+            "profile": "secondary",
+            "base_url": "https://disabled-relay.test/v1",
+        },
+    })
+    assert resp_disabled_host["result"]["ok"] is True
+
+    # 4. Non-dict entry under providers.<listing_preset> must not crash.
+    resp_malformed = server.handle_request({
+        "jsonrpc": "2.0", "id": 4, "method": method,
+        "params": {"provider": "zai-coding-cn", "profile": "secondary"},
+    })
+    assert resp_malformed["result"]["ok"] is True
+
+    assert seen == [
+        ("https://api.deepseek.com/v1/models", {"Authorization": "Bearer sk-secondary-deepseek"}),
+        ("https://api.deepseek.com/v1/models", {"Authorization": "Bearer sk-secondary-deepseek"}),
+        ("https://disabled-relay.test/v1/models", {}),
+        ("https://open.bigmodel.cn/api/coding/paas/v4/models", {"Authorization": "Bearer sk-secondary-glm"}),
+    ]
+
+
+@pytest.mark.parametrize("method", ["provider.probe", "provider.models"])
+def test_enabled_builtin_custom_host_isolates_relay_and_official_keys(
+    multi_profile_homes, monkeypatch, method,
+):
+    """Enabled providers.<builtin> with a custom base_url/api never borrows official env key for
+    the custom host and never leaks its relay key to the official host."""
+    server, _launch, secondary, _empty_sec = multi_profile_homes
+    seen: list[tuple[str, dict]] = []
+
+    def fake_get(url, **kw):
+        seen.append((url, dict(kw.get("headers") or {})))
+        return _FakeResponse(200, _models_payload("deepseek-chat"))
+
+    monkeypatch.setattr(httpx.Client, "get", staticmethod(fake_get))
+
+    # Case A: keyless custom relay override (via preset-only `api` field) must NOT borrow official
+    # DEEPSEEK_API_KEY; disabled listing preset override must fall back to default preset URL.
+    (secondary / "config.yaml").write_text(
+        yaml.safe_dump({
+            "providers": {
+                "deepseek": {"enabled": True, "api": "https://custom-ds.test/v1"},
+                "zai-coding-cn": {
+                    "enabled": False,
+                    "base_url": "https://disabled-zai.test/v4",
+                    "api_key": "sk-disabled-zai",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    resp_keyless = server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": method,
+        "params": {"provider": "deepseek", "profile": "secondary"},
+    })
+    assert resp_keyless["result"]["ok"] is True
+
+    resp_zai_disabled = server.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": method,
+        "params": {"provider": "zai-coding-cn", "profile": "secondary"},
+    })
+    assert resp_zai_disabled["result"]["ok"] is True
+
+    # Case B: keyed custom relay override (preset `api:` branch) must NOT leak its key when probing
+    # the official host.
+    (secondary / "config.yaml").write_text(
+        yaml.safe_dump({
+            "providers": {
+                "deepseek": {
+                    "enabled": True,
+                    "api": "https://custom-ds.test/v1",
+                    "api_key": "sk-relay-only",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    resp_to_official = server.handle_request({
+        "jsonrpc": "2.0", "id": 3, "method": method,
+        "params": {
+            "provider": "deepseek",
+            "profile": "secondary",
+            "base_url": "https://api.deepseek.com/v1",
+        },
+    })
+    assert resp_to_official["result"]["ok"] is True
+
+    assert seen == [
+        ("https://custom-ds.test/v1/models", {}),
+        ("https://open.bigmodel.cn/api/coding/paas/v4/models", {"Authorization": "Bearer sk-secondary-glm"}),
+        ("https://api.deepseek.com/v1/models", {}),
+    ]

@@ -163,3 +163,65 @@ class TestUiMetadataBlockStripping:
         msg = f"{WORKSPACE_BLOCK}\n\n@file:/workspace/pasted_content.txt"
         assert build_title_input(msg, "季度数据库迁移事故复盘") == "季度数据库迁移事故复盘"
         assert derive_title(msg, "季度数据库迁移事故复盘") == "季度数据库迁移事故复盘"
+
+    def test_workspace_wrapped_paste_ref_persists_instant_and_auto_title_via_title_preview(
+        self, tmp_path, fake_llm,
+    ):
+        """P2-1: apply_instant_title and maybe_auto_title pass title_preview through
+        is_titleable_user_message so workspace-wrapped paste refs still title properly."""
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-paste-instant", "gui")
+        seed_session(db, "sess-paste-auto", "gui")
+        msg = f"{WORKSPACE_BLOCK}\n\n@file:/workspace/pasted_content.txt"
+        preview = "季度数据库迁移事故复盘"
+
+        assert is_titleable_user_message(msg) is False
+        assert is_titleable_user_message(msg, preview) is True
+        assert apply_instant_title(db, "sess-paste-instant", msg, title_preview=preview, persistence=db) == preview
+        assert db.sessions.get_title("sess-paste-instant") == preview
+        assert db.sessions.get_title_source("sess-paste-instant") is TitleSource.DERIVED
+
+        fake_llm.push_aux(Text('{"title": "数据库迁移事故复盘"}'))
+        upgrade = maybe_auto_title(
+            db, "sess-paste-auto", msg, [{"role": "user", "content": msg}],
+            title_preview=preview, persistence=db,
+        )
+        assert upgrade is not None
+        wait_for_title_upgrades(10)
+        assert db.sessions.get_title("sess-paste-auto") == "数据库迁移事故复盘"
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("帮我修复 [Hermes UI Image] name=foo.png 解析失败", "帮我修复 [Hermes UI Image] name=foo.png 解析失败"),
+            ("[Hermes UI Image]\nname=shot.png\ndescription:\nA screenshot\n\n请帮我修复这个 502 报错", "请帮我修复这个 502 报错"),
+            ("帮我排查 [Hermes UI Workspace] 和 [/Hermes UI Workspace] 剥离问题", "帮我排查 [Hermes UI Workspace] 和 [/Hermes UI Workspace] 剥离问题"),
+        ],
+        ids=["mid-sentence-image-marker", "unclosed-image-paragraph-before-prose", "mid-sentence-workspace-pair"],
+    )
+    def test_mid_sentence_markers_and_unclosed_image_paragraph_preserve_user_prose(self, message, expected):
+        """P1-2: mid-sentence tag mentions and user prose after a blank line stay intact."""
+        assert strip_control_wrappers(message) == expected
+        assert build_title_input(message) == expected
+        derived = derive_title(message)
+        assert derived is not None
+        assert derived == expected or expected.startswith(derived.rstrip("…"))
+        assert is_titleable_user_message(message) is True
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "[Hermes UI Workspace]a[/Hermes UI Workspace] " + "[Hermes UI Workspace] " * 5000 + "hello",
+            "[Hermes UI Image]a[/Hermes UI Image] " + "[Hermes UI Image] " * 5000 + "hello",
+            "[Hermes UI Workspace]\n" * 5000 + "hello",
+        ],
+        ids=["workspace-5000-unclosed", "image-5000-unclosed", "workspace-5000-lines"],
+    )
+    def test_repeated_unclosed_ui_markers_run_in_linear_time(self, payload):
+        """P1-1: adversarial repeated unclosed markers must strip in strictly O(N) (< 50ms)."""
+        import time
+
+        start = time.perf_counter()
+        strip_control_wrappers(payload)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        assert elapsed_ms < 50.0, f"strip_control_wrappers took {elapsed_ms:.1f}ms (expected < 50ms)"

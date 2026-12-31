@@ -615,15 +615,17 @@ _LISTING_PRESETS = {
 def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str, str | None]:
     """Resolve ``(base_url, api_key, saved_api_mode)`` inside the active profile scope."""
     from hermes_cli.auth import PROVIDER_REGISTRY
-    from hermes_cli.config import get_env_value, load_config_readonly
+    from hermes_cli.config import get_env_value, is_provider_enabled, load_config_readonly
     from hermes_cli.runtime_provider_custom import _get_named_custom_provider
 
     api_key = str(params.get("api_key") or "").strip()
     base_url = str(params.get("base_url") or "").strip().rstrip("/")
     cfg = load_config_readonly() or {}
+    raw_providers = cfg.get("providers")
+    raw_saved = raw_providers.get(provider) if isinstance(raw_providers, dict) else None
+    saved = raw_saved if isinstance(raw_saved, dict) and is_provider_enabled(raw_saved) else {}
     if provider in _LISTING_PRESETS:
         default_url, env_var = _LISTING_PRESETS[provider]
-        saved = (cfg.get("providers") or {}).get(provider) or {}
         saved_url = str(saved.get("base_url") or saved.get("api") or default_url).strip().rstrip("/")
         target_url = base_url or saved_url
         if not target_url.lower().startswith("https://"):
@@ -651,17 +653,22 @@ def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str,
 
     preset = PROVIDER_REGISTRY.get(provider)
     if preset:
-        saved = (cfg.get("providers") or {}).get(provider)
-        saved = saved if isinstance(saved, dict) else {}
         saved_url = str(saved.get("base_url") or saved.get("api") or saved.get("url") or "").strip().rstrip("/")
-        preset_url = (preset.inference_base_url or "").rstrip("/")
+        preset_url = (preset.inference_base_url or "").strip().rstrip("/")
         target_url = base_url or saved_url or preset_url
-        allowed_urls = {u for u in (saved_url, preset_url) if u}
-        if not api_key and (not base_url or target_url in allowed_urls):
+        if not api_key and target_url:
             saved_key = str(saved.get("api_key") or "").strip()
             saved_key_env = str(saved.get("key_env") or saved.get("api_key_env") or "").strip()
-            api_key = saved_key or ((get_env_value(saved_key_env) or "").strip() if saved_key_env else "")
-            if not api_key:
+            saved_creds_allowed = (
+                (bool(saved_url) and target_url == saved_url)
+                or (not saved_url and bool(preset_url) and target_url == preset_url)
+            )
+            if saved_creds_allowed:
+                api_key = saved_key or ((get_env_value(saved_key_env) or "").strip() if saved_key_env else "")
+            preset_creds_allowed = (
+                bool(preset_url) and target_url == preset_url and (not saved_url or saved_url == preset_url)
+            )
+            if not api_key and preset_creds_allowed:
                 for env_var in preset.api_key_env_vars or ():
                     api_key = (get_env_value(env_var) or "").strip()
                     if api_key:

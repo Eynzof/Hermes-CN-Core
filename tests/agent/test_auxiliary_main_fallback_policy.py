@@ -190,20 +190,53 @@ def test_strict_chain_honors_explicit_named_custom_destination(routes, name):
 
 def test_strict_bare_custom_cannot_borrow_cached_or_discovered_endpoint(routes, monkeypatch):
     configure, _, seen, _ = routes
-    llm = configure(provider="custom")
     monkeypatch.setattr(aux, "_try_custom_endpoint", lambda: (None, None))
+    named_fallback = Mock(wraps=aux._resolve_main_named_custom_fallback)
+    monkeypatch.setattr(aux, "_resolve_main_named_custom_fallback", named_fallback)
     discover = Mock(side_effect=lambda: aux.resolve_provider_client("custom:pinned", "primary"))
     monkeypatch.setattr(aux, "_resolve_api_key_provider", discover)
-    llm.complete(_MESSAGES, task=_TASK)
+
+    # P-236: when main is custom:<slug> and allow_main_fallback is enabled, bare "custom"
+    # resolves the named main custom provider before falling back to API-key discovery.
+    llm = configure(provider="custom", model="")
+    assert llm.complete(_MESSAGES, task=_TASK).model == "conversation-served"
+    named_fallback.assert_called_once()
+    discover.assert_not_called()
+
+    # allow_main_fallback=False must block both cached reuse and P-236 named-main borrowing,
+    # as well as API-key discovery.
+    configure(provider="custom", model="", allow_main_fallback=False)
+    with pytest.raises(aux.AuxiliaryClientUnavailable):
+        llm.complete(_MESSAGES, task=_TASK)
+    aux.shutdown_cached_clients()
+    with pytest.raises(aux.AuxiliaryClientUnavailable):
+        llm.complete(_MESSAGES, task=_TASK)
+    named_fallback.assert_called_once()
+    discover.assert_not_called()
+    assert seen == ["conversation"]
+
+    # When main is not a named custom provider, allow_main_fallback=True falls through to
+    # _resolve_api_key_provider discovery; allow_main_fallback=False blocks cached + fresh discovery.
+    def set_non_named_main(**policy):
+        res = configure(provider="custom", **policy)
+        saved = config.read_raw_config()
+        saved["model"]["provider"] = "openrouter"
+        config.atomic_config_write(config.get_config_path(), saved)
+        return res
+
+    llm = set_non_named_main(allow_main_fallback=True)
+    assert llm.complete(_MESSAGES, task=_TASK).model == "primary-served"
     discover.assert_called_once()
-    configure(provider="custom", allow_main_fallback=False)
+    set_non_named_main(allow_main_fallback=False)
     with pytest.raises(aux.AuxiliaryClientUnavailable):
         llm.complete(_MESSAGES, task=_TASK)
     aux.shutdown_cached_clients()
     with pytest.raises(aux.AuxiliaryClientUnavailable):
         llm.complete(_MESSAGES, task=_TASK)
     discover.assert_called_once()
-    assert seen == ["primary"]
+    assert seen == ["conversation", "primary"]
+
+    # An explicit base_url binds the custom endpoint and remains allowed under strict mode.
     configure(provider="custom", allow_main_fallback=False, base_url="http://127.0.0.1:9002/v1")
     assert llm.complete(_MESSAGES, task=_TASK).model == "primary-served"
 

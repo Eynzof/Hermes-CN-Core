@@ -423,10 +423,12 @@ def register(ctx):
     manager = plugins_mod.get_plugin_manager()
     try:
         manager.discover_and_load()
-        pid = manager._plugin_host().pid
-        assert pid and pid != os.getpid()
-        reply = registry.dispatch("route_probe", {}, scope=manager.scope_key)
-        assert json.loads(reply) == [pid, "custom:spare", "backup-served", True, {}]
+        host_pid = manager._plugin_host().pid
+        assert host_pid and host_pid != os.getpid()
+        reply = json.loads(registry.dispatch("route_probe", {}, scope=manager.scope_key))
+        # On Windows venvs, host.pid can be the launcher shim while the child reports its worker PID.
+        assert isinstance(reply[0], int) and reply[0] > 0 and reply[0] != os.getpid()
+        assert reply[1:] == ["custom:spare", "backup-served", True, {}]
     finally:
         manager.unload()
         manager._plugin_host().shutdown()

@@ -155,6 +155,17 @@ _CONTROL_WRAPPERS = tuple(
                 "local-command-stdout", "task-notification", "system-reminder", "ide_opened_file", "ide_selection")
 )
 
+# [CN-fork] P-236: Desktop-injected UI metadata blocks (aligned with sql_common.py / previews.py).
+# Unlike XML command wrappers, these carry pure machine context and must never fall back to their body.
+# 1:1 ASCII-only lowercase table keeps indices aligned with original text even under length-expanding
+# Unicode folds (e.g. U+0130 'İ'.lower() -> 'i\u0307').
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_UI_WORKSPACE_OPEN = "[hermes ui workspace]"
+_UI_WORKSPACE_CLOSE = "[/hermes ui workspace]"
+_UI_IMAGE_OPEN = "[hermes ui image]"
+_UI_IMAGE_CLOSE = "[/hermes ui image]"
+_UI_IMAGE_HINT_PREFIX = "[if you need a closer look, use vision_analyze with image_url:"
+
 # Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.
 _MACHINE_PREFIXES = (
     "[CONTEXT COMPACTION", LEGACY_SUMMARY_PREFIX, "[Runtime note:", "[System note:", "[SYSTEM]",
@@ -269,11 +280,126 @@ def start_title_upgrade(upgrade: Optional[threading.Thread]) -> None:
     upgrade.start()
 
 
-def strip_control_wrappers(text: str) -> str:
-    """Remove leading control wrappers (nested too) so a slash-command turn reduces to the prose the user typed."""
+def _find_standalone_close(text: str, low: str, close_tag: str, start: int) -> tuple[int, int]:
+    """Next ``close_tag`` at or after ``start`` with only horizontal whitespace before line end."""
+    close_len, n, cursor = len(close_tag), len(text), start
+    while cursor < n:
+        c = low.find(close_tag, cursor)
+        if c == -1:
+            return -1, -1
+        j = c + close_len
+        while j < n and text[j] in " \t\r":
+            j += 1
+        if j >= n or text[j] == "\n":
+            return c, j
+        cursor = j
+    return -1, -1
+
+
+def _strip_closed_ui_blocks(
+    text: str, open_tag: str, close_tag: str, *, strip_image_hint: bool = False,
+) -> str:
+    """Strip standalone closed Desktop UI blocks in strict O(N) time without touching mid-sentence prose."""
+    low = text.translate(_ASCII_LOWER_TABLE)
+    open_len, n = len(open_tag), len(text)
+    next_close, close_end = _find_standalone_close(text, low, close_tag, 0)
+    if next_close == -1:
+        return text
+    parts: list[str] = []
+    pos = line_start = scan_cursor = 0
+    line_has_text = False
+    while pos < n:
+        idx = low.find(open_tag, pos)
+        if idx == -1:
+            break
+        nl = text.rfind("\n", scan_cursor, idx)
+        if nl != -1:
+            line_start = nl + 1
+            line_has_text = bool(text[line_start:idx].strip(" \t\r"))
+        elif not line_has_text:
+            line_has_text = bool(text[scan_cursor:idx].strip(" \t\r"))
+        body_start = idx + open_len
+        if next_close < body_start:
+            next_close, close_end = _find_standalone_close(text, low, close_tag, body_start)
+            if next_close == -1:
+                break
+        is_block = False
+        if not line_has_text:
+            body = text[body_start:next_close]
+            is_block = "\n" in body or "\r" in body or not body.strip()
+        if not is_block:
+            parts.append(text[pos:body_start])
+            pos = scan_cursor = body_start
+            line_has_text = True
+            continue
+        parts.append(text[pos:line_start])
+        pos = close_end + 1 if close_end < n else n
+        if strip_image_hint and pos < n:
+            hint_nl = text.find("\n", pos)
+            hint_end = n if hint_nl == -1 else hint_nl
+            hint_line = low[pos:hint_end].strip(" \t\r")
+            if hint_line.startswith(_UI_IMAGE_HINT_PREFIX) and hint_line.endswith("]"):
+                pos = hint_end + 1 if hint_end < n else n
+        line_start = scan_cursor = pos
+        line_has_text = False
+    if not parts:
+        return text
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _strip_leading_unclosed_ui_blocks(text: str) -> str:
+    """Strip leading unclosed ``[Hermes UI Workspace]`` / ``[Hermes UI Image]`` paragraphs up to a blank line."""
+    low = text.translate(_ASCII_LOWER_TABLE)
+    pos, n = 0, len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return ""
+        if low.startswith(_UI_WORKSPACE_OPEN, pos):
+            prefix_len = len(_UI_WORKSPACE_OPEN)
+        elif low.startswith(_UI_IMAGE_OPEN, pos):
+            prefix_len = len(_UI_IMAGE_OPEN)
+        else:
+            break
+        nl = text.find("\n", pos + prefix_len)
+        line_end = n if nl == -1 else nl
+        first_rest = text[pos + prefix_len : line_end].strip(" \t\r")
+        if first_rest and not (
+            (first_rest.startswith("#") and first_rest[1:].isdigit())
+            or first_rest.translate(_ASCII_LOWER_TABLE).startswith(("workspace=", "instruction=", "name="))
+        ):
+            break
+        if nl == -1:
+            return ""
+        scan, cut = nl + 1, n
+        while scan < n:
+            next_nl = text.find("\n", scan)
+            end = n if next_nl == -1 else next_nl
+            if not text[scan:end].strip(" \t\r"):
+                cut = end + 1 if next_nl != -1 else n
+                break
+            scan = end + 1 if next_nl != -1 else n
+        pos = cut
+    return text[pos:].strip()
+
+
+def _strip_ui_metadata_blocks(text: str) -> str:
+    """Strip Desktop-injected ``[Hermes UI Workspace]`` and ``[Hermes UI Image]`` metadata blocks."""
     current = (text or "").strip()
-    for _ in range(len(_CONTROL_WRAPPERS) * 2):  # bounded: each pass must remove a wrapper or we stop
-        stripped = _strip_one_wrapper(current)
+    if "[hermes ui " not in current.translate(_ASCII_LOWER_TABLE):
+        return current
+    current = _strip_closed_ui_blocks(current, _UI_WORKSPACE_OPEN, _UI_WORKSPACE_CLOSE)
+    current = _strip_closed_ui_blocks(current, _UI_IMAGE_OPEN, _UI_IMAGE_CLOSE, strip_image_hint=True)
+    return _strip_leading_unclosed_ui_blocks(current)
+
+
+def strip_control_wrappers(text: str) -> str:
+    """Remove leading control wrappers (nested too) and Desktop UI metadata blocks so titling uses user prose."""
+    current = (text or "").strip()
+    for _ in range(len(_CONTROL_WRAPPERS) * 2 + 2):  # bounded: each pass must remove a wrapper or we stop
+        stripped = _strip_one_wrapper(_strip_ui_metadata_blocks(current))
         if stripped == current:
             break
         current = stripped
@@ -317,16 +443,19 @@ def _attachment_only_opener(message: str) -> bool:
 
 
 def _summarize_user_message(user_message: str) -> str:
-    """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
+    """Text worth titling: strip wrappers, describe a ``/skill`` invocation, then strip again."""
     if not user_message:
+        return ""
+    cleaned = strip_control_wrappers(user_message)
+    if not cleaned:
         return ""
     described = None
     try:
         from session_rules.turns import describe_skill_invocation
-        described = describe_skill_invocation(user_message)
+        described = describe_skill_invocation(cleaned)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
-    return strip_control_wrappers(user_message if described is None else described)
+    return strip_control_wrappers(cleaned if described is None else described)
 
 
 def build_title_input(user_message: str, title_preview: str | None = None) -> str:
@@ -355,21 +484,28 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     return message[:message_budget] + _PASTE_PREVIEW_LABEL + preview[:preview_budget]
 
 
-def is_titleable_user_message(user_message: str) -> bool:
+def is_titleable_user_message(user_message: str, title_preview: str | None = None) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
-            and bool(_summarize_user_message(user_message).strip())
-            # An attachment-only opener (manual attach, no paste preview) is a
-            # file drop, not a request: deriving its "title" from the message
-            # names the session after the truncated file path (#92068).
-            and not _attachment_only_opener(user_message))
+    if not isinstance(user_message, str) or not user_message.strip() or user_message.lstrip().startswith(_MACHINE_PREFIXES):
+        return False
+    has_preview = isinstance(title_preview, str) and bool(title_preview.strip())
+    summarized = _summarize_user_message(user_message)
+    if not summarized.strip():
+        return has_preview
+    if summarized.lstrip().startswith(_MACHINE_PREFIXES):
+        return False
+    # An attachment-only opener (manual attach, no paste preview) is a
+    # file drop, not a request: deriving its "title" from the message
+    # names the session after the truncated file path (#92068).
+    return has_preview or not _attachment_only_opener(summarized)
 
 
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
-    if not title_preview and _attachment_only_opener(user_message):
+    has_preview = isinstance(title_preview, str) and bool(title_preview.strip())
+    if not has_preview and _attachment_only_opener(_summarize_user_message(user_message)):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
@@ -786,7 +922,7 @@ def apply_instant_title(
     if not session_db or not session_id:
         return None
     try:
-        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message) else None
+        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
         persisted = _persist_session_title(
             session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
         ) if title else None
@@ -943,7 +1079,7 @@ def maybe_auto_title(
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
-    if not is_titleable_user_message(user_message):
+    if not is_titleable_user_message(user_message, title_preview):
         return None
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")

@@ -32,14 +32,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
+
+if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +213,7 @@ def _turn_platform(session_key: str) -> str:
 def _receipt(profile: str, started, restarted, stopped, states: dict, reasons: dict, installed=()) -> dict:
     """The one ``reconcile-platforms`` answer shape, primary and secondary alike. ``installed``: plugins
     this reconcile installed for the profile (its credentials named a platform that had none)."""
+    states.update(dict.fromkeys(reasons, "unavailable"))
     return {"applied": True, "profile": profile, "changed": bool(started or restarted or stopped),
             "started": [p.value for p in started], "restarted": [p.value for p in restarted],
             "stopped": [p.value for p in stopped], "platforms": states, "reasons": reasons,
@@ -567,7 +572,9 @@ class GatewayPlatformReconcileMixin:
                 continue
             started = tuple(p for p in self._secondary_running_platforms(name)
                             if p not in was and p not in plan.restart)
-            receipts[name] = self._recorded(_receipt(name, started, plan.restart, plan.stop, states, {}, installed))
+            cfg = (getattr(self, "_profile_configs", None) or {}).get(name)
+            errors = dict(getattr(cfg, "open_policy_errors", None) or {})
+            receipts[name] = self._recorded(_receipt(name, started, plan.restart, plan.stop, states, errors, installed))
         return receipts
 
     def platform_plan_in_flight(self, profile_name: Optional[str]) -> Optional[PlatformPlan]:
@@ -676,23 +683,30 @@ class GatewayPlatformReconcileMixin:
             raise
 
     def _read_primary_platforms(self, home: Path, installed: list) -> tuple:
-        from gateway.run import _profile_runtime_scope
+        from gateway.run import _own_policy_open_startup_violation, _profile_runtime_scope
+
+        def _read():
+            cfg = load_platform_config_strict()
+            if os.environ.get("HERMES_DESKTOP_MANAGED") == "1":
+                _own_policy_open_startup_violation(cfg)
+            return cfg
+
         if self._multiplex_on():
             invalidate_env_file_cache(home / ".env")
             with _profile_runtime_scope(home):
-                fresh = load_platform_config_strict()
+                fresh = _read()
                 wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
                 prints = {p: (c, platform_build_print(p, c, home)) for p, c in wanted}
         else:
             undo = self._apply_dotenv_changes(home)
             try:
-                fresh = load_platform_config_strict()
+                fresh = _read()
             except PlatformConfigUnreadable:
                 undo()  # the running adapters keep reading the environment they were built from
                 raise
             wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
             prints = {p: (c, self._primary_build_print(p, c)) for p, c in wanted}
-        return fresh, prints, _dependency_blocked(fresh), installed
+        return fresh, prints, {**_dependency_blocked(fresh), **fresh.open_policy_errors}, installed
 
     def _apply_dotenv_changes(self, home: Path):
         """Standalone: what changed in ``home``'s ``.env`` since the last read, into ``os.environ`` (its
@@ -700,7 +714,6 @@ class GatewayPlatformReconcileMixin:
         does: a value the process was launched with (Docker ``-e``, a unit's ``Environment=``) and the
         ``.env`` never named is not the ``.env``'s to remove. Returns the undo for a reconcile that
         cannot go on (its config is unreadable): the environment and the last read, as they were."""
-        import os
         from hermes_constants import is_launch_only_env_key
         current = _read_dotenv(home)
         previous = self._primary_dotenv
@@ -761,6 +774,7 @@ class GatewayPlatformReconcileMixin:
         # Runner-read settings (the home channel) are live at once, whatever the adapter plan says.
         publish_runner_owned_settings(self.config.platforms, fresh.platforms)
         if not plan:
+            self._publish_primary_policy_changes(fresh)
             return plan, installed, own_write
         self._primary_platform_plan = plan  # what a ``pending`` verb answer reports while this runs
         logger.info("Platform reconcile (%s): start=%s restart=%s stop=%s", reason,
@@ -773,8 +787,18 @@ class GatewayPlatformReconcileMixin:
                 self.config.platforms[platform] = fresh.platforms[platform]
             else:
                 self.config.platforms.pop(platform, None)
+        self._publish_primary_policy_changes(fresh)
         await self._hot_start_primary_platforms([(p, *wanted[p]) for p in (*plan.restart, *plan.start)])
         return plan, installed, own_write
+
+    def _publish_primary_policy_changes(self, fresh) -> None:
+        """After teardown, before new connections: clear even a removed or explicitly disabled entry."""
+        runner = cast("GatewayRunner", self)
+        previous = getattr(runner.config, "open_policy_errors", None) or {}
+        current = getattr(fresh, "open_policy_errors", None) or {}
+        if previous or current:
+            runner._publish_open_policy_changes(runner.config, fresh)
+            runner.config.open_policy_errors = dict(current)
 
     async def _hot_start_primary_platforms(self, items: list) -> None:
         """Boot's prepare -> connect -> publish-or-queue path for platforms started mid-run. Under multiplex

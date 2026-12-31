@@ -45,7 +45,8 @@ from hermes_constants import (
 from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
-from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.config_issues import ConfigIssue
+from hermes_cli.config_value_checks import _field_issue, _validate_quoted_containers, _validate_timezone, _validate_voice
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read, process_env_key
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
@@ -969,7 +970,7 @@ def _require_fields(
     """Append a warning for every falsy ``field`` of *entry* (message: ``<label> is missing '<f>' field``)."""
     for field, hint in fields:
         if not entry.get(field):
-            _issue(issues, "warning", f"{label} is missing '{field}' field{suffix}", hint)
+            _field_issue(issues, f"{label}.{field}", "warning", f"{label} is missing '{field}' field{suffix}", hint)
 
 
 _CP_REQUIRED_FIELDS = (
@@ -991,7 +992,7 @@ def _validate_entry_list(
     severity, message, hint = non_dict
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
-            _issue(issues, severity, message.format(i=i, type=type(entry).__name__), hint)
+            _field_issue(issues, f"{label}[{i}]", severity, message.format(i=i, type=type(entry).__name__), hint)
         else:
             _require_fields(issues, entry, f"{label}[{i}]", fields)
 
@@ -1002,13 +1003,13 @@ _CP_LIST_HINT = "Change to:\n  custom_providers:\n    - name: my-provider\n     
 def _validate_custom_providers(cp: Any, issues: list[ConfigIssue]) -> None:
     """custom_providers must be a list of dicts — a dict or a scalar is silently dropped by the runtime."""
     if isinstance(cp, dict):
-        _issue(issues, "error",
-               "custom_providers is a dict — it must be a YAML list (items prefixed with '-')", _CP_LIST_HINT)
+        _field_issue(issues, "custom_providers", "error",
+                     "custom_providers is a dict — it must be a YAML list (items prefixed with '-')", _CP_LIST_HINT)
         suspicious = set(cp.keys()) & _CUSTOM_PROVIDER_LIKE_FIELDS
         if suspicious:
-            _issue(issues, "warning",
-                   f"Root-level keys {sorted(suspicious)} look like custom_providers entry fields",
-                   "These should be indented under a '- name: ...' list entry, not at root level")
+            _field_issue(issues, "custom_providers", "warning",
+                         f"Root-level keys {sorted(suspicious)} look like custom_providers entry fields",
+                         "These should be indented under a '- name: ...' list entry, not at root level")
     elif isinstance(cp, list):
         _validate_entry_list(cp, "custom_providers", issues, _CP_REQUIRED_FIELDS, non_dict=(
             "warning", "custom_providers[{i}] is not a dict (got {type})",
@@ -1016,9 +1017,9 @@ def _validate_custom_providers(cp: Any, issues: list[ConfigIssue]) -> None:
     else:
         # get_compatible_custom_providers() returns [] for any non-list: the legacy entries vanish
         # ("0 endpoints") with nothing naming the cause.
-        _issue(issues, "error",
-               f"custom_providers is a {type(cp).__name__} — it must be a YAML list (items prefixed with '-'); "
-               "legacy custom_providers entries are ignored until it is", _CP_LIST_HINT)
+        _field_issue(issues, "custom_providers", "error",
+                     f"custom_providers is a {type(cp).__name__} — it must be a YAML list (items prefixed with '-'); "
+                     "legacy custom_providers entries are ignored until it is", _CP_LIST_HINT)
 
 
 def _validate_fallback_model(fb: Any, issues: list[ConfigIssue]) -> None:
@@ -1027,9 +1028,9 @@ def _validate_fallback_model(fb: Any, issues: list[ConfigIssue]) -> None:
         _validate_entry_list(fb, "fallback_model", issues, _FB_REQUIRED_FIELDS, non_dict=(
             "error", "fallback_model[{i}] should be a dict, got {type}", "Each entry needs provider + model"))
     elif not isinstance(fb, dict):
-        _issue(issues, "error",
-               f"fallback_model should be a dict with 'provider' and 'model', got {type(fb).__name__}",
-               "Change to:\n  fallback_model:\n    provider: openrouter\n    model: anthropic/claude-sonnet-4")
+        _field_issue(issues, "fallback_model", "error",
+                     f"fallback_model should be a dict with 'provider' and 'model', got {type(fb).__name__}",
+                     "Change to:\n  fallback_model:\n    provider: openrouter\n    model: anthropic/claude-sonnet-4")
     elif fb:
         _require_fields(issues, fb, "fallback_model", _FB_SINGLE_REQUIRED_FIELDS,
                         suffix=" — fallback will be disabled")
@@ -1045,8 +1046,6 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
             from hermes_cli.config_home import config_load_issue
             return [config_load_issue(exc)]
 
-    from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice)
     issues: list[ConfigIssue] = []
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
@@ -1057,23 +1056,24 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
             validator(value, issues)
 
     if isinstance(cp, dict) and "fallback_model" not in config and "fallback_model" in (cp or {}):
-        _issue(issues, "error", "fallback_model appears inside custom_providers instead of at root level",
-               "Move fallback_model to the top level of config.yaml (no indentation)")
+        _field_issue(issues, "custom_providers.fallback_model", "error",
+                     "fallback_model appears inside custom_providers instead of at root level",
+                     "Move fallback_model to the top level of config.yaml (no indentation)")
 
     if cp and not config.get("model"):
-        _issue(issues, "warning",
-               "custom_providers defined but no 'model' section — Hermes won't know which provider to use",
-               "Add a model section:\n  model:\n    provider: custom\n    default: your-model-name\n"
-               "    base_url: https://...")
+        _field_issue(issues, "model", "warning",
+                     "custom_providers defined but no 'model' section — Hermes won't know which provider to use",
+                     "Add a model section:\n  model:\n    provider: custom\n    default: your-model-name\n"
+                     "    base_url: https://...")
 
     # Only provider-like fields are flagged as misplaced roots. Arbitrary unknown top-level keys
     # are deliberately NOT warned about: top-level scalars are bridged into os.environ so users
     # can feed skills/external apps env-style keys — a closed-world allowlist cannot enumerate those.
     for key in config:
         if not key.startswith("_") and key not in _KNOWN_ROOT_KEYS and key in _CUSTOM_PROVIDER_LIKE_FIELDS:
-            _issue(issues, "warning",
-                   f"Root-level key '{key}' looks misplaced — should it be under 'model:' or inside a 'custom_providers' entry?",
-                   f"Move '{key}' under the appropriate section")
+            _field_issue(issues, key, "warning",
+                         f"Root-level key '{key}' looks misplaced — should it be under 'model:' or inside a 'custom_providers' entry?",
+                         f"Move '{key}' under the appropriate section")
 
     _validate_quoted_containers(config, issues)
     return issues

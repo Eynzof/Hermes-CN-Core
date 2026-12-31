@@ -12,11 +12,15 @@ from __future__ import annotations
 import pytest
 
 import tui_gateway.server as srv
+from agent.image_routing import build_native_content_parts
 from gateway.session_group_controls import _read_bot_sessions
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence_assembly import open_persistence, profile_scope
+from session_rules.previews import format_message_preview
+from session_rules.turns import _durable_content
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tui_gateway.methods_profiles import _latest_message_preview
 
 
 WORKSPACE_HEADER = (
@@ -269,6 +273,8 @@ _IMAGE_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,
     ("正文\n\n[Image attached at:", "正文"),
     ("正文\n\n[Image attached a", "正文"),
     ("字" * 53 + "\n\n[Image attached at: /tmp/p.png]", "字" * 53),
+    ("字" * 56 + "\n\n[Image attached at: /tmp/p.png]", "字" * 56),
+    ("字" * 57 + "\n\n[Image attached at: /tmp/p.png]", "字" * 57),
     ("[Image attached at: /tmp/p.png]", "图片"),
     ("解释 [Image attached at: /tmp/p.png] 的含义", "解释 [Image attached at: /tmp/p.png] 的含义"),
     ([{"type": "text", "text": "正文\n\n[Image attached at: /tmp/p.png]"}, _IMAGE_PART,
@@ -276,7 +282,7 @@ _IMAGE_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,
 ], ids=["text", "long-description", "multi-image", "image-only", "workspace", "truncated", "cli-hint",
         "image-first", "separate-text", "attachment-name", "part-only", "truncated-part",
         "windows", "bracket-name", "bracket-cut", "posix-multiple", "inline-cut", "cut-colon", "cut-marker",
-        "sql-cut", "path-only", "prose", "native-parts"])
+        "sql-cut", "sql-cut-56", "sql-cut-57", "path-only", "prose", "native-parts"])
 def test_image_preview_in_session_list_and_live_history(profile_home, message, expected):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -295,3 +301,38 @@ def test_image_preview_in_session_list_and_live_history(profile_home, message, e
         assert store.messages.read_transcript("image-chat")[0].content == message
     live = {"session_key": "image-chat", "history": [{"role": "user", "content": message}]}
     assert srv._session_live_item("image-chat", live)["preview"] == expected
+
+
+@pytest.mark.parametrize(("detail", "remote"), [(None, False), ("low", True), ("high", False), ("auto", True)])
+def test_durable_image_preview_in_live_history_and_rosters(profile_home, tmp_path, detail, remote):
+    image = tmp_path / "sample shot.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    caption = "帮我看看报错"
+    urls = ["https://example.org/remote.png"] if remote else []
+    parts, skipped = build_native_content_parts(caption, [str(image)], image_urls=urls)
+    assert not skipped
+    if detail:
+        parts[1]["image_url"]["detail"] = detail
+    stored = _durable_content(parts)
+    assert str(image) in stored and stored.count("[screenshot") == len(parts) - 1
+    history = [{"role": "user", "content": stored}]
+    with open_persistence(profile_scope(home=profile_home)) as store:
+        _add_session(store, "native", messages=history)
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET chat_id = 'local-test', user_id = 'uid:owner' WHERE id = 'native'"))
+        previews = [
+            format_message_preview(stored),
+            _latest_message_preview(store, "native"),
+            srv._session_live_item("native", {"session_key": "native", "history": history})["preview"],
+            _read_bot_sessions(store, "uid:owner", False)["last_session"]["preview"],
+        ]
+        assert previews == [caption] * 4
+        assert store.messages.read_transcript("native")[0].content == stored
+
+
+def test_image_preview_preserves_typed_markers_without_a_native_suffix():
+    for text in ("示例\n[screenshot]", "示例\n[screenshot detail=high]",
+                 "示例\n[Image attached: https://example.org/a]\n[screenshot]",
+                 "说明 [Image attached at: /tmp/a] 的用法\n[screenshot]",
+                 "说明\n[Image attached at: /tmp/a]\n[screenshot] 后续正文"):
+        assert format_message_preview(text) == text.replace("\n", " ")

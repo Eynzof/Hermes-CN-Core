@@ -10,7 +10,7 @@ from persistence.sqlite._schema_ddl import (
 from persistence.sqlite.conversation._store.rules import (
     AUTO_LOAD_SCAFFOLD_SQL_LIKE, EPOCH_MAX, EPOCH_MIN, SKILL_SCAFFOLD_SQL_LIKE,
 )
-from session_rules.previews import UI_IMAGE_START
+from session_rules.previews import UI_IMAGE_START, _ATTACHMENT_HINT
 from session_rules.turns import (
     LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
@@ -135,6 +135,7 @@ _PREVIEW_RAW_SELECT = (
     # never materializes a list of full image payloads. The JSON prefix starts with NUL.
     f" WHEN INSTR(m.content, X'{CONTENT_JSON_PREFIX.encode().hex()}') = 1"
     f" OR INSTR(m.content, {_sql_literal(UI_IMAGE_START)}) > 0"
+    f" OR INSTR(m.content, {_sql_literal(_ATTACHMENT_HINT)}) > 0"
     " THEN hermes_preview_text(m.content)"
     f" WHEN {_PREVIEW_UI_WORKSPACE_SQL}"
     f" THEN SUBSTR({_sql_ltrim_whitespace(_PREVIEW_UI_WORKSPACE_REMAINDER_SQL)}, 1, {_PREVIEW_SCAFFOLD_WINDOW})"

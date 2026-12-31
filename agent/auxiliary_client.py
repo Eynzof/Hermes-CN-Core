@@ -592,12 +592,15 @@ def _provider_alias_table() -> dict[str, str]:
         _ALIAS_TABLES[home] = cached
     return cached[1]
 
-def _normalize_aux_provider(provider: Optional[str]) -> str:
+def _normalize_aux_provider(provider: Optional[str], *, task: Optional[str] = None) -> str:
     normalized = (provider or "auto").strip().lower()
     if normalized.startswith("custom:"):
         suffix = normalized.split(":", 1)[1].strip()
         if not suffix:
             return "custom"
+        # An explicit endpoint named auto or main must reach named lookup, never the built-in route.
+        if suffix in {"auto", "main"} and not _allow_main_fallback(task):
+            return f"custom:{suffix}"
         normalized = suffix
     if normalized == "codex":
         return "openai-codex"
@@ -4159,6 +4162,14 @@ def _context_too_small(
     return f"{label} (context too small: {fb_ctx}<{min_ctx})"
 
 
+def _implicit_main_fallback(provider: str) -> bool:
+    name = provider.lower()
+    alias = name.removeprefix("custom:").strip()
+    if alias not in {"auto", "main"}:
+        return False
+    return name == alias or not _named_custom_provider_present(f"custom:{alias}")
+
+
 def _try_configured_fallback_chain(
     task: Optional[str], failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
     failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
@@ -4182,7 +4193,7 @@ def _try_configured_fallback_chain(
         if not isinstance(entry, dict):
             continue
         fb_provider = str(entry.get("provider", "")).strip()
-        if not fb_provider or (strict and fb_provider.lower() in {"auto", "main"}):
+        if not fb_provider or (strict and _implicit_main_fallback(fb_provider)):
             continue
         fb_model_raw = str(entry.get("model", "")).strip()
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
@@ -5233,7 +5244,7 @@ def resolve_provider_client(
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
     original_provider = (provider or "").strip().lower()
-    provider = _normalize_aux_provider(provider)
+    provider = _normalize_aux_provider(provider, task=task)
     api_mode = _canonical_api_mode(str(api_mode or "")).lower() or None
     # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
     # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.
@@ -5254,34 +5265,11 @@ def resolve_provider_client(
             logger.warning("resolve_provider_client: %s requested but no local llama.cpp server is running", original_provider)
             return None, None
         explicit_base_url, explicit_api_key = local
-    # Model for concrete providers: caller ``model`` → catalog default (empty for OAuth-gated providers whose
-    # lists drift) → configured main model (MoA → aggregator), keeping OAuth aux tasks off the Step-2 fallback.
-    # Excluded: ``auto`` (a stale main slug could pair with any picked provider) and Nous + vision (the
-    # Portal's tier-aware vision recommendation must win over a text-only model).
+    # Auto pairs the runtime model with its chosen provider. Nous vision selects a
+    # tier-appropriate model. Pre-filling either can send a text-only slug to the wrong route.
     if not model and provider != "auto" and not (provider == "nous" and is_vision):
-        # ``auto`` is intentionally excluded: `_resolve_auto_route(main_runtime=...)` returns the model paired
-        # with the provider it actually selected. Pre-filling an auto call from `_read_main_model()` can
-        # leak a stale process-global runtime into a different provider (for example Claude model slug on
-        # Codex OAuth) and override that correctly resolved model. 1. ``model`` argument (caller knew what
-        # they wanted) 2. Provider's catalog default — cheap/fast model the provider registered via
-        # ``ProviderProfile.default_aux_model`` or the legacy ``_API_KEY_PROVIDER_AUX_MODELS_FALLBACK``
-        # dict. 3. User's main model from ``model.model`` in config.yaml. This is the load-bearing step for
-        # OAuth providers: an xai-oauth user with grok-4.3 configured gets grok-4.3 for title generation
-        # instead of silently dropping to whatever Step-2 fallback (#31845). When the main provider is MoA,
-        # ``_read_main_model_for_aux()`` substitutes the preset's aggregator model — the preset NAME is
-        # never a valid wire model id, so unset aux models default to the preset's acting model instead.
-        # Each provider branch below sees a non-empty ``model`` whenever the user has *anything* configured
-        # — no provider-specific empty-model guards needed. When the user has NOTHING configured (fresh
-        # install, main_model also empty), the branches still hit their own missing-credentials returns and
-        # ``_resolve_auto_route`` falls through to the Step-2 chain as before. Do NOT pre-fill a blank ``auto``
-        # request from the config/main default here. Claude model sent to Codex after the main lane fell
-        # back to gpt-5.5). Let _resolve_auto_route() return the actual current runtime model when the caller did
-        # not explicitly request one. (# compression-current-model) Nous + vision is the one carve-out: the
-        # branch below resolves its model from the Portal's tier-aware vision recommendation
-        # (``_try_nous(vision= True)``), and ``final_model = model or default`` means anything pre-filled
-        # here wins over that. The main chat model is routinely text-only (e.g. a ``:free`` chat SKU), so
-        # pre-filling it sends the image to a model that cannot accept one and the Portal 404s. Leave
-        # ``model`` unset and let the Portal slot through; only an explicit caller model may override it.
+        # OAuth providers with drifting model lists may lack a catalog default (#31845).
+        # MoA's main slug is its acting aggregator, not the name of the preset.
         model = _get_aux_model_for_provider(provider) or _read_main_model_for_aux() or model
     req = _ResolveRequest(
         provider, original_provider, model, async_mode, raw_codex,

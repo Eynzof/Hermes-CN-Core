@@ -160,7 +160,7 @@ def test_strict_auto_can_use_main_as_primary_but_never_its_fallbacks(routes):
         fallback.assert_not_called()
 
 
-@pytest.mark.parametrize("alias", ["main", "custom"])
+@pytest.mark.parametrize("alias", ["main", "auto", "custom", "custom:auto", "custom:main", "CuStOm: MAIN "])
 def test_strict_chain_skips_implicit_destinations(routes, alias, monkeypatch):
     configure, faults, seen, _ = routes
     llm = configure(allow_main_fallback=False,
@@ -172,6 +172,20 @@ def test_strict_chain_skips_implicit_destinations(routes, alias, monkeypatch):
     assert (result.provider, result.model, result.fallback_used) == ("custom:spare", "backup-served", True)
     assert "conversation" not in seen
     discover.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["auto", "main"])
+def test_strict_chain_honors_explicit_named_custom_destination(routes, name):
+    configure, faults, seen, _ = routes
+    provider = f"custom:{name}"
+    llm = configure(allow_main_fallback=False, fallback_chain=[{"provider": provider, "model": "backup"}])
+    saved = config.read_raw_config()
+    saved["providers"][name] = {"base_url": "http://127.0.0.1:9003/v1"}
+    config.atomic_config_write(config.get_config_path(), saved)
+    faults["primary"] = 429
+    result = llm.complete_structured(**_STRUCTURED)
+    assert (result.provider, result.model, result.fallback_used) == (provider, "backup-served", True)
+    assert set(seen[:-1]) == {"primary"} and seen[-1] == "backup"
 
 
 def test_strict_bare_custom_cannot_borrow_cached_or_discovered_endpoint(routes, monkeypatch):

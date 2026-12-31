@@ -838,93 +838,92 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         self._flag_reconnect_needs_attention(platform, info, now)
         if now < info["next_retry"]:
             return  # not time yet
-        platform_config = info["config"]
-        if self._retry_blocked_by_policy(platform, platform_config):
-            self._drop_from_reconnect_queue(platform, "open policy requires consent")
-            return
-        attempt = info["attempts"] + 1
-        info.pop("retry_now", None)  # this attempt already sees whatever the request was for
-        # Empty-token primary configs can never reconnect; drop them so multiplex setups
-        # where a secondary profile owns the bot do not spin forever.
-        # See #64674.
-        if not _platform_has_bot_credential(platform, platform_config):
-            self._drop_from_reconnect_queue(platform, "no bot credential on queued config")
-            return
-        logger.info("Reconnecting %s (attempt %d)...", platform.value, attempt)
-        adapter = None
-        try:
-            from gateway.platform_registry import platform_registry
-            # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
-            await self._run_in_executor_with_context(platform_registry.get, platform.value)
-            adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
-            if not adapter:
-                if not self._adapter_may_heal(platform, platform_config):
-                    # Became builtin/registered-but-None: a config change is needed, so stop retrying.
-                    self._mark_adapter_unavailable(platform.value, platform, retrying=False, needs_attention=True)
-                    self._drop_from_reconnect_queue(platform, "adapter creation returned None")
+        async with self._primary_retry_scope():
+            if self._failed_platforms.get(platform) is not info or info.get("paused"):  # ty: ignore[missing-attribute]
+                return
+            platform_config = info["config"]
+            if self._retry_blocked_by_policy(platform, platform_config):
+                self._drop_from_reconnect_queue(platform, "open policy requires consent")
+                return
+            attempt = info["attempts"] + 1
+            info.pop("retry_now", None)  # this attempt already sees whatever the request was for
+            # Empty-token primary configs can never reconnect; drop them so multiplex setups
+            # where a secondary profile owns the bot do not spin forever.
+            # See #64674.
+            if not _platform_has_bot_credential(platform, platform_config):
+                self._drop_from_reconnect_queue(platform, "no bot credential on queued config")
+                return
+            logger.info("Reconnecting %s (attempt %d)...", platform.value, attempt)
+            adapter = None
+            try:
+                from gateway.platform_registry import platform_registry
+                # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
+                await self._run_in_executor_with_context(platform_registry.get, platform.value)
+                adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
+                if not adapter:
+                    if not self._adapter_may_heal(platform, platform_config):
+                        # Became builtin/registered-but-None: a config change is needed, so stop retrying.
+                        self._mark_adapter_unavailable(platform.value, platform, retrying=False, needs_attention=True)
+                        self._drop_from_reconnect_queue(platform, "adapter creation returned None")
+                        return
+                    # Unregistered plugin: keep it queued and re-arm a failed load (capped) for the next tick.
+                    await self._rearm_failed_plugin_load(platform, info)
+                    backoff = self._bump_reconnect_backoff(
+                        platform, info, attempt, "adapter_unavailable", _adapter_unavailable_message(platform),
+                    )
+                    logger.info("Reconnect %s: no adapter yet, next retry in %ds", platform.value, backoff)
                     return
-                # Unregistered plugin: keep it queued and re-arm a failed load (capped) for the next tick.
-                await self._rearm_failed_plugin_load(platform, info)
-                backoff = self._bump_reconnect_backoff(
-                    platform, info, attempt, "adapter_unavailable", _adapter_unavailable_message(platform),
-                )
-                logger.info("Reconnect %s: no adapter yet, next retry in %ds", platform.value, backoff)
-                return
-            carry_inbound_dedup(info.get("predecessor"), adapter)
-            self._wire_adapter_handlers(adapter)
-            # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
-            success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
-            if self._failed_platforms.get(platform) is not info:
-                # The slot was retired or rebuilt while this attempt connected (a live config change):
-                # what this older attempt built is discarded, never published over its replacement.
-                logger.info("Reconnect %s: superseded by a configuration change, discarding", platform.value)
-                await _dispose_unused_adapter(adapter)
-                return
-            if success and not adapter_has_fatal_error(adapter):
-                await self._install_reconnected_adapter(platform, adapter)
-            elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
-                self._mark_platform_fatal(platform.value, adapter)
-                logger.warning(
-                    "Reconnect %s: non-retryable error (%s), removing from retry queue",
-                    platform.value, adapter.fatal_error_message,
-                )
-                # Never installed on self.adapters: dispose here or its __init__ resources leak ~2 fds each.
-                # The adapter is about to be dropped from the queue without ever being installed on
-                # self.adapters, so nothing else will call disconnect() on it. We must dispose it here,
-                # otherwise the resource owners it constructed in __init__ (ResponseStore for
-                # APIServerAdapter, etc.) leak 2 fds each. The gateway hits the 2560-fd limit after ~12h of
-                # failed reconnects at the 300s backoff cap (#37011).
-                await _dispose_unused_adapter(adapter)
-                del self._failed_platforms[platform]
-            else:
-                # Retryable failures retry at the cap forever (never auto-pause). Same fd-leak dispose.
-                backoff = self._bump_reconnect_backoff(
-                    platform, info, attempt, adapter.fatal_error_code,
-                    adapter.fatal_error_message or "failed to reconnect",
-                )
-                logger.info("Reconnect %s failed, next retry in %ds", platform.value, backoff)
-                # Same fd-leak concern as the non-retryable branch above: the adapter failed to connect and
-                # is being thrown away. Without an explicit dispose call, the resources it opened in
-                # __init__ stay open until the next GC pass — and aiohttp/SQLite handles don't get GC'd
-                # promptly, so 2 fds/retry leak at 300s backoff cap = ~12 fds/hour (#37011).
-                await _dispose_unused_adapter(adapter)
-                # Inbound it held during connect or salvaged in disconnect goes back to the predecessor.
-                hand_over_held_inbound(adapter, info.get("predecessor"))
-        except Exception as e:
-            if adapter is not None:
-                # An exception escaping connect leaves the adapter in the same unowned state.
-                await _dispose_unused_adapter(adapter)
-                if self.adapters.get(platform) is not adapter:  # an installed adapter owns its queue
+                carry_inbound_dedup(info.get("predecessor"), adapter)
+                self._wire_adapter_handlers(adapter)
+                # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
+                success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
+                if self._failed_platforms.get(platform) is not info:
+                    # The slot was retired or rebuilt while this attempt connected (a live config change):
+                    # what this older attempt built is discarded, never published over its replacement.
+                    logger.info("Reconnect %s: superseded by a configuration change, discarding", platform.value)
+                    await _dispose_unused_adapter(adapter)
+                    return
+                if success and not adapter_has_fatal_error(adapter):
+                    await self._install_reconnected_adapter(platform, adapter)
+                elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
+                    self._mark_platform_fatal(platform.value, adapter)
+                    logger.warning(
+                        "Reconnect %s: non-retryable error (%s), removing from retry queue",
+                        platform.value, adapter.fatal_error_message,
+                    )
+                    # Never installed on self.adapters: dispose here or its __init__ resources leak ~2 fds each.
+                    # The adapter is about to be dropped from the queue without ever being installed on
+                    # self.adapters, so nothing else will call disconnect() on it. We must dispose it here,
+                    # otherwise the resource owners it constructed in __init__ (ResponseStore for
+                    # APIServerAdapter, etc.) leak 2 fds each. The gateway hits the 2560-fd limit after ~12h of
+                    # failed reconnects at the 300s backoff cap (#37011).
+                    await _dispose_unused_adapter(adapter)
+                    del self._failed_platforms[platform]
+                else:
+                    # Retryable failures retry at the cap forever (never auto-pause). Same fd-leak dispose.
+                    backoff = self._bump_reconnect_backoff(
+                        platform, info, attempt, adapter.fatal_error_code,
+                        adapter.fatal_error_message or "failed to reconnect",
+                    )
+                    logger.info("Reconnect %s failed, next retry in %ds", platform.value, backoff)
+                    # Same fd-leak concern as the non-retryable branch above: the adapter failed to connect and
+                    # is being thrown away. Without an explicit dispose call, the resources it opened in
+                    # __init__ stay open until the next GC pass — and aiohttp/SQLite handles don't get GC'd
+                    # promptly, so 2 fds/retry leak at 300s backoff cap = ~12 fds/hour (#37011).
+                    await _dispose_unused_adapter(adapter)
+                    # Inbound it held during connect or salvaged in disconnect goes back to the predecessor.
                     hand_over_held_inbound(adapter, info.get("predecessor"))
-            if self._failed_platforms.get(platform) is not info:
-                return  # superseded meanwhile: the new slot owns the status and the backoff
-            # A reconnect exception is transient; keep retrying at the cap rather than auto-pausing.
-            backoff = self._bump_reconnect_backoff(platform, info, attempt, None, str(e))
-            logger.warning("Reconnect %s error: %s, next retry in %ds", platform.value, e, backoff)
-
-    def _drop_from_reconnect_queue(self, platform, reason: str) -> None:
-        logger.warning("Reconnect %s: %s, removing from retry queue", platform.value, reason)
-        del self._failed_platforms[platform]
+            except Exception as e:
+                if adapter is not None:
+                    # An exception escaping connect leaves the adapter in the same unowned state.
+                    await _dispose_unused_adapter(adapter)
+                    if self.adapters.get(platform) is not adapter:  # an installed adapter owns its queue
+                        hand_over_held_inbound(adapter, info.get("predecessor"))
+                if self._failed_platforms.get(platform) is not info:
+                    return  # superseded meanwhile: the new slot owns the status and the backoff
+                # A reconnect exception is transient; keep retrying at the cap rather than auto-pausing.
+                backoff = self._bump_reconnect_backoff(platform, info, attempt, None, str(e))
+                logger.warning("Reconnect %s error: %s, next retry in %ds", platform.value, e, backoff)
 
     def _publish_primary_adapter(self, platform, adapter) -> None:
         """Register a connected primary adapter and wire voice mode/input (transcription without /voice join)."""
@@ -1408,11 +1407,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         configs = getattr(self, "_profile_configs", None)
         if configs is None:
             configs = self._profile_configs = {}
-        rescan = profile_name in configs
+        prev_cfg = configs.get(profile_name)
         configs[profile_name] = profile_cfg
-        if rescan:  # retire what is no longer wanted or was built from inputs that changed since
+        if prev_cfg is not None:  # retire what is no longer wanted or was built from inputs that changed since
             await self._retire_stale_profile_platforms(profile_name, profile_home, profile_cfg, claimed)
-        self._report_open_policy_errors(profile_cfg, profile_name)  # after retire writes "disabled"
+        self._publish_open_policy_changes(prev_cfg, profile_cfg, profile_name)  # after retire writes "disabled"
         multiplex = self._multiplex_on()
         profile_map = self._profile_adapters.setdefault(profile_name, {})
         checkpoint = batch.checkpoint()

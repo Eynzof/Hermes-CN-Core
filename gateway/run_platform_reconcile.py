@@ -573,7 +573,7 @@ class GatewayPlatformReconcileMixin:
             started = tuple(p for p in self._secondary_running_platforms(name)
                             if p not in was and p not in plan.restart)
             cfg = (getattr(self, "_profile_configs", None) or {}).get(name)
-            errors = getattr(cfg, "open_policy_errors", {})
+            errors = dict(getattr(cfg, "open_policy_errors", None) or {})
             receipts[name] = self._recorded(_receipt(name, started, plan.restart, plan.stop, states, errors, installed))
         return receipts
 
@@ -794,13 +794,11 @@ class GatewayPlatformReconcileMixin:
     def _publish_primary_policy_changes(self, fresh) -> None:
         """After teardown, before new connections: clear even a removed or explicitly disabled entry."""
         runner = cast("GatewayRunner", self)
-        previous = getattr(runner.config, "open_policy_errors", {})
-        current = getattr(fresh, "open_policy_errors", {})
+        previous = getattr(runner.config, "open_policy_errors", None) or {}
+        current = getattr(fresh, "open_policy_errors", None) or {}
         if previous or current:
-            for name in previous.keys() - current.keys():
-                runner._update_platform_runtime_status(name, platform_state="disabled", needs_attention=False)
-            runner.config.open_policy_errors = current
-            runner._report_open_policy_errors(fresh)
+            runner._publish_open_policy_changes(runner.config, fresh)
+            runner.config.open_policy_errors = dict(current)
 
     async def _hot_start_primary_platforms(self, items: list) -> None:
         """Boot's prepare -> connect -> publish-or-queue path for platforms started mid-run. Under multiplex

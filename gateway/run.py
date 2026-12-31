@@ -2048,6 +2048,13 @@ def _best_effort(fn: Callable[[], Any], debug_msg: Optional[str] = None) -> Any:
 _EXECUTOR_QUIESCE_TIMEOUT = 2.0
 
 
+def _record_open_policy_error(config, platform, reason: str) -> None:
+    """Keep startup and retry holds visible until the next reconcile, even on custom configs."""
+    if getattr(config, "open_policy_errors", None) is None:
+        config.open_policy_errors = {}
+    config.open_policy_errors[platform.value] = reason
+
+
 def _own_policy_open_startup_violation(config) -> Optional[str]:
     """Refuse the first unsafe policy, or hold every affected adapter on a Desktop-owned host."""
     with suppress(Exception):  # idempotent; callers may hand in a config load_gateway_config never built
@@ -2060,7 +2067,7 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
             if os.environ.get("HERMES_DESKTOP_MANAGED") != "1":
                 return f"{platform.value}: open policy without allow-all opt-in"
             platform_config.enabled = False
-            config.open_policy_errors[platform.value] = reason
+            _record_open_policy_error(config, platform, reason)
     return None
 
 

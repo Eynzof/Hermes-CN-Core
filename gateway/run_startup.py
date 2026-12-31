@@ -100,17 +100,18 @@ def _own_policy_envs(platform) -> Optional[tuple]:
 # [CN-fork] P-235: these adapters forward open groups to the gateway's sender gate.
 # Yuanbao observes group history before that gate. Keep the opt-in for it and unaudited plugins.
 _GROUP_INTAKE_ONLY_PLATFORMS = frozenset({"wecom", "qqbot", "weixin", "whatsapp"})
+_ENV_FIRST_DM_POLICY_PLATFORMS = frozenset({"qqbot", "whatsapp", "weixin"})
 
 
 def _open_policy_error(platform: Platform, config) -> Optional[str]:
-    """Check the effective policy in the owning profile, including QQ's env-first override."""
+    """Resolve the owning profile's DM policy in the same order as the adapter."""
     names = _own_policy_envs(platform)
     if not names:
         return None
     dm_env, group_env, allow_all = names
     extra = getattr(config, "extra", None) or {}
     env_dm = _getenv_str(dm_env).strip() if dm_env else ""
-    dm = env_dm if platform.value == "qqbot" and env_dm else extra.get("dm_policy") or env_dm
+    dm = env_dm if platform.value in _ENV_FIRST_DM_POLICY_PLATFORMS and env_dm else extra.get("dm_policy") or env_dm
     group = extra.get("group_policy") or (_getenv_str(group_env) if group_env else "")
     if str(dm).strip().lower() == "open":
         key, setting, fallback = dm_env, "dm_policy", "pairing"
@@ -119,7 +120,7 @@ def _open_policy_error(platform: Platform, config) -> Optional[str]:
     else:
         return None
     flags = [flag for flag in (allow_all, "GATEWAY_ALLOW_ALL_USERS") if flag]
-    if any(_getenv_str(flag).lower() in OPTIN_TRUTHY for flag in flags):
+    if any(_getenv_str(flag).strip().lower() in OPTIN_TRUTHY for flag in flags):
         return None
     return (f"{key or setting}=open requires explicit allow-all consent. Set {key or setting}={fallback} "
             f"or, only to allow everyone, enable {' or '.join(flags)}.")

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platform_registry import PlatformEntry, platform_registry
@@ -163,11 +166,13 @@ async def test_managed_boot_isolates_all_violations_and_reports_to_desktop(polic
 
 
 @pytest.mark.parametrize("opt_in", ["GATEWAY_ALLOW_ALL_USERS", "WECOM_ALLOW_ALL_USERS"])
-def test_explicit_open_dm_opt_in_still_works(policies, monkeypatch, opt_in):
+@pytest.mark.parametrize("value", ["yes", " YES "])
+def test_explicit_open_dm_opt_in_still_works(policies, monkeypatch, opt_in, value):
     from gateway.run import _own_policy_open_startup_violation
 
     cfg = PlatformConfig(enabled=True, extra={"dm_policy": "open"})
-    monkeypatch.setenv(opt_in, "yes")
+    monkeypatch.setenv(opt_in, value)
+    assert policies["wecom"].adapter_factory(cfg)._open_dm_opted_in()
     assert _own_policy_open_startup_violation(GatewayConfig(platforms={Platform("wecom"): cfg})) is None
     assert cfg.enabled
 
@@ -177,8 +182,6 @@ def test_explicit_open_dm_opt_in_still_works(policies, monkeypatch, opt_in):
 async def test_managed_reconcile_isolates_and_recovers_only_the_changed_platform(
     policies, tmp_path, monkeypatch, profile,
 ):
-    from pathlib import Path
-
     home = tmp_path / ".hermes"
     target = home / "profiles" / profile if profile else home
     target.mkdir(parents=True)
@@ -199,13 +202,16 @@ async def test_managed_reconcile_isolates_and_recovers_only_the_changed_platform
         runner._served_profile_homes[profile] = target
     runner._served_profile_signatures = {}
 
-    async def apply(policy):
+    async def apply(policy, *, enabled=True):
         (target / "config.yaml").write_text(
-            f"platforms:\n  wecom:\n    enabled: true\n    dm_policy: {policy}\n"
+            f"platforms:\n  wecom:\n    enabled: {str(enabled).lower()}\n    dm_policy: {policy}\n"
             "  qqbot:\n    enabled: true\n    group_policy: open\n", encoding="utf-8")
         receipt = await runner.reconcile_profile_platforms(profile, reason="test")
         assert receipt["applied"], receipt
-        if policy == "open":
+        if not enabled:
+            assert receipt["platforms"]["wecom"] == "disabled"
+            assert "wecom" not in receipt["reasons"]
+        elif policy == "open":
             assert receipt["platforms"]["wecom"] == "unavailable"
             assert "WECOM_DM_POLICY" in receipt["reasons"]["wecom"]
         else:
@@ -224,6 +230,10 @@ async def test_managed_reconcile_isolates_and_recovers_only_the_changed_platform
         row = read_runtime_status()["platforms"][key]
         assert row["error_code"] == "open_policy_requires_allow_all"
         assert row["state"] == "error" and "WECOM_ALLOW_ALL_USERS" in row["error_message"]
+        active = await apply("open", enabled=False)
+        assert wecom not in active and active[qq] is healthy
+        row = read_runtime_status()["platforms"][key]
+        assert row["state"] == "disabled" and not row["needs_attention"] and not row.get("error_code")
         active = await apply("pairing")
         assert wecom in active and active[qq] is healthy
         assert not read_runtime_status()["platforms"].get(key, {}).get("error_code")
@@ -261,22 +271,151 @@ async def test_secondary_boot_uses_only_its_own_opt_in(policies, tmp_path, monke
         await runner.stop()
 
 
-def test_qq_explicit_dm_env_wins_over_yaml_default(policies, monkeypatch):
+@pytest.mark.parametrize("name,prefix", [
+    ("wecom", "WECOM"), ("qqbot", "QQ"), ("weixin", "WEIXIN"), ("whatsapp", "WHATSAPP"),
+])
+@pytest.mark.parametrize("yaml_dm,env_dm", [("pairing", "open"), ("open", "pairing")])
+def test_startup_uses_the_adapters_effective_dm_policy(policies, monkeypatch, name, prefix, yaml_dm, env_dm):
+    from gateway.run import _own_policy_open_startup_violation
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+
+    monkeypatch.setenv(f"{prefix}_DM_POLICY", env_dm)
+    cfg = PlatformConfig(enabled=True, extra={"dm_policy": yaml_dm})
+    adapter = WhatsAppAdapter(cfg) if name == "whatsapp" else policies[name].adapter_factory(cfg)
+    assert adapter._dm_policy == (yaml_dm if name == "wecom" else env_dm)
+    reason = _own_policy_open_startup_violation(GatewayConfig(platforms={Platform(name): cfg}))
+    assert bool(reason) == (adapter._dm_policy == "open")
+
+
+@pytest.mark.parametrize("fields", [{}, {"open_policy_errors": None}])
+def test_managed_startup_initializes_policy_errors_on_custom_configs(policies, monkeypatch, fields):
     from gateway.run import _own_policy_open_startup_violation
 
-    monkeypatch.setenv("QQ_DM_POLICY", "open")
-    cfg = PlatformConfig(enabled=True, extra={"dm_policy": "pairing"})
-    assert policies["qqbot"].adapter_factory(cfg)._dm_policy == "open"
-    assert _own_policy_open_startup_violation(GatewayConfig(platforms={Platform("qqbot"): cfg}))
+    monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+    platforms = {Platform(p): PlatformConfig(enabled=True, extra={"dm_policy": "open"}) for p in ("wecom", "qqbot")}
+    config = SimpleNamespace(platforms=platforms, **fields)
+    assert _own_policy_open_startup_violation(config) is None
+    assert set(config.open_policy_errors) == {"wecom", "qqbot"}
+    assert all(not cfg.enabled for cfg in platforms.values())
+
+
+def test_secondary_policy_receipt_keeps_the_reasons_at_apply_time(policies, tmp_path):
+    config = GatewayConfig()
+    config.open_policy_errors["wecom"] = "missing consent"
+    runner = object.__new__(GatewayRunner)
+    runner._served_profile_homes = {"work": tmp_path}
+    runner._profile_configs = {"work": config}
+    runner._profile_adapters = {}
+    receipt = runner._close_profile_receipts({"work": set()}, {})["work"]
+    config.open_policy_errors.clear()
+    assert receipt["reasons"] == {"wecom": "missing consent"}
+    assert runner.platform_change_ledger.drain("work")["reasons"] == receipt["reasons"]
+
+
+@pytest_asyncio.fixture
+async def managed_primary(policies, tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
+    monkeypatch.setattr("gateway.run_startup.recover_left_core_in", lambda *a, **kw: [])
+    (home / "config.yaml").write_text("platforms:\n  wecom:\n    enabled: true\n", encoding="utf-8")
+    runner = GatewayRunner(GatewayConfig(multiplex_profiles=True, loaded_from_home=True,
+                                         sessions_dir=home / "sessions"))
+    runner._running = True
+    monkeypatch.setattr(runner, "_ensure_reconnect_watcher_running", lambda: None)
+    try:
+        yield runner, home, Platform("wecom")
+    finally:
+        await runner.stop()
 
 
 @pytest.mark.asyncio
-async def test_reconnect_cannot_reopen_an_isolated_platform(policies, tmp_path, monkeypatch):
+async def test_multiplex_retry_after_fix_uses_the_repaired_primary_policy(managed_primary, policies, monkeypatch):
+    runner, home, wecom = managed_primary
+    monkeypatch.setenv("WECOM_DM_POLICY", "open")
+    (home / ".env").write_text("WECOM_DM_POLICY=open\n", encoding="utf-8")
+    runner.config.platforms[wecom] = PlatformConfig(enabled=True)
+    assert not runner._start_check_access_policy()
+    assert "wecom" in runner.config.open_policy_errors
+
+    def create(platform, config):
+        adapter = policies[platform.value].adapter_factory(config)
+
+        async def _connect(*, is_reconnect: bool = False):
+            adapter._ws_connected = True
+            return True
+
+        adapter.connect = AsyncMock(side_effect=_connect)
+        adapter.disconnect = AsyncMock()
+        return adapter
+
+    monkeypatch.setattr(runner, "_create_adapter", create)
+    monkeypatch.setattr(runner, "_connect_initial_adapter_with_timeout", AsyncMock(return_value=False))
+    (home / ".env").write_text("WECOM_DM_POLICY=pairing\n", encoding="utf-8")
+    receipt = await runner.reconcile_profile_platforms(None, reason="fix")
+    assert receipt["platforms"]["wecom"] == "retrying"
+    assert not runner.config.open_policy_errors
+    await runner._reconnect_failed_platform(wecom, runner._failed_platforms[wecom]["next_retry"])
+    assert wecom in runner.adapters and wecom not in runner._failed_platforms
+    assert runner.adapters[wecom]._dm_policy == "pairing"
+    assert os.environ["WECOM_DM_POLICY"] == "open"
+    await flush_runtime_status_async()
+    row = read_runtime_status()["platforms"]["wecom"]
+    assert row["state"] == "connected" and not row.get("error_code")
+
+
+@pytest.mark.asyncio
+async def test_multiplex_retry_blocks_newly_open_primary_before_connect(managed_primary, monkeypatch):
+    runner, home, wecom = managed_primary
+    monkeypatch.setenv("WECOM_DM_POLICY", "pairing")
+    (home / ".env").write_text("WECOM_DM_POLICY=pairing\n", encoding="utf-8")
+    create = Mock(side_effect=_healthy)
+    monkeypatch.setattr(runner, "_create_adapter", create)
+    monkeypatch.setattr(runner, "_connect_initial_adapter_with_timeout", AsyncMock(return_value=False))
+    await runner.reconcile_profile_platforms(None, reason="start")
+    create.reset_mock()
+    (home / ".env").write_text("WECOM_DM_POLICY=open\n", encoding="utf-8")
+    await runner._reconnect_failed_platform(wecom, runner._failed_platforms[wecom]["next_retry"])
+    create.assert_not_called()
+    assert wecom not in runner._failed_platforms and wecom not in runner.adapters
+    assert "WECOM_DM_POLICY" in runner.config.open_policy_errors["wecom"]
+    await flush_runtime_status_async()
+    assert read_runtime_status()["platforms"]["wecom"]["error_code"] == "open_policy_requires_allow_all"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable", [True, False], ids=["disabled", "removed"])
+async def test_retry_policy_error_clears_on_primary_reconcile(managed_primary, monkeypatch, disable):
+    runner, home, wecom = managed_primary
+    monkeypatch.setenv("WECOM_DM_POLICY", "open")
+    (home / ".env").write_text("WECOM_DM_POLICY=open\n", encoding="utf-8")
+    runner._failed_platforms[wecom] = {"config": PlatformConfig(enabled=True), "next_retry": 0, "attempts": 0}
+    await runner._reconnect_failed_platform(wecom, 1)
+    await flush_runtime_status_async()
+    assert read_runtime_status()["platforms"]["wecom"]["error_code"] == "open_policy_requires_allow_all"
+    (home / "config.yaml").write_text("platforms:\n  wecom:\n    enabled: false\n" if disable else "{}\n",
+                                      encoding="utf-8")
+    receipt = await runner.reconcile_profile_platforms(None, reason="remove")
+    assert receipt["applied"] and "wecom" not in receipt["reasons"]
+    await flush_runtime_status_async()
+    row = read_runtime_status()["platforms"]["wecom"]
+    assert row["state"] == "disabled" and not row["needs_attention"]
+    assert not row.get("error_code") and not row.get("error_message")
+    assert "wecom" not in runner.config.open_policy_errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiplex,file_backed", [(False, True), (True, False)])
+async def test_reconnect_cannot_reopen_an_isolated_platform(policies, tmp_path, monkeypatch, multiplex, file_backed):
     """An already queued retry can see the edit before the next config rescan."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_DESKTOP_MANAGED", "1")
     monkeypatch.setenv("WECOM_DM_POLICY", "open")
     wecom = Platform("wecom")
-    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions", multiplex_profiles=multiplex,
+                                         loaded_from_home=file_backed))
     create = Mock(side_effect=_healthy)
     monkeypatch.setattr(runner, "_create_adapter", create)
     runner._failed_platforms[wecom] = {"config": PlatformConfig(enabled=True), "next_retry": 0, "attempts": 0}

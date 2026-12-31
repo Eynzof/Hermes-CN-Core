@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-233 | `agent/models_dev.py`、`agent/image_routing.py`、`hermes_cli/web_routers/models.py` | `google-ai-ultra` 和 `google-account` 只复用 Google 的单模型元数据，保留 OAuth 登录和模型选择器的凭据发现逻辑。`GET /api/model/info` 按所选配置档离线解析能力。除 Nous 外，目录未命中时复用 P-091 厂商兜底，显式 `supports_vision` 优先。 | 修复桌面视觉设置无法判断 Gemini 4 和中转模型能力的问题。打开设置时不探测端点，也不占用运行时首次告警。 | CN 分支 |
 | P-236 | `tui_gateway/methods_complete.py`、`agent/title_generator.py`、`agent/auxiliary_client.py` | H320 为 `provider.probe` 与 `provider.models` 绑定目标档案或调用方档案作用域，在对应档案的 `config.yaml`、`.env` 与 `providers:` 下解析端点与凭据，不再直读进程环境变量。在标题生成阶段 1 派生与阶段 2 构造输入前，剥离闭合与未闭合（含 `#N` 残留）的 `[Hermes UI Workspace]` 与 `[Hermes UI Image]` 块，纯包装无正文时不落盘字面标记。辅助视觉或辅助任务经 `custom`/`main` 回退主模型时，从当前档案的 `providers:` 或内联 `model:` 解析命名自定义服务商 `custom:<slug>`。 | 消除非默认档案模型探测与列表拉取串读默认档案密钥的问题，避免会话标题落盘为 `[Hermes UI Workspace]`，并恢复命名自定义主模型的辅助回退链路。 | CN 分支 |
 | P-235 | 网关启动、平台重连与档案热加载 | H317 允许企微、QQ、微信和 WhatsApp 接收开放群聊，网关仍校验发送者。开放私聊、元宝开放群聊及未经核实的插件仍需显式授权。桌面托管模式按档案隔离错配平台并上报 `open_policy_requires_allow_all`。 | 保留本地 API 和健康平台，方便用户在设置页修复。非托管模式遇到违规仍拒绝启动。 | 仅社区版 |
 | P-228 | 模型探测、会话缓存、会话预览、模型能力契约、命令行版本和运行时元数据 | H292 让桌面探测遵守代理策略，稳定本地桌面会话首轮缓存标识，在预览截断前提取图片消息正文，补齐模型能力字段并读取冻结版 OpenAI 版本。 | 修复 v1.1.0 RC1 五项问题，保留消息原文和原协议必填字段。 | 仅社区版 |

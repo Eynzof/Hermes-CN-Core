@@ -743,8 +743,16 @@ def _registry_models(mdev_id: str, *, allow_network: bool) -> Optional[dict[str,
     return models if isinstance(models, dict) else None
 
 
+# [CN-fork] P-233: share individual model entries only. Both PROVIDER_TO_MODELS_DEV and
+# _METADATA_ONLY_PROVIDERS feed get_provider_info(), which would replace the account
+# plugin's OAuth transport and credentials with Google's API-key provider definition.
+_MODEL_ONLY_CATALOGS = {"google-ai-ultra": "google", "google-account": "google"}
+
+
 def _model_registry_id(provider: str, model: str, *, config: Optional[dict[str, Any]] = None) -> Optional[str]:
-    """Select metadata by wire ID without exposing plan rows in Moonshot discovery."""
+    """Select metadata by wire ID without changing provider or model-list discovery."""
+    if model and (catalog := _MODEL_ONLY_CATALOGS.get((provider or "").strip().lower())):
+        return catalog
     source = _models_dev_id(provider, config=config)
     if source in {"moonshotai", "moonshotai-cn"}:
         mid = (model or "").strip().lower()

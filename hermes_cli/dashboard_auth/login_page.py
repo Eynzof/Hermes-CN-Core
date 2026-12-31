@@ -1,621 +1,313 @@
-"""Server-rendered /login page (no React, no SPA bundle, no injected token).
+"""Server-rendered Hermes CN sign-in pages, independent of the SPA and external assets.
 
-Providers come from the registry; an OAuth provider renders an anchor to
-``/auth/login?provider=<name>``, a ``supports_password`` provider renders a
-credential form wired by :data:`_PASSWORD_FORM_SCRIPT`. Styling mirrors the
-``@nous-research/ui`` design system; Oswald and Mona Sans load from Google
-Fonts and fall back to the system sans when it is unreachable.
-
-The ``class="provider-btn"`` anchor is test-stable: the suite extracts its
-href to walk the OAuth flow.
+Only credential forms need JavaScript. OAuth and native choices are regular
+links and all pages can switch colour schemes without running a script.
 """
 from __future__ import annotations
 
 import html
+from string import Template
 from urllib.parse import quote, urlencode
 
-from hermes_cli.dashboard_auth import list_interactive_providers, list_session_providers
+from hermes_cli.dashboard_auth import _login_template as ui
+from hermes_cli.dashboard_auth.base import DashboardAuthProvider
+from hermes_cli.dashboard_auth.registry import list_interactive_providers, list_session_providers
 
-# Single curly braces are ``str.format`` placeholders; CSS curlies are doubled.
-_LOGIN_HTML_TEMPLATE = """\
+
+def _page(title: str, content: str, *, prefix: str = "", controls: bool = False,
+          script: str = "") -> str:
+    """Insert rendered fragments once. CSS, scripts and escaped data are never re-templated."""
+    mount = f' data-prefix="{html.escape(prefix, quote=True)}"' if prefix else ""
+    return f"""\
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in — Hermes Agent</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@200..900&amp;family=Oswald:wght@200..700&amp;display=swap">
+<title>{html.escape(title, quote=True)} — Hermes Agent 中文社区</title>
 <style>
-  :root {{
-    --background-base: #170d02;
-    --background: #170d02;
-    --midground: #ffac02;
-    --foreground: #ffffff;
-    --hairline: color-mix(in srgb, #ffac02 18%, transparent);
-    --hairline-strong: color-mix(in srgb, #ffac02 35%, transparent);
-  }}
-
-  *, *::before, *::after {{ box-sizing: border-box; }}
-
-  html, body {{
-    margin: 0;
-    padding: 0;
-    min-height: 100%;
-    background: var(--background-base);
-    color: var(--foreground);
-    font-family: 'Mona Sans', system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    font-size: 16px;
-    line-height: 1.5;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }}
-
-  /* Subtle dot-grid backdrop — DS idiom (see `.dither` in globals.css). */
-  body {{
-    background-image:
-      radial-gradient(
-        ellipse at top,
-        color-mix(in srgb, var(--midground) 6%, transparent) 0%,
-        transparent 55%
-      ),
-      repeating-conic-gradient(
-        color-mix(in srgb, var(--midground) 4%, transparent) 0% 25%,
-        transparent 0% 50%
-      );
-    background-size: auto, 3px 3px;
-    background-attachment: fixed;
-  }}
-
-  /* Layout: vertically center on tall screens, top-anchor on short. */
-  body {{
-    display: grid;
-    place-items: center;
-    padding: clamp(1.5rem, 6vh, 6rem) 1.25rem;
-  }}
-
-  main {{
-    width: 100%;
-    max-width: 26rem;
-    position: relative;
-    animation: slide-up 0.6s ease-out both;
-  }}
-
-  @keyframes slide-up {{
-    from {{ opacity: 0; transform: translateY(6px); }}
-    to   {{ opacity: 1; transform: translateY(0); }}
-  }}
-
-  @media (prefers-reduced-motion: reduce) {{
-    main {{ animation: none; }}
-  }}
-
-  /* Brand wordmark above the card — same uppercase + wide-tracking
-     idiom DS Buttons use. */
-  .brand {{
-    text-align: center;
-    margin-bottom: 1.75rem;
-    font-family: 'Oswald', system-ui, sans-serif;
-    font-weight: 600;
-    font-size: 1.05rem;
-    letter-spacing: 0.32em;
-    text-transform: uppercase;
-    color: var(--midground);
-  }}
-  .brand .dot {{
-    display: inline-block;
-    width: 6px;
-    height: 6px;
-    background: var(--midground);
-    margin: 0 0.55em 0.18em;
-    vertical-align: middle;
-    border-radius: 1px;
-  }}
-
-  .card {{
-    position: relative;
-    padding: 2.25rem 2rem 2rem;
-    background: color-mix(in srgb, #ffffff 2%, var(--background-base));
-    border: 1px solid var(--hairline);
-    /* Hairline highlight + bevel shadow — matches DS Button SHADOW_DEFAULT
-       (`inset -1px -1px 0 #00000080, inset 1px 1px 0 #ffffff80`) at panel scale. */
-    box-shadow:
-      inset 1px 1px 0 0 color-mix(in srgb, #ffffff 5%, transparent),
-      inset -1px -1px 0 0 rgba(0, 0, 0, 0.4),
-      0 24px 60px -20px rgba(0, 0, 0, 0.6);
-  }}
-
-  h1 {{
-    margin: 0 0 0.4rem;
-    font-family: 'Oswald', system-ui, sans-serif;
-    font-weight: 600;
-    font-size: 1.85rem;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--foreground);
-  }}
-
-  .subtitle {{
-    margin: 0 0 1.75rem;
-    color: color-mix(in srgb, var(--foreground) 65%, transparent);
-    font-size: 0.95rem;
-  }}
-
-  .provider-list {{
-    display: grid;
-    gap: 0.75rem;
-  }}
-
-  /* Provider button — mirrors DS Button (default variant):
-     amber surface, dark text, uppercase + wide tracking, inset bevel. */
-  .provider-btn {{
-    display: block;
-    width: 100%;
-    box-sizing: border-box;
-    padding: 0.95rem 1rem;
-    text-align: center;
-    background: var(--midground);
-    color: var(--background-base);
-    font-family: 'Mona Sans', system-ui, sans-serif;
-    font-weight: 700;
-    font-size: 0.78rem;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    text-decoration: none;
-    border: 0;
-    border-radius: 0;  /* DS Button is squared — no rounded corners. */
-    cursor: pointer;
-    box-shadow:
-      inset 1px 1px 0 0 rgba(255, 255, 255, 0.5),
-      inset -1px -1px 0 0 rgba(0, 0, 0, 0.5);
-    transition: filter 0.12s ease-out;
-  }}
-  .provider-btn:hover {{
-    filter: brightness(1.08);
-  }}
-  .provider-btn:active {{
-    /* DS Button uses `active:invert` on the default surface. */
-    filter: invert(1);
-  }}
-  .provider-btn:focus-visible {{
-    outline: 2px solid var(--midground);
-    outline-offset: 3px;
-  }}
-
-  /* Password provider form — same visual language as the OAuth buttons:
-     squared inputs, hairline borders, amber focus ring. */
-  .provider-form {{
-    display: grid;
-    gap: 0.75rem;
-    text-align: left;
-  }}
-  .form-title {{
-    font-family: 'Oswald', system-ui, sans-serif;
-    font-weight: 600;
-    font-size: 0.72rem;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: color-mix(in srgb, var(--foreground) 70%, transparent);
-  }}
-  .field {{
-    display: grid;
-    gap: 0.3rem;
-  }}
-  .field-label {{
-    font-size: 0.72rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: color-mix(in srgb, var(--foreground) 55%, transparent);
-  }}
-  .field-input {{
-    width: 100%;
-    box-sizing: border-box;
-    padding: 0.7rem 0.8rem;
-    background: color-mix(in srgb, #000000 25%, var(--background-base));
-    color: var(--foreground);
-    border: 1px solid var(--hairline-strong);
-    border-radius: 0;
-    font-family: 'Mona Sans', system-ui, sans-serif;
-    font-size: 0.95rem;
-  }}
-  .field-input:focus-visible {{
-    outline: none;
-    border-color: var(--midground);
-    box-shadow: 0 0 0 1px var(--midground);
-  }}
-  .form-error {{
-    color: #ff6b6b;
-    font-size: 0.82rem;
-    letter-spacing: 0.02em;
-  }}
-  .provider-form .provider-btn {{
-    margin-top: 0.25rem;
-  }}
-
-  footer {{
-    margin-top: 1.75rem;
-    text-align: center;
-    color: color-mix(in srgb, var(--foreground) 45%, transparent);
-    font-size: 0.75rem;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    line-height: 1.7;
-  }}
-  footer .sep {{
-    display: inline-block;
-    width: 1.5rem;
-    height: 1px;
-    background: var(--hairline-strong);
-    vertical-align: middle;
-    margin: 0 0.6em 0.2em;
-  }}
-
-  /* Selection — DS uses midground bg + background text. */
-  ::selection {{
-    background: var(--midground);
-    color: var(--background-base);
-  }}
+{ui.PAGE_CSS}
+{ui.PROVIDER_CSS if controls else ui.NOTICE_CSS}
 </style>
 </head>
-<body>
-<main>
-  <div class="brand">Nous<span class="dot"></span>Research</div>
-  <div class="card">
-    <h1>Sign in</h1>
-    <p class="subtitle">Choose a sign-in method to continue to the Hermes Agent dashboard.</p>
-    <div class="provider-list">
-{provider_buttons}
+<body class="login-shell">
+{ui.LANDING}
+<div class="auth-pane">
+  {ui.TOPBAR}
+  <main{mount}>
+    <div class="auth-panel">
+      {content}
     </div>
+  </main>
+  <footer class="mobile-footer">Hermes Agent 中文社区维护 · 本地自托管工作台</footer>
+</div>
+{script}
+</body>
+</html>
+"""
+
+
+def _hint(message: str) -> str:
+    return f"""\
+<div class="security-hints">
+  <div class="hint-row">{ui.INFO_ICON}<span>{html.escape(message, quote=True)}</span></div>
+</div>"""
+
+
+def _notice(title: str, subtitle_html: str, *, badge: str = "", detail: str = "",
+            prefix: str = "") -> str:
+    content = f"""\
+<div class="notice-box">
+  <div class="auth-header">
+    {badge}
+    <h1 class="auth-title">{html.escape(title, quote=True)}</h1>
+    <p class="subtitle">{subtitle_html}</p>
   </div>
-  <footer>
-    <span class="sep"></span>Public bind &middot; Auth required<span class="sep"></span>
-  </footer>
-</main>
-{password_script}
-</body>
-</html>
-"""
-
-_NOTICE_HTML_TEMPLATE = """\
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@200..900&amp;family=Oswald:wght@200..700&amp;display=swap">
-<style>
-  :root {
-    --background-base: #170d02;
-    --midground: #ffac02;
-    --foreground: #ffffff;
-    --hairline: color-mix(in srgb, #ffac02 18%, transparent);
-  }
-  *, *::before, *::after { box-sizing: border-box; }
-  html, body {
-    margin: 0; padding: 0; min-height: 100%;
-    background: var(--background-base);
-    color: var(--foreground);
-    font-family: 'Mona Sans', system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    font-size: 16px; line-height: 1.5;
-    -webkit-font-smoothing: antialiased;
-  }
-  body {
-    display: grid; place-items: center;
-    padding: clamp(1.5rem, 6vh, 6rem) 1.25rem;
-  }
-  main {
-    width: 100%; max-width: 32rem;
-    padding: 2.25rem 2rem;
-    background: color-mix(in srgb, #ffffff 2%, var(--background-base));
-    border: 1px solid var(--hairline);
-    box-shadow:
-      inset 1px 1px 0 0 color-mix(in srgb, #ffffff 5%, transparent),
-      inset -1px -1px 0 0 rgba(0, 0, 0, 0.4),
-      0 24px 60px -20px rgba(0, 0, 0, 0.6);
-  }
-  h1 {
-    margin: 0 0 1rem;
-    font-family: 'Oswald', system-ui, sans-serif;
-    font-weight: 600; font-size: 1.5rem;
-    letter-spacing: 0.05em; text-transform: uppercase;
-    color: var(--midground);
-  }
-  p { margin: 0 0 1rem; }
-  code {
-    background: var(--midground);
-    color: var(--background-base);
-    padding: 0.1em 0.35em;
-    font-family: 'Courier New', monospace;
-    font-size: 0.9em;
-  }
-  a { color: var(--midground); }
-</style>
-</head>
-<body>
-<main>
-<h1>{heading}</h1>
-{body}
-</main>
-</body>
-</html>
-"""
+  {detail}
+</div>"""
+    return _page(title, content, prefix=prefix)
 
 
-def _render_notice_html(*, title: str, heading: str, body: str) -> str:
-    """Render a notice-only page in the login design system (literal CSS braces, no ``str.format``)."""
-    return (
-        _NOTICE_HTML_TEMPLATE
-        .replace("{title}", title)
-        .replace("{heading}", heading)
-        .replace("{body}", body)
+_EMPTY_HTML = "当前工作台未配置可用的登录方式。请在本机设置用户名和密码，或配置 OAuth 身份提供方。"
+
+
+def _empty_page(prefix: str) -> str:
+    return _notice(
+        "暂时无法登录", _EMPTY_HTML, prefix=prefix,
+        detail=_hint("如仅需本机访问，可将监听地址设为 127.0.0.1，通过 SSH 隧道或 Tailscale 连接。"),
     )
 
 
-_EMPTY_HTML = _render_notice_html(
-    title="Sign-in unavailable — Hermes Agent",
-    heading="Sign-in unavailable",
-    body=(
-        "<p>This dashboard is bound to a non-loopback host but no authentication\n"
-        "providers are available.</p>\n"
-        "<p>Configure the bundled username/password provider or an OAuth provider.\n"
-        'See the <a href="https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard#authentication-gated-mode">dashboard\n'
-        "authentication documentation</a> for setup instructions.</p>\n"
-        "<p>For auth-free local use, bind to <code>127.0.0.1</code> and connect through\n"
-        "an SSH tunnel or Tailscale.</p>"
-    ),
-)
-
-# Token-gated deployment (every registered provider is provisioned-credential-only):
-# there is nothing to click, so the page explains the credential channel instead of
-# rendering an empty options list. {provider_names} / {note} are pre-escaped HTML.
-_TOKEN_MODE_HTML = _render_notice_html(
-    title="Token-gated dashboard — Hermes Agent",
-    heading="Token-gated dashboard",
-    body=(
-        "<p>This deployment authenticates with a provisioned credential\n"
-        "({provider_names}), not a browser sign-in.</p>\n"
-        "<p>{note}</p>"
-    ),
-)
-
-# Loopback gateway-hosted Webapp (``private_launch(app.state)``): browser login cookies on
-# 127.0.0.1 are shared across ports (RFC 6265 §8.5), so the loopback Webapp opens strictly
-# via a ``hermes webapp`` private launch link rather than browser sign-in cookies.
-_PRIVATE_LAUNCH_HTML = _render_notice_html(
-    title="Launch-link sign-in — Hermes Agent",
-    heading="Open with hermes webapp",
-    body=(
-        "<p>This local loopback Webapp opens through a private launch link,\n"
-        "not browser sign-in cookies.</p>\n"
-        "<p>Run <code>hermes webapp</code> on this computer to open and sign\n"
-        "this browser in.</p>\n"
-        "<p>To use browser sign-in over the network, bind the Webapp to a\n"
-        "non-loopback address or set <code>webapp.public_url</code>.</p>"
-    ),
-)
-
-# The same rule on the standalone loopback dashboard, whose links come from ``hermes dashboard``.
-_PRIVATE_DASHBOARD_LAUNCH_HTML = _render_notice_html(
-    title="Launch-link sign-in — Hermes Agent",
-    heading="Open with hermes dashboard",
-    body=(
-        "<p>This local dashboard opens through a one-use launch link,\n"
-        "not browser sign-in cookies.</p>\n"
-        "<p>Run <code>hermes dashboard</code> in a terminal on this computer\n"
-        "for a link that signs this browser in.</p>"
-    ),
-)
+# Substitute escaped values only in this fragment, never in the surrounding page.
+_TOKEN_MODE_HTML = Template("""\
+<div class="code-panel">
+  <div class="code-panel__label">支持的凭证传递方式</div>
+  <div class="code-row">
+    <span class="code-row__key">HTTP 接口请求头</span>
+    <code>Authorization: Bearer &lt;token&gt;</code>
+  </div>
+  <div class="code-row">
+    <span class="code-row__key">WebSocket 升级路径</span>
+    <code>${prefix}/api/ws?token=&lt;token&gt;</code>
+  </div>
+</div>
+<p class="notice-note">若使用 Hermes Agent 中文社区桌面端连接此远程网关，请在远程连接配置的「会话令牌」栏中填入部署凭证。</p>""")
 
 
 def render_private_launch_html(surface: str = "webapp") -> str:
-    """Return the notice-only HTML for ``GET /login`` on a loopback Webapp or dashboard."""
-    return _PRIVATE_DASHBOARD_LAUNCH_HTML if surface == "dashboard" else _PRIVATE_LAUNCH_HTML
-
-
-# A repeat of a native sign-in's completed ``/auth/callback`` (``completed_callbacks``): the browser
-# step is done, so the tab points back to the app instead of the provider's invalid_grant error. It
-# claims no sign-in: the app has yet to redeem its one-time code at ``/auth/native/token``.
-_NATIVE_SIGN_IN_DONE_HTML = _render_notice_html(
-    title="Return to the app — Hermes Agent",
-    heading="You can return to the app",
-    body=(
-        "<p>This browser step is already done.</p>\n"
-        "<p>You can close this tab and return to the app.</p>"
-    ),
-)
+    """Loopback listeners require their own launch link, never browser login cookies."""
+    if surface == "dashboard":
+        return _notice(
+            "请通过启动链接打开控制台",
+            '在本机终端执行 <code class="inline-code">hermes dashboard</code>，使用生成的一次性链接打开控制台。',
+            detail=_hint("本机控制台仅支持启动链接，不接受浏览器登录凭证。"),
+        )
+    return _notice(
+        "请通过启动链接打开工作台",
+        '在本机终端执行 <code class="inline-code">hermes webapp</code>，使用生成的专用链接打开工作台。',
+        detail=_hint("当前仅允许本机通过启动链接访问。如需通过网络登录，请绑定非回环地址或设置 webapp.public_url。"),
+    )
 
 
 def render_native_sign_in_done_html() -> str:
-    """Return the notice-only HTML for a repeated native sign-in callback."""
-    return _NATIVE_SIGN_IN_DONE_HTML
+    """A repeated callback completes only the browser step, never the app's code exchange."""
+    return _notice(
+        "可以返回应用了",
+        "浏览器侧的授权步骤已完成。你可以关闭当前标签页，切回 Hermes 应用继续使用。",
+        badge="""<div class="notice-icon notice-icon--ok" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.5 10.5L8.25 14.25L15.5 6.25"/>
+          </svg>
+        </div>""",
+        detail=_hint("本页面不保存登录凭证，桌面端将在后台独立完成一次性授权码交换。"),
+    )
 
 
-# Emitted ONLY when a ``supports_password`` provider is listed, so OAuth-only
-# login pages stay script-free. Plain string (not ``str.format``): braces are
-# literal. One delegated submit handler covers every form; the provider name
-# comes from the form's ``data-provider`` attribute.
-#
-# Reverse-proxy prefix support: the script reads ``data-prefix`` from the
-# ``<main>`` element (set by :func:`render_login_html`) and prepends it
-# to the POST target and the post-login landing path so the login flow
-# works behind ``X-Forwarded-Prefix`` proxies.
+# The script reads all deployment and provider data from HTML attributes.
+# Never embed request values in executable code.
 _PASSWORD_FORM_SCRIPT = """\
 <script>
 (function () {
-  var mainEl = document.querySelector('main');
-  var prefix = (mainEl && mainEl.getAttribute('data-prefix')) || '';
-  function handle(form) {
-    form.addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      var err = form.querySelector('.form-error');
-      var btn = form.querySelector('button[type=submit]');
-      if (err) { err.hidden = true; err.textContent = ''; }
-      if (btn) { btn.disabled = true; }
-      var body = {
-        provider: form.getAttribute('data-provider') || '',
-        username: (form.querySelector('input[name=username]') || {}).value || '',
-        password: (form.querySelector('input[name=password]') || {}).value || '',
-        next: (form.querySelector('input[name=next]') || {}).value || ''
-      };
-      fetch(prefix + '/auth/password-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        credentials: 'same-origin'
-      }).then(function (resp) {
-        if (resp.ok) {
-          return resp.json().then(function (data) {
-            window.location.assign((data && data.next) || (prefix + '/'));
-          });
-        }
-        var msg = resp.status === 429
-          ? 'Too many attempts. Please wait and try again.'
-          : (resp.status === 401 ? 'Invalid username or password.'
-                                 : 'Sign-in failed. Please try again.');
-        if (err) { err.textContent = msg; err.hidden = false; }
-        if (btn) { btn.disabled = false; }
-      }).catch(function () {
-        if (err) { err.textContent = 'Network error. Please try again.'; err.hidden = false; }
-        if (btn) { btn.disabled = false; }
-      });
+  const prefix = document.querySelector('main').getAttribute('data-prefix') || '';
+  document.querySelector('.hint-row--http').hidden = location.protocol !== 'http:';
+  document.querySelectorAll('form.provider-form').forEach(function (form) {
+    const password = form.querySelector('input[name=password]');
+    const toggle = form.querySelector('.pw-toggle');
+    const err = form.querySelector('.form-error');
+    const btn = form.querySelector('button[type=submit]');
+
+    toggle.addEventListener('click', function () {
+      const visible = password.type === 'password';
+      password.type = visible ? 'text' : 'password';
+      toggle.setAttribute('aria-pressed', String(visible));
+      toggle.setAttribute('aria-label', visible ? '隐藏密码' : '显示密码');
     });
-  }
-  var forms = document.querySelectorAll('form.provider-form');
-  for (var i = 0; i < forms.length; i++) { handle(forms[i]); }
+
+    function clearError() {
+      err.hidden = true;
+      err.textContent = '';
+      password.removeAttribute('aria-invalid');
+    }
+
+    function showError(msg) {
+      err.textContent = msg;
+      err.hidden = false;
+      btn.disabled = false;
+    }
+
+    form.addEventListener('input', clearError);
+    form.addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      if (btn.disabled) return;
+      clearError();
+      btn.disabled = true;
+      const body = {
+        provider: form.getAttribute('data-provider'),
+        username: form.querySelector('input[name=username]').value,
+        password: password.value,
+        next: form.querySelector('input[name=next]').value
+      };
+      try {
+        const resp = await fetch(prefix + '/auth/password-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          credentials: 'same-origin'
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          window.location.assign((data && data.next) || (prefix + '/'));
+        } else if (resp.status === 429) {
+          showError('登录尝试过于频繁，请稍后再试。');
+        } else if (resp.status === 401) {
+          password.setAttribute('aria-invalid', 'true');
+          showError('用户名或密码不正确，请核对后重试。');
+        } else {
+          showError('登录失败，请稍后重试。');
+        }
+      } catch {
+        showError('网络连接异常，请检查网络后重试。');
+      }
+    });
+  });
 })();
 </script>
 """
 
 
+def _provider_name(provider: DashboardAuthProvider) -> str:
+    # Localize the bundled labels without changing provider IDs or custom labels.
+    label = {"Username & Password": "用户名和密码", "Nous Research": "Nous"}.get(
+        provider.display_name, provider.display_name)
+    return html.escape(label, quote=True)
+
+
+def _render_password_form(provider: DashboardAuthProvider, next_path: str, *,
+                          index: int, show_name: bool) -> str:
+    """Index field IDs by form so labels and toggles work with multiple password providers."""
+    title = f'<div class="form-title">{_provider_name(provider)}</div>' if show_name else ""
+    return f"""\
+<form class="provider-form" data-provider="{html.escape(provider.name, quote=True)}" method="post" autocomplete="on">
+  {title}
+  <input type="hidden" name="next" value="{html.escape(next_path, quote=True)}">
+  <div class="field">
+    <label class="field-label" for="username-{index}">用户名</label>
+    <input class="field-input" id="username-{index}" type="text" name="username" autocomplete="username"
+           autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="请输入用户名" required>
+  </div>
+  <div class="field">
+    <label class="field-label" for="password-{index}">密码</label>
+    <div class="password-wrap">
+      <input class="field-input field-input--password" id="password-{index}" type="password" name="password"
+             autocomplete="current-password" placeholder="请输入密码" required>
+      {ui.PASSWORD_TOGGLE}
+    </div>
+  </div>
+  <div class="form-error" role="alert" hidden></div>
+  <button class="provider-btn" type="submit">登录</button>
+</form>"""
+
+
+def _provider_link(provider: DashboardAuthProvider, href: str) -> str:
+    """The exact anchor shape is also consumed by the native sign-in flow tests."""
+    safe_href = html.escape(href, quote=True)
+    icon = ui.GITHUB_ICON if provider.name == "github" else ui.KEY_ICON
+    label = _provider_name(provider)
+    action = "单点登录" if provider.name == "oidc" else "账号登录"
+    if getattr(provider, "supports_password", False):
+        action = "登录"
+    return f'<a class="provider-btn" href="{safe_href}">{icon}<span>使用 {label} {action}</span></a>'
+
+
+def _choices(links: list[str], prefix: str, *, native: bool = False) -> str:
+    hint = ("授权完成后，请返回 Hermes 应用继续使用。" if native
+            else "授权完成后将自动跳回当前工作台页面，无需额外脚本。")
+    return _page("选择登录方式", f"""\
+<div class="auth-header">
+  <h1 class="auth-title">选择登录方式</h1>
+  <p class="subtitle">选择本机已配置的身份提供方以继续访问工作台。</p>
+</div>
+<div class="provider-list" data-mode="oauth-only">
+  {''.join(links)}
+</div>
+{_hint(hint)}""", prefix=prefix, controls=True)
+
+
 def render_login_html(*, next_path: str = "", prefix: str = "") -> str:
-    """Return the full HTML for ``GET /login``.
-
-    ``next_path`` is threaded into each provider button/form so the OAuth round
-    trip carries it end-to-end. The caller validates it same-origin; it is
-    HTML-escaped here as defence in depth.
-
-    ``prefix`` — when set, the path prefix from ``X-Forwarded-Prefix``
-    (e.g. ``"/hermes"``). Prepended to all auth URLs so the login page
-    works behind a reverse proxy that mounts the dashboard at a
-    sub-path. Empty string (default) means no prefix — bare-root
-    deploys are unaffected.
-    """
+    """Render GET /login. The route validates next_path and the proxy mount."""
     providers = list_session_providers()
     if not providers:
-        return _EMPTY_HTML
-    # URL-encode then HTML-escape, matching the gate's ``_safe_next_target``
-    # shape so a round-tripped value is byte-identical.
-    next_qs = f"&next={html.escape(quote(next_path, safe=''), quote=True)}" if next_path else ""
+        return _empty_page(prefix)
     interactive = list_interactive_providers()
     if not interactive:
-        # A deployment authenticated by a provisioned credential (e.g. the
-        # session-token provider): there is nothing to click. Say so instead of
-        # rendering a page with no sign-in options.
-        names = ", ".join(html.escape(p.display_name) for p in providers)
-        # str.replace, not str.format: the template's CSS braces are literal.
-        return (_TOKEN_MODE_HTML
-                .replace("{provider_names}", names)
-                .replace("{note}",
-                         "Clients authenticate with the deployment&rsquo;s provisioned "
-                         "credential (<code>Authorization: Bearer</code>, or "
-                         "<code>?token=</code> on the /api/ws upgrade) &mdash; e.g. Hermes "
-                         "Desktop&rsquo;s &ldquo;Session token&rdquo; remote-gateway field. "
-                         "There is no browser sign-in flow."))
-    buttons = [
-        _render_password_form(p, next_path, prefix=prefix)
-        if getattr(p, "supports_password", False) else
-        f'      <a class="provider-btn" '
-        f'href="{prefix}/auth/login?provider={html.escape(p.name, quote=True)}{next_qs}">'
-        f'Sign in with {html.escape(p.display_name)}</a>'
-        for p in interactive
-    ]
-    needs_password_script = any(getattr(p, "supports_password", False) for p in interactive)
-    html_out = _LOGIN_HTML_TEMPLATE.format(
-        provider_buttons="\n".join(buttons),
-        password_script=_PASSWORD_FORM_SCRIPT if needs_password_script else "",
-    )
-    # Inject the reverse-proxy prefix so the password-login JS can read
-    # it from the <main> element's data attribute.  ``str.replace`` after ``str.format``
-    # avoids interfering with the CSS ``{{ }}`` doubling in the template.
-    return _apply_proxy_prefix(html_out, prefix)
+        names = "、".join(html.escape(p.display_name, quote=True) for p in providers)
+        return _notice(
+            "请使用访问令牌接入",
+            f'当前部署仅启用了预置凭证，未开启浏览器交互式登录。当前提供方：<span class="inline-code">{names}</span>',
+            badge=ui.TOKEN_BADGE,
+            detail=_TOKEN_MODE_HTML.substitute(prefix=html.escape(prefix, quote=True)),
+            prefix=prefix,
+        )
 
+    passwords = []
+    links = []
+    next_qs = f"&next={quote(next_path, safe='')}" if next_path else ""
+    for provider in interactive:
+        if getattr(provider, "supports_password", False):
+            passwords.append(provider)
+        else:
+            name = quote(provider.name, safe="")
+            links.append(_provider_link(provider, f"{prefix}/auth/login?provider={name}{next_qs}"))
+    if not passwords:
+        return _choices(links, prefix)
 
-def _apply_proxy_prefix(html_out: str, prefix: str) -> str:
-    """Rewrite a rendered login-family page for a reverse-proxy sub-path.
-
-    A no-op when *prefix* is empty (bare-root deploys are byte-for-byte
-    unaffected): ``<main>`` gains ``data-prefix`` so the password-login JS (a
-    plain string, never ``str.format``-aware) can prepend the prefix to its
-    fetch target and post-login landing. The fonts are absolute Google Fonts
-    URLs and need no rewrite.
-    """
-    if not prefix:
-        return html_out
-    return html_out.replace("<main>", f'<main data-prefix="{prefix}">', 1)
+    forms = [_render_password_form(p, next_path, index=i, show_name=len(passwords) > 1)
+             for i, p in enumerate(passwords)]
+    subtitle = "输入本机配置的访问账号与密码以继续。"
+    if links:
+        subtitle = "使用本机账号或外部身份提供方登录工作台。"
+        forms.append('<div class="auth-divider"><span>或使用外部账号登录</span></div>')
+    return _page("登录工作台", f"""\
+<div class="auth-header">
+  <h1 class="auth-title">登录工作台</h1>
+  <p class="subtitle">{subtitle}</p>
+</div>
+<div class="provider-list">
+  {''.join(forms + links)}
+</div>
+{ui.PASSWORD_HINTS}""", prefix=prefix, controls=True, script=_PASSWORD_FORM_SCRIPT)
 
 
 def render_native_provider_choice_html(
         *, providers, authorize_path: str, code_challenge: str,
         code_challenge_method: str, redirect_uri: str, state: str,
         prefix: str = "") -> str:
-    """Provider picker for a native authorize request with more than one interactive provider.
-
-    Every link re-enters ``/auth/native/authorize`` with the SAME desktop PKCE inputs plus an
-    explicit ``provider``, so the choice never leaves the validated native flow. ``prefix``
-    (from ``X-Forwarded-Prefix``) marks the page so it works behind
-    a reverse-proxy sub-path; the buttons' ``authorize_path`` is already prefixed by the caller.
-    """
+    """Re-enter the caller's already prefixed authorize route with the same PKCE inputs."""
     common = {"code_challenge": code_challenge, "code_challenge_method": code_challenge_method,
               "redirect_uri": redirect_uri, "state": state}
-    buttons = []
-    for p in providers:
-        href = html.escape(f"{authorize_path}?{urlencode({**common, 'provider': p.name})}",
-                           quote=True)
-        buttons.append(f'      <a class="provider-btn" href="{href}">'
-                       f'Sign in with {html.escape(p.display_name)}</a>')
-    if not buttons:
-        return _EMPTY_HTML
-    return _apply_proxy_prefix(
-        _LOGIN_HTML_TEMPLATE.format(
-            provider_buttons="\n".join(buttons), password_script=""),
-        prefix)
-
-
-def _render_password_form(provider, next_path: str, *, prefix: str = "") -> str:
-    """Username/password form for a ``supports_password`` provider.
-
-    ``next_path`` rides in a hidden field (already validated by the caller,
-    HTML-escaped here). The provider name is a ``data-`` attribute so the
-    script does not depend on field ordering.
-
-    ``prefix`` — reverse-proxy path prefix (e.g. ``"/hermes"``); kept for
-    interface parity with the other renderers (the submit handler reads
-    the prefix from ``<main data-prefix>``).
-    """
-    pname = html.escape(provider.name, quote=True)
-    plabel = html.escape(provider.display_name)
-    safe_next = html.escape(next_path, quote=True) if next_path else ""
-    return (
-        f'      <form class="provider-form" data-provider="{pname}" '
-        f'autocomplete="on">\n'
-        f'        <div class="form-title">Sign in with {plabel}</div>\n'
-        f'        <input type="hidden" name="next" value="{safe_next}">\n'
-        f'        <label class="field">\n'
-        f'          <span class="field-label">Username</span>\n'
-        f'          <input class="field-input" type="text" name="username" '
-        f'autocomplete="username" autocapitalize="none" '
-        f'autocorrect="off" spellcheck="false" required>\n'
-        f'        </label>\n'
-        f'        <label class="field">\n'
-        f'          <span class="field-label">Password</span>\n'
-        f'          <input class="field-input" type="password" name="password" '
-        f'autocomplete="current-password" required>\n'
-        f'        </label>\n'
-        f'        <div class="form-error" role="alert" hidden></div>\n'
-        f'        <button class="provider-btn" type="submit">Sign in</button>\n'
-        f'      </form>'
-    )
+    links = []
+    for provider in providers:
+        query = urlencode({**common, "provider": provider.name})
+        links.append(_provider_link(provider, f"{authorize_path}?{query}"))
+    return _choices(links, prefix, native=True) if links else _empty_page(prefix)

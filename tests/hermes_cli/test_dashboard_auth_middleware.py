@@ -71,9 +71,10 @@ def test_empty_provider_login_page_is_safe_through_real_route(
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "no-store" in response.headers["cache-control"]
-    assert "Sign-in unavailable" in response.text
-    assert "username/password provider" in response.text
-    assert "OAuth provider" in response.text
+    assert "暂时无法登录" in response.text
+    assert "用户名和密码" in response.text
+    assert "OAuth 身份提供方" in response.text
+    assert "<form" not in response.text and "/auth/login?" not in response.text
     assert "--insecure" not in response.text
     assert next_value not in response.text
 

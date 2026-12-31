@@ -18,8 +18,9 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
-from gateway.config import Platform
+from gateway.config import Platform, _getenv_str
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
+from gateway.platforms.access_policy_mixin import OPTIN_TRUTHY
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.obligation_replay import (
@@ -37,9 +38,10 @@ from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
 )
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, cast
 
 if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
     from gateway.status_report.reporter import StatusReporter
 
 # Log-record parity with the origin module.
@@ -93,6 +95,35 @@ def _own_policy_envs(platform) -> Optional[tuple]:
     if not own:
         return None
     return (*own, authz_field(platform.value, "allow_all_env", entry))
+
+
+# [CN-fork] P-235: these adapters forward open groups to the gateway's sender gate.
+# Yuanbao observes group history before that gate. Keep the opt-in for it and unaudited plugins.
+_GROUP_INTAKE_ONLY_PLATFORMS = frozenset({"wecom", "qqbot", "weixin", "whatsapp"})
+_ENV_FIRST_DM_POLICY_PLATFORMS = frozenset({"qqbot", "whatsapp", "weixin"})
+
+
+def _open_policy_error(platform: Platform, config) -> Optional[str]:
+    """Resolve the owning profile's DM policy in the same order as the adapter."""
+    names = _own_policy_envs(platform)
+    if not names:
+        return None
+    dm_env, group_env, allow_all = names
+    extra = getattr(config, "extra", None) or {}
+    env_dm = _getenv_str(dm_env).strip() if dm_env else ""
+    dm = env_dm if platform.value in _ENV_FIRST_DM_POLICY_PLATFORMS and env_dm else extra.get("dm_policy") or env_dm
+    group = extra.get("group_policy") or (_getenv_str(group_env) if group_env else "")
+    if str(dm).strip().lower() == "open":
+        key, setting, fallback = dm_env, "dm_policy", "pairing"
+    elif platform.value not in _GROUP_INTAKE_ONLY_PLATFORMS and str(group).strip().lower() == "open":
+        key, setting, fallback = group_env, "group_policy", "disabled"
+    else:
+        return None
+    flags = [flag for flag in (allow_all, "GATEWAY_ALLOW_ALL_USERS") if flag]
+    if any(_getenv_str(flag).strip().lower() in OPTIN_TRUTHY for flag in flags):
+        return None
+    return (f"{key or setting}=open requires explicit allow-all consent. Set {key or setting}={fallback} "
+            f"or, only to allow everyone, enable {' or '.join(flags)}.")
 
 
 class GatewayStartupMixin:
@@ -1045,11 +1076,12 @@ class GatewayStartupMixin:
         ):
             logger.warning(
                 "No env user allowlists configured. Messaging platforms default to pairing/allowlist "
-                "policies and will deny unknown senders unless you configure platform allowlists (e.g., "
-                "TELEGRAM_ALLOWED_USERS=your_id) or explicitly opt in with GATEWAY_ALLOW_ALL_USERS=true "
-                "plus dm_policy/group_policy: open on the platform."
+                "policies. Approve senders through pairing or configure a platform allowlist "
+                "(e.g., TELEGRAM_ALLOWED_USERS=your_id)."
             )
-        reason = _own_policy_open_startup_violation(self.config)
+        runner = cast("GatewayRunner", self)
+        reason = _own_policy_open_startup_violation(runner.config)
+        runner._report_open_policy_errors(runner.config)
         if reason:
             platform_value = reason.split(":", 1)[0]
             allow_all_env = (_own_policy_envs(Platform(platform_value)) or (None, None, None))[2]

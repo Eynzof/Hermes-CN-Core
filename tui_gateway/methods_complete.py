@@ -612,38 +612,73 @@ _LISTING_PRESETS = {
 }
 
 
-def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str]:
+def _provider_listing_connection(params: dict, provider: str) -> tuple[str, str, str | None]:
+    """Resolve ``(base_url, api_key, saved_api_mode)`` inside the active profile scope."""
     from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.config import get_env_value, is_provider_enabled, load_config_readonly
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
 
     api_key = str(params.get("api_key") or "").strip()
     base_url = str(params.get("base_url") or "").strip().rstrip("/")
+    cfg = load_config_readonly() or {}
+    raw_providers = cfg.get("providers")
+    raw_saved = raw_providers.get(provider) if isinstance(raw_providers, dict) else None
+    saved = raw_saved if isinstance(raw_saved, dict) and is_provider_enabled(raw_saved) else {}
     if provider in _LISTING_PRESETS:
-        from hermes_cli.config import get_env_value, load_config_readonly
-
         default_url, env_var = _LISTING_PRESETS[provider]
-        saved = (load_config_readonly().get("providers") or {}).get(provider) or {}
         saved_url = str(saved.get("base_url") or saved.get("api") or default_url).strip().rstrip("/")
         target_url = base_url or saved_url
         if not target_url.lower().startswith("https://"):
-            return target_url, ""
+            return target_url, "", None
         if api_key or target_url != saved_url:
-            return target_url, api_key
+            return target_url, api_key, None
         saved_key = str(saved.get("api_key") or "").strip()
         key_env = str(saved.get("key_env") or saved.get("api_key_env") or env_var).strip()
-        return target_url, saved_key or (get_env_value(key_env) or "").strip()
+        return target_url, saved_key or (get_env_value(key_env) or "").strip(), None
+
+    # [CN-fork] P-236: resolve saved named custom providers (providers: / custom_providers:)
+    # in the active profile scope; never send a saved key to a different user-edited base_url.
+    named = _get_named_custom_provider(provider, config=cfg)
+    if named:
+        saved_url = str(named.get("base_url") or "").strip().rstrip("/")
+        target_url = base_url or saved_url
+        saved_api_mode = str(named.get("api_mode") or "").strip() or None
+        if api_key or (base_url and target_url != saved_url):
+            return target_url, api_key, saved_api_mode
+        key_env = str(named.get("key_env") or "").strip()
+        saved_key = (get_env_value(key_env) or "").strip() if key_env else ""
+        if not saved_key:
+            saved_key = str(named.get("api_key") or "").strip()
+        return target_url, saved_key, saved_api_mode
 
     preset = PROVIDER_REGISTRY.get(provider)
     if preset:
-        base_url = base_url or (preset.inference_base_url or "").rstrip("/")
-        if not api_key:
-            for env_var in preset.api_key_env_vars or ():
-                api_key = os.getenv(env_var, "").strip()
-                if api_key:
-                    break
-    return base_url, api_key
+        saved_url = str(saved.get("base_url") or saved.get("api") or saved.get("url") or "").strip().rstrip("/")
+        preset_url = (preset.inference_base_url or "").strip().rstrip("/")
+        target_url = base_url or saved_url or preset_url
+        if not api_key and target_url:
+            saved_key = str(saved.get("api_key") or "").strip()
+            saved_key_env = str(saved.get("key_env") or saved.get("api_key_env") or "").strip()
+            saved_creds_allowed = (
+                (bool(saved_url) and target_url == saved_url)
+                or (not saved_url and bool(preset_url) and target_url == preset_url)
+            )
+            if saved_creds_allowed:
+                api_key = saved_key or ((get_env_value(saved_key_env) or "").strip() if saved_key_env else "")
+            preset_creds_allowed = (
+                bool(preset_url) and target_url == preset_url and (not saved_url or saved_url == preset_url)
+            )
+            if not api_key and preset_creds_allowed:
+                for env_var in preset.api_key_env_vars or ():
+                    api_key = (get_env_value(env_var) or "").strip()
+                    if api_key:
+                        break
+        return target_url, api_key, None
+    return base_url, api_key, None
 
 
 @method("provider.probe")
+@_profile_scoped
 def _(rid, params: dict) -> dict:
     """Lightweight connectivity check against a provider's /models endpoint.
 
@@ -653,8 +688,9 @@ def _(rid, params: dict) -> dict:
 
     Params:
         provider: provider slug (e.g. "deepseek")
-        api_key: optional override; falls back to PROVIDER_REGISTRY env var
-        base_url: optional override; falls back to PROVIDER_REGISTRY default
+        profile: optional target profile name; falls back to live session / ticket / launch profile
+        api_key: optional override; falls back to scoped profile config / .env
+        base_url: optional override; falls back to scoped profile providers: / PROVIDER_REGISTRY default
         api_mode: optional; "anthropic_messages" probes with the Anthropic
             protocol (x-api-key auth), anything else uses OpenAI-style
         timeout_ms: optional, default 5000, clamped 1000-30000
@@ -668,7 +704,7 @@ def _(rid, params: dict) -> dict:
         if not provider:
             return _err(rid, 5040, "provider parameter is required")
 
-        base_url, api_key = _provider_listing_connection(params, provider)
+        base_url, api_key, saved_api_mode = _provider_listing_connection(params, provider)
         if not base_url:
             return _err(rid, 5041, f"unknown provider: {provider}")
 
@@ -678,11 +714,13 @@ def _(rid, params: dict) -> dict:
             timeout_ms = 5000
         timeout_ms = max(1000, min(timeout_ms, 30000))
 
+        raw_api_mode = params.get("api_mode")
+        effective_api_mode = saved_api_mode if raw_api_mode in (None, "") else raw_api_mode
         result = _fetch_provider_model_ids(
             base_url,
             api_key,
             timeout_ms / 1000.0,
-            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            api_mode=_parse_probe_api_mode(effective_api_mode),
             exact_models_root=provider in _LISTING_PRESETS,
         )
         model_ids = result["model_ids"]
@@ -700,6 +738,7 @@ def _(rid, params: dict) -> dict:
 
 
 @method("provider.models")
+@_profile_scoped
 def _(rid, params: dict) -> dict:
     """Full model-id list for a provider's /models endpoint (refresh picker).
 
@@ -714,8 +753,9 @@ def _(rid, params: dict) -> dict:
     Params:
         provider: provider slug (e.g. "deepseek"); only used for env-var/base
             fallback, so custom providers may pass any non-empty placeholder.
-        api_key: optional override; falls back to PROVIDER_REGISTRY env var.
-        base_url: optional override; falls back to PROVIDER_REGISTRY default.
+        profile: optional target profile name; falls back to live session / ticket / launch profile.
+        api_key: optional override; falls back to scoped profile config / .env.
+        base_url: optional override; falls back to scoped profile providers: / PROVIDER_REGISTRY default.
         api_mode: optional; "anthropic_messages" lists with the Anthropic
             protocol (x-api-key auth), anything else uses OpenAI-style.
         timeout_ms: optional, default 8000, clamped 1000-30000.
@@ -729,7 +769,7 @@ def _(rid, params: dict) -> dict:
         if not provider:
             return _err(rid, 5043, "provider parameter is required")
 
-        base_url, api_key = _provider_listing_connection(params, provider)
+        base_url, api_key, saved_api_mode = _provider_listing_connection(params, provider)
         if not base_url:
             return _err(rid, 5044, f"unknown provider: {provider}")
 
@@ -739,11 +779,13 @@ def _(rid, params: dict) -> dict:
             timeout_ms = 8000
         timeout_ms = max(1000, min(timeout_ms, 30000))
 
+        raw_api_mode = params.get("api_mode")
+        effective_api_mode = saved_api_mode if raw_api_mode in (None, "") else raw_api_mode
         result = _fetch_provider_model_ids(
             base_url,
             api_key,
             timeout_ms / 1000.0,
-            api_mode=_parse_probe_api_mode(params.get("api_mode")),
+            api_mode=_parse_probe_api_mode(effective_api_mode),
             exact_models_root=provider in _LISTING_PRESETS,
         )
         return _ok(rid, {

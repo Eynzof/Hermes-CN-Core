@@ -218,7 +218,10 @@ class TestInteractiveSurfaces:
 
         registry.register_global_provider(plugin.SessionTokenProvider(token=_token()))
         html = render_login_html(next_path="", prefix="")
-        assert "Token-gated dashboard" in html
+        assert "仅令牌鉴权模式" in html
+        assert "Authorization: Bearer &lt;token&gt;" in html
+        assert "/api/ws?token=&lt;token&gt;" in html
+        assert "<script" not in html and "<form" not in html
         assert "Deployment Session Token" in html
         assert "provider-btn" not in html
         assert "/auth/login?provider=" not in html
@@ -230,7 +233,8 @@ class TestInteractiveSurfaces:
         registry.register_global_provider(
             self._stub("basic", "Username & Password", password=True))
         html = render_login_html(next_path="", prefix="")
-        assert "Token-gated dashboard" not in html
+        assert "仅令牌鉴权模式" not in html
+        assert "Deployment Session Token" not in html
         # The password provider renders its form (a link is only for OAuth-style providers).
         assert 'data-provider="basic"' in html
 

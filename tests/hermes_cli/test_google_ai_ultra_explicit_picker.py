@@ -147,6 +147,25 @@ def google_ultra_env(tmp_path, monkeypatch):
     }
 
 
+def test_google_account_uses_google_models_without_api_key_discovery(google_ultra_env, monkeypatch):
+    """[CN-fork] P-233: sharing model metadata must not turn an Ultra plan into an API-key provider."""
+    from agent import models_dev
+    from hermes_cli.providers import get_provider
+    from hermes_cli.model_switch import list_authenticated_providers
+
+    snapshot = models_dev._load_bundled_snapshot()
+    monkeypatch.setattr(models_dev, "fetch_models_dev", lambda *a, **k: snapshot)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    account_ids = {"google-ai-ultra", "google-account"}
+    for name in account_ids:
+        provider = get_provider(name, allow_network=False)
+        assert provider.auth_type == "oauth_external" and not provider.api_key_env_vars
+        caps = models_dev.get_model_capabilities(name, "gemini-4-hydrogen", allow_network=False)
+        assert caps is not None and caps.supports_vision is True
+    rows = list_authenticated_providers(non_blocking_catalogs=True)
+    assert not account_ids.intersection(row["slug"] for row in rows)
+
+
 def test_google_ai_ultra_signed_in_appears_in_explicit_only_when_not_current_provider(google_ultra_env):
     """A signed-in ``google-ai-ultra`` account stored only in ``GoogleAccountStore`` (no auth.json
     pool entry, no env vars, different ``model.provider``) must appear in ``explicit_only=True``

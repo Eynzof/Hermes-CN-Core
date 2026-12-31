@@ -411,7 +411,7 @@ def _model_declared_under_provider(cfg, provider: str, model: str) -> bool:
     return False
 
 
-def _first_party_capabilities(provider: str, model: str, cfg: Optional[dict] = None):
+def _first_party_capabilities(provider: str, model: str, cfg: Optional[dict] = None, *, log_fallback: bool = True):
     """Capabilities of a well-known model served through a relay provider.
 
     Relays (中转站) such as ``micu`` are absent from models.dev, so a model
@@ -433,8 +433,9 @@ def _first_party_capabilities(provider: str, model: str, cfg: Optional[dict] = N
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("image_routing: first-party caps lookup failed for %s:%s — %s", provider, model, exc)
         return None
-    if caps is None:
-        return None
+    # A settings read must not consume the runtime's once-per-model diagnostic.
+    if caps is None or not log_fallback:
+        return caps
     key = ((provider or "").strip().lower(), model)
     if key not in _first_party_fallback_warned:
         _first_party_fallback_warned.add(key)

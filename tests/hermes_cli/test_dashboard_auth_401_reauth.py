@@ -18,6 +18,7 @@ Verifies the contract documented in Phase 6 v2 of the plan:
 from __future__ import annotations
 
 
+from html import unescape
 from urllib.parse import quote
 
 import pytest
@@ -587,13 +588,15 @@ class TestAuthCallbackNext:
         assert i != -1, "no provider button in /login HTML"
         h = body.find(marker, i) + len(marker)
         j = body.find('"', h)
-        href = body[h:j]
+        # HTML entity decoding precedes URL navigation in a browser.
+        href = unescape(body[h:j])
         # Critical: the href must carry next= when /login was given
         # next= AND the validator accepted it. (This is the property the
         # pre-fix render_login_html didn't satisfy.) For rejected
         # next= values, the validator drops them at the /login boundary
         # and the button href must NOT carry the rogue value.
         if next_path and expect_next_in_button:
+            assert "&amp;next=" in body[h:j]
             assert "next=" in href, (
                 f"login button dropped next= (href={href!r})"
             )

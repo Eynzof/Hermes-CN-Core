@@ -8,6 +8,7 @@ seam so ``monkeypatch.setattr(<owning module>, ...)`` keeps working.
 """
 
 import asyncio
+import codecs
 import json
 import os
 from contextlib import ExitStack, contextmanager, suppress
@@ -16,6 +17,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from starlette.concurrency import run_in_threadpool
+from tools.skills_hub_models import _validate_bundle_rel_path
 
 from hermes_cli.web_read_coalescing import coalesced_read
 
@@ -686,31 +688,58 @@ async def _hub_lookup(fn, ident: str, log_msg: str, prefix: str):
     return result
 
 
+_PREVIEW_BYTES = 256 * 1024
+
+
+def _preview_file(file: str, files: dict[str, str | bytes]) -> dict:
+    """Select only a manifest member. Never interpret a request as a host path."""
+    value = files.get(file)
+    if not isinstance(value, (bytes, str)):
+        raise HTTPException(status_code=404, detail="File not found in skill bundle")
+    data = value.encode("utf-8", "surrogatepass") if isinstance(value, str) else value
+    truncated = len(data) > _PREVIEW_BYTES
+    content = None
+    if b"\0" not in data:
+        # Validate the whole member in bounded chunks. Keep only complete code
+        # points in the first chunk, even if a character spans the byte limit.
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            content = decoder.decode(data[:_PREVIEW_BYTES], final=not truncated)
+            for start in range(_PREVIEW_BYTES, len(data), _PREVIEW_BYTES):
+                end = start + _PREVIEW_BYTES
+                decoder.decode(data[start:end], final=end >= len(data))
+        except UnicodeDecodeError:
+            content = None
+    return {"file": file, "content": content, "size_bytes": len(data),
+            "truncated": truncated, "is_binary": content is None}
+
+
 @hub_router.get("/api/skills/hub/preview")
-async def preview_skill_hub(identifier: str = "", profile: Optional[str] = None):
-    """A hub skill's SKILL.md + file manifest WITHOUT installing it; scoped to
-    ``profile`` so different hub taps resolve against THAT source router."""
+async def preview_skill_hub(identifier: str = "", profile: Optional[str] = None, file: Optional[str] = None):
+    """Preview a skill manifest or one UTF-8 file (binary content is null), without installing."""
     ident = require(identifier, "identifier is required")
+    if file is not None:
+        try:
+            if "\0" in file or _validate_bundle_rel_path(file) != file:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid relative skill file path") from None
 
     def _run():
         meta, bundle, _src = _resolve_hub_skill(ident, profile)
         if not bundle and not meta:
             return None
 
-        files = {}
-        skill_md = ""
-        if bundle:
-            for rel, content in (bundle.files or {}).items():
-                if isinstance(content, bytes):
-                    # Some sources store every file as bytes; decode text so
-                    # SKILL.md renders, placeholder only for genuinely-binary data.
-                    try:
-                        files[rel] = content.decode("utf-8")
-                    except UnicodeDecodeError:
-                        files[rel] = "(binary file)"
-                else:
-                    files[rel] = content
-            skill_md = files.get("SKILL.md", "") or ""
+        files = (bundle.files or {}) if bundle else {}
+        if file is not None:
+            return _preview_file(file, files)
+
+        skill_md = files.get("SKILL.md") or ""
+        if isinstance(skill_md, bytes):
+            try:
+                skill_md = skill_md.decode("utf-8")
+            except UnicodeDecodeError:
+                skill_md = "(binary file)"
 
         m = meta or bundle
         return {

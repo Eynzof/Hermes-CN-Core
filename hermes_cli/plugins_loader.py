@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -208,6 +209,19 @@ def _plugin_home_scope(home: Path):
         yield
     finally:
         reset_hermes_home_override(token)
+
+
+def _declares_dashboard_api(plugin_dir: str) -> bool:
+    """A dashboard without a backend needs no shared registration context in the API host."""
+    manifest = Path(plugin_dir) / "dashboard" / "manifest.json"
+    try:
+        if not manifest.is_file():
+            return False
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    api = data.get("api") if isinstance(data, dict) else None
+    return isinstance(api, str) and bool(api.strip())
 
 
 def _load_error_text(exc: BaseException) -> str:
@@ -809,7 +823,7 @@ class PluginLoaderMixin:
         return isolation_mode() == ISOLATION_HOST or (
             manifest.source == "user" and manifest.path is not None
             and hermes_home_key() != hermes_home_key(get_process_hermes_home())
-            and (Path(manifest.path) / "dashboard" / "manifest.json").is_file()
+            and _declares_dashboard_api(manifest.path)
         )
 
     def _plugin_host(self) -> Any:

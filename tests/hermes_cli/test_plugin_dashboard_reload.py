@@ -211,6 +211,27 @@ async def test_host_rebinds_dashboard_after_linked_home_reenable(launch, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("manifest", "isolation"), [
+    ('{"name":"ui"}', "in_process"),
+    ('{"api":"  "}', "in_process"),
+    ('{"api":true}', "in_process"),
+    ('[]', "in_process"),
+    ('{', "in_process"),
+    ('{"name":"ui"}', "host"),
+])
+async def test_secondary_dashboard_without_api_respects_isolation(launch, manifest, isolation):
+    beta = launch / "profiles" / "beta"
+    beta.mkdir(parents=True)
+    folder = _install_task_plugin(beta, "uiprobe")
+    (folder / "dashboard" / "manifest.json").write_text(manifest, encoding="utf-8")
+    _plugins(beta, enabled=["uiprobe"], isolation=isolation)
+    async with _client() as client:
+        assert "probe_task" in await _tasks(client, {"profile": "beta"})
+    pid = int((folder / "registered").read_text(encoding="utf-8"))
+    assert (pid != os.getpid()) == (isolation == "host")
+
+
+@pytest.mark.asyncio
 async def test_config_refreshes_only_the_changed_profiles_plugin_hub(launch, monkeypatch):
     from hermes_cli import plugins_cmd
 

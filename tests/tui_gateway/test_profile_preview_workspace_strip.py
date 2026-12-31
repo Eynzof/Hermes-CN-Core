@@ -261,8 +261,22 @@ _IMAGE_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,
     ([{"type": "text", "text": _IMAGE}, _IMAGE_PART], "rc1-icon.png"),
     ([_IMAGE_PART], "图片"),
     ([{"type": "text", "text": _IMAGE[:75]}, _IMAGE_PART, {"type": "text", "text": "后续正文"}], "后续正文"),
+    ("图文\r\n\r\n[Image attached at: C:\\Temp\\图 [1].png]", "图文"),
+    ("截图\n\n[Image attached at: /tmp/[Image] sample.png]", "截图"),
+    ("截断\n\n[Image attached at: /tmp/draft [1].pn", "截断"),
+    ("对照\n\n[Image attached at: /tmp/one.png]\n[Image attached at: /tmp/two", "对照"),
+    ("正文 [Image attached at: C:\\Temp\\image", "正文"),
+    ("正文\n\n[Image attached at:", "正文"),
+    ("正文\n\n[Image attached a", "正文"),
+    ("字" * 53 + "\n\n[Image attached at: /tmp/p.png]", "字" * 53),
+    ("[Image attached at: /tmp/p.png]", "图片"),
+    ("解释 [Image attached at: /tmp/p.png] 的含义", "解释 [Image attached at: /tmp/p.png] 的含义"),
+    ([{"type": "text", "text": "正文\n\n[Image attached at: /tmp/p.png]"}, _IMAGE_PART,
+      {"type": "text", "text": "下段"}], "正文 下段"),
 ], ids=["text", "long-description", "multi-image", "image-only", "workspace", "truncated", "cli-hint",
-        "image-first", "separate-text", "attachment-name", "part-only", "truncated-part"])
+        "image-first", "separate-text", "attachment-name", "part-only", "truncated-part",
+        "windows", "bracket-name", "bracket-cut", "posix-multiple", "inline-cut", "cut-colon", "cut-marker",
+        "sql-cut", "path-only", "prose", "native-parts"])
 def test_image_preview_in_session_list_and_live_history(profile_home, message, expected):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

@@ -14,6 +14,7 @@ _UI_WORKSPACE_BLOCK_RE = re.compile(
 
 
 UI_IMAGE_START = "[Hermes UI Image]"
+_ATTACHMENT_HINT = "[Image attached at:"
 # cli_stream_mixin and vision_message_prep optionally append a private lookup hint.
 # An interrupted description has no closing marker and owns the rest of the message.
 _UI_IMAGE_BLOCK_RE = re.compile(
@@ -32,12 +33,34 @@ def strip_ui_workspace_blocks(text: Any) -> str:
     return _UI_WORKSPACE_BLOCK_RE.sub("", raw)
 
 
+def _strip_attachment_suffix(text: str) -> str:
+    """Remove native path hints, including a cut final hint in SQLite's flattened preview."""
+    if "[Image" not in text:
+        return text
+    # Short cuts are only identifiable after the native caption separator
+    # (two newlines, flattened to spaces by SQLite).
+    start = text.rfind("[Image", max(0, len(text) - len(_ATTACHMENT_HINT)))
+    if start >= 0 and _ATTACHMENT_HINT.startswith(text[start:]) and (
+            text.startswith("[Image attached", start) or text.endswith(("\n\n", "\r\n\r\n", "  "), 0, start)):
+        text = text[:start]
+    # Split once: a long line of repeated markers must never rescan the same tail.
+    parts = text.split(_ATTACHMENT_HINT)
+    while len(parts) > 1:
+        tail = parts[-1].rstrip()
+        # Bracket pairs can be part of a filename, including a truncated one.
+        closed_in_prose = not tail.endswith("]") and tail.count("]") > tail.count("[")
+        if "\n" in tail or "\r" in tail or closed_in_prose:
+            break  # the marker was quoted in prose
+        parts.pop()
+    return _ATTACHMENT_HINT.join(parts)
+
+
 def visible_preview_text(content: Any) -> str:
     """Strip UI metadata before truncating. Never stringify an image part or its data URL."""
     decoded = decode_content(content)
     if isinstance(decoded, str) and decoded.startswith(CONTENT_JSON_PREFIX):
         return ""  # malformed structured cell
-    if isinstance(decoded, str) and UI_IMAGE_START not in decoded:
+    if isinstance(decoded, str) and UI_IMAGE_START not in decoded and "[Image" not in decoded:
         return strip_ui_workspace_blocks(decoded)
 
     parts = decoded if isinstance(decoded, list) else [decoded]
@@ -57,7 +80,10 @@ def visible_preview_text(content: Any) -> str:
                 fallback = "图片"
             if kind not in (None, "text", "input_text", "output_text"):
                 continue
-        text = strip_ui_workspace_blocks(flatten_message_text([part]))
+        raw = strip_ui_workspace_blocks(flatten_message_text([part]))
+        text = _strip_attachment_suffix(raw)
+        if text != raw:
+            fallback = "图片"
         if text.lstrip().startswith("data:image/"):
             fallback = "图片"
             continue

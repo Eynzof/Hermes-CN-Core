@@ -232,7 +232,9 @@ def test_loopback_webapp_repeated_native_callback_points_back_to_the_app(loopbac
 
     again = browser.get(f"/auth/callback?{callback.query}", follow_redirects=False)
     assert again.status_code == 200, again.text
-    assert "return to the app" in again.text.lower() and "signed in" not in again.text.lower()
+    assert "可以返回应用了" in again.text
+    assert "signed in" not in again.text.lower() and "已登录" not in again.text
+    assert "登录成功" not in again.text and "<script" not in again.text
     assert "location" not in again.headers
 
 

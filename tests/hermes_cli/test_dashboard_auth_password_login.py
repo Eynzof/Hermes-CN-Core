@@ -13,9 +13,13 @@ from __future__ import annotations
 import orjson
 
 
+import re
 import time
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -33,7 +37,12 @@ from hermes_cli.dashboard_auth import (
 )
 from hermes_cli.dashboard_auth import routes as auth_routes
 from hermes_cli.dashboard_auth.cookies import SESSION_AT_COOKIE, SESSION_RT_COOKIE
-from hermes_cli.dashboard_auth.login_page import render_login_html
+from hermes_cli.dashboard_auth.login_page import (
+    render_login_html,
+    render_native_provider_choice_html,
+    render_native_sign_in_done_html,
+    render_private_launch_html,
+)
 from hermes_cli.dashboard_auth.routes import (
     _PW_RATE_MAX_ATTEMPTS,
     _PW_RATE_MAX_BUCKETS,
@@ -470,4 +479,119 @@ class TestLoginPageRender:
             assert "/auth/password-login" not in html
         finally:
             clear_providers()
+
+
+class _Page(HTMLParser):
+    """Check nesting and collect browser-decoded attributes, including inline SVG."""
+
+    def __init__(self, page):
+        super().__init__()
+        self.stack = []
+        self.tags = {}
+        self.feed(page)
+        self.close()
+        assert not self.stack
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.setdefault(tag, []).append(dict(attrs))
+        if tag not in {"meta", "br", "input", "link", "img", "hr"}:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        assert self.stack.pop() == tag
+
+
+def _chooser(providers, prefix, state):
+    return render_native_provider_choice_html(
+        providers=providers, authorize_path=prefix + "/auth/native/authorize",
+        code_challenge="challenge", code_challenge_method="S256",
+        redirect_uri="http://127.0.0.1:53123/cb", state=state, prefix=prefix,
+    )
+
+
+@pytest.mark.parametrize("view", [
+    "password", "mixed", "oauth", "empty", "token", "chooser", "done", "webapp", "dashboard",
+])
+def test_login_family_is_self_contained_and_script_free_without_password(view):
+    clear_providers()
+    try:
+        if view in {"oauth", "mixed", "token"}:
+            provider = StubAuthProvider()
+            provider.interactive_login = view != "token"
+            register_provider(provider)
+        if view in {"password", "mixed"}:
+            register_provider(PasswordProvider())
+        if view == "chooser":
+            page = _chooser([PasswordProvider(), StubAuthProvider()], "/proxy", "state")
+        elif view == "done":
+            page = render_native_sign_in_done_html()
+        elif view in {"webapp", "dashboard"}:
+            page = render_private_launch_html(view)
+        else:
+            page = render_login_html(prefix="/proxy")
+    finally:
+        clear_providers()
+
+    tags = _Page(page).tags
+    assert tags["html"][0]["lang"] == "zh-CN"
+    assert len(tags["main"]) == len(tags["h1"]) == 1
+    assert "https://" not in page and "http://" not in page
+    assert "link" not in tags and "@import" not in page
+    assert all("src" not in attrs for elements in tags.values() for attrs in elements)
+    assert not re.search(r"""url\(\s*['"]?//""", page, re.IGNORECASE)
+    assert all(a["href"].startswith("/proxy/auth/") for a in tags.get("a", []))
+    assert any(i.get("id") == "theme-toggle" and i["type"] == "checkbox" for i in tags["input"])
+    assert ":root:has(#theme-toggle:checked)" in page
+    assert "prefers-color-scheme: dark" in page
+    if view not in {"done", "webapp", "dashboard"}:
+        assert tags["main"] == [{"data-prefix": "/proxy"}]
+    if view in {"password", "mixed"}:
+        assert len(tags["form"]) == len(tags["script"]) == 1
+        assert tags["form"][0]["method"] == "post"
+        assert 'aria-label="显示密码"' in page and "隐藏密码" in page
+        assert ".form-error::before" in page and "用户名或密码不正确" in page
+    else:
+        assert "form" not in tags and "script" not in tags
+    assert ("a" in tags) == (view in {"oauth", "mixed", "chooser"})
+
+
+def test_login_values_round_trip_as_data_in_each_context():
+    marker = """'"><em>&{note}{{body}}"""
+    prefix = "/mount" + marker
+    target = "/chat?q=" + marker
+    oauth = StubAuthProvider()
+    oauth.name = "idp" + marker
+    oauth.display_name = "Label " + marker
+    password = PasswordProvider()
+    password.name = "pw" + marker
+    password.display_name = "Login " + marker
+    clear_providers()
+    try:
+        register_provider(oauth)
+        register_provider(password)
+        mixed = render_login_html(prefix=prefix, next_path=target)
+        clear_providers()
+        oauth.interactive_login = False
+        register_provider(oauth)
+        token = render_login_html(prefix=prefix)
+    finally:
+        clear_providers()
+    chooser = _chooser([password], prefix, marker)
+    for page in (mixed, token, chooser):
+        assert "<em>" not in page
+    for page in (mixed, token):
+        assert escape(oauth.display_name, quote=True) in page
+    assert escape(prefix, quote=True) + "/api/ws?token=" in token
+    assert escape(password.display_name, quote=True) in chooser
+    tags = _Page(mixed).tags
+    assert tags["main"] == [{"data-prefix": prefix}]
+    assert tags["form"][0]["data-provider"] == password.name
+    assert next(i for i in tags["input"] if i.get("name") == "next")["value"] == target
+    href = tags["a"][0]["href"]
+    assert href.startswith(prefix + "/auth/login?")
+    assert parse_qs(urlsplit(href).query) == {"provider": [oauth.name], "next": [target]}
+    native = _Page(chooser).tags
+    assert native["main"] == [{"data-prefix": prefix}]
+    query = parse_qs(urlsplit(native["a"][0]["href"]).query)
+    assert query["state"] == [marker] and query["provider"] == [password.name]
 

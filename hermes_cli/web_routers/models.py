@@ -118,16 +118,37 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
         pool.shutdown(wait=False)
 
 
+def _model_info_catalog(raw: str, canonical: str, model: str, cfg: dict) -> Optional[models_dev.ModelCapabilities]:
+    """Match image routing's catalog identity without rewriting the configured model or its vision override."""
+    if canonical == "openai-codex":
+        from agent.model_metadata import strip_codex_context_variant_suffix
+        model = strip_codex_context_variant_suffix(model)
+
+    alias = raw if raw and raw != canonical else None
+    mc = models_dev.get_model_capabilities(
+        provider=canonical or raw, model=model, allow_network=False, config=cfg, override_provider=alias,
+    )
+    if mc is None and alias:
+        # A named relay's providers.<name>.catalog_provider key can be case-sensitive.
+        return models_dev.get_model_capabilities(provider=raw, model=model, allow_network=False, config=cfg)
+    return mc
+
+
 def _model_info_capabilities(provider: str, model: str, cfg: dict) -> dict:
     """[CN-fork] P-233: share the image router's catalog and config rules, skipping live probes."""
-    mc = models_dev.get_model_capabilities(provider=provider, model=model, allow_network=False, config=cfg)
-    canonical = image_routing._canonical_provider(provider)
-    if mc is None and canonical and canonical != "nous":
-        mc = image_routing._first_party_capabilities(provider, model, cfg, log_fallback=False)
+    raw = str(provider or "").strip()
+    canonical = image_routing._canonical_provider(raw)
+    mc = _model_info_catalog(raw, canonical, model, cfg)
     caps = {name: getattr(mc, name) for name in _CAPABILITY_FIELDS} if mc is not None else {}
+    if canonical and canonical != "nous" and caps.get("supports_vision") is None:
+        vendor = image_routing._first_party_capabilities(raw, model, cfg, log_fallback=False)
+        if vendor is not None:
+            # A partial model_overrides entry already owns the relay's limits and other flags.
+            fields = _CAPABILITY_FIELDS if mc is None else ("supports_vision",)
+            caps.update((name, getattr(vendor, name)) for name in fields)
 
-    vision = image_routing._supports_vision_override(cfg, provider, model)
-    if vision is None and canonical and canonical != provider:
+    vision = image_routing._supports_vision_override(cfg, raw, model)
+    if vision is None and canonical and canonical != raw:
         vision = image_routing._supports_vision_override(cfg, canonical, model)
     if vision is not None:
         caps["supports_vision"] = vision
@@ -147,6 +168,8 @@ def get_model_info(profile: Optional[str] = None):
         if _free_tier_pins_main_model(profile):
             from hermes_cli.anon_auth import GUEST_MODEL
             model_name, provider, base_url = GUEST_MODEL, "nous", ""
+            # The configured model's vision flag belongs to the route the free tier replaced.
+            cfg = {**cfg, "model": {"provider": provider, "default": model_name}}
         config_ctx = model_cfg.get("context_length") if isinstance(model_cfg, dict) else None
 
         if not model_name:

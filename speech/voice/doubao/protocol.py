@@ -4,16 +4,48 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import struct
 import zlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 MAX_FRAME = 2 << 20
+ERROR_PREFIX = 4096
+FailureDetail = Literal["connection_failed", "access_denied", "resource_not_granted"]
+_GRANT_ERROR = re.compile(r"\b(?:not granted|45000030)\b", re.IGNORECASE)
 
 
 class SpeechError(RuntimeError):
     """Safe for the relay and log. Do not include headers or upstream response text."""
+
+    def __init__(self, message: str, *, detail: FailureDetail = "connection_failed"):
+        super().__init__(message)
+        self.detail = detail
+
+
+def _grant_marker(value: object) -> bool:
+    if isinstance(value, (bytes, bytearray)):
+        value = value[:ERROR_PREFIX].decode("utf-8", errors="replace")
+    return isinstance(value, str) and bool(_GRANT_ERROR.search(value[:ERROR_PREFIX]))
+
+
+def rejection(message: str, payload: object, *, code: int | str | None = None) -> SpeechError:
+    """Discard vendor content. In structured events inspect only error fields, never transcripts."""
+    if isinstance(payload, dict):
+        code = payload.get("code")
+        denied = any(_grant_marker(payload.get(key)) for key in ("message", "error", "msg"))
+    else:
+        denied = _grant_marker(payload)
+    if code in (45000030, "45000030") or denied:
+        return SpeechError("Doubao resource not granted", detail="resource_not_granted")
+    if code in (401, 403, "401", "403"):
+        return SpeechError(message, detail="access_denied")
+    return SpeechError(message)
+
+
+def http_error(status: int, body: object = None) -> SpeechError:
+    return rejection(f"Doubao refused HTTP {status}", body if status == 403 else None, code=status)
 
 
 @dataclass(frozen=True)
@@ -72,9 +104,7 @@ def decode(raw: bytes | str) -> Frame:
     pos = (raw[0] & 15) * 4
     kind, flags = divmod(raw[1], 16)
     serializer, compression = divmod(raw[2], 16)
-    if kind == 15:
-        raise SpeechError("Doubao request rejected")
-    if pos < 4 or kind not in (9, 11) or flags > 7 or serializer > 1 or compression > 1:
+    if pos < 4 or kind not in (9, 11, 15) or flags > 7 or serializer > 1 or compression > 1:
         raise SpeechError("Invalid Doubao header")
 
     def number() -> int:
@@ -91,6 +121,11 @@ def decode(raw: bytes | str) -> Frame:
             raise SpeechError("Invalid Doubao block size")
         pos += size
         return raw[pos - size:pos]
+
+    if kind == 15:
+        code = number()
+        payload = block()
+        raise rejection("Doubao request rejected", _inflate(payload) if compression else payload, code=code)
 
     sequence = number() if flags & 1 else 0
     event = number() if flags & 4 else 0

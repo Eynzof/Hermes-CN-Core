@@ -7,6 +7,8 @@ import contextlib
 import logging
 import re
 import uuid
+from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from websockets.asyncio.client import connect
@@ -14,12 +16,13 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 
 from agent.httpx_clients import get_shared_ssl_context
 from agent.network_proxy import current_policy
-from speech.voice.doubao.protocol import MAX_FRAME, SpeechError
+from speech.voice.doubao.protocol import MAX_FRAME, SpeechError, http_error
 from speech.voice.live_policy import MissingLiveCredential
 
+API_KEY = "VOLCENGINE_VOICE_API_KEY"
 APP_ID = "VOLCENGINE_VOICE_APP_ID"
 ACCESS_TOKEN = "VOLCENGINE_VOICE_ACCESS_TOKEN"
-MISSING = f"Doubao voice requires {APP_ID} and {ACCESS_TOKEN}"
+MISSING = f"Doubao voice requires {API_KEY} or both {APP_ID} and {ACCESS_TOKEN}"
 LIVE_URL = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue"
 STT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
 TTS_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse"
@@ -31,35 +34,57 @@ _DIALOG_APP_KEY = "PlgvMymc7f3tQnJ6"
 _WIRE_LOG = logging.Logger("doubao.voice.websocket", logging.CRITICAL)
 
 
-def _credentials() -> tuple[str, str]:
+@dataclass(frozen=True, repr=False)
+class _Credentials:
+    secret: str
+    app_id: str = ""
+
+
+def _credentials() -> _Credentials | None:
     from hermes_cli.config import get_env_value  # health: allow PLC0415 -- config imports voice defaults
 
-    return (str(get_env_value(APP_ID) or "").strip(), str(get_env_value(ACCESS_TOKEN) or "").strip())
+    # Never trim or silently fall back from a malformed single key.
+    key = get_env_value(API_KEY)
+    if key:
+        return _Credentials(key)
+    app = (get_env_value(APP_ID) or "").strip()
+    token = (get_env_value(ACCESS_TOKEN) or "").strip()
+    return _Credentials(token, app) if app and token else None
+
+
+def auth_mode() -> Literal["api_key", "app_token"] | None:
+    credentials = _credentials()
+    if credentials is None:
+        return None
+    return "app_token" if credentials.app_id else "api_key"
 
 
 def available() -> bool:
-    return all(_credentials())
+    return auth_mode() is not None
 
 
 def headers(mode: str, resource: str) -> dict[str, str]:
-    app, token = _credentials()
-    if not app or not token:
+    credentials = _credentials()
+    if credentials is None:
         raise MissingLiveCredential(MISSING)
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", resource):
         raise ValueError("Invalid Doubao resource ID")
-    if not all(re.fullmatch(r"[!-~]+", value) for value in (app, token)):
+    app = credentials.app_id
+    if not re.fullmatch(r"[!-~]+", credentials.secret) or (app and not re.fullmatch(r"[!-~]+", app)):
         raise ValueError("Invalid Doubao credentials")
     request_id = str(uuid.uuid4())
-    result = {"X-Api-Access-Key": token, "X-Api-Resource-Id": resource}
-    if mode == "stt":
-        result.update({"X-Api-App-Key": app, "X-Api-Sequence": "-1", "X-Api-Request-Id": request_id,
-                       "X-Api-Connect-Id": request_id})
+    result = {"X-Api-Resource-Id": resource}
+    if app:
+        result["X-Api-Access-Key"] = credentials.secret
+        result["X-Api-App-Key" if mode == "stt" else "X-Api-App-Id"] = app
     else:
-        result["X-Api-App-Id"] = app
-        if mode == "live":
-            result.update({"X-Api-App-Key": _DIALOG_APP_KEY, "X-Api-Connect-Id": request_id})
-        else:
-            result["X-Api-Request-Id"] = request_id
+        result["x-api-key"] = credentials.secret
+    if mode == "stt":
+        result.update({"X-Api-Sequence": "-1", "X-Api-Request-Id": request_id, "X-Api-Connect-Id": request_id})
+    elif mode == "live":
+        result.update({"X-Api-App-Key": _DIALOG_APP_KEY, "X-Api-Connect-Id": request_id})
+    else:
+        result["X-Api-Request-Id"] = request_id
     return result
 
 
@@ -93,7 +118,7 @@ async def open_socket(url: str, auth: dict[str, str]):
                                 logger=_WIRE_LOG, **options) as ws:
                 yield ws
         except InvalidStatus as exc:
-            raise SpeechError(f"Doubao refused HTTP {exc.response.status_code}") from None
+            raise http_error(exc.response.status_code, getattr(exc.response, "body", None)) from None
         except TimeoutError:
             raise TimeoutError("Doubao connection timed out") from None
         except (OSError, WebSocketException, ImportError, ValueError):

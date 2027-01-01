@@ -11,6 +11,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from hermes_constants import get_hermes_home
+from tui_gateway.launch_profile_policy import discard_saved_launch_credential
+
 __all__ = [
     "purge_env_credential_references",
     "remove_provider_env_credential",
@@ -163,6 +166,12 @@ def purge_env_credential_references(
     return {"pool_pruned": pruned, "providers": providers}
 
 
+def _retire_voice_key(env_var: str, previous: str) -> None:
+    # [CN-fork] P-238: a frozen copy would silently override the legacy pair after a clear.
+    if env_var == "VOLCENGINE_VOICE_API_KEY":
+        discard_saved_launch_credential(get_hermes_home(), env_var, previous)
+
+
 def save_provider_env_credential(env_var: str, value: str) -> dict[str, Any]:
     """Save/update a credential in ``.env`` and reconcile every mirror.
 
@@ -188,8 +197,10 @@ def save_provider_env_credential(env_var: str, value: str) -> dict[str, Any]:
     save_env_value(env_var, value)
 
     config_updates: list[str] = []
-    if value and old_value and old_value != value:
-        config_updates = _scrub_config_yaml_mirrors(old_value, value)
+    if old_value and old_value != value:
+        _retire_voice_key(env_var, old_value)
+        if value:
+            config_updates = _scrub_config_yaml_mirrors(old_value, value)
 
     # A prior removal may have suppressed this env source; a fresh save is an explicit re-add.
     providers = _providers_for_env_var(env_var)
@@ -211,6 +222,8 @@ def remove_provider_env_credential(env_var: str) -> dict[str, Any]:
     require_env_writable(env_var, "remove")
     old_value = load_env().get(env_var)
     removed_from_env = remove_env_value(env_var)
+    if removed_from_env and old_value:
+        _retire_voice_key(env_var, old_value)
     refs = purge_env_credential_references(env_var)
     config_scrubbed = _scrub_config_yaml_mirrors(old_value, None) if old_value else []
 

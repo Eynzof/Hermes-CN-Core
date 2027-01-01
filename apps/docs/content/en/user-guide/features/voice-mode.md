@@ -344,9 +344,12 @@ Not supported in these modes: the Nous-managed audio proxy (direct keys or the C
 
 ### Doubao live voice, transcription and speech synthesis
 
-Add `VOLCENGINE_VOICE_APP_ID` and `VOLCENGINE_VOICE_ACCESS_TOKEN` to the active profile's
-`.env`. Enable the corresponding products on that application. Credentials stay on the
-host even when client-direct voice is enabled. Select each paid service explicitly.
+Save the API Key from the [Volcengine speech console](https://console.volcengine.com/speech)
+as `VOLCENGINE_VOICE_API_KEY` in the active profile's `.env`. Use printable ASCII
+characters without spaces. If the key is empty or unset, Hermes uses the legacy
+`VOLCENGINE_VOICE_APP_ID` and `VOLCENGINE_VOICE_ACCESS_TOKEN` pair. Clear the API Key
+to switch back to that pair. Credentials stay on the host even when client-direct
+voice is enabled. Enable each product in the console and select it explicitly.
 
 ```yaml
 voice:
@@ -368,6 +371,12 @@ tts:
     resource_id: volc.service_type.10029
     speaker: zh_female_shuangkuaisisi_moon_bigtts
 ```
+
+The example uses the default resource IDs. For SeedASR 2.0, set
+`stt.doubao.resource_id` to `volc.seedasr.sauc.duration`. For TTS 2.0, use
+`seed-tts-2.0` or `volc.seedtts.default` as `tts.doubao.resource_id`.
+If the Desktop probe reports `resource_not_granted`, check the selected resource
+and enable it in the console. For `access_denied`, check the profile's credentials.
 
 Dialogue and synthesis use different speaker catalogs. Pick a voice supported by
 each resource. Use `chained` for Hermes tool execution with Doubao recognition and

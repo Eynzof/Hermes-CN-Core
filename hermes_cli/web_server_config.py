@@ -14,6 +14,7 @@ from hermes_cli.config import (
     read_raw_config,
 )
 from hermes_cli.config_backend import refusing_locked_omissions
+from hermes_cli.config_defaults_voice import DOUBAO_LIVE, DOUBAO_STT, DOUBAO_TTS
 from hermes_cli.config_route_guard import clear_aux_credentials_on_route_change
 from hermes_cli.plugins_cmd_toggle import _discover_context_engines
 from plugins.context_engine import configured_engine, is_turned_off
@@ -134,6 +135,11 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
     ),
     "stt.provider": _select(
         "Speech-to-text provider", "local", "groq", "openai", "mistral", "xai", "elevenlabs", "deepinfra", "gemini", "doubao"),
+    "voice.doubao_live.resource_id": _select("Doubao live dialogue resource", DOUBAO_LIVE["resource_id"]),
+    "stt.doubao.resource_id": _select(
+        "Doubao recognition resource", DOUBAO_STT["resource_id"], "volc.seedasr.sauc.duration"),
+    "tts.doubao.resource_id": _select(
+        "Doubao synthesis resource", DOUBAO_TTS["resource_id"], "seed-tts-2.0", "volc.seedtts.default"),
     "stt.local.model": _select("Local faster-whisper model size", *STT_MODEL_CATALOG["local"]),
     "stt.groq.model": _select("Groq Whisper model", *STT_MODEL_CATALOG["groq"]),
     "stt.openai.model": _select("OpenAI transcription model", *STT_MODEL_CATALOG["openai"]),

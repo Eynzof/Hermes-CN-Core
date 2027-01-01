@@ -17,6 +17,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from starlette.concurrency import run_in_threadpool
+from hermes_constants import get_hermes_home, profile_name_for_home
 from tools.skills_hub_models import _validate_bundle_rel_path
 
 from hermes_cli.web_read_coalescing import coalesced_read
@@ -25,7 +26,7 @@ from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
 from hermes_cli.web_models import (
     BundledSkillsSwitch, SkillContentUpdate, SkillCreate, SkillInstallRequest, SkillLock, SkillToggle,
-    SkillUninstallRequest, SkillsUpdateRequest)
+    SkillSyncRequest, SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
     _profile_scope, config_write_scope, destructive_profile, http_failure, log as _log,
     require, scoped_to_thread, spawn_profile_action)
@@ -196,7 +197,7 @@ def _offline_profile_home_scope(profile: Optional[str]):
     from hermes_cli.web_server_profiles import (
         _is_current_profile, _resolve_profile_dir, get_process_hermes_home,
     )
-    from hermes_constants import get_hermes_home, get_hermes_home_override
+    from hermes_constants import get_hermes_home_override
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
 
     process_home = get_process_hermes_home()
@@ -831,9 +832,11 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 
 
 @router.get("/api/skills")
-async def get_skills(profile: Optional[str] = None):
+async def get_skills(profile: Optional[str] = None, include_meta: bool = False):
+    """Keep the list response by default. Metadata mode also covers profiles with no skills."""
     from agent.skill_utils import is_required_skill
     from tools.skills_hub import _skills_dir
+    from tools.skills_sync import NO_BUNDLED_SKILLS_MARKER
     from tools.skills_tool import find_all_skills
     from hermes_cli.skills_config import get_disabled_skills
     from tools.skill_usage import (
@@ -841,6 +844,7 @@ async def get_skills(profile: Optional[str] = None):
 
     def _run():
         with _config_profile_scope(profile):
+            opted_out = (get_hermes_home() / NO_BUNDLED_SKILLS_MARKER).exists()
             config = load_config()
             disabled = get_disabled_skills(config)
             skills = find_all_skills(skip_disabled=True)
@@ -861,6 +865,7 @@ async def get_skills(profile: Optional[str] = None):
             external_names = _external_skill_names() - bundled_names - hub_names
             locked_dirs, dir_by_name = _locked_index()
         for s in skills:
+            s["opt_out_bundled_skills"] = opted_out
             required = is_required_skill(s["name"])
             s["locked"] = dir_by_name.get(s["name"], s["name"]) in locked_dirs
             s["required"] = required
@@ -887,9 +892,38 @@ async def get_skills(profile: Optional[str] = None):
                 else "bundled" if s["name"] in bundled_names
                 else "external" if s["name"] in external_names
                 else "agent")
+        if include_meta:
+            return {"skills": skills, "opt_out_bundled_skills": opted_out}
         return skills
 
     return await asyncio.to_thread(_run)
+
+
+@router.post("/api/skills/sync")
+async def sync_bundled_skills(body: Optional[SkillSyncRequest] = None, profile: Optional[str] = None):
+    """Sync this profile's bundle, preserving its opt-out unless explicitly cleared."""
+    from tools.skills_sync import NO_BUNDLED_SKILLS_MARKER, sync_profile_skills
+
+    def _run():
+        home = get_hermes_home()
+        _assert_safe_profile_skills_tree(home)
+        try:
+            result = sync_profile_skills(clear_opt_out=body.clear_opt_out if body else False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Profile no longer exists.") from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=409, detail="Another skill installation is in progress.") from exc
+        _clear_skills_prompt_cache()
+        return {
+            "ok": True, "profile": profile_name_for_home(home) or "custom",
+            "copied": result["copied"], "updated": result["updated"], "skipped": result["skipped"],
+            "opt_out_bundled_skills": (home / NO_BUNDLED_SKILLS_MARKER).exists(),
+        }
+
+    with http_failure("Bundled skills sync failed", 500, detail="Could not sync bundled skills."):
+        return await scoped_to_thread(profile, _run)
 
 
 def _hub_installed_resolved_paths() -> tuple[dict[Path, dict], set[str]]:

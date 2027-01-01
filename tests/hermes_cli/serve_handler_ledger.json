@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 414
+   "undecided": 415
   },
   "rpc": {
    "authority": 129,
@@ -382,6 +382,7 @@
   {"current_path": "hermes_cli.web_routers.skills:install_official_skill_offline", "decision": "undecided", "handler": "POST /api/skills/hub/official/install", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:uninstall_skill_hub", "decision": "undecided", "handler": "POST /api/skills/hub/uninstall", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.skills:update_skills_hub", "decision": "undecided", "handler": "POST /api/skills/hub/update", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.skills:sync_bundled_skills", "decision": "undecided", "handler": "POST /api/skills/sync", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.tools:grant_computer_use_permissions", "decision": "undecided", "handler": "POST /api/tools/computer-use/permissions/grant", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.tools:run_toolset_post_setup", "decision": "undecided", "handler": "POST /api/tools/toolsets/{name}/post-setup", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.cn_fork:upload_attachment", "decision": "undecided", "handler": "POST /api/upload", "kind": "http", "ref": ""},

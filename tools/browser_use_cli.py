@@ -192,11 +192,7 @@ def _base_subprocess_env() -> dict:
     from browser.session import build_browser_env
     env = build_browser_env()
     env.update(_harness_credentials())
-    # The harness runs on Hermes's own interpreter, but a bundled Desktop install boots that
-    # interpreter with no venv to activate, and the harness's daemon re-runs sys.executable.
-    # Point PYTHONPATH at the harness's site dir plus its .pth entries (e.g. _hermes_hpkg.pth
-    # for cdp_use.hpkg), replacing whatever the agent process inherited, so both the CLI and
-    # its daemon import the same packages.
+    # Store interpreters need the site's .pth entries. Frozen children use the PYZ importer.
     env.pop("PYTHONHOME", None)
     site_dir = _harness_site_dir()
     if site_dir:
@@ -206,6 +202,8 @@ def _base_subprocess_env() -> dict:
     # Profile workers can inherit a version-manager-only PATH; the CLI's shell helpers need /usr/bin.
     env["PATH"] = merge_sane_path(env.get("PATH", ""))
     env.setdefault("ANONYMIZED_TELEMETRY", "false")
+    if getattr(sys, "frozen", False):
+        env.setdefault("BH_TELEMETRY", "0")
     # The harness reuses any live daemon of a BU_NAME in its runtime dir, and that dir is per OS user:
     # every profile (served, CLI, cron) gets its own, or one drives another's attached browser (#149829).
     namespace_harness_dirs(env, hermes_home_key())
@@ -258,6 +256,8 @@ def _browser_use_api_key_set() -> bool:
 
 def _harness_site_dir() -> Optional[str]:
     """The site dir Hermes's interpreter imports ``browser_harness`` from, or None."""
+    if getattr(sys, "frozen", False):  # [CN-fork] P-240: PYZ origins are not site directories
+        return None
     spec = importlib.util.find_spec("browser_harness")
     if spec is None or not spec.origin:
         return None
@@ -280,7 +280,10 @@ def _harness_pythonpath(site_dir: str) -> str:
 def _find_cli() -> Optional[list[str]]:
     """The Browser Use CLI's engine (browser-harness) is a core dependency of Hermes's own venv,
     so every install, the Desktop bundle included, runs it on the current interpreter."""
-    if _harness_site_dir() is None or getattr(sys, "frozen", False):  # [CN-fork] P-119: its daemon needs an interpreter
+    if getattr(sys, "frozen", False):
+        if importlib.util.find_spec("browser_harness") is None:
+            return None
+    elif _harness_site_dir() is None:
         return None
     return [sys.executable, "-m", "browser_harness.run"]
 

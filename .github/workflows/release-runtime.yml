@@ -577,6 +577,8 @@ jobs:
           # faster-whisper and av off on Python 3.15. Exclude av explicitly so
           # older interpreters or future marker changes cannot pull x264/x265
           # back in via a prebuilt PyAV wheel. Source installs stay unchanged.
+          # [CN-fork] P-240: run and daemon are loaded by name. Keep the harness resources
+          # and version metadata, and collect the CDP modules in PYZ (no .pth at runtime).
           pyinstaller --noconfirm \
             --name "$NAME" \
             --onedir \
@@ -623,6 +625,12 @@ jobs:
             --collect-submodules bots \
             --collect-data bots \
             --collect-submodules browser \
+            --collect-submodules browser_harness \
+            --collect-data browser_harness \
+            --copy-metadata browser-harness \
+            --collect-submodules cdp_use \
+            --copy-metadata cdp-use \
+            --collect-submodules fetch_use \
             --collect-submodules providers \
             --add-data "plugin-catalog:plugin-catalog" \
             --collect-submodules acp_adapter \
@@ -972,7 +980,7 @@ jobs:
                      aiohttp websockets apscheduler aiofiles qrcode pypng \
                      defusedxml cryptography pycryptodome certifi \
                      supermemory mem0ai honcho_ai ddgs exa_py firecrawl_py \
-                     parallel_web agent_client_protocol \
+                     parallel_web agent_client_protocol browser_harness cdp_use \
                      python_telegram_bot tornado; do
             if [[ -z "$(find "$internal" -maxdepth 1 -type d -name "${pkg}-*.dist-info" -print -quit)" ]]; then
               echo "::error::Frozen runtime is missing ${pkg} package metadata" >&2

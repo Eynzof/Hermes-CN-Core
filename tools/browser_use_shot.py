@@ -4,8 +4,7 @@ Chrome draws no compositor frame for a hidden tab, and some remotes (Browser Use
 ``Page.captureScreenshot`` with ``format: "png"`` for one, so the harness's ``capture_screenshot()`` hangs
 for its full 60 s IPC timeout. Its ``new_tab()`` and its daemon both create tabs with ``background=True``,
 so the tab the agent drives is often hidden. browser_harness is a pinned third-party dependency; this
-module is loaded by file path inside the harness process (``harness_command()``), so it imports nothing
-from Hermes and touches the harness only through the helpers module it is given.
+module is loaded by path on source installs and by its package name in frozen workers.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import importlib.util
 import io
 import logging
 import os
+import sys
 import tempfile
 from typing import Any, Callable
 
@@ -154,7 +154,11 @@ def make_cdp(cdp: Callable[..., Any], log_path: str) -> Callable[..., Any]:
 
 
 def _install_compact_helpers(helpers: Any) -> None:
-    """Load sibling ``browser_use_compact.py`` by path and attach compact perception/locator helpers."""
+    """Use the PYZ importer when frozen and the sibling file on a standalone interpreter."""
+    if getattr(sys, "frozen", False):
+        from tools import browser_use_compact  # health: allow PLC0415 -- source launcher has no Hermes on sys.path
+        browser_use_compact.install(helpers)
+        return
     compact_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_use_compact.py")
     if not os.path.isfile(compact_path):
         return
@@ -198,7 +202,10 @@ runpy.run_module('browser_harness.run', run_name='__main__', alter_sys=True)
 def harness_command(cmd: list[str], activate: str) -> list[str]:
     """``python -m browser_harness.run`` as a launcher that installs these helpers first. The model's code
     still arrives untouched on stdin (no preamble shifting its traceback line numbers). This file is loaded
-    by path: the harness interpreter has no Hermes checkout on sys.path."""
+    by path on source installs: the harness interpreter has no Hermes checkout on sys.path."""
+    if getattr(sys, "frozen", False) and cmd[1:3] == _HARNESS_MODULE_ARGS:
+        # [CN-fork] P-240: the frozen entry only accepts named workers, never the inline launcher.
+        return [cmd[0], "-m", "tools.browser_use_worker", "--activate", activate, *cmd[3:]]
     if cmd[1:] != _HARNESS_MODULE_ARGS:
         return cmd
     return [cmd[0], "-c", _LAUNCHER.format(path=os.path.abspath(__file__), activate=activate)]

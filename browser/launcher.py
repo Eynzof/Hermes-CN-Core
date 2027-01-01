@@ -146,7 +146,12 @@ def userns_sandbox_blocked() -> bool:
         _userns_blocked = False
         return False
     try:
-        rc = subprocess.run([sys.executable, "-I", "-S", "-c", _USERNS_PROBE], stdin=subprocess.DEVNULL,
+        # [CN-fork] P-240: the frozen entry refuses -c. Keep unshare in a disposable child.
+        frozen = getattr(sys, "frozen", False)
+        cmd = ([sys.executable, "-m", "hermes_cli._frozen_snippet"] if frozen
+               else [sys.executable, "-I", "-S", "-c", _USERNS_PROBE])
+        rc = subprocess.run(cmd, input=_USERNS_PROBE.encode() if frozen else None,
+                            stdin=None if frozen else subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False).returncode
     except (OSError, subprocess.TimeoutExpired):
         return False  # unprobeable: keep the sandbox, as before this check existed

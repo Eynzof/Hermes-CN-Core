@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -57,3 +58,17 @@ def test_real_probe_agrees_with_util_linux(monkeypatch):
     else:
         pytest.skip(f"util-linux saw a transient refusal, no standing verdict to compare: {err.strip()}")
     assert launcher.userns_sandbox_blocked() is expected
+
+
+@pytest.mark.platforms("linux")
+def test_frozen_namespace_probe_uses_the_existing_stdin_worker(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(launcher, "_userns_blocked", None)
+
+    def probe(argv, **kwargs):
+        assert argv == [sys.executable, "-m", "hermes_cli._frozen_snippet"]
+        assert kwargs["input"] == launcher._USERNS_PROBE.encode()
+        return subprocess.CompletedProcess(argv, 101)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert launcher.userns_sandbox_blocked() is True

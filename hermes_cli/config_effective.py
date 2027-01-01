@@ -28,7 +28,7 @@ from agent.runtime_scope import bind_profile_scope
 from agent.safe_worker_policy import worker_config_snapshot
 from hermes_cli import config as _config
 from hermes_cli import managed_scope
-from hermes_cli.config_backend import config_cache_version_or_none, read_config_doc, user_config_ignored
+from hermes_cli.config_backend import config_cache_version_or_none, config_inspection_active, read_config_doc, user_config_ignored
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
 from hermes_cli.config_read_errors import FailedConfigRead, _warn_config_parse_failure, section_mapping
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -153,6 +153,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     caches untouched, so a caller that may only read never suppresses a later default read's backup."""
     from agent.safe_worker_policy import worker_config_snapshot
 
+    backup = backup and not config_inspection_active()
     # A frozen-policy worker is detached from the profile's files: the owner-supplied
     # snapshot IS the user layer (same seam load_config / read_raw_config honour).
     snapshot = worker_config_snapshot()

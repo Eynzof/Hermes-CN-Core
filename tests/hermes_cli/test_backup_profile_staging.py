@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-STAGES = (".newbot.staging-4242", ".imported.staging-k3j9x_q1")  # create's (pid) and import's (tempfile) names
+STAGES = (".newbot.staging-4242", ".imported.staging-k3j9x_q1", ".desktop.backup-staging-45ca")
 
 
 @pytest.fixture()
@@ -56,4 +56,4 @@ def test_a_restore_leaves_out_an_archived_staging_tree(root, tmp_path, monkeypat
     # The summary's "Preserved" list names this host's runtime state, never a staging member it left out.
     out = capsys.readouterr().out
     assert "Preserved 1 runtime state file(s)" in out and "    gateway_state.json\n" in out
-    assert ".staging-" not in out
+    assert all(stage not in out for stage in STAGES)

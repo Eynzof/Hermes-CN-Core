@@ -33,6 +33,9 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
+from hermes_cli.backup_integrity import (
+    SQLITE_JOURNAL_SUFFIXES, SQLITE_SIDECAR_SUFFIXES, _is_store_file, is_sqlite_database,
+)
 from hermes_cli.home_data_layout import external_lands_on_proxy_token
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
@@ -45,15 +48,6 @@ from utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-# The database files the storage backend owns, by the names they keep in backups and snapshots: each profile's
-# state.db and the root shared-state.db. Their copies, checks and restores go through the store admin.
-_STORE_FILE_NAMES = frozenset({"state.db", "shared-state.db"})
-
-
-def _is_store_file(path: Path) -> bool:
-    """Whether *path* names a file the storage backend owns, as given or once resolved."""
-    return path.name in _STORE_FILE_NAMES or path.resolve().name in _STORE_FILE_NAMES
 
 
 def _foreign_db_holder_pids(db_path: Path) -> Optional[list[int]]:
@@ -370,7 +364,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
                 # open and the database comes up "malformed" (or silently
                 # resurrects post-snapshot rows). Same reasoning as
                 # ``_EXCLUDED_SUFFIXES``, applied to the restore destination.
-                for _sidecar_suffix in ("-wal", "-shm", "-journal"):
+                for _sidecar_suffix in SQLITE_JOURNAL_SUFFIXES:
                     dst.with_name(dst.name + _sidecar_suffix).unlink(missing_ok=True)
                 shutil.move(str(tmp), str(dst))
             return True
@@ -389,7 +383,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
     try:
-        if dst.suffix == ".db":
+        if is_sqlite_database(src):
             # Restore through SQLite backup API so live connections
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
@@ -553,6 +547,9 @@ class ExternalRestoreRoots:
         undeclared: set[str] = set()
         skipped: set[str] = set()
         for member in (m for m in members if m.startswith(prefix)):
+            if member.lower().endswith(SQLITE_SIDECAR_SUFFIXES):
+                skipped.add(member)
+                continue
             try:
                 targets[member] = self.target(member[len(prefix):])
             except _ProxyToken:
@@ -574,7 +571,7 @@ class ExternalPlan:
     targets: Mapping[str, Path]  # member -> the path it is written to
     refused: Mapping[str, str]  # member -> why it is not restored
     undeclared: frozenset[str] = frozenset()  # refused: no installed memory provider declares them
-    skipped: frozenset[str] = frozenset()  # proxy tokens: left out without a warning, as on a plain restore
+    skipped: frozenset[str] = frozenset()  # proxy tokens and SQLite sidecars
     rerun: frozenset[str] = frozenset()  # undeclared members a second run of the same import may restore
     arrived: tuple[str, ...] = ()  # memory provider plugin folders this import added
 
@@ -902,7 +899,7 @@ def _import_db_member_exclusive(
     new_file_mode: Optional[int] = None,
     count_staged: Optional[Callable[[Path], Any]] = None,
 ) -> Any:
-    """Publish a SQLite ``.db`` member onto *target* without replacing its inode.
+    """Publish a SQLite member onto *target* without replacing its inode.
 
     ``_extract_member_atomically`` publishes with a rename.  For an ordinary
     file that is the safest write available; for a live SQLite database it is
@@ -937,13 +934,13 @@ def _import_db_member_exclusive(
                 f"{', '.join(str(pid) for pid in sorted(holders))}; publishing a new file would "
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
-        _extract_member_atomically(zf, member, target, new_file_mode)
-        return None
+        if _is_store_file(target):
+            # A fresh profile has no store authority or epoch yet. Its bootstrap publishes the image.
+            _extract_member_atomically(zf, member, target, new_file_mode)
+            return None
 
-    # The database keeps its own mode/ownership: the bytes come from the
-    # archive but the file does not, so the archive has no say in either.
-    mode = preserve_file_mode(target)
-    owner = preserve_file_owner(target)
+    # Validate even a first Desktop restore. Never install arbitrary bytes over a SQLite path.
+    owner, mode = _restored_file_metadata(target, new_file_mode)
 
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=".dbimport"

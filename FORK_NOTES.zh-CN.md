@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-248 | `hermes_cli/backup*.py`、档案与配置读取、`web_routers/ops.py` | 恢复默认和具名档案的媒体及引用，排除桌面版恢复暂存目录。桌面版和记忆插件的 SQLite 数据库按快照备份。新增需鉴权的 `GET /api/ops/backup-contract`，按档案只读发现数据，返回 BackupDataContract v1。 | 桌面版复用内核的备份规则，能识别记忆插件读取失败。 | 桌面版接口为社区版专用，备份修复可上游化。 |
 | P-247 | `release-runtime.yml`、`scripts/smoke_runtime_no_respawn.py`、macOS 和 Linux 审计脚本 | 云端只接受手动候选构建和灾备恢复，优先使用 V2 签名密钥。Windows 用 psutil 检查进程。打包前检查 Mach-O 架构、动态库路径、LC_RPATH 和 GLIBC 版本要求。 | 避免重复构建覆盖本地签名产物，提前发现不兼容的二进制文件。 | CN 分支 |
 | P-244 | `gateway/session_mutation_model.py`、`gateway/session_policy_credentials.py` | 旧密钥被删除、轮换或在重启后失效时，允许会话明确切换到另一家服务商。只从所属档案解析目标，清除原凭据和依赖它的备用路由，保留 P-241 错误脱敏。 | 取消归档后可保留历史并用新服务商自己的密钥继续对话。 | 移植自 [NousResearch/hermes-agent#178605](https://github.com/NousResearch/hermes-agent/pull/178605)，适配社区版切换预览和仅在启动时提供的密钥。 |
 | P-241 | `hermes_cli/model_switch.py`、`gateway/session_mutation_model.py` | 返回模型切换失败原因前，先移除实际使用的密钥和请求头值。本地会话和消息平台会话的 `session.mutate` 都能提示缺少密钥或别名匹配多个模型等具体原因。保留原错误码和延后切换的预览行为。 | 让桌面端用户知道应检查哪项设置，同时避免在响应和日志中暴露凭据。 | 可向上游提交。 |

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from persistence.sqlite._state.holders import foreign_state_db_holders, read_only_db_uri
+from hermes_cli.backup_sqlite import uses_wal
 from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
 
 from .._backend import translated
@@ -63,13 +64,6 @@ _ROLLBACK_BUSY_SLEEP_SECONDS = 0.01
 # number of attempts, then one whole-copy hold if it fits the budget, else a refusal.
 _ROLLBACK_MAX_RESTARTS = 20
 _ROLLBACK_LOCK_HOLD_SECONDS = 0.25
-
-
-def _uses_wal(src: Path) -> bool:
-    # Header byte 18 (file format write version) is 2 for WAL; reading it takes no lock.
-    with open(src, "rb") as handle:
-        header = handle.read(19)
-    return len(header) == 19 and header[18] == 2
 
 
 class _CopyRate:
@@ -214,7 +208,7 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
             else:
                 busy_deadline = now + max(0.0, timeout_seconds)
 
-        if _uses_wal(src):
+        if uses_wal(conn):
             # One step: SQLite restarts a multi-step backup whenever another connection writes the
             # source, and a WAL reader never blocks a writer however long the copy takes.
             # Run off the main thread so a SIGTERM is serviced during the copy (_OffThreadCopy).

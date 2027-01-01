@@ -173,6 +173,23 @@ class ConfigValueError(ConfigWriteError):
         super().__init__(message, code=code)
 
 
+_INSPECTING_CONFIG = contextvars.ContextVar("inspecting_config", default=False)
+
+
+@contextlib.contextmanager
+def inspecting_config():
+    """Keep incidental config loads by discovery hooks from seeding homes or writing recovery copies."""
+    token = _INSPECTING_CONFIG.set(True)
+    try:
+        yield
+    finally:
+        _INSPECTING_CONFIG.reset(token)
+
+
+def config_inspection_active() -> bool:
+    return _INSPECTING_CONFIG.get()
+
+
 def user_config_ignored() -> bool:
     """``--ignore-user-config`` / ``HERMES_IGNORE_USER_CONFIG=1``."""
     return os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1"

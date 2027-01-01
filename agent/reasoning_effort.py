@@ -330,6 +330,31 @@ def offered_effort_levels(
     return ("none", *(lv for lv in VALID_REASONING_EFFORTS if not explicit or lv in explicit))
 
 
+# [CN-fork] P-242: this compatibility template differs from the official DeepSeek wire.
+V41_EFFORTS = ("none", "low", "high", "xhigh", "max")
+V41_OVERRIDES = {"medium": "high"}
+_V41_FLASH = re.compile(r"deepseek-v4[.-]1-flash(?:-(?:\d{4}(?:\d{2}){0,2}|\d{4}-\d{2}-\d{2}))?", re.IGNORECASE)
+
+
+def custom_endpoint(provider: str | None, base_url: str | None) -> bool:
+    from providers import get_provider_profile
+    from utils import base_url_hostname
+
+    if base_url_hostname(str(base_url or "")) in {"api.deepseek.com", "api.openai.com", "chatgpt.com",
+                                                  "us.api.openai.com", "eu.api.openai.com"}:
+        return False
+    name = (provider or "").strip().lower()
+    if name == "custom" or name.startswith("custom:"):
+        return True
+    profile = get_provider_profile(name) if name else None
+    return getattr(profile, "name", None) == "custom" or (profile is None and bool(base_url))
+
+
+def v41_template(provider, model, base_url) -> bool:
+    slug = str(model or "").strip().rsplit("/", 1)[-1]
+    return bool(_V41_FLASH.fullmatch(slug) and custom_endpoint(provider, base_url))
+
+
 def route_supported_efforts(
     provider: Optional[str], model: Optional[str], api_mode: Optional[str] = None,
     base_url: Optional[str] = None,
@@ -344,7 +369,10 @@ def route_supported_efforts(
     if (provider or "").strip().lower() == "openai-codex":
         supported = codex_supported_efforts(model)
         return (*supported, "ultra") if api_mode == "codex_app_server" and "max" in supported else supported
-    return explicit_route_efforts(provider, model, base_url) or OPENAI_COMPAT_WIRE_EFFORTS
+    declared = explicit_route_efforts(provider, model, base_url)
+    if not declared and v41_template(provider, model, base_url):
+        return V41_EFFORTS
+    return declared or OPENAI_COMPAT_WIRE_EFFORTS
 
 
 def chat_endpoint_efforts(model: Optional[str], base_url: Optional[str]) -> tuple[str, ...]:
@@ -357,9 +385,10 @@ def chat_endpoint_efforts(model: Optional[str], base_url: Optional[str]) -> tupl
 def route_effort_overrides(
     provider: Optional[str], model: Optional[str], base_url: Optional[str] = None,
 ) -> Optional[dict[str, str]]:
-    """The route's own answer for a level it lacks, consulted before the nearest weaker level: a
-    managed local model whose catalog entry names one. None for every other route."""
+    """Model-specific overrides below explicit declarations, before the nearest weaker level."""
     from hermes_cli.local_runtime.capabilities import managed_reasoning_effort_overrides
+    if v41_template(provider, model, base_url) and not explicit_route_efforts(provider, model, base_url):
+        return V41_OVERRIDES
     return managed_reasoning_effort_overrides(provider or "", base_url or "", model or "")
 
 
@@ -372,22 +401,40 @@ def route_effort(
                         route_effort_overrides(provider, model, base_url))
 
 
-# The accepted-level list llama-server's chat-template check names ('reasoning_effort "medium" is
-# not supported by the chat template, supported levels: low, high, xhigh', #164122): the levels the
-# template renders distinctly. Closed-set enum wordings ("must be one of") keep the route default.
-_REJECTION_LEVEL_LIST_RE = re.compile(r"\bsupported levels?\s*:\s*([\w ,-]+)")  # never "unsupported levels:"
-# vLLM's structured form: the error body carries ``"supported": ["none", "low", ...]`` (#165192). Only a
-# quoted key (escaped when the body is nested in a message string): prose such as "values not
-# supported: ['max']" names the REFUSED levels.
-_REJECTION_SUPPORTED_FIELD_RE = re.compile(r"""\\?['"]supported\\?['"]\s*:\s*\[([^\]]*)\]""")
+# Only parse a positive enum, not "unsupported levels" or "not supported: [...]".
+# Stop at the first non-list boundary, so conditions and integer budgets never become levels.
+_ENUM_START = re.compile(
+    r"""\b(?:supported|allowed)\s+(?:levels?|values?)(?:\s+are)?\s*[:=]|"""
+    r"""['"](?:supported|allowed|enum|allowed_values)['"]\s*:\s*(?=\[)|"""
+    r"""\b(?:must be(?: one of)?|expected one of|enum|allowed)\s*:?\s*(?=[\[('"\w])"""
+)
+_ENUM_ITEM = re.compile(r"""\s*(?:(?:or|and)\s+)?['"]?([\w-]+)['"]?\s*""")
+_ENUM_SEPARATOR = re.compile(r"(?:[,|]|(?:or|and)\s+)")
 
 
 def rejection_listed_efforts(error_msg: str) -> tuple[str, ...]:
-    """Ladder levels a reasoning-level rejection lists as accepted (message order); empty if none."""
-    text = (error_msg or "").lower()
-    match = _REJECTION_LEVEL_LIST_RE.search(text) or _REJECTION_SUPPORTED_FIELD_RE.search(text)
-    words = re.findall(r"[\w-]+", match.group(1)) if match else ()  # whole tokens: no "low" from "low-latency"
-    return tuple(dict.fromkeys(w for w in words if w in EFFORT_LADDER))
+    """Read only whole canonical names in a bounded, contiguous list of allowed levels."""
+    text = (error_msg or "")[:4096].lower().replace("\\", "")
+    for prefix in _ENUM_START.finditer(text):
+        rest = text[prefix.end():].lstrip(" [(\t")
+        levels = []
+        for _ in range(16):
+            item = _ENUM_ITEM.match(rest)
+            if not item:
+                break
+            word = item[1]
+            if word in EFFORT_LADDER:
+                levels.append(word)
+            elif word not in {"off", "low-latency"}:
+                break
+            rest = rest[item.end():]
+            sep = _ENUM_SEPARATOR.match(rest)
+            if not sep:
+                break
+            rest = rest[sep.end():]
+        if levels and not rest.startswith(("when ", "if ", "unless ")):
+            return tuple(dict.fromkeys(levels))
+    return ()
 
 
 def clamp_config_to_levels(cfg: Optional[dict], levels: Optional[Sequence[str]]) -> Optional[dict]:
@@ -417,7 +464,7 @@ def session_effort_wire(
     base_url: Optional[str] = None,
 ) -> str:
     """``session.info.reasoning_effort_wire``: the level the route sends for the session's effort.
-    An unset effort is the provider profile's default (``unset_reasoning_default``; custom: medium);
+    An unset effort is the provider profile's default (``unset_reasoning_default``);
     it reports only a real clamp of that default (a model declaring only low/high sends ``low``), so
     the pill never claims Medium for it. Unset and verbatim stays ``""``, and Thinking off sends none."""
     if effort == "none":
@@ -487,9 +534,16 @@ def clamp_reasoning_config(
     return {**reasoning_config, "effort": clamped} if clamped != effort else reasoning_config
 
 
-def clamp_chat_reasoning(reasoning_config: Optional[dict], model: Optional[str], base_url: Optional[str]) -> Optional[dict]:
+def clamp_chat_reasoning(reasoning_config: Optional[dict], model: Optional[str], base_url: Optional[str],
+                         provider: Optional[str] = "custom") -> Optional[dict]:
     """``reasoning_config`` as an OpenAI-compatible chat request to ``base_url`` may carry it for
     ``model``: the entry clamp of the main transport and of auxiliary calls."""
+    if not reasoning_config:
+        return reasoning_config
+    # Registered Chat providers keep their own ladders even for the same model slug.
+    if v41_template("custom", model, base_url) and not custom_endpoint(provider, base_url):
+        return clamp_reasoning_config(reasoning_config, explicit_route_efforts(provider, model, base_url)
+                                      or OPENAI_COMPAT_WIRE_EFFORTS)
     return clamp_reasoning_config(reasoning_config, chat_endpoint_efforts(model, base_url),
                                   route_effort_overrides("custom", model, base_url))
 

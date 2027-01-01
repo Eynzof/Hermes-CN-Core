@@ -1,17 +1,4 @@
-"""Per-model ``reasoning_efforts`` for custom providers (#164122).
-
-A custom endpoint whose chat template accepts only a subset of the OpenAI-compatible
-effort levels (for example a llama.cpp Qwen template with ``low/high/xhigh`` and no
-``medium``) must not receive the profile default ``medium``: every turn would 400.
-The user declares the exact vocabulary per model in config.yaml, and both the entry
-clamp and the custom profile's wire emission honour it.
-
-Contract under test (behavior only — no source inspection):
-  (a) a declared list without ``medium`` → the wired level is in the list and never
-      ``medium`` (``medium`` clamps to the nearest weaker declared level);
-  (b) no declaration → ``medium`` continues to go out (non-regression).
-"""
-
+"""A per-model vocabulary constrains explicit effort without selecting a default."""
 from __future__ import annotations
 
 import os
@@ -64,17 +51,14 @@ UNDECLARED = "        context_length: 32768\n"
 
 
 def test_declared_levels_never_send_medium(tmp_path):
-    """The unset default ``medium`` clamps onto the declared template levels."""
-    sent = _wired_effort(tmp_path, DECLARED_WITHOUT_MEDIUM)
-    assert sent in {"none", "low", "high", "xhigh"}, sent
-    assert sent != "medium", sent
-    # Nearest weaker level: the 400-producing default becomes the template's floor.
-    assert sent == "low", sent
+    assert _wired_effort(tmp_path, DECLARED_WITHOUT_MEDIUM) is None
+    medium = {"enabled": True, "effort": "medium"}
+    assert _wired_effort(tmp_path, DECLARED_WITHOUT_MEDIUM, medium) == "low"
 
 
-def test_no_declaration_keeps_the_medium_default(tmp_path):
-    """Without a per-model declaration the current wire behavior is untouched."""
-    assert _wired_effort(tmp_path, UNDECLARED) == "medium"
+def test_no_declaration_preserves_explicit_medium_only(tmp_path):
+    assert _wired_effort(tmp_path, UNDECLARED) is None
+    assert _wired_effort(tmp_path, UNDECLARED, {"effort": "medium"}) == "medium"
 
 
 def test_thinking_off_stays_off_when_the_declaration_omits_none(tmp_path):
@@ -109,13 +93,12 @@ def test_responses_reads_the_declaration_of_the_endpoint_it_calls(tmp_path):
         assert _resolve_reasoning(MODEL, params) == (wired, True), base_url
 
 
-def test_session_reports_the_clamped_default_it_sends(tmp_path):
-    """An unset effort goes out as the clamped default, so session info must say so: otherwise the
-    Desktop pill reads "Med" while ``low`` is sent. Unset on a verbatim route stays unannotated."""
+def test_session_reports_only_explicit_effort(tmp_path):
     from gateway.session_local import effort_fields
 
     _write_config(tmp_path, DECLARED_WITHOUT_MEDIUM)
-    assert effort_fields(None, "", MODEL, "custom", BASE_URL)["reasoning_effort_wire"] == "low"
+    assert effort_fields(None, "", MODEL, "custom", BASE_URL)["reasoning_effort_wire"] == ""
+    assert effort_fields({"effort": "medium"}, "", MODEL, "custom", BASE_URL)["reasoning_effort_wire"] == "low"
     # A profile whose unset default is a declared level (TokenHub: high) sends it verbatim: no clamp to report.
     assert effort_fields(None, "", MODEL, "tencent-tokenhub", BASE_URL)["reasoning_effort_wire"] == ""
     _write_config(tmp_path, UNDECLARED)

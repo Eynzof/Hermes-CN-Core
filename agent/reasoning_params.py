@@ -50,10 +50,9 @@ def _cached_probe(agent, cache_attr: str, probe, unknown, definitive):
 def unset_reasoning_default(agent) -> dict | None:
     """Reasoning config for a main-loop request whose ``agent.reasoning_effort`` is unset.
 
-    Asks the active provider profile (``ProviderProfile.default_reasoning_config``; the custom /
-    OpenAI-compatible profile answers medium) so a route's own default never silently applies —
-    kimi-k3 behind a relay defaults to ``max``, 3x the reasoning tokens of medium. Resolved at
-    request time, so ``/model`` and fallback activation re-evaluate it. None keeps the field off
+    Ask only for an explicit provider default. Unknown custom endpoints inherit their
+    own default. Resolved at request time, so switching models re-evaluates it.
+    None keeps the field off
     the wire: a non chat-completions transport, a profile without a default (those decide inside
     ``build_api_kwargs_extras``), a model the catalog / ``model_overrides`` mark
     ``supports_reasoning: false``, or a local Ollama model whose ``/api/show`` lacks ``thinking``.

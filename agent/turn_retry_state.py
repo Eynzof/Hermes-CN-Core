@@ -1,9 +1,13 @@
 """Per-attempt recovery bookkeeping (``TurnRetryState``) for the conversation turn loop.
-Dependency-free so it imports without a cycle."""
+A fresh state is allocated for every logical provider call."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent.reasoning.recovery import Recovery
 
 
 @dataclass
@@ -38,9 +42,8 @@ class TurnRetryState:
     image_shrink_retry_attempted: bool = False
     multimodal_tool_content_retry_attempted: bool = False
     reasoning_mandatory_retry_visit: int | None = None
-    # The rung's retry went out at a level the route's 400 listed; and the drop after that was refused too.
-    reasoning_clamp_visit: int | None = None
-    reasoning_clamp_drop_visit: int | None = None
+    reasoning: Recovery | None = None
+    reasoning_visit: int | None = None
     oauth_1m_beta_retry_attempted: bool = False
     llama_cpp_grammar_retry_attempted: bool = False
 

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 from agent.credential_auth_recovery import end_auth_episodes
 from agent.error_classifier import FailoverReason
 from agent.prompt_cache_lifecycle import start_prompt_cache_warming
+from agent.reasoning.turn import completed
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
@@ -233,6 +234,8 @@ def check_api_response(
     from agent import relay_llm
 
     relay_llm.complete_logical_call(api_request_id, outcome="success")
+    if not response_invalid:
+        completed(agent, _retry, response, finish_reason)
     agent._touch_activity(f"API call #{api_call_count} completed")
     return _verdict("break")
 

@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
+from agent.reasoning.turn import preview
 from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming, start_in_flight_prompt_cache_warming
 from hermes_cli.observability.shared_metrics_efficiency import observe_request_prefix, observe_request_tools
 from utils import env_var_enabled
@@ -187,7 +188,7 @@ def build_api_request(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, messages: Any, original_user_message: Any, approx_tokens: Any,
     total_chars: Any, retry_count: Any, api_call_count: Any, api_request_id: Any,
-    api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    api_start_time: Any, effective_task_id: Any, turn_id: Any, _retry: Any = None,
 ) -> ApiRequestBuild:
     """Assemble the attempt's request in the original order (every mutation happens BEFORE
     middleware/hooks/debug dumps observe the payload)."""
@@ -198,9 +199,11 @@ def build_api_request(
         tools_for_api=tools_for_api, system_message=system_message, api_call_count=api_call_count,
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
-    # The request about to go out keeps its own prefix warm while its reply generates.
-    start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
-    api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
+    # Observers see the expected wire. Execution middleware still gets the original body so
+    # its final overrides can select a different cache entry before dispatch.
+    api_kwargs = preview(agent, _retry, built.api_kwargs)
+    start_in_flight_prompt_cache_warming(agent, api_kwargs)
+    api_messages, _moa_prepared_request = built.api_messages, built._moa_prepared_request
     observe_request_prefix(agent, api_kwargs)
     _fire_pre_api_request_hook(
         agent, api_kwargs, api_messages, built._llm_middleware_trace, messages=messages,

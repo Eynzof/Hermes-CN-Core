@@ -4051,3 +4051,18 @@ commands:
   platforms_messaging_only: "`/platforms {action}` 作用于运行中网关的适配器：请从消息聊天中发送。"
   backup_usage: "用法: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — Hermes 配置/状态快照\n/backup export [profile] [-o output.tar.gz] — 将配置档导出为可分享的归档\n/backup import <archive.tar.gz> [--name <name>] — 将分享的配置档归档导入为新配置档"
   reload_usage: "用法: /reload <mcp|skills>\n/reload mcp — 从配置重新加载 MCP 服务器\n/reload skills — 重新扫描 ~/.hermes/skills/ 以发现新安装或已移除的技能"
+
+reasoning_adjustment:
+  changed: "当前模型不支持「{requested}」，已自动改用「{applied}」。"
+  auto: "当前模型已改用「{applied}」思考深度。"
+  floor: "当前模型无法关闭思考，已使用最低档。"
+  omitted: "当前模型不支持指定思考深度，已使用模型默认设置。"
+  exhausted: "当前模型不接受此思考设置。请调整思考深度，或切换模型。"
+  none: "关闭"
+  minimal: "最小"
+  low: "低"
+  medium: "中"
+  high: "高"
+  xhigh: "极高"
+  max: "最大"
+  ultra: "超高"

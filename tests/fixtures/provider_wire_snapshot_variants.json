@@ -3320,7 +3320,6 @@
     }
    ],
    "model": "my-local-model",
-   "reasoning_effort": "medium",
    "timeout": 1800.0,
    "tools": [
     {

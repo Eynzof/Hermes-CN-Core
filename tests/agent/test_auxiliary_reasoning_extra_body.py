@@ -8,7 +8,6 @@ import openai
 import pytest
 
 import agent.auxiliary_client as aux
-from agent.auxiliary_reasoning_floor import _FLOORED_ROUTES
 from agent.title_generator import _TITLE_RESPONSE_FORMAT
 
 
@@ -123,8 +122,7 @@ def test_disabled_caller_drops_extra_body_reasoning_effort_on_custom_profile(mon
 
 
 def test_floored_custom_route_still_drops_caller_extra_body_reasoning(monkeypatch):
-    key = ("127.0.0.1:8080", "my-floored-model")
-    monkeypatch.setattr("agent.auxiliary_reasoning_floor._FLOORED_ROUTES", set(_FLOORED_ROUTES) | {key})
+    monkeypatch.setattr("agent.auxiliary_reasoning_floor._catalog_marks_mandatory", lambda *args: True)
 
     kwargs = aux._build_call_kwargs(
         provider="custom",

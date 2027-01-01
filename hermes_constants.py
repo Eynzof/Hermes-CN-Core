@@ -1640,7 +1640,7 @@ def resolve_reasoning_config(cfg: dict | None, model: str = "") -> dict | None:
     result = parse_reasoning_effort(effort)
     if effort and str(effort).strip() and result is None:
         import logging
-        logging.getLogger(__name__).warning("Unknown reasoning_effort '%s', using default (medium)", effort)
+        logging.getLogger(__name__).warning("Unknown reasoning_effort '%s', leaving effort unset", effort)
     return result
 
 

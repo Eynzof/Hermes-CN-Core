@@ -1,11 +1,4 @@
-"""An unset ``agent.reasoning_effort`` resolves to ``medium`` on custom / OpenAI-compatible routes.
-
-The Nous, OpenRouter and AI Gateway profiles already fill medium when no effort is configured; the
-custom profile (``providers.<name>`` blocks, ``--provider custom``) omitted the field, so the
-endpoint's own default applied — for kimi-k3 that is ``max``: 3x the reasoning tokens and ~3x the
-latency of medium. The default is decided at request time in ``_reasoning_config_for_wire`` so the
-rejection ladder sees exactly what went out, and it never overrides an explicit effort.
-"""
+"""An unknown custom endpoint chooses its default. Explicit overrides remain authoritative."""
 from unittest.mock import patch
 
 import pytest
@@ -59,9 +52,9 @@ def _custom_wire_field(reasoning_config):
 
 @pytest.mark.parametrize(
     "configured, expected_wire",
-    [(None, "medium"), ({"enabled": True, "effort": "low"}, "low"), ({"enabled": False}, "none")],
+    [(None, None), ({"enabled": True, "effort": "medium"}, "medium"), ({"enabled": True, "effort": "low"}, "low"), ({"enabled": False}, "none")],
 )
-def test_unset_effort_goes_out_as_medium_and_explicit_efforts_are_untouched(configured, expected_wire):
+def test_unset_effort_is_omitted_and_explicit_efforts_are_untouched(configured, expected_wire):
     agent = _Agent(configured)
     with patch("agent.models_dev.get_model_capabilities", return_value=None):
         sent = _wire_reasoning_config(agent)

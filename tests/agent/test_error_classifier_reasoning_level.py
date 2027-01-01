@@ -1,9 +1,6 @@
 """A 400 that names the reasoning field and refuses its *value* against a closed level set.
 
-The classifier routes it to ``reasoning_mandatory`` (not the ``format_error`` abort), and the
-main-loop rung reacts to what was actually sent: a disable steps up to the floor, an enabled level
-the route does not offer (the custom profile's unset default ``medium`` against "off, low, high, or
-max") is dropped for the session so the route default applies.
+The main loop maps once to an allowed level, or omits if the listed value itself was refused.
 """
 import pytest
 
@@ -49,10 +46,10 @@ def test_other_enum_wording_keeps_its_classification(body):
     assert result.reason != FailoverReason.reasoning_mandatory
 
 
-@pytest.mark.parametrize("body", [_OFF_LOW_HIGH_MAX_400, _GROQ_400])
-def test_rejected_enabled_level_retries_with_the_route_default(body):
+@pytest.mark.parametrize("body, expected", [(_OFF_LOW_HIGH_MAX_400, "low"), (_GROQ_400, None)])
+def test_rejected_enabled_level_uses_a_distinct_listed_value_or_omits(body, expected):
     agent = _WireAgent({"enabled": True, "effort": "medium"})
-    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "medium"}  # the request that 400ed
+    assert _wire_reasoning_config(agent)["effort"] == "medium"
     _recover(agent, body)
-    assert _wire_reasoning_config(agent) is None, "retry must not resend reasoning_effort=medium"
-    assert any("rejects reasoning effort medium" in n for n in agent.notices)
+    assert (_wire_reasoning_config(agent) or {}).get("effort") == expected
+    assert not agent.notices

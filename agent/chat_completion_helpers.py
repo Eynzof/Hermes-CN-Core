@@ -39,7 +39,6 @@ from agent.status_output import emit_provider_status as _emit_provider_status, u
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.opencode_affinity import is_commandcode_target, merge_session_affinity_headers
-from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
@@ -1290,53 +1289,14 @@ def _consume_ephemeral_reasoning_off(agent) -> bool:
 
 
 def _reasoning_config_for_wire(agent):
-    """``agent.reasoning_config`` with the one-shot reasoning-off override applied.
+    """Resolve the original intent. A verified repair is applied after transport defaults."""
+    from agent.reasoning_params import unset_reasoning_default
 
-    Once the route has answered a disable with "reasoning is mandatory"
-    (``agent._reasoning_disable_rejected``), every disable — configured or
-    the one-shot continuation override — is dropped until the route
-    changes: the request goes out without a reasoning config and the route
-    applies its own default.
-    """
     cfg = agent.reasoning_config
-    ephemeral_off = _consume_ephemeral_reasoning_off(agent)
-    if getattr(agent, "_reasoning_effort_rejected", False):
-        # The route rejected the configured LEVEL itself (#100536: ``reasoning.effort: max``). Omit the
-        # reasoning fields until the route changes (route default), as the auxiliary ladder does.
-        agent._wire_reasoning_config = None
-        return None
-    if cfg is None:
-        # Unset effort: the profile's default (custom: medium), recorded below as what went out.
-        from agent.reasoning_params import unset_reasoning_default
-        cfg = unset_reasoning_default(agent)
-    cfg = clamp_config_to_levels(cfg, getattr(agent, "_reasoning_effort_levels", None))  # #164122
-    if getattr(agent, "_reasoning_disable_rejected", False):
-        # The route rejects disables. Resend exactly what the session has
-        # been sending — the user's own config — so the retry lands on the
-        # same provider cache key as every prior request. Only a config that
-        # is itself a disable changes, and that session has never sent
-        # anything else, so nothing warm is lost: a route that said the
-        # disable is *mandatory-on* gets the floor effort (closest to what
-        # the user asked for); a relay that does not know the field gets
-        # nothing (route default).
-        if isinstance(cfg, dict) and (
-            cfg.get("enabled") is False or cfg.get("effort") == "none"
-        ):
-            if getattr(agent, "_reasoning_floor_required", False):
-                from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT
-                floored = {**cfg, "enabled": True, "effort": REASONING_FLOOR_EFFORT}
-                agent._wire_reasoning_config = floored
-                return floored
-            agent._wire_reasoning_config = None
-            return None
-        agent._wire_reasoning_config = cfg
-        return cfg
-    if ephemeral_off:
+    if _consume_ephemeral_reasoning_off(agent):
         cfg = {**(cfg or {}), "enabled": False, "effort": "none"}
-    # What actually went out: the reasoning-rejection rung reads it to tell a rejected
-    # disable (drop the disable) from a rejected level (drop the reasoning fields).
     agent._wire_reasoning_config = cfg
-    return cfg
+    return cfg if cfg is not None else unset_reasoning_default(agent)
 
 
 def _alias_tool_search_bridge_for_xai(agent, transport, tools_for_api):
@@ -2920,6 +2880,8 @@ class _StreamingCall(StreamingWaitMonitor):
             # the in-flight tool call (retry policy must not see a partial text response).
             if getattr(delta, "tool_calls", None):
                 self.provider_tool_in_flight["yes"] = True
+            if any(getattr(delta, name, None) for name in ("content", "reasoning_content", "reasoning", "tool_calls")):
+                self._fire_first_delta()
             # Marker-only finish chunk (no writable delta) always passes: the fence only stops
             # MORE text; fending the completion signal would mislabel a clean end as a drop.
             if getattr(choice, "finish_reason", None) and not any(

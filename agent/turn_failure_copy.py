@@ -604,6 +604,8 @@ def nonretryable_copy(
         from agent.error_surface import auth_kind
 
         template = _AUTH_COPY[auth_kind(str(provider or ""), agent)]
+    elif classified.reason == FailoverReason.reasoning_mandatory:
+        return t("reasoning_adjustment.exhausted")
     elif classified.reason == FailoverReason.model_not_found:
         desktop = getattr(agent, "platform", None) == "desktop"
         key = "gateway.errors.model_not_found_desktop" if desktop else "gateway.errors.model_not_found"

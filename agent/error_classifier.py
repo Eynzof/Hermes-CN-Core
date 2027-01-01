@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
+from agent.reasoning.rejections import rejection
 from agent.retry_utils import reset_delay_from_message
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,7 @@ class FailoverReason(enum.Enum):
     role_alternation = "role_alternation"  # Strict chat template rejected adjacent same-role messages — merge them for this destination and retry
     invalid_encrypted_content = "invalid_encrypted_content"  # Responses replay blob rejected — strip replay state and retry
     multimodal_tool_content_unsupported = "multimodal_tool_content_unsupported"  # Provider rejected list-type content in tool messages (e.g. Xiaomi MiMo) — downgrade to text and retry
-    reasoning_mandatory = "reasoning_mandatory"  # Route rejects reasoning: {enabled: false} — send the disable no more on this route and retry
+    reasoning_mandatory = "reasoning_mandatory"  # Reasoning control or value rejected. Check what the request actually sent.
     reasoning_configuration = "reasoning_configuration"  # Workspace refused the effort; requires a configuration change
 
     # Provider-specific
@@ -649,9 +650,6 @@ _V_ROLE_ALTERNATION = _v(_R.role_alternation, **_ABORT_FALLBACK)
 # other provider can fix that output, so falling back only replays the same broken turn 4-5 times
 # (20-60s per occurrence, #12770). Abort this call; the loop's argument repair handles the retry.
 _V_MALFORMED_TOOL_ARGS = _v(_R.format_error, retryable=False, should_fallback=False)
-# A reasoning-mandatory route answering ``reasoning: {enabled: false}`` (Nous Portal + OpenRouter wording).
-_REASONING_MANDATORY_PATTERN = "reasoning is mandatory"
-
 # Generic markers a provider 400 puts next to the offending parameter name. Bedrock Converse
 # rejects sampling params for reasoning-first models with the contraction ("This model doesn't
 # support the temperature field", xAI Grok) and inference-profile Claude with "`temperature` is
@@ -668,42 +666,6 @@ UNSUPPORTED_PARAM_MARKERS = (
     "invalid option: expected one of",
 )
 
-# Reasoning wire-field names (the profile reasoning controls minus ``verbosity``), longest first.
-# Standalone only: never a model-id segment ("The model kimi-k2-thinking is not supported when
-# using this account" is route gating for the provider-fallback rung) nor the adjective in
-# "... not supported with reasoning models".
-_REASONING_FIELD_TOKEN = re.compile(
-    r"(?<![\w\-/])(?:reasoning_effort|thinking_config|thinking_budget|enable_thinking|thinkingconfig"
-    r"|thinkingbudget|reasoning|thinking|think)(?![\w\-/])(?!\s+models?\b)"
-)
-
-# Structured rejection of a reasoning field, read from the stringified body: OpenAI-style
-# ``param`` naming a reasoning field (``reasoning_effort`` on chat, ``reasoning.effort`` on
-# Responses) or an ``invalid_reasoning_effort`` code. Custom Responses relays send this with NO
-# message at all (#100536), so no wording rule can match it — and without a match the message-less
-# 400 fell through to the generic large-session overflow heuristic and started compression.
-_REASONING_PARAM_REJECTION = re.compile(
-    r"""['"]param['"]\s*:\s*['"](?:reasoning(?:[._]effort)?|thinking(?:_config|_budget)?|enable_thinking)['"]"""
-    r"""|invalid_reasoning_effort"""
-)
-
-
-_REASONING_REQUIRED_MARKERS = (
-    "mandatory", "cannot be disabled", "can't be disabled", "must be enabled", "is required",
-    "always enabled", "cannot be turned off",
-)
-
-# Same rejection, wording by *value*: an endpoint that publishes a closed level set refuses the
-# thinking-OFF encoding because ``none`` is not in it — "'reasoning_effort' must be one of:
-# 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'" (Alibaba token-plan / DashScope
-# routes, code ``invalid_parameter_error``). The field is understood and has to stay on the wire;
-# only the disabled level is invalid, so the floor step-up (the weakest accepted level) is the
-# right recovery. Neither the strip rung nor its "unsupported" wording matches this message, so
-# without these markers the title lane fails outright instead of retrying at the floor.
-_REASONING_LEVEL_REJECTION_MARKERS = ("must be one of", "invalid value for")
-_REASONING_CONFLICT_MARKERS = ("conflicting values", "both provided", "mutually exclusive", "cannot be used together")
-
-
 def is_workspace_reasoning_rejection(error_msg: str) -> bool:
     """The workspace refuses the requested effort; changing credentials cannot repair it."""
     msg = (error_msg or "").lower()
@@ -712,65 +674,18 @@ def is_workspace_reasoning_rejection(error_msg: str) -> bool:
 
 
 def is_reasoning_level_rejection(error_msg: str) -> bool:
-    """Provider 400 rejecting the *value* of a reasoning wire control against the endpoint's closed
-    level set ("'reasoning_effort' must be one of: 'minimal', 'low', …", Alibaba token-plan /
-    DashScope routes, code ``invalid_parameter_error``). The reasoning-field token must be present
-    next to the wording — a 400 enum complaint about some other field is not this class. The field is
-    understood and has to stay on the wire; only the disabled level ("none") is invalid, so the
-    recovery is the floor step-up in the auxiliary ladder and the disable-drop in the main loop, not
-    the strip rung and not an abort to the fallback chain."""
-    msg = (error_msg or "").lower()
-    token = _REASONING_FIELD_TOKEN.search(msg)
-    if token is None:
-        return False
-    near = msg[max(0, token.start() - 48):token.end() + 96]
-    return any(m in near for m in _REASONING_LEVEL_REJECTION_MARKERS)
+    fact = rejection({}, error_msg)
+    return bool(fact and fact.levels)
 
 
 def is_reasoning_required_rejection(error_msg: str) -> bool:
-    """Provider 400 saying the model's reasoning cannot be switched OFF ("Reasoning is mandatory for
-    this endpoint and cannot be disabled", the Nous Portal on gpt-6-astra) — or refusing the OFF
-    *level* because the endpoint's closed set starts at ``minimal``
-    (``is_reasoning_level_rejection``). The opposite of ``is_reasoning_field_rejection``: the field is
-    understood, the *disable* is refused, so the right reaction is to step the effort up to the
-    lowest level rather than drop the field (a dropped field also works, but tells the caller nothing
-    about the next call)."""
-    msg = (error_msg or "").lower()
-    token = _REASONING_FIELD_TOKEN.search(msg)
-    if token is None:
-        return False
-    near = msg[max(0, token.start() - 48):token.end() + 96]
-    return any(m in near for m in _REASONING_REQUIRED_MARKERS) or is_reasoning_level_rejection(msg)
+    fact = rejection({}, error_msg)
+    return bool(fact and (fact.required or (fact.levels and "none" not in fact.levels)))
 
 
 def is_reasoning_field_rejection(error_msg: str) -> bool:
-    """Provider 400 rejecting a reasoning wire control by name (``reasoning_effort``, ``reasoning``,
-    ``thinking``/``think``): the field token plus either a generic unsupported marker ("Unrecognized
-    request argument supplied: reasoning_effort", #112781) or a standalone "unsupported" next to the
-    field in either word order ("unsupported reasoning_effort"; "reasoning_effort 'none' unsupported;
-    use minimal|low|medium|high|xhigh", #114460). The route default is the right answer for such a
-    model, so both the main loop and the auxiliary ladder retry once without the disable. A body
-    whose structured ``param``/code names the reasoning field (``'param': 'reasoning.effort'``,
-    ``invalid_reasoning_effort``, #100536) is a rejection whatever the message says — even none.
-
-    Known trade-off: a 400 about a thinking *state* ("Function calling is not supported when
-    thinking is enabled") also matches — the marker sits right next to the token, so no proximity
-    rule separates it from the forward wordings. Cost is one dropped-disable retry before the
-    spent path takes the fallback chain; the auxiliary ladder already treated it this way."""
-    msg = (error_msg or "").lower()
-    if _REASONING_PARAM_REJECTION.search(msg):
-        return True
-    token = _REASONING_FIELD_TOKEN.search(msg)
-    if token is None:
-        return False
-    near = msg[max(0, token.start() - 32):token.end() + 32]
-    if "unsupported" in near or any(m in msg for m in UNSUPPORTED_PARAM_MARKERS):
-        return True
-    return any(
-        m in msg[max(0, match.start() - 64):match.end() + 96]
-        for match in _REASONING_FIELD_TOKEN.finditer(msg)
-        for m in _REASONING_CONFLICT_MARKERS
-    )
+    fact = rejection({}, error_msg)
+    return bool(fact and fact.field != "verbosity" and not fact.required and (not fact.levels or fact.structured))
 
 
 def _billing_hints(error_msg: str) -> Verdict:
@@ -1567,18 +1482,13 @@ def _classify_400(c: _Ctx) -> Verdict:
         "conflicting authenticated continuation identities" in msg
     ):
         return _V_INVALID_ENCRYPTED
-    # Route rejecting a reasoning disable: a reasoning-mandatory route (GLM-5.3 on Nous Portal /
-    # OpenRouter), a chat-only relay that does not accept ``reasoning_effort: none`` at all
-    # (#114460), or an endpoint whose closed level set starts above the disable ("must be one of:
-    # 'minimal', …" — Alibaba token-plan). Deterministic for the request shape, but the only bad
-    # value is the disable — the loop drops it (or, when the disable is refused rather than the
-    # field, steps the effort up to the floor) and retries once. Must precede request-validation,
-    # which would abort as format_error.
+    # Workspace gates cannot be fixed by changing request parameters. A field rejection
+    # carries the validation facts into the bounded recovery loop before format_error.
     if is_workspace_reasoning_rejection(c.code) or is_workspace_reasoning_rejection(msg):
         return _V_REASONING_CONFIGURATION
-    if (_REASONING_MANDATORY_PATTERN in msg or is_reasoning_field_rejection(msg)
-            or is_reasoning_level_rejection(msg)):
-        return _V_REASONING_MANDATORY
+    if c.status_code == 400 and (fact := rejection(c.body, str(c.error))):
+        if fact.field != "verbosity" or (c.provider_slug == "openrouter" and "claude" in (c.model or "").lower()):
+            return {**_V_REASONING_MANDATORY, "error_context": {"reasoning_rejection": fact}}
     # 400 blaming a field this route never sent (Codex OAuth injects then rejects
     # prompt_cache_retention ~20% of the time): transient, retry identical request.
     if _is_server_injected_param_rejection(msg, c.provider_slug):

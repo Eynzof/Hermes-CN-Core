@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 from agent.error_classifier import FailoverReason
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
+from agent.reasoning.turn import mark_delivery, prepare
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.turn_failure_copy import site_copy, stamp_failure
 
@@ -39,6 +40,7 @@ class ApiCallVerdict:
 
     action: str
     response: Any
+    api_kwargs: Any
     thinking_spinner: Any
     interrupted: Any
 
@@ -80,17 +82,19 @@ def perform_api_call(
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
-            action=action, response=response, thinking_spinner=thinking_spinner,
+            action=action, response=response, api_kwargs=api_kwargs, thinking_spinner=thinking_spinner,
             interrupted=interrupted,
         )
 
     def _stop_spinner():
         nonlocal thinking_spinner
+        mark_delivery(_retry)
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):
+        nonlocal api_kwargs
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
 
@@ -98,6 +102,9 @@ def perform_api_call(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
+        projected = prepare(agent, _retry, next_api_kwargs)
+        if projected is not next_api_kwargs:
+            api_kwargs = next_api_kwargs = projected
         if _use_streaming:
             return agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner

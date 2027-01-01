@@ -49,7 +49,8 @@ def classify_attempt(error: Exception, provider: Optional[str], client: Any = No
     import httpx  # late: this module sits on the bootstrap/conftest import chain, which has no httpx
 
     url, key = getattr(client, "base_url", None), getattr(client, "api_key", None)
-    if is_cancellation(error):  # a cancelled task: no retry, no other provider
+    if is_cancellation(error) or getattr(error, "_reasoning_delivered", False):
+        # A cancelled task or a partial stream must not be replayed on any provider.
         return ClassifiedError(_R.unknown, provider=slug, retryable=False, message=str(error),
                                error_context={"interrupted": True})
     return classify_api_error(
@@ -114,6 +115,6 @@ def ladder_accepts(failure: Failure, *, rung_spent: bool = False) -> bool:
 def stream_negotiation_reraises(verdict: ClassifiedError) -> bool:
     """A failed stream negotiation that is the provider's answer (or a certificate no stream flag repairs):
     re-raised, not re-sent non-streaming."""
-    return (verdict.reason in _PROVIDER_REFUSALS or verdict.reason is _R.ssl_cert_verification
+    return (verdict.reason in _PROVIDER_REFUSALS or verdict.reason in {_R.ssl_cert_verification, _R.reasoning_mandatory}
             or verdict.status_code == 429 or benches_provider(verdict) or "welcome_refusal" in verdict.error_context
             or resend_cannot_help(verdict))

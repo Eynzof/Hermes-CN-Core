@@ -83,10 +83,13 @@ def _split_path_input(raw: str) -> tuple[str, str]:
     return raw[:pos].replace('\\ ', ' '), raw[pos:].strip()
 
 
-def _resolve_attachment_path(raw_path: str) -> Path | None:
+def _resolve_attachment_path(
+    raw_path: str, *, cwd: Path | None = None, allow_directory: bool = False,
+) -> Path | None:
     """Resolve a user-supplied attachment path (quotes, ``~``, env vars, ``file://``; relative to TERMINAL_CWD).
 
-    Returns ``None`` unless it resolves to an existing file.
+    Classic CLI drops require a file. The gateway may also reference an exact directory
+    relative to the requesting session's workspace.
     """
     token = str(raw_path or "").strip()
     if not token:
@@ -117,9 +120,13 @@ def _resolve_attachment_path(raw_path: str) -> Path | None:
         normalized = expanded.replace("\\", "/")
         if len(normalized) >= 3 and normalized[1] == ":" and normalized[2] == "/" and normalized[0].isalpha():
             expanded = f"/mnt/{normalized[0].lower()}/{normalized[3:]}"
+    if allow_directory:
+        from agent.file_safety import is_nt_namespace_path
+        if is_nt_namespace_path(expanded):
+            raise ValueError("invalid attachment path")
     path = Path(expanded)
     if not path.is_absolute():
-        base_dir = Path(os.getenv("TERMINAL_CWD", os.getcwd()))
+        base_dir = cwd or Path(os.getenv("TERMINAL_CWD", os.getcwd()))
         path = base_dir / path
 
     try:
@@ -130,7 +137,7 @@ def _resolve_attachment_path(raw_path: str) -> Path | None:
     # ENAMETOOLONG for a pasted `/goal <long prose>` that passed the `/` prefilter
     # would otherwise reach process_loop and silently lose the input.
     try:
-        if not resolved.exists() or not resolved.is_file():
+        if not (resolved.is_file() or (allow_directory and resolved.is_dir())):
             return None
     except OSError:
         return None

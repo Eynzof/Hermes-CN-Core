@@ -273,10 +273,8 @@ class Shell:
         )
 
     def native_read_enabled(self) -> bool:
-        """Whether ``read_file`` and ``search_files`` may bypass the shell: only POSIX + a backend whose
-        files are the host's (``uses_host_filesystem``: the file is on this host, path already native;
-        Windows keeps the shell path since the file tools hold Git-Bash-style paths there).
-        ``HERMES_NATIVE_FILE_READ=0`` turns the fast path off."""
+        """Allow direct reads and searches on host files, including local Windows.
+        HERMES_NATIVE_FILE_READ=0 disables this path."""
         flag = os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower()
         if flag in ("0", "false", "no", "off"):
             return False
@@ -296,7 +294,7 @@ class Shell:
     def session_cwd_usable(self) -> tuple[str, bool]:
         """The session's working directory, and whether a child can be started in it: it exists
         and is enterable. A removed worktree or an ``rm -rf`` of the cwd leaves it remembered."""
-        cwd = self.cwd
+        cwd = _msys_to_windows_path(self.cwd) if _IS_WINDOWS else self.cwd
         return cwd, _cwd_usable(cwd)
 
     def lookup_cwd(self) -> Optional[str]:

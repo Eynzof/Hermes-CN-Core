@@ -14,15 +14,17 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional, TypedDict
 
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
+from hermes_cli._subprocess_compat import windows_detach_flags_without_breakaway
 import pm
 from terminal_backends.environment import env_uses_host_filesystem
 from terminal_backends.local import (
     _IS_WINDOWS,
     _kill_process_group_posix,
+    _kill_process_windows,
     _make_run_env,
     _msys_to_windows_path,
 )
@@ -585,6 +587,11 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+class _RgSpawnOptions(TypedDict, total=False):
+    creationflags: int
+    start_new_session: bool
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -653,7 +660,7 @@ class Searcher:
         self._rg_modified_capability[executable] = error
         return error
 
-    # --- native rg transport (local POSIX) --------------------------------------
+    # --- native rg transport (host filesystem) --------------------------------------
 
     def _rg_spawn_cwd(self, args: list[str]) -> tuple[str, Optional[str]]:
         """Where a native rg starts, and the refusal when there is no right place: the session
@@ -670,6 +677,24 @@ class Searcher:
         relative = [root for root in roots if not os.path.isabs(root)] if roots else ["."]
         return "/", (_missing_session_cwd_error(cwd, relative[0]) if relative else None)
 
+    def _spawn_rg(self, args: list[str], cwd: str, merge_stderr: bool) -> subprocess.Popen[bytes]:
+        # [CN-fork] P-243: Windows searches stay in the owning job with a hidden console.
+        options: _RgSpawnOptions
+        if _IS_WINDOWS:
+            options = {"creationflags": windows_detach_flags_without_breakaway()}
+        else:
+            # detached-spawn: ok — awaited rg under a deadline, stopped on truncation or interrupt
+            options = {"start_new_session": True}
+        proc = subprocess.Popen(
+            args, cwd=cwd, env=_make_run_env(self.shell.env.env), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE if merge_stderr else subprocess.DEVNULL,
+            **options)
+        if not _IS_WINDOWS:
+            # A fast-exiting leader can lose its pgid before cleanup. setsid makes it the pid.
+            proc._hermes_pgid = proc.pid  # ty: ignore[missing-attribute]  # POSIX teardown metadata
+            proc._hermes_pgid_start = get_process_start_time(proc.pid)  # ty: ignore[missing-attribute]  # PID reuse guard
+        return proc
+
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
                        merge_stderr: bool = False, row_mark: str = "") -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
@@ -685,29 +710,22 @@ class Searcher:
         stderr is drained on its own pipe so diagnostics never use up the
         ``fetch_limit`` lines meant for results; it is prepended to stdout. ``row_mark``
         prefixes each stdout line, like the shell path's ``| sed``."""
+        # Both builders use POSIX shell quoting even on Windows (quote_native handles drives).
         args = shlex.split(" ".join(argv))
         cwd, refusal = self._rg_spawn_cwd(args)
         if refusal:
             return ExecuteResult(stdout=f"rg: {refusal}", exit_code=2)
         try:
-            proc = subprocess.Popen(
-                args, cwd=cwd, env=_make_run_env(self.shell.env.env), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE if merge_stderr else subprocess.DEVNULL,
-                # detached-spawn: ok — awaited rg under a deadline; the group is killed on timeout or interrupt
-                start_new_session=True)
+            proc = self._spawn_rg(args, cwd, merge_stderr)
         except OSError as exc:
             return ExecuteResult(stdout=f"rg: {exc}", exit_code=2)
-        # Record the group at spawn, as LocalEnvironment._run_bash does: rg can exit between the
-        # poll and the kill below, and on macOS a not-yet-reaped child has no pgid any more. It is
-        # rg's pid by construction (start_new_session), never a getpgid read-back that same race loses.
-        proc._hermes_pgid = proc.pid  # ty: ignore[missing-attribute]  # dynamic pgid metadata read by _kill_process_group_posix
-        proc._hermes_pgid_start = get_process_start_time(proc.pid)  # ty: ignore[missing-attribute]  # dynamic pgid start time read by _kill_process_group_posix
+        stop = _kill_process_windows if _IS_WINDOWS else _kill_process_group_posix
 
         # Drain on a thread so a silent rg (huge tree, no hits yet) cannot pin the
         # caller past the deadline or past a /stop; the waiter below owns both.
         stdout_pipe = proc.stdout
         if stdout_pipe is None:
-            _kill_process_group_posix(proc)
+            stop(proc)
             proc.wait(timeout=5)
             return ExecuteResult(stdout="rg: stdout pipe unavailable", exit_code=2)
         lines: list[bytes] = []
@@ -743,7 +761,7 @@ class Searcher:
                 exit_code = 124
                 break
         if proc.poll() is None:
-            _kill_process_group_posix(proc)  # native lane is POSIX-only (gate above)
+            stop(proc)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -771,7 +789,7 @@ class Searcher:
                         merge_stderr: bool = False, native_ok: bool = True,
                         shell_prefix: str = "", row_mark: str = "") -> ExecuteResult:
         """Run an rg command (shell-quoted words) and keep the first ``fetch_limit``
-        lines: natively on a local POSIX host, else through the backend shell as
+        lines: natively on the host filesystem, else through the backend shell as
         ``<prefix><words> | head -n N``. ``native_ok=False`` keeps a form the native
  lane cannot express (the multi-root ``cd`` prefix); ``shell_prefix`` is shell-only."""
         if native_ok and self.shell.native_read_enabled():
@@ -779,6 +797,13 @@ class Searcher:
         stderr = "" if merge_stderr else " 2>/dev/null"
         return self.shell.run(f"{shell_prefix}{' '.join(words)}{stderr} | head -n {fetch_limit}{_mark_rows(row_mark)}",
                           timeout=timeout)
+
+    def _quote_rg_pattern(self, pattern: str) -> str:
+        # Shell.quote compensates for the Windows shell transport by doubling backslashes.
+        # Direct argv has no such layer: only escape for the shlex round trip.
+        if _IS_WINDOWS and self.shell.native_read_enabled():
+            return shlex.quote(pattern)
+        return self.shell.quote(pattern, translate_path=False)
 
     def _quote_executable(self, executable: str) -> str:
         """Quote an executable without leaking controller path semantics."""
@@ -1015,7 +1040,7 @@ class Searcher:
             else:
                 glob_expr_probe = glob_expr
             probe_words = [rg, flags, "--count-matches", glob_expr_probe,
-                           "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
+                           "-e", self._quote_rg_pattern(pattern), "--", self.shell.quote_native(path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
             total, per_file = 0, []
             for line in (probe.stdout or "").strip().splitlines():
@@ -1041,7 +1066,7 @@ class Searcher:
         glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
         words = [self._quote_executable(rg_executable), "--hidden --no-ignore --count --with-filename",
                  f"{glob_expr} {self._search_prune_glob_args()}",
-                 "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
+                 "-e", self._quote_rg_pattern(pattern), "--", self.shell.quote_native(path)]
         bound = 1000
         probe = self._run_rg_bounded(words, bound, timeout=30, shell_prefix="set -o pipefail; ")
         lines = (probe.stdout or "").splitlines()  # no strip: a name may begin with a space
@@ -1498,7 +1523,7 @@ class Searcher:
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
-        cmd_parts.extend(["-e", self.shell.quote(pattern, translate_path=False), "--"])
+        cmd_parts.extend(["-e", self._quote_rg_pattern(pattern), "--"])
         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
         cmd_parts.append(self.shell.quote_native(path))
         ml_note = (

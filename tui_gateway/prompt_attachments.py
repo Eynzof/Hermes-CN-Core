@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re as _re
+from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -296,36 +297,64 @@ def _decode_inline_attachment_data_url(data_url: str, *, max_bytes: int | None) 
         raise ValueError("invalid data_url payload") from exc
 
 
+def _attachment_source(raw_path: str, workspace: Path, *, allow_directory: bool) -> Path | None:
+    if not raw_path:
+        return None
+    if allow_directory:
+        # A path-only RPC names one item, even if a prefix before a space names a file.
+        # Never interpret a browser receipt or inline upload as a host directory.
+        from hermes_cli.cli_terminal_input import _resolve_attachment_path as resolve_exact
+        if exact := resolve_exact(raw_path, cwd=workspace, allow_directory=True):
+            return exact.resolve()
+    try:
+        from cli import _detect_file_drop, _resolve_attachment_path, _split_path_input
+    except ImportError:
+        return None
+    if dropped := _detect_file_drop(raw_path):
+        return Path(dropped["path"]).resolve()
+    path_token, _remainder = _split_path_input(raw_path)
+    found = _resolve_attachment_path(path_token)
+    return Path(found).resolve() if found is not None else None
+
+
+def file_attachment_result(stored: Path, uploaded: bool, ref_path: str) -> dict:
+    """One wire result for the session authority and the legacy TUI."""
+    if not uploaded and stored.is_dir():
+        # @folder: expansion is confined to the workspace. Outside it, pass the
+        # canonical path to the model for tool use without widening that boundary.
+        if Path(ref_path).is_absolute():
+            from agent.context_references import inert_references
+            ref_text = inert_references(f"[User attached directory: {stored}]")
+        else:
+            ref_text = f"@folder:{_format_ref_value(ref_path if ref_path != '.' else './')}"
+    else:
+        ref_text = f"@file:{_format_ref_value(ref_path)}"
+    return {"attached": True, "name": stored.name or str(stored), "path": str(stored),
+            "ref_path": ref_path, "ref_text": ref_text, "uploaded": uploaded}
+
+
 def _stage_session_file_attachment(
     session: dict, *, raw_path: str, data_url: str, name: str, max_bytes: int | None = None,
     staged: bool = False,
 ) -> tuple[Path, bool]:
     """Make a desktop file attachment available to the gateway agent: ``(stored_path, uploaded)``.
-    Inside the workspace -> as-is; gateway-visible but outside -> copied into ``attachments/``
+    Directories stay in place. Files inside the workspace stay in place, others are copied into ``attachments/``
     (bind-mounted into container backends so ``@file:`` resolves in the sandbox); not on the
     gateway -> ``data_url`` bytes decoded into ``attachments/``. A browser upload (*staged*, or a
     path in the profile's ``uploads/``) is always copied. ``max_bytes`` caps the copy of a
     browser upload; a host file is copied whatever its size, inline bytes up to
     ``_ATTACHMENT_MAX_BYTES``."""
     workspace = Path(_session_cwd(session)).resolve()
-    resolved = None
-    if raw_path:
-        try:
-            from cli import _detect_file_drop, _resolve_attachment_path, _split_path_input
-        except Exception:
-            _detect_file_drop = None
-        if _detect_file_drop is not None:
-            dropped = _detect_file_drop(raw_path)
-            if dropped:
-                resolved = Path(dropped["path"]).resolve()
-            else:
-                path_token, _remainder = _split_path_input(raw_path)
-                found = _resolve_attachment_path(path_token)
-                resolved = Path(found).resolve() if found is not None else None
+    resolved = _attachment_source(raw_path, workspace, allow_directory=not staged and not data_url)
     source_handle = None
     payload: bytes | None = None
     if resolved is not None:
         try:
+            if not staged and not data_url and resolved.is_dir():
+                # [CN-fork] P-243: probe list permission without walking or copying the tree.
+                with os.scandir(resolved):
+                    pass
+                return resolved, False
             # Verify/open the source before returning in-place or allocating in attachments/ so
             # source EPERM (e.g. macOS TCC on ~/Downloads or ~/Desktop, even when workspace is ~)
             # stays distinct from destination storage errors and triggers the byte fallback.

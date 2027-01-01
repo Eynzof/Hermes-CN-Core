@@ -240,3 +240,61 @@ def test_unreadable_source_path_raises_read_permission_error_and_falls_back_to_d
     )
     assert uploaded is True
     assert stored.read_bytes() == fallback_bytes
+
+
+@pytest.mark.platforms("any")
+@pytest.mark.parametrize("in_workspace", [True, False])
+def test_file_attach_references_a_local_directory_without_staging(sessions, tmp_path, in_workspace):
+    from agent.context_references import preprocess_context_references
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    directory = (workspace if in_workspace else tmp_path) / "project logs"
+    directory.mkdir()
+    # The CLI accepts a file path followed by prose. The RPC must prefer the whole path.
+    (directory.parent / "project").write_text("prefix file", encoding="utf-8")
+    (directory / "one.txt").write_text("original", encoding="utf-8")
+    response = server.handle_request({
+        "id": "folder", "method": "file.attach",
+        "params": {"session_id": "first", "path": str(directory)},
+    })
+    assert "error" not in response, response
+    path = str(directory.resolve())
+    ref = response["result"]
+    assert ref["attached"] is True and ref["uploaded"] is False
+    assert ref["path"] == path and ref["name"] == directory.name
+    assert ref["ref_path"] == (directory.name if in_workspace else path)
+    assert not (tmp_path / "profile" / "attachments").exists()
+    assert not (workspace / ".hermes" / "attachments").exists()
+    expanded = preprocess_context_references(ref["ref_text"], cwd=workspace, context_length=8192)
+    assert not expanded.warnings
+    if in_workspace:
+        assert ref["ref_text"].startswith("@folder:")
+        assert "one.txt" in expanded.message
+    else:
+        assert ref["ref_text"] == f"[User attached directory: {path}]"
+        assert not expanded.expanded
+
+
+def test_file_attach_rejects_missing_directory_without_bytes(sessions, tmp_path):
+    reply = server._methods["file.attach"](1, {"session_id": "first", "path": str(tmp_path / "missing")})
+    assert reply["error"]["code"] == 5028
+    assert "file not found on gateway" in reply["error"]["message"]
+    assert not (tmp_path / "profile" / "attachments").exists()
+
+
+@pytest.mark.platforms("posix")
+def test_directory_link_outside_workspace_never_expands_context(sessions, tmp_path):
+    from agent.context_references import parse_context_references
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "outside @file:note.txt"
+    target.mkdir()
+    link = workspace / "logs"
+    link.symlink_to(target, target_is_directory=True)
+    reply = server._methods["file.attach"](1, {"session_id": "first", "path": str(link)})
+    assert reply["result"]["path"] == str(target.resolve())
+    assert reply["result"]["uploaded"] is False
+    assert not parse_context_references(reply["result"]["ref_text"])
+    assert not (tmp_path / "profile" / "attachments").exists()

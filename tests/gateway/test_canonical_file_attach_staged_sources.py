@@ -263,3 +263,39 @@ async def test_unreadable_source_path_returns_permission_denied_on_path_not_stor
     assert reply['error']['data']['reason'] == 'permission_denied'
     assert reply['error']['data']['field'] == 'path'
     assert not owner.attachments.exists()
+
+
+@pytest.mark.asyncio
+async def test_directory_attach_uses_session_workspace_and_never_stages_a_tree(owner):
+    directory = owner.home / 'workspace' / 'project logs'
+    directory.mkdir()
+    (directory / 'one.txt').write_text('original', encoding='utf-8')
+    response = await owner.host.dispatch({'id': 'folder', 'method': 'file.attach', 'params': {
+        'session_id': 'old-desktop', 'path': directory.name}})
+    assert 'result' in response, response
+    attached = response['result']
+    assert attached['attached'] is True and attached['uploaded'] is False
+    assert attached['path'] == str(directory.resolve()) and attached['ref_path'] == directory.name
+    assert attached['ref_text'] == '@folder:`project logs`'
+    assert not owner.attachments.exists()
+
+
+@pytest.mark.asyncio
+async def test_attachment_directory_permission_error_is_a_source_refusal(owner, monkeypatch):
+    import errno
+
+    directory = owner.home / 'workspace' / 'private'
+    directory.mkdir()
+    scandir = os.scandir
+
+    def denied(path):
+        if path == directory:
+            raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', denied)
+    reply = await owner.host.dispatch({'id': 'private', 'method': 'file.attach', 'params': {
+        'session_id': 'old-desktop', 'path': str(directory)}})
+    assert reply['error']['message'] == 'permission_denied'
+    assert reply['error']['data']['field'] == 'path'
+    assert not owner.attachments.exists()

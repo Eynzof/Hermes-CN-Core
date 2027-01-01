@@ -10,7 +10,7 @@ English · [简体中文](./README.md)
   <a href="https://hermesagent.org.cn"><strong>Hermes Agent Chinese community site: hermesagent.org.cn</strong></a>
 </p>
 
-`Hermes-CN-Core` is the Chinese community core runtime fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). It tracks upstream while carrying a small, documented patch set for Chinese provider metadata, the Hermes desktop runtime, and Dashboard APIs used by [hermes-agent-cn-desktop](https://github.com/Eynzof/hermes-agent-cn-desktop).
+`Hermes-CN-Core` is the Chinese community core runtime fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). It tracks upstream while carrying a small, documented patch set for Chinese provider metadata, the Hermes desktop runtime, and Dashboard APIs used by [Hermes-CN-Desktop](https://github.com/Eynzof/Hermes-CN-Desktop).
 
 This repository is not a clean-room reimplementation of Hermes Agent. It is a long-lived downstream fork that keeps upstream attribution, upstream licensing, and a clear maintenance path back to `NousResearch/hermes-agent`. The Python package still exposes the upstream-compatible `hermes` CLI entry point.
 
@@ -50,11 +50,11 @@ If you want the official upstream project, use [NousResearch/hermes-agent](https
 
 ## Relationship to the desktop app
 
-`Hermes-CN-Core` is the runtime and Dashboard backend used by [Hermes Agent CN Desktop](https://github.com/Eynzof/hermes-agent-cn-desktop). The desktop app downloads signed runtime artifacts from this repository's GitHub Releases and runs the Dashboard locally.
+`Hermes-CN-Core` is the runtime and Dashboard backend used by [Hermes Agent CN Desktop](https://github.com/Eynzof/Hermes-CN-Desktop). The desktop app downloads signed runtime artifacts from this repository's GitHub Releases and runs the Dashboard locally.
 
 Current runtime release:
 
-- [`runtime-v1.0.3-cn.13`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.13)
+- [`runtime-v1.0.3-cn.19`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.19) (bundled across all 4 platforms in [Hermes Agent CN Desktop v1.1.1](https://github.com/Eynzof/Hermes-CN-Desktop/releases/tag/v1.1.1))
 
 Runtime tags follow this pattern:
 
@@ -62,7 +62,7 @@ Runtime tags follow this pattern:
 runtime-v<upstream-version>-cn.<revision>
 ```
 
-For example, `runtime-v1.0.3-cn.13` means the 13th CN runtime revision based on the Hermes Agent `1.0.3` line.
+For example, `runtime-v1.0.3-cn.19` means the 19th CN runtime revision based on the Hermes Agent `1.0.3` line.
 
 ## Installation
 
@@ -92,7 +92,7 @@ After installation:
 hermes
 ```
 
-For desktop users, the recommended path is to install the desktop client from [hermes-agent-cn-desktop releases](https://github.com/Eynzof/hermes-agent-cn-desktop/releases). The desktop app manages the runtime for you.
+For desktop users, the recommended path is to install the desktop client from [Hermes-CN-Desktop releases](https://github.com/Eynzof/Hermes-CN-Desktop/releases). The desktop app manages the runtime for you.
 
 ## Quick start
 

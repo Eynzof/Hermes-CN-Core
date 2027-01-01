@@ -10,7 +10,7 @@
   <a href="https://hermesagent.org.cn"><strong>Hermes Agent 中文社区官网：hermesagent.org.cn</strong></a>
 </p>
 
-`Hermes-CN-Core` 是 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的中文社区核心 runtime fork。这个仓库持续跟踪上游，同时维护一组小而明确的补丁，用于中文模型服务商元数据、Hermes 桌面端 runtime，以及 [hermes-agent-cn-desktop](https://github.com/Eynzof/hermes-agent-cn-desktop) 依赖的 Dashboard API。
+`Hermes-CN-Core` 是 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的中文社区核心 runtime fork。这个仓库持续跟踪上游，同时维护一组小而明确的补丁，用于中文模型服务商元数据、Hermes 桌面端 runtime，以及 [Hermes-CN-Desktop](https://github.com/Eynzof/Hermes-CN-Desktop) 依赖的 Dashboard API。
 
 这个项目不是对 Hermes Agent 的重新实现，而是一个长期维护的下游 fork。我们保留上游归属、上游许可证和清晰的上游同步流程。Python 包仍然保持上游兼容的 `hermes` CLI 入口。
 <table>
@@ -53,11 +53,11 @@ Hermes Agent 中文社区官网是 [hermesagent.org.cn](https://hermesagent.org.
 
 ## 和桌面端的关系
 
-`Hermes-CN-Core` 是 [Hermes Agent CN Desktop](https://github.com/Eynzof/hermes-agent-cn-desktop) 使用的 runtime 和 Dashboard 后端。桌面端会从本仓库的 GitHub Releases 下载签名 runtime，并在本机运行 Dashboard。
+`Hermes-CN-Core` 是 [Hermes Agent CN Desktop](https://github.com/Eynzof/Hermes-CN-Desktop) 使用的 runtime 和 Dashboard 后端。桌面端会从本仓库的 GitHub Releases 下载签名 runtime，并在本机运行 Dashboard。
 
 当前 runtime release：
 
-- [`runtime-v1.0.3-cn.13`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.13)
+- [`runtime-v1.0.3-cn.19`](https://github.com/Eynzof/Hermes-CN-Core/releases/tag/runtime-v1.0.3-cn.19)（配套 [Hermes Agent CN Desktop v1.1.1](https://github.com/Eynzof/Hermes-CN-Desktop/releases/tag/v1.1.1) 全四端内置）
 
 runtime tag 使用下面的格式：
 
@@ -65,7 +65,7 @@ runtime tag 使用下面的格式：
 runtime-v<上游版本>-cn.<修订号>
 ```
 
-例如 `runtime-v1.0.3-cn.13` 表示基于 Hermes Agent `1.0.3` 版本线的第 13 个中文社区 runtime 修订版。
+例如 `runtime-v1.0.3-cn.19` 表示基于 Hermes Agent `1.0.3` 版本线的第 19 个中文社区 runtime 修订版。
 
 ## 安装
 
@@ -94,7 +94,7 @@ iex (irm https://raw.githubusercontent.com/Eynzof/Hermes-CN-Core/main/scripts/in
 hermes
 ```
 
-如果你是桌面端用户，更推荐直接从 [hermes-agent-cn-desktop Releases](https://github.com/Eynzof/hermes-agent-cn-desktop/releases) 安装桌面客户端，由桌面端自动管理 runtime。
+如果你是桌面端用户，更推荐直接从 [Hermes-CN-Desktop Releases](https://github.com/Eynzof/Hermes-CN-Desktop/releases) 安装桌面客户端，由桌面端自动管理 runtime。
 
 ## 快速开始
 

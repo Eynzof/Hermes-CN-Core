@@ -1134,6 +1134,12 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         _context_clamped = _raw_context > MAX_SEARCH_CONTEXT
         context = min(_raw_context, MAX_SEARCH_CONTEXT)
 
+        if target != "files":
+            from tools.search_pattern_validation import content_pattern_problem
+            pattern_problem = content_pattern_problem(pattern)
+            if pattern_problem:
+                return tool_error(pattern_problem, pattern=pattern)
+
         # Pagination args (and order) are part of the key so paging through truncated
         # results doesn't trip the repeated-search guard.
         search_key = ("search", pattern, target, str(path), file_glob or "", limit, offset, order)
@@ -1385,7 +1391,7 @@ SEARCH_FILES_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Regex for content search; glob (e.g. '*.py', '*config*') for file search."},
+            "pattern": {"type": "string", "description": "Regex for content search (not a file glob: filter paths with file_glob, or use target='files' for a glob like '*.py'); glob (e.g. '*.py', '*config*') for file search."},
             "target": {"type": "string", "enum": ["content", "files"], "description": "'content' searches inside files, 'files' finds files by name.", "default": "content"},
             "path": {"type": "string", "description": "Directory or file to search in.", "default": "."},
             "file_glob": {"type": "string", "description": "Content search only: filter files by pattern (e.g. '*.py')."},

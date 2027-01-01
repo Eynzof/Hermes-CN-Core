@@ -651,8 +651,12 @@ def _init_turn_state(agent, run_budget_seconds):
     # Convergence gate — a verification that passes after an edit ends the run (hermes_defection.md
     # H-2); ``_apply_agent_section`` swaps in the configured budget.
     from agent.convergence_gate import ConvergenceTracker
+    from agent.self_confirming_tests import SelfConfirmingTestTracker
 
     agent._convergence_tracker = ConvergenceTracker()
+    # Gentle verification reminder when a test file is edited right after a failed run
+    # (advisory only; no refusal). See agent/self_confirming_tests.py.
+    agent._self_confirming_test_tracker = SelfConfirmingTestTracker()
     # Wall-clock run budget per turn: constructor arg wins, else agent.run_budget_seconds
     # (in _apply_agent_section). None = fully off (no clock reads, injection, or capping).
     agent.run_budget_seconds = _normalize_run_budget_seconds(run_budget_seconds)
@@ -1379,7 +1383,7 @@ def _apply_agent_section(agent, _agent_cfg):
     # (ALL models, unlike enforcement), the local toolchain probe, Bot Mode protocol section.
     for _key in (
         "stall_guards", "task_completion_guidance", "parallel_tool_call_guidance",
-        "environment_probe", "bot_mode_protocol",
+        "verification_discipline_guidance", "environment_probe", "bot_mode_protocol",
     ):
         setattr(agent, f"_{_key}", bool(_agent_section.get(_key, True)))
     # Warm the probe (~0.5s of subprocesses) off-thread so the first prompt build finds it cached.
@@ -2198,7 +2202,7 @@ def init_agent(
     iteration_budget: IterationBudget = None, run_budget_seconds: Optional[float] = None,
     fallback_model: dict[str, Any] | None = None, credential_pool=None, checkpoints_enabled: bool = False,
     checkpoint_max_snapshots: int = 20, checkpoint_max_total_size_mb: int = 500,
-    checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False,
+    checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False, skip_skills: bool = False,
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     # [CN-fork] P-041: fired once the assistant tool_calls row is committed, so the

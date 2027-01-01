@@ -188,6 +188,7 @@ class GatewaySessionAgentMixin:
             load_soul_identity=not bool(policy and policy.ignore_rules),
             skip_memory=bool(policy and policy.ignore_rules),
             pass_session_id=bool(policy and policy.pass_session_id),
+            skip_skills=bool(policy and policy.no_skills),
             # A local session's frozen budget (`--run-budget` / its profile's agent.run_budget_seconds);
             # None leaves the agent reading the owner's config, as before.
             run_budget_seconds=policy.run_budget_seconds if policy else None,

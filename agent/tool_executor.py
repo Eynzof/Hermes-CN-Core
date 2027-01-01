@@ -11,6 +11,7 @@ from __future__ import annotations
 lazy from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
 from agent.tool_executor_budget import _budget_for_agent  # moved out for the line cap; re-exported for the patch seam
 from agent.exploration_budget import exploration_gate; from agent.convergence_gate import convergence_gate  # P-093/P-100 seams
+from agent.self_confirming_tests import self_confirming_test_gate  # advisory: no refusal
 
 import concurrent.futures
 import contextlib
@@ -1330,7 +1331,7 @@ class _ConcurrentBatch:
             dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
             if dedup_reminder and isinstance(result, str):
                 result += dedup_reminder
-            result = convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, result))
+            result = self_confirming_test_gate(agent, ref.name, ref.args, convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, result)))
         except _BatchAbandoned:
             logger.info("tool %s abandoned at start-order gate; skipping dispatch", ref.name)
             return None
@@ -1891,7 +1892,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
     if dedup_reminder and isinstance(function_result, str):
         function_result += dedup_reminder
-    function_result = convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, function_result))
+    function_result = self_confirming_test_gate(agent, ref.name, ref.args, convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, function_result)))
     # Inline-dispatched runtime tools never reach handle_function_call, so the
     # executor owns the one terminal post_tool_call per tool_call_id (the inner
     # observer is suppressed); also stops an abandoned timeout worker reporting late.

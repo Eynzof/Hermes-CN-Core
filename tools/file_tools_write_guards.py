@@ -683,14 +683,13 @@ def _stale_overwrite_blocker(filepath: str, resolved: str | None, task_id: str) 
         return None
     if _is_own_blind_patch(resolved, task_id):
         return (
-            "Your patch changed this file without a full view of its current content. Read the current file "
-            "in full before a whole-file overwrite, or continue with targeted patches.")
+            "Your patch changed this file without a full view of its current content. "
+            "Call read_file(path=...) for the whole file before a whole-file overwrite, or "
+            "continue with targeted patch calls.")
     return (
         f"{resolved} exists but this task has not seen its full current content "
-        "(never read, patched without a prior full read, or only a redacted/partial view). Read the "
-        "file — every page of it, if it needs offset/limit — or use patch for a "
-        "targeted edit; a stale conversation copy must not overwrite the current "
-        "disk content.")
+        "(never read, only a partial/redacted read, or patched without a prior full read). "
+        "A stale conversation copy must not overwrite the current disk content.")
 
 
 def _stale_write_refusal(filepath: str, reason: str, resolved: str | None = None) -> dict:
@@ -699,10 +698,11 @@ def _stale_write_refusal(filepath: str, reason: str, resolved: str | None = None
     result = {
         "error": (
             f"Refusing to overwrite {filepath}: {reason} "
-            "The file was NOT modified. Reload the current contents with read_file "
-            "(every page, for a file that needs offset/limit), merge the requested "
-            "change, then call write_file again. For small edits, prefer patch so "
-            "existing unrelated changes are preserved."),
+            "The file was NOT modified. Next step: call read_file(path="
+            f"\"{filepath}\") and, if its result says \"truncated\": true, keep calling "
+            "read_file with the returned next_offset until truncated is false; then merge your "
+            "change into that content and call write_file again — or use patch(path=..., "
+            "old_string=..., new_string=...) for a targeted edit without a whole-file read."),
         "stale_write_blocked": True,
         "path": filepath,
     }

@@ -49,6 +49,8 @@ class CanonicalCreateParams(ProfileParams):
     checkpoints: bool = False
     accept_hooks: bool = False
     pass_session_id: bool = False
+    # `--no-skills`: exclude the <available_skills> catalog and auto-loaded skills.
+    no_skills: bool = False
     editor: dict[str, JsonValue] | None = None
     title: str | None = None
     hidden: bool = False

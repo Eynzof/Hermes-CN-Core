@@ -1,20 +1,27 @@
 r"""``_process_unquoted``: the lexer-driven unquoted-backslash emitter.
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Phase 3 of the ``bash_fix`` refactor (plan section 3.1 / Phase 3).  The
 legacy implementation and its quote/substitution scanners lived in
-:mod:`shell_compat.bash_core` (duplicated from the
+:mod:`tools.environments.shell_compat.bash_core` (duplicated from the
 ``fix_bash_command`` side).  This module owns the canonical implementation of
 the emitter, driven by the consolidated boundary oracles of
-:mod:`shell_compat.lexer`.
+:mod:`tools.environments.shell_compat.lexer`.
 
-Behavior (identical to the legacy scanner, bit-for-bit -- see
-``tests/unit/tools/test_bash_unquoted_ir.py`` for the differential gate):
+Behavior (see ``tests/unit/tools/test_bash_unquoted_ir.py`` for the gate):
 
-* a backslash before a non-metacharacter becomes ``/`` (Windows path
-  normalization for Git Bash);
+* a backslash is a path separator only when its **word** is a Windows path
+  word recognized by :func:`tools.environments.shell_compat.paths.windows_path_replacement`
+  (drive ``D:\\``, UNC ``\\\\server``, root ``\\Users``, ``~\\``, ``.\\`` /
+  ``..\\``, or a multi-segment relative path with a plausible directory
+  segment); only then does it become ``/``;
+* everywhere else a backslash is a POSIX escape and is preserved with the
+  character it escapes: ``cat foo\\bar`` is ``cat foobar`` to bash, so
+  rewriting it to ``cat foo/bar`` would silently address a different file.
+  This is the historical weak spot -- the unquoted emitter used to convert
+  every non-metacharacter backslash;
 * a backslash before a bash metacharacter is preserved as the escape pair;
 * backslashes inside single quotes, double quotes and ANSI-C quote regions
   stay intact (the regions are copied verbatim -- a lone backslash inside a
@@ -75,6 +82,7 @@ from .lexer import (
     find_backtick_end,
     find_dq_end,
     find_matching_paren,
+    find_param_end,
 )
 
 __all__ = ["_process_unquoted"]
@@ -86,6 +94,36 @@ __all__ = ["_process_unquoted"]
 # shared lexer's ``_WORD_SPECIAL_RE`` is broader and would change that, so
 # this module keeps the legacy pattern verbatim.
 _UNQUOTED_SPECIAL_RE = re.compile(r'[\\\'"$`]')
+
+# One unquoted word: everything up to whitespace or a shell operator.  Quotes,
+# ``$`` and backticks stay inside the match on purpose -- the word oracle
+# rejects them, so a word that carries a quoted / expansion part is treated
+# conservatively (its backslashes are escapes, not separators).
+_UNQUOTED_WORD_RE = re.compile(r"[^\s|&;()<>]+")
+
+
+def _path_word_backslashes(cmd: str) -> set[int]:
+    """Offsets of backslashes that separate the segments of a Windows path word.
+
+    The decision is delegated to the single path oracle
+    (:func:`tools.environments.shell_compat.paths.windows_path_replacement`) so the
+    pre-pass and the IR fixer agree on what a path is.  A word the oracle does
+    not recognize (``foo\\bar``, ``src\\a.py``, ``\\a\\b``, ``x\\n\\t``) keeps
+    its backslashes: they are POSIX escapes, and converting them changes the
+    value bash would compute.
+    """
+    from .paths import windows_path_replacement
+
+    offsets: set[int] = set()
+    for match in _UNQUOTED_WORD_RE.finditer(cmd):
+        word = match.group()
+        if "\\" not in word or windows_path_replacement(word) is None:
+            continue
+        base = match.start()
+        for index, char in enumerate(word):
+            if char == "\\":
+                offsets.add(base + index)
+    return offsets
 
 
 def _nul_spans(cmd: str):
@@ -104,16 +142,24 @@ def _in_nul(i: int, nul_spans) -> bool:
 
 
 def _process_unquoted(cmd: str) -> str:
-    r"""Convert unquoted backslashes to forward slashes in ``cmd``.
+    r"""Normalize the separators of unquoted Windows path words in ``cmd``.
 
-    Lexer-driven reimplementation of the legacy bash_core scanner with the
-    exact same behavior; see the module docstring for the rule list.  The
-    emitter walks ``cmd`` in unquoted mode; a region boundary is taken only
-    when the region is properly closed (every ``_find_*`` oracle returns
-    ``-1`` on unterminated input, in which case the copy runs to the end of
-    ``cmd`` verbatim, matching the legacy).  Command/backtick substitutions
-    and double-quoted regions are described in the module docstring.
+    Rule: a backslash becomes ``/`` only when it separates the segments of a
+    word recognized as a Windows path by the path oracle; every other
+    unquoted backslash is a POSIX escape and is copied with its escaped
+    character.  The emitter walks ``cmd`` in unquoted mode; a region boundary
+    is taken only when the region is properly closed (every ``_find_*`` oracle
+    returns ``-1`` on unterminated input, in which case the copy runs to the
+    end of ``cmd`` verbatim).  Command/backtick substitutions and
+    double-quoted regions are described in the module docstring.
+
+    With no backslash the walk is a no-op: return the input object itself so
+    the caller's pass-through identity contract survives (the pipeline runs
+    this on every command, and an already compatible command must come back
+    as the same string object).
     """
+    if "\\" not in cmd:
+        return cmd
     result: list[str] = []
     length = len(cmd)
     # Word spans that are escaped spellings of ``nul`` (legacy _ESCAPED_NUL_RE);
@@ -122,6 +168,7 @@ def _process_unquoted(cmd: str) -> str:
     # ``_process_unquoted`` slices recompute on their own slice — reproduced
     # below where a recursion passes a fresh slice).
     nul = _nul_spans(cmd)
+    path_backslashes = _path_word_backslashes(cmd)
     i = 0
     while i < length:
         # ---- find the next special character ----
@@ -170,13 +217,36 @@ def _process_unquoted(cmd: str) -> str:
             result.append("`")
             i = bt_end
         elif char == "\\":
-            if i + 1 < length and cmd[i + 1] in _BASH_METACHARACTERS or nul and _in_nul(i, nul):
+            if (
+                i in path_backslashes
+                and i + 1 < length
+                and cmd[i + 1] in " \t"
+                and (i + 2 >= length or cmd[i + 2] in " \t\r\n;&|()<>\"'")
+            ):
+                # Trailing backslash of a recognized Windows path word before
+                # a separator/EOF (e.g. ``cd /d C:\dir\ && ...``): convert it
+                # to ``/`` rather than leaving ``\ `` as an escaped trailing
+                # space (Windows paths cannot end in spaces, and leaving ``\ ``
+                # causes the path fixer to swallow the separator).
+                result.append("/")
+                i += 1
+            elif i + 1 < length and cmd[i + 1] in _BASH_METACHARACTERS or nul and _in_nul(i, nul):
                 result.append("\\")
                 result.append(cmd[i + 1])
                 i += 2
-            else:
+            elif i in path_backslashes:
                 result.append("/")
                 i += 1
+            else:
+                # A POSIX escape, not a separator in a recognized Windows
+                # path word: keep the backslash and the character it escapes
+                # so the word's value stays what bash would compute.
+                result.append("\\")
+                if i + 1 < length:
+                    result.append(cmd[i + 1])
+                    i += 2
+                else:
+                    i += 1
         else:
             # ``$`` not followed by ``'`` (covers top-level ``$(…)``, whose
             # content the legacy walker consumes by flat continuation: the
@@ -184,7 +254,11 @@ def _process_unquoted(cmd: str) -> str:
             # single character and advance one.
             result.append(char)
             i += 1
-    return "".join(result)
+    # Pass-through identity: a command this pass did not change must come back
+    # as the original object (the facade/tool rely on ``is`` for unchanged
+    # input; re-joining the walk always allocates a new string).
+    out = "".join(result)
+    return cmd if out == cmd else out
 
 
 def _dq_region(cmd: str, dq_start: int, dq_end: int, nul) -> str:
@@ -228,6 +302,15 @@ def _dq_region(cmd: str, dq_start: int, dq_end: int, nul) -> str:
             out.append(_process_unquoted(cmd[j + 2 : paren_end]))
             out.append(")")
             j = paren_end + 1
+            chunk_start = j
+        elif c == "$" and j + 1 < dq_end and cmd[j + 1] == "{":
+            param_end = find_param_end(cmd, j + 2)
+            if param_end == -1 or param_end > dq_end:
+                j = dq_end
+                break
+            out.append(cmd[chunk_start:j])
+            out.append(cmd[j:param_end])
+            j = param_end
             chunk_start = j
         elif c == "$" and j + 1 < dq_end and cmd[j + 1] == "'":
             # Literal ``$'`` inside ``"..."``: advance one so both ``$`` and

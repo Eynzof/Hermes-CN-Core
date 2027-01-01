@@ -7,7 +7,7 @@ the shared Bash constants and quote/substitution boundary scanners
 (``_find_ansi_c_end`` / ``_find_backtick_end`` / ``_find_matching_paren`` /
 ``_find_dq_end`` and the ``_match_*`` family).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.  This module owns the SCAN
 FLOW only (Option A): every RULE decision is delegated to its own module —
 paths (path / ``nul`` / ``cd /d``), wrappers (classification / fallback /
@@ -18,14 +18,14 @@ Already Git Bash-compatible input is returned byte-for-byte; only verified
 compatibility cases produce an edit or a runtime-guarded fallback.
 
 The ``_process_unquoted`` emitter moved to
-``shell_compat.unquoted`` (Phase 3); this module keeps the
+``tools.environments.shell_compat.unquoted`` (Phase 3); this module keeps the
 ``_process_unquoted`` name as a thin delegate so intra-module callers and
 the facade resolve unchanged.
 
 Moved byte-for-byte from ``tools/environments/bash_fix.py`` (the
 bash_fix.py scanner section and the bash_tool.py _process_unquoted
 section, former lines 763-5878, minus the fallback data relocated to
-shell_compat.fallback_data).  ``tools/environments/bash_fix.py``
+tools.environments.shell_compat.fallback_data).  ``tools/environments/bash_fix.py``
 is the stable compatibility FACADE over this package: it holds no scanner
 implementation itself, it re-exports this surface.
 """
@@ -339,10 +339,10 @@ _PATH_SAFE_CHARS = frozenset(
 )
 """Characters that may appear unquoted in a normalized path word.
 
-  Glob metacharacters are included on purpose so ``D:/x/*.txt`` still performs
-  pathname expansion instead of being quoted into a literal name; brace
-  metacharacters too so a virtual-mount brace glob still performs expansion.
-  """
+Glob metacharacters are included on purpose so ``D:/x/*.txt`` still performs
+pathname expansion instead of being quoted into a literal name; brace
+metacharacters too so a virtual-mount brace glob still performs brace expansion.
+"""
 
 _PATH_GLOB_CHARS = frozenset("*?[]{}")
 """Expansion metacharacters that must stay OUTSIDE any quoting the path
@@ -525,7 +525,7 @@ def _decode_virtual_path_span(span: str) -> str | None:
     """Decode Bash unquoted-word backslash escapes in a literal path span.
 
     Phase 4: the canonical implementation moved to
-    :func:`shell_compat.paths.decode_virtual_path_span`; this
+    :func:`tools.environments.shell_compat.paths.decode_virtual_path_span`; this
     module keeps the historical name (re-exported by the ``bash_fix``
     facade's 195-name ``__all__``) as a thin delegate.  The import is lazy so
     bash_core does not import paths at module load (paths imports bash_core).
@@ -539,7 +539,7 @@ def _split_virtual_path_expansions(text: str) -> list[tuple[bool, str]] | None:
     """Split a rewritten virtual path into literal and expansion spans.
 
     Phase 4 delegate to
-    :func:`shell_compat.paths.split_virtual_path_expansions`
+    :func:`tools.environments.shell_compat.paths.split_virtual_path_expansions`
     (historical facade name preserved; see that function for the contract).
     """
     from .paths import split_virtual_path_expansions
@@ -547,7 +547,7 @@ def _split_virtual_path_expansions(text: str) -> list[tuple[bool, str]] | None:
     return split_virtual_path_expansions(text)
 
 
-def _opaque_inline_expansions(text: str) -> tuple[str, list[str]]:  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+def _opaque_inline_expansions(text: str) -> tuple[str, list[str]]:
     """Copy inline-script text with every runtime expansion made opaque.
 
     Returns ``(sanitized, substitutions)``: *sanitized* parses as the same
@@ -690,8 +690,32 @@ class BashFix:
     ``unsupported`` records each command name that has no faithful Windows
     Git Bash equivalent (see ``_UNSUPPORTED_BODIES`` for the reasons); the
     command text is left byte-for-byte unchanged for those.  Empty tuples
-    Empty tuples
-    mean the command was returned byte-for-byte unchanged.  ``cmd_conditional_fixes``
+    mean the command was returned byte-for-byte unchanged.
+    ``native_flag_fixes`` records each doubled-slash argument word
+    (``//a``, ``//qb``, ...) of a known slash-flag native Windows tool
+    (``msiexec``, ``cmd``, ``tasklist``, ...) that was rewritten to the
+    single-slash spelling (``/a``) — the Bash tool opts a slash-flag native
+    tool out of MSYS path conversion for that command, so the ``//x``
+    workaround spelling reaches the tool verbatim and is rejected as an
+    invalid switch (see
+    :mod:`tools.environments.shell_compat.native_flags` for the tool table and
+    the conservative rewrite policy).
+    ``cmd_path_fixes`` records each relative path word inside a
+    ``cmd``/``cmd.exe`` ``/c``/``/k`` command string that was rewritten from
+    the POSIX spelling to the backslash spelling cmd.exe resolves
+    (``cmd /c tools/build.bat`` -> ``cmd /c "tools\\build.bat"``; cmd.exe
+    splits its command string at ``/``, so the POSIX spelling is read as a
+    switch, and the rewrite is quoted because bash removes bare backslashes —
+    see :mod:`tools.environments.shell_compat.cmd_script_paths`).
+    ``cmd_command_string_fixes`` records each ``cmd``/``cmd.exe`` ``/c``/``/k``
+    command string that was spelled as ONE bash-quoted word with ``\\"``
+    escapes (``cmd /c "\\"prog\\" args"``) and was re-split into the cmd-level
+    words it described (``cmd /c "prog" args``); the recorded word is the
+    command string's PROGRAM token, i.e. the one cmd.exe could not resolve
+    before the repair (the shell escapes a ``"`` inside a Bash word to
+    ``\\"`` on the Windows command line, where cmd.exe reads it as a literal
+    backslash — see :mod:`tools.environments.shell_compat.cmd_command_string`).
+    ``cmd_conditional_fixes``
     records the original keyword region of each cmd.exe control-flow construct
     that was translated to a bash equivalent by the scanner (see
     ``_try_cmd_if`` / ``_try_cmd_for`` / ``_try_at_prefix``): ``if [not] exist
@@ -712,6 +736,9 @@ class BashFix:
     nul_fixes: tuple[str, ...] = ()
     unsupported: tuple[str, ...] = ()
     cmd_conditional_fixes: tuple[str, ...] = ()
+    native_flag_fixes: tuple[str, ...] = ()
+    cmd_path_fixes: tuple[str, ...] = ()
+    cmd_command_string_fixes: tuple[str, ...] = ()
 
     @property
     def changed(self) -> bool:
@@ -722,6 +749,9 @@ class BashFix:
             or bool(self.shell_wrappers)
             or bool(self.nul_fixes)
             or bool(self.cmd_conditional_fixes)
+            or bool(self.native_flag_fixes)
+            or bool(self.cmd_path_fixes)
+            or bool(self.cmd_command_string_fixes)
         )
 
     @property
@@ -768,6 +798,35 @@ class BashFix:
                 "(`if exist`/`if defined`/`if errorlevel`/`if ...==...` tests, "
                 "`for %v in (...) do` loops, `@echo off|on` -> `set +x|-x`): "
                 f"{words}."
+            )
+        if self.native_flag_fixes:
+            words = ", ".join(f"`{word}`" for word in self.native_flag_fixes)
+            parts.append(
+                "Rewrote doubled-slash flag(s) of native Windows tool(s) "
+                f"{words} to single-slash spellings (MSYS path conversion is "
+                "disabled for this command, so `//x` would reach the tool "
+                "verbatim and be rejected — use `/x`)."
+            )
+        if self.cmd_path_fixes:
+            words = ", ".join(f"`{word}`" for word in self.cmd_path_fixes)
+            parts.append(
+                "Rewrote relative path(s) in a `cmd /c` command string to "
+                f"the quoted backslash form cmd.exe resolves: {words} (cmd.exe "
+                "splits its command string at `/`, so the POSIX spelling "
+                "would be read as a switch; the quotes keep bash from eating "
+                "the backslashes)."
+            )
+        if self.cmd_command_string_fixes:
+            words = ", ".join(
+                f"`{word}`" for word in self.cmd_command_string_fixes
+            )
+            parts.append(
+                "Re-split the quoted `cmd /c` command string into separate "
+                f"words: {words} (bash hands a `\"` inside one word to "
+                "cmd.exe as a literal backslash + quote, so cmd.exe could "
+                "not resolve the program; separate words let the shell "
+                "quote each argument for cmd.exe — write the command string "
+                "as plain words from the start)."
             )
         return " ".join(parts)
 
@@ -850,8 +909,7 @@ class _CmdForMatch:
     characters to turn into spaces; ``list_path_edits`` the
     ``(start, end, replacement)`` Windows-path rewrites already validated on
     the list region.  Produced by a read-only pass; committing one is
-    guaranteed to succeed and every edit pair is disjoint by construction
-      (the cmd control-flow design §3.2).
+    guaranteed to succeed and every edit pair is disjoint by construction.
     """
 
     for_start: int
@@ -888,7 +946,7 @@ _INT_RE = re.compile(r"^-?[0-9]+$")
 class _BashFixScanner:
     """Conservative scanner for Bash executable command positions."""
 
-    __slots__ = ("cmd_conditional_notes", "edits", "heredoc_events", "n", "names", "nest_depth", "nul_fixes", "path_notes", "s", "shell_notes", "unsupported")
+    __slots__ = ("_path_variable_references", "cmd_conditional_notes", "edits", "heredoc_events", "n", "names", "nest_depth", "nul_fixes", "path_notes", "s", "shell_notes", "unsupported")
 
     def __init__(self, command: str) -> None:
         self.s = command
@@ -902,6 +960,10 @@ class _BashFixScanner:
         self.nul_fixes: list[str] = []
         self.unsupported: list[str] = []
         self.cmd_conditional_notes: list[str] = []
+        # Lazily derived from the tolerant IR on the first command scan.  The
+        # map makes assignment-path decisions usage-aware without changing the
+        # historical assignment-data default.
+        self._path_variable_references: dict[str, list[int]] | None = None
 
     def fix(self) -> BashFix:
         try:
@@ -923,9 +985,9 @@ class _BashFixScanner:
         # order via ``dict.fromkeys``, one guarded definition + one
         # conditional ``export -f`` line per unique name, emitted ONLY when
         # at least one fallback was registered) lives in
-        # ``shell_compat.wrappers.fallback_prefix`` (shared
+        # ``tools.environments.shell_compat.wrappers.fallback_prefix`` (shared
         # with the IR translator; re-exported by
-        # ``shell_compat.translator``).  The lazy import keeps
+        # ``tools.environments.shell_compat.translator``).  The lazy import keeps
         # the load-time cycle (wrappers -> bash_core) broken, and the
         # function is byte-for-byte the construction below used to inline.
         from .translator import fallback_prefix
@@ -973,7 +1035,7 @@ class _BashFixScanner:
         """Apply ``(start, end, replacement)`` edits to *s*.
 
         Phase 5: the render lives in
-        :func:`shell_compat.translator.render_splices` (the
+        :func:`tools.environments.shell_compat.translator.render_splices` (the
         single §3.5 splice renderer, shared with the IR ``EditPlan``; the
         empty-plan identity contract it preserves is what the
         ``_build_fixed_source`` heredoc-event reuse below depends on).
@@ -983,7 +1045,7 @@ class _BashFixScanner:
         return render_splices(s, edits)
 
     @staticmethod
-    def _literal_word_value(raw: str) -> str | None:  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+    def _literal_word_value(raw: str) -> str | None:
         """Return the word value produced solely by Bash quote removal.
 
         Bash permits literal words such as ``'rev'``, ``\rev`` and ``r""ev``.
@@ -1079,7 +1141,7 @@ class _BashFixScanner:
         return "".join(value)
 
     @staticmethod
-    def _ansi_c_literal_span(raw: str, i: int) -> tuple[str, int] | None:  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+    def _ansi_c_literal_span(raw: str, i: int) -> tuple[str, int] | None:
         """Decode the ``$'...'`` ANSI-C quote starting at *i* in *raw*.
 
         Returns ``(value, index_after_closing_quote)``, or ``None`` when the
@@ -1179,7 +1241,7 @@ class _BashFixScanner:
         """Return True when redirection target word *raw* resolves to ``nul``.
 
         Phase 4: the predicate lives in
-        :func:`shell_compat.paths.is_effective_nul_word`, which the
+        :func:`tools.environments.shell_compat.paths.is_effective_nul_word`, which the
         null-device IR rule shares so the live scanner and the IR decision are
         ONE definition.  This classmethod is kept as the scanner-side name (and
         the historical method dispatch point) and delegates there.
@@ -1231,7 +1293,7 @@ class _BashFixScanner:
     @staticmethod
     def _literal_command_name_value(name: str | None) -> str | None:
         # Phase 5: the fallback-registration decision lives in
-        # ``shell_compat.wrappers.fallback_registration`` (the
+        # ``tools.environments.shell_compat.wrappers.fallback_registration`` (the
         # ``name in _FALLBACKS`` membership test + record build, shared with
         # the IR classifier); this delegate returns the registered name or
         # ``None`` exactly as before.  Lazy import (wrappers -> bash_core).
@@ -1243,7 +1305,7 @@ class _BashFixScanner:
     @staticmethod
     def _literal_unsupported_name_value(name: str | None) -> str | None:
         # Phase 5: the unsupported detection lives in
-        # ``shell_compat.wrappers.unsupported_record`` (the
+        # ``tools.environments.shell_compat.wrappers.unsupported_record`` (the
         # ``name in _UNSUPPORTED_BODIES`` test + reason lookup).  The scanner
         # needs the NAME, so it maps the record back to the key.
         from .wrappers import unsupported_record
@@ -1253,7 +1315,7 @@ class _BashFixScanner:
     @staticmethod
     def _reparse_builtin_name_value(name: str | None) -> int | None:
         # Phase 5: the reparse-builtin operand-count lookup lives in
-        # ``shell_compat.wrappers.reparse_operand_count``
+        # ``tools.environments.shell_compat.wrappers.reparse_operand_count``
         # (``_REPARSE_BUILTINS.get``).
         from .wrappers import reparse_operand_count
 
@@ -1272,7 +1334,7 @@ class _BashFixScanner:
         """Return True when *raw* looks like a script path, not a command word.
 
         Phase 5: the decision lives in
-        :func:`shell_compat.wrappers.plausible_script_file`
+        :func:`tools.environments.shell_compat.wrappers.plausible_script_file`
         (shared with the IR path; lazy import — wrappers imports bash_core
         at load).  Kept at the historical name because the ``*_value``
         delegate pattern and the tests reference it.
@@ -1401,7 +1463,7 @@ class _BashFixScanner:
         only the quoted script operand is scanned and re-emitted in place —
         the same in-place repair the wrapped ``bash -c`` path performs.
         Phase 5: the option/script scan lives in
-        :func:`shell_compat.wrappers.shell_c_script_range`
+        :func:`tools.environments.shell_compat.wrappers.shell_c_script_range`
         (shared with the IR path); the import is lazy because wrappers
         imports bash_core at load.
         """
@@ -1576,7 +1638,7 @@ class _BashFixScanner:
         the word is not a recognised ``@`` form.
 
         Phase 6: the recognition/decision lives in
-        :func:`shell_compat.cmd_translator.at_prefix_rule` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.at_prefix_rule` (shared
         with the IR path; this is the byte-for-byte edit/note-apply wrapper
         passing ``self`` as the reader so the ``@echo`` word read and the
         ``_at_boundary_ok`` test are the scanner's own).  The import is lazy
@@ -1601,7 +1663,7 @@ class _BashFixScanner:
         the generic strip, as do glued words like ``@echo offline``.
 
         Phase 6: the test lives in
-        :func:`shell_compat.cmd_translator.at_boundary_ok` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.at_boundary_ok` (shared
         with the IR path).  Lazy import (cmd_translator imports bash_core at
         load).
         """
@@ -1626,8 +1688,8 @@ class _BashFixScanner:
         form, leaving the text byte-for-byte for Bash.
 
         Phase 6: the validation/commit split lives in
-        :func:`shell_compat.cmd_translator.validate_cmd_if` /
-        :func:`shell_compat.cmd_translator.commit_cmd_if` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_if` /
+        :func:`tools.environments.shell_compat.cmd_translator.commit_cmd_if` (shared
         with the IR path; ``self`` is the reader so every word boundary and the
         recursive branch-body scan are byte-identical).  The match object is
         produced by the read-only pass; committing it is guaranteed to succeed
@@ -1660,7 +1722,7 @@ class _BashFixScanner:
         arguments -- probed).
 
         Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.split_top_eq` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.split_top_eq` (shared
         with the IR path).  Lazy import (cmd_translator imports bash_core).
         """
         from .cmd_translator import split_top_eq
@@ -1683,7 +1745,7 @@ class _BashFixScanner:
         bails the whole conditional.
 
         Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.cmd_cmp_side` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.cmd_cmp_side` (shared
         with the IR path).  Lazy import (cmd_translator imports bash_core).
         """
         from .cmd_translator import cmd_cmp_side
@@ -1705,7 +1767,7 @@ class _BashFixScanner:
         arithmetic (numbers compare the same either way).
 
         Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.build_cmd_cmp` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.build_cmd_cmp` (shared
         with the IR path).  Lazy import (cmd_translator imports bash_core).
         """
         from .cmd_translator import build_cmd_cmp
@@ -1723,7 +1785,7 @@ class _BashFixScanner:
         *if_start* is the start of the command-position ``if`` word and
         *pos* the index just past it.  The full shape and every documented
         bail are documented in
-        :func:`shell_compat.cmd_translator.validate_cmd_if`
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_if`
         (the canonical Phase-6 implementation, shared with the IR path):
         horizontal whitespace only, an optional literal ``not``/``/i``, the
         ``exist``/``defined``/``errorlevel``/glued ``==``/spaced relational
@@ -1747,7 +1809,7 @@ class _BashFixScanner:
         ``;``/``; fi`` terminator), empty bodies (Bash rejects
         ``then ;``/``else ;``), and bodies holding a ``#`` that starts a
         Bash comment.  Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.cmd_if_branch_ok`
+        :func:`tools.environments.shell_compat.cmd_translator.cmd_if_branch_ok`
         (shared with the IR path).  Lazy import (cmd_translator imports
         bash_core at load).
         """
@@ -1766,7 +1828,7 @@ class _BashFixScanner:
         never turned into subshells: a cmd group shares the interpreter
         context (``cd`` inside a branch persists), which plain
         ``then``/``else`` grouping preserves.  Phase 6: the commit lives in
-        :func:`shell_compat.cmd_translator.commit_cmd_if` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.commit_cmd_if` (shared
         with the IR path); ``self`` is the reader so the recursive branch-body
         ``_scan_range`` and the ``edits``/``path_notes`` appends target this
         scanner.  Lazy import (cmd_translator imports bash_core at load).
@@ -1791,8 +1853,8 @@ class _BashFixScanner:
         :meth:`_match_cmd_for` does not fully validate.
 
         Phase 6: the validation/commit split lives in
-        :func:`shell_compat.cmd_translator.validate_cmd_for` /
-        :func:`shell_compat.cmd_translator.commit_cmd_for` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_for` /
+        :func:`tools.environments.shell_compat.cmd_translator.commit_cmd_for` (shared
         with the IR path; ``self`` is the reader so every word boundary and the
         recursive body scan are byte-identical).
         """
@@ -1815,7 +1877,7 @@ class _BashFixScanner:
         r"""Validate the cmd ``for`` loop shape; strictly read-only.
 
         The full shape and every documented bail are in
-        :func:`shell_compat.cmd_translator.validate_cmd_for`
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_for`
         (the canonical Phase-6 implementation, shared with the IR path).
         Phase 6: thin delegate passing ``self`` as the reader.  Lazy import.
         """
@@ -1835,7 +1897,7 @@ class _BashFixScanner:
         the ordinary Windows path rewrite.  Returns ``(comma_spans,
         list_path_edits)`` or ``None`` to bail the whole loop.  Phase 6: the
         rule lives in
-        :func:`shell_compat.cmd_translator.validate_cmd_for_list`
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_for_list`
         (shared with the IR path).  Thin delegate passing ``self`` as the
         reader.  Lazy import.
         """
@@ -1852,7 +1914,7 @@ class _BashFixScanner:
         characters are explicitly allowed: cmd expands the set at run time and
         bash's ``for`` list expands its globs at run time too.  Phase 6: the
         rule lives in
-        :func:`shell_compat.cmd_translator.cmd_for_item_ok`
+        :func:`tools.environments.shell_compat.cmd_translator.cmd_for_item_ok`
         (shared with the IR path).  Lazy import.
         """
         from .cmd_translator import cmd_for_item_ok
@@ -1867,7 +1929,7 @@ class _BashFixScanner:
         Returns the ``(word_start, word_end)`` span of every whole-word
         ``%name``/``%%name`` occurrence (rewritten to ``$name``), or ``None``
         to bail.  Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.validate_cmd_for_body`
+        :func:`tools.environments.shell_compat.cmd_translator.validate_cmd_for_body`
         (shared with the IR path).  Thin delegate passing ``self`` as the
         reader.  Lazy import.
         """
@@ -1883,7 +1945,7 @@ class _BashFixScanner:
         bash but sequences it inline in cmd, so it bails; ``&&`` (and ``||``)
         run faithfully per iteration and is allowed.  Quote-aware.  Phase 6:
         the rule lives in
-        :func:`shell_compat.cmd_translator.cmd_body_has_bare_ampersand`
+        :func:`tools.environments.shell_compat.cmd_translator.cmd_body_has_bare_ampersand`
         (shared with the IR path).  Lazy import.
         """
         from .cmd_translator import (
@@ -1903,7 +1965,7 @@ class _BashFixScanner:
         scanned as a command context so inner ``2>nul`` / path / fallback
         rewrites and nested cmd control-flow fire recursively.  Phase 6: the
         commit lives in
-        :func:`shell_compat.cmd_translator.commit_cmd_for` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.commit_cmd_for` (shared
         with the IR path); ``self`` is the reader.  Lazy import.
         """
         from .cmd_translator import commit_cmd_for
@@ -1926,11 +1988,19 @@ class _BashFixScanner:
             return
         self.nest_depth += 1
         try:
+            if self._path_variable_references is None:
+                from .paths import (
+                    virtual_path_variable_references,
+                )
+
+                self._path_variable_references = virtual_path_variable_references(
+                    self.s
+                )
             self._scan_range_inner(start, end)
         finally:
             self.nest_depth -= 1
 
-    def _scan_range_inner(self, start: int, end: int) -> None:  # health: allow CC FUNC_LINES -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+    def _scan_range_inner(self, start: int, end: int) -> None:  # health: allow CC FUNC_LINES -- faithful port of the upstream shell_compat scanner; splitting it would re-implement vendored scanner logic
         s = self.s
         i = start
         command_expected = True
@@ -2261,6 +2331,16 @@ class _BashFixScanner:
                 continue
 
             if not command_expected:
+                if command_word is not None:
+                    # Declaration builtins (export/local/declare/...) classify
+                    # NAME=value operands as assignments in the IR too.  Apply
+                    # the same usage-aware path rule as command-prefix and
+                    # standalone assignments; other declaration args keep the
+                    # ordinary argument behavior below.
+                    from .parser import DECLARATION_BUILTINS
+
+                    if command_word in DECLARATION_BUILTINS:
+                        self._record_path_assignment(word_start, word_end, raw)
                 if (
                     command_word in _EXEC_OPERAND_COMMANDS
                     and self._shell_wrapper_name(raw) is not None
@@ -2315,46 +2395,65 @@ class _BashFixScanner:
                     # do-less ``for ((expr)) { … }" body opens here
                     command_expected = True
                 elif pattern_family is not None:
-                    # Argument of a pattern-consuming command (grep/sed/awk):
-                    # the leading operand is pattern/program DATA, so a
-                    # drive-prefixed word keeps its runtime value instead of
-                    # being "repaired" into a different string (see
-                    # _PATTERN_PROGRAM_COMMANDS).
+                    # Argument of a pattern-consuming or namespace-owning
+                    # command.  Besides grep/sed/awk's pattern state machine,
+                    # find/test need operand roles and WSL needs a guest-path
+                    # boundary; all decisions live in wrappers.py.
                     value = self._literal_word_value(raw)
                     word = value if value is not None else raw
-                    if pattern_pending is not None:
-                        pending, pattern_pending = pattern_pending, None
-                        path_ok = pending == "path"
-                    elif word.startswith("-") and word != "-":
-                        option = self._classify_pattern_option(
-                            pattern_family, word
+                    from .wrappers import (
+                        _CONTEXTUAL_PATH_FAMILIES,
+                        contextual_path_replacement,
+                    )
+
+                    if pattern_family in _CONTEXTUAL_PATH_FAMILIES:
+                        next_word = (
+                            self._peek_literal_word(i, end)
+                            if pattern_family == "test"
+                            else None
                         )
-                        # Option words themselves are never paths (they do
-                        # not start with a drive letter, so the rewrite
-                        # could not fire anyway); defer the verdict for
-                        # value-taking options.
-                        path_ok = False
-                        if option == "data-pending":
-                            pattern_pending = "data"
-                        elif option == "path-pending":
-                            pattern_pending = "path"
-                        elif option == "value-pending":
-                            pattern_pending = "value"
-                    elif pattern_bare == 0:
-                        # First bare operand: the pattern/program.
-                        pattern_bare += 1
-                        path_ok = False
-                    else:
-                        # Later bare operands: files.
-                        pattern_bare += 1
-                        path_ok = True
-                    if path_ok:
-                        replacement = self._path_replacement(raw)
+                        replacement, pattern_pending = contextual_path_replacement(
+                            pattern_family, raw, word, pattern_pending, next_word
+                        )
                         if replacement is not None:
                             self.edits.append(
                                 (word_start, word_end, replacement)
                             )
                             self.path_notes.append(raw)
+                    else:
+                        # grep/sed/awk: the leading operand is pattern/program
+                        # DATA, so a drive-prefixed word keeps its runtime value.
+                        if pattern_pending is not None:
+                            pending, pattern_pending = pattern_pending, None
+                            path_ok = pending == "path"
+                        elif word.startswith("-") and word != "-":
+                            option = self._classify_pattern_option(
+                                pattern_family, word
+                            )
+                            # Option words themselves are never paths; defer the
+                            # verdict for value-taking options.
+                            path_ok = False
+                            if option == "data-pending":
+                                pattern_pending = "data"
+                            elif option == "path-pending":
+                                pattern_pending = "path"
+                            elif option == "value-pending":
+                                pattern_pending = "value"
+                        elif pattern_bare == 0:
+                            # First bare operand: the pattern/program.
+                            pattern_bare += 1
+                            path_ok = False
+                        else:
+                            # Later bare operands: files.
+                            pattern_bare += 1
+                            path_ok = True
+                        if path_ok:
+                            replacement = self._path_replacement(raw)
+                            if replacement is not None:
+                                self.edits.append(
+                                    (word_start, word_end, replacement)
+                                )
+                                self.path_notes.append(raw)
                 else:
                     replacement = self._path_replacement(raw)
                     if replacement is not None:
@@ -2438,6 +2537,7 @@ class _BashFixScanner:
                 command_expected = False
                 continue
             if "=" in raw and _ASSIGNMENT_RE.match(raw):
+                self._record_path_assignment(word_start, word_end, raw)
                 if i < end and s[i] == "(":
                     close = self._find_matching(i + 1, end, ")")
                     self._scan_array_words(i + 1, min(end, close))
@@ -2627,11 +2727,9 @@ class _BashFixScanner:
             # position decisions (e.g. ``find -exec sh -c '...'``) know what
             # program will consume the words that follow.
             command_word = literal if literal is not None else raw
-            pattern_family = (
-                command_word
-                if command_word in _PATTERN_PROGRAM_COMMANDS
-                else None
-            )
+            from .wrappers import path_operand_family_of
+
+            pattern_family = path_operand_family_of(command_word)
             pattern_pending = None
             pattern_bare = 0
 
@@ -2692,8 +2790,7 @@ class _BashFixScanner:
         """Record an untranslatable cmd.exe batch jump at command position.
 
         ``goto``, glued ``:label`` lines, ``call :label`` / ``call x.bat`` and
-        ``exit /b`` have no faithful bash equivalent (design
-        the cmd control-flow design §3.3): arbitrary jumps
+        ``exit /b`` have no faithful bash equivalent: arbitrary jumps
         would run linearly past the target, and a translated ``exit N``
         kills the persistent session / the interactive ``exec bash -i``
         startup.  They are refused through the existing unsupported channel
@@ -2703,7 +2800,7 @@ class _BashFixScanner:
         decoded command-word value (``None`` allowed).
 
         Phase 6: the decision + refusal-key append lives in
-        :func:`shell_compat.cmd_translator.record_cmd_jump` (shared
+        :func:`tools.environments.shell_compat.cmd_translator.record_cmd_jump` (shared
         with the IR path); ``self`` is the reader so ``_peek_literal_word`` is
         this scanner's own.  Lazy import (cmd_translator imports bash_core at
         load).
@@ -2718,7 +2815,7 @@ class _BashFixScanner:
         Horizontal whitespace only; read without recording substitution
         edits (validation-only peek).  Returns ``None`` on no word or a
         non-decodable (runtime-expansion) word.  Phase 6: the rule lives in
-        :func:`shell_compat.cmd_translator.peek_literal_word`
+        :func:`tools.environments.shell_compat.cmd_translator.peek_literal_word`
         (shared with the IR path).  Thin delegate passing ``self`` as the
         reader.  Lazy import.
         """
@@ -2976,7 +3073,7 @@ class _BashFixScanner:
             if m is None:
                 return end
             i = m.start()
-            if s[i] == "\\":  # health: allow HX011 -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+            if s[i] == "\\":
                 i += 2 if i + 1 < end else 1
             elif s[i] == "'":
                 i = self._skip_single_quote(i + 1, end)
@@ -3088,7 +3185,7 @@ class _BashFixScanner:
         finally:
             self.nest_depth -= 1
 
-    def _find_matching_inner(self, i: int, end: int, closing: str) -> int:  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+    def _find_matching_inner(self, i: int, end: int, closing: str) -> int:
         s = self.s
         depth = 0
         pending_heredocs: list[_BashHereDoc] = []
@@ -3204,6 +3301,9 @@ class _BashFixScanner:
             elif s.startswith("$(", i) and not s.startswith("$((", i):
                 close = self._find_matching(i + 2, end, ")")
                 i = close + 1 if close < end else end
+            elif s.startswith("${", i):
+                close = _find_param_end(s, i + 2)
+                i = close if 0 <= close <= end else end
             else:
                 i += 1
         return end
@@ -3276,7 +3376,7 @@ class _BashFixScanner:
         """Classify an option word of a pattern-consuming command.
 
         Phase 5: the classification lives in
-        :func:`shell_compat.wrappers.classify_pattern_option`
+        :func:`tools.environments.shell_compat.wrappers.classify_pattern_option`
         (shared with the IR path; lazy import — wrappers imports bash_core
         at load).  Returns one of ``"data-pending"`` / ``"path-pending"`` /
         ``"value-pending"`` / ``"data"`` / ``"path"`` / ``None``.
@@ -3289,7 +3389,7 @@ class _BashFixScanner:
         """Consume one wrapper argument word (Phase 5: thin delegate).
 
         The state machine itself lives in
-        :func:`shell_compat.wrappers.wrapper_step` (the LIVE and
+        :func:`tools.environments.shell_compat.wrappers.wrapper_step` (the LIVE and
         the IR path share ONE implementation).  ``_BashWrapper`` and the IR
         ``WrapperState`` expose the same attribute names, so the scanner
         passes ``wrapper`` directly; the word decoder is the scanner's own
@@ -3511,7 +3611,7 @@ class _BashFixScanner:
         actually follows it on the same line; bare ``cd /d`` stays untouched.
 
         Phase 4: the decision (the ``/d`` flag-word span, or ``None``) lives in
-        :func:`shell_compat.paths.cd_flag_span_after`, which this
+        :func:`tools.environments.shell_compat.paths.cd_flag_span_after`, which this
         method calls with ``self`` as the word reader so the legacy
         ``_read_word`` / ``_redirection_after_fd`` boundaries are byte-identical;
         the edit + note are applied here.  The import is lazy (bash_core does
@@ -3529,7 +3629,7 @@ class _BashFixScanner:
         """Return the Git Bash spelling of a Windows backslash path word.
 
         Phase 4: the rule lives in
-        :func:`shell_compat.paths.windows_path_replacement`; this
+        :func:`tools.environments.shell_compat.paths.windows_path_replacement`; this
         is a thin delegate that keeps the name on the live scanner (and the
         historical method dispatch).  See paths.py for the full contract.
         """
@@ -3541,7 +3641,7 @@ class _BashFixScanner:
         """Return the native Windows spelling of a Git Bash virtual absolute path.
 
         Phase 4: the rule lives in
-        :func:`shell_compat.paths.git_bash_abs_path_replacement`;
+        :func:`tools.environments.shell_compat.paths.git_bash_abs_path_replacement`;
         the live scanner delegates here (temp dir ``None`` -> that function
         reads the temp directory through the same late-binding resolver
         :func:`_windows_temp_dir_from_namespace`, honoring a facade monkeypatch
@@ -3554,7 +3654,7 @@ class _BashFixScanner:
     def _quote_virtual_path(self, normalized: str) -> str | None:
         """Quote a rewritten virtual path without disabling shell expansions.
 
-        Phase 4 delegate to :func:`shell_compat.paths.quote_virtual_path`.
+        Phase 4 delegate to :func:`tools.environments.shell_compat.paths.quote_virtual_path`.
         """
         from .paths import quote_virtual_path
 
@@ -3563,17 +3663,33 @@ class _BashFixScanner:
     def _path_replacement(self, raw: str) -> str | None:
         """Return the Git Bash spelling for a Windows path word.
 
-        Phase 4 delegate to :func:`shell_compat.paths.path_replacement`.
+        Phase 4 delegate to :func:`tools.environments.shell_compat.paths.path_replacement`.
         """
         from .paths import path_replacement
 
         return path_replacement(raw)
 
+    def _record_path_assignment(
+        self, word_start: int, word_end: int, raw: str
+    ) -> bool:
+        """Rewrite an assignment value proven to be used as a path root."""
+        from .paths import path_assignment_edit
+
+        decision = path_assignment_edit(
+            raw, self._path_variable_references or {}, word_start
+        )
+        if decision is None:
+            return False
+        offset, original, replacement = decision
+        self.edits.append((word_start + offset, word_end, replacement))
+        self.path_notes.append(original)
+        return True
+
     @staticmethod
     def _plausible_path_segments(raw: str) -> bool:
         """Require at least one segment that looks like a real directory name.
 
-        Phase 4 delegate to :func:`shell_compat.paths.plausible_path_segments`.
+        Phase 4 delegate to :func:`tools.environments.shell_compat.paths.plausible_path_segments`.
         """
         from .paths import plausible_path_segments
 
@@ -3583,7 +3699,7 @@ class _BashFixScanner:
     def _decode_unquoted_word(raw: str) -> str:
         """Return the word value after Bash quote removal (unquoted form).
 
-        Phase 4 delegate to :func:`shell_compat.paths.decode_unquoted_word`.
+        Phase 4 delegate to :func:`tools.environments.shell_compat.paths.decode_unquoted_word`.
         """
         from .paths import decode_unquoted_word
 
@@ -3594,7 +3710,7 @@ class _BashFixScanner:
         """Rewrite backslashes as the forward slashes Git Bash understands.
 
         Phase 4 delegate to
-        :func:`shell_compat.paths.normalize_windows_path`.
+        :func:`tools.environments.shell_compat.paths.normalize_windows_path`.
         """
         from .paths import normalize_windows_path
 
@@ -3604,7 +3720,7 @@ class _BashFixScanner:
         """Quote a normalized path only when unquoted emission would break it.
 
         Phase 4 delegate to
-        :func:`shell_compat.paths.quote_path_word` (which keeps the
+        :func:`tools.environments.shell_compat.paths.quote_path_word` (which keeps the
         same tilde-outside-quotes / glob-and-brace-outside-quotes policy).
         """
         from .paths import quote_path_word
@@ -3657,7 +3773,7 @@ def _read_shell_control_operator(s: str, i: int, n: int) -> tuple[str, int]:
 
 
 # Phase 7: the heredoc trailing-operator constant lives in
-# ``shell_compat.heredoc`` (moved BYTE-FOR-BYTE together with the
+# ``tools.environments.shell_compat.heredoc`` (moved BYTE-FOR-BYTE together with the
 # two repair functions; the historical names below are thin lazy delegates kept
 # on ``bash_core`` because they are part of the 195-name ``bash_fix``
 # facade ``__all__`` and the scanner call sites).  This import sits AFTER
@@ -3672,7 +3788,7 @@ from .heredoc import (
 
 
 # Phase 7: the heredoc trailing-operator constants and repairs live in
-# ``shell_compat.heredoc`` (moved BYTE-FOR-BYTE); these are thin
+# ``tools.environments.shell_compat.heredoc`` (moved BYTE-FOR-BYTE); these are thin
 # delegates that keep the historical names on ``bash_core`` — they are part of
 # the 195-name ``bash_fix`` facade ``__all__`` and every intra-module call
 # site (the scanner's ``_build_fixed_source``, ``fix_bash_command``).  The lazy
@@ -3681,7 +3797,7 @@ from .heredoc import (
 def _apply_heredoc_operator_move(
     source: str, redir_line_end: int, terminator_end: int
 ) -> str:
-    """Phase 7 delegate to :func:`shell_compat.heredoc._apply_heredoc_operator_move`."""
+    """Phase 7 delegate to :func:`tools.environments.shell_compat.heredoc._apply_heredoc_operator_move`."""
     from .heredoc import (
         _apply_heredoc_operator_move as _impl,
     )
@@ -3692,7 +3808,7 @@ def _apply_heredoc_operator_move(
 def _fix_heredoc_trailing_operators(
     source: str, events: list[tuple[int, int]] | None = None
 ) -> str:
-    """Phase 7 delegate to :func:`shell_compat.heredoc._fix_heredoc_trailing_operators`."""
+    """Phase 7 delegate to :func:`tools.environments.shell_compat.heredoc._fix_heredoc_trailing_operators`."""
     from .heredoc import (
         _fix_heredoc_trailing_operators as _impl,
     )
@@ -3725,10 +3841,10 @@ def fix_bash_command(command: str) -> BashFix:
 # ======================================================================
 _BASH_METACHARACTERS = frozenset("()|;&<>$\"`'\"*?[]{}~!#=% \t\n\r")
 
-# In double quotes, \ only escapes these characters.  $ and ` are included
-# because \$, \` inside "..." are literal (the $ / ` is escaped, not triggering
-# variable expansion or command substitution).
-_DQ_ESCAPED = frozenset(('"', '\\', '$', '`'))
+# In double quotes, \ only escapes these characters (plus line continuation).
+# $ and ` are included because \$, \` inside "..." are literal (the $ / ` is
+# escaped, not triggering variable expansion or command substitution).
+_DQ_ESCAPED = frozenset(('"', '\\', '$', '`', '\n'))
 
 # Precompiled regex for finding the next special character in unquoted mode.
 # Matches backslash, single quote, double quote, dollar, or backtick.
@@ -3792,57 +3908,160 @@ def _find_backtick_end(cmd: str, start: int) -> int:
     return -1
 
 
+_COMMENT_PRECEDING_CHARS = frozenset(" \t\r\n;&|()<>")
+
+
+def _scan_balanced(cmd: str, start: int, initial_mode: str) -> int:  # health: allow CC -- faithful port of the upstream shell_compat scanner; splitting it would re-implement vendored scanner logic
+    """Iteratively find the closing delimiter matching *initial_mode*.
+
+    Uses an explicit stack so arbitrarily deep ``$(...)`` / ``"..."`` /
+    ``${...}`` nesting never hits Python's recursion limit.
+
+    Modes:
+      * ``"paren"``: opened at ``(`` (``start`` is right after ``(``); returns
+        the index **of** the matching ``)``.
+      * ``"dq"``: opened at ``"`` (``start`` is right after ``"``); returns
+        the index **after** the matching ``"``.
+      * ``"param"``: opened at ``${`` (``start`` is right after ``${``);
+        returns the index **after** the matching ``}``.
+      * ``"brace"``: plain ``{`` nested inside ``${...}`` (never the bottom
+        frame).
+
+    Returns ``-1`` when the opening region is unterminated.
+    """
+    stack: list[str] = [initial_mode]
+    i = start
+    length = len(cmd)
+    while i < length:
+        mode = stack[-1]
+        c = cmd[i]
+        if mode == "dq":
+            if c == "\\" and i + 1 < length and cmd[i + 1] in _DQ_ESCAPED:
+                i += 2
+            elif c == '"':
+                stack.pop()
+                if not stack:
+                    return i + 1
+                i += 1
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                # Inside "..." bash does NOT start an ANSI-C quoting region at
+                # $' (ANSI-C only applies outside double quotes): both
+                # characters are ordinary literals here.
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            else:
+                i += 1
+        elif mode == "paren":
+            if c == "\\":
+                i += 2 if i + 1 < length else 1
+            elif c == "'":
+                end = cmd.find("'", i + 1)
+                if end == -1:
+                    return -1
+                i = end + 1
+            elif c == '"':
+                stack.append("dq")
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "#" and (i == start or cmd[i - 1] in _COMMENT_PRECEDING_CHARS):
+                nl = cmd.find("\n", i + 1)
+                if nl == -1:
+                    return -1
+                i = nl + 1
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                end = _find_ansi_c_end(cmd, i + 2)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "(":
+                stack.append("paren")
+                i += 1
+            elif c == ")":
+                stack.pop()
+                if not stack:
+                    return i
+                i += 1
+            else:
+                i += 1
+        else:  # "param" or "brace"
+            if c == "\\":
+                i += 2 if i + 1 < length else 1
+            elif c == "'":
+                end = cmd.find("'", i + 1)
+                if end == -1:
+                    return -1
+                i = end + 1
+            elif c == '"':
+                stack.append("dq")
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                end = _find_ansi_c_end(cmd, i + 2)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "{":
+                stack.append("brace")
+                i += 1
+            elif c == "}":
+                stack.pop()
+                if not stack:
+                    return i + 1
+                i += 1
+            else:
+                i += 1
+    return -1
+
+
+def _find_param_end(cmd: str, start: int) -> int:
+    """Return the index AFTER the closing ``}`` of a ``${...}`` expansion.
+
+    ``start`` is the position right after the opening ``${``.  Returns ``-1``
+    if the expansion is unterminated.
+    """
+    return _scan_balanced(cmd, start, "param")
+
+
 def _find_matching_paren(cmd: str, open_pos: int) -> int:
     """Return the index of the ``)`` matching the ``(`` at ``cmd[open_pos]``.
 
-    Returns ``-1`` if no matching ``)`` is found.  Tracks nested ``$(...)``,
-    single-quoted regions, double-quoted regions (including their own
-    nested ``$(...)`` and backticks), and backtick regions.
+    Returns ``-1`` if no matching ``)`` is found.  Tracks backslash escapes,
+    comments, nested ``$(...)``, ``${...}``, single-quoted regions, ``$'...'``,
+    double-quoted regions (including their own nested substitutions), and
+    backtick regions.
     """
     assert cmd[open_pos] == "("
-    depth = 1
-    i = open_pos + 1
-    length = len(cmd)
-    while i < length:
-        c = cmd[i]
-        if c == "'":
-            end = cmd.find("'", i + 1)
-            if end == -1:
-                return -1
-            i = end + 1
-        elif c == '"':
-            i = _find_dq_end(cmd, i + 1)
-            if i == -1:
-                return -1
-        elif c == "`":
-            i = _find_backtick_end(cmd, i + 1)
-            if i == -1:
-                return -1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
-            depth += 1
-            i += 2
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
-            # $'...' ANSI-C quoted region — skip to its closing '
-            end = _find_ansi_c_end(cmd, i + 2)
-            if end == -1:
-                return -1
-            i = end
-        elif c == "(":
-            # A plain parenthesis opens a subshell group: it must be balanced
-            # by its own ``)`` before the substitution can close (``$( (ls)
-            # ; cat x )``).  Without this the matcher closed the substitution
-            # at the group's ``)`` and everything after the group was dropped
-            # from the scan.
-            depth += 1
-            i += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-            i += 1
-        else:
-            i += 1
-    return -1
+    return _scan_balanced(cmd, open_pos + 1, "paren")
 
 
 def _find_dq_end(cmd: str, start: int) -> int:
@@ -3850,46 +4069,18 @@ def _find_dq_end(cmd: str, start: int) -> int:
 
     ``start`` is the position right after the opening ``"``.
     Returns ``-1`` if the region is unterminated.  Recognises ``\\X``
-    escapes (``X`` in ``_DQ_ESCAPED``), nested ``$(...)``, ``$'...'``, and
-    backtick command substitutions inside the region.
+    escapes (``X`` in ``_DQ_ESCAPED``), nested ``$(...)``, ``${...}``
+    (including quoted words inside it), literal ``$'``, and backtick command
+    substitutions inside the region.
     """
-    i = start
-    length = len(cmd)
-    while i < length:
-        c = cmd[i]
-        if c == "\\" and i + 1 < length and cmd[i + 1] in _DQ_ESCAPED:
-            i += 2  # skip \X (X is escaped: ", \, $, `)
-        elif c == '"':
-            return i + 1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
-            end = _find_matching_paren(cmd, i + 1)
-            if end == -1:
-                return -1
-            i = end + 1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
-            # Inside "..." bash does NOT start an ANSI-C quoting region at
-            # $' (ANSI-C only applies outside double quotes): both characters
-            # are ordinary literals here.  Treat the $ as ordinary so a stray
-            # or unbalanced ' cannot derail the closing-quote search (which
-            # would previously discard the whole region verbatim and lose
-            # required rewrites of a real $(...) inside it).
-            i += 1
-        elif c == "`":
-            end = _find_backtick_end(cmd, i + 1)
-            if end == -1:
-                return -1
-            # _find_backtick_end returns the index AFTER the closing `
-            i = end
-        else:
-            i += 1
-    return -1
+    return _scan_balanced(cmd, start, "dq")
 
 
 def _process_unquoted(cmd: str) -> str:
     """Convert unquoted backslashes to forward slashes in ``cmd``.
 
     Phase 3 migrated the canonical implementation to
-    :mod:`shell_compat.unquoted` (lexer-driven emitter).  This
+    :mod:`tools.environments.shell_compat.unquoted` (lexer-driven emitter).  This
     module keeps the name in the bash_core namespace for intra-module
     callers and the ``bash_fix`` facade; the import is resolved
     lazily to avoid a bash_core -> unquoted -> lexer -> bash_core cycle.

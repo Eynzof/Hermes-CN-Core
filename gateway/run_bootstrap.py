@@ -138,6 +138,9 @@ def _start_gateway_configure_logging(verbosity: Optional[int]) -> None:
     """Sync bundled skills, set up file logging + startup security audit, and the -v/-q stderr handler."""
     from gateway.run import (_best_effort, _gateway_stderr_formatter, _hermes_home, logging)
     def _sync_skills() -> None:
+        import os
+        if os.environ.get("HERMES_NO_SKILLS", "").strip().lower() in ("1", "true", "yes", "on"):  # health: allow HX002 -- transient per-launch CLI flag (--no-skills) from the launching client
+            return  # --no-skills launch asked for a fast cold start without bundled-skills seeding
         from tools.skills_sync import sync_skills
         sync_skills(quiet=True)
 

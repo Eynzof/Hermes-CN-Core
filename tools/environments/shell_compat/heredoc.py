@@ -1,13 +1,13 @@
 r"""Heredoc trailing-operator repair and the IR-side event model (Phase 7).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Phase 7 of the ``bash_fix`` refactor (plan §3.5 step 4 / §3.6, Phase 7
 actions 1-4).  The heredoc repair functions ``_fix_heredoc_trailing_operators``
 and ``_apply_heredoc_operator_move`` (and the trailing-operator set
 ``_HEREDOC_TRAILING_OPERATORS``) MOVED here byte-for-byte from
-:mod:`shell_compat.bash_core`; ``bash_core`` keeps thin delegates
+:mod:`tools.environments.shell_compat.bash_core`; ``bash_core`` keeps thin delegates
 at the historical names because they are part of the 195-name
 ``bash_fix`` facade ``__all__`` and the scanner call sites
 (``_BashFixScanner._build_fixed_source``, ``fix_bash_command``) resolve through
@@ -52,7 +52,7 @@ if TYPE_CHECKING:  # pragma: no cover
 _HEREDOC_TRAILING_OPERATORS = frozenset({"&&", "||", "|", "|&", ";", "&"})
 
 
-def _apply_heredoc_operator_move(  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+def _apply_heredoc_operator_move(
     source: str, redir_line_end: int, terminator_end: int
 ) -> str:
     """Move a control-operator line following a heredoc terminator to the redirection line.

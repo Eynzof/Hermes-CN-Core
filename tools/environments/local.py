@@ -22,6 +22,9 @@ from hermes_constants import get_process_hermes_home
 from platform_utils import is_windows
 from hermes_cli._subprocess_compat import bounded_probe_run, windows_hide_flags
 from tools.environments._process_bash_command import _prepare_bash_cmd
+from tools.environments.local_msys_pathconv import (
+    apply_msys_pathconv_for_command, needs_msys_no_pathconv,
+)
 from tools.environments.base import BaseEnvironment, _SHELL_ENV_NAME_RE
 from tools.environments.base_output import _pipe_stdin
 from hermes_cli.process_identity import own_process_groups, release_process_groups
@@ -950,27 +953,31 @@ def _append_missing_sane_path_entries(existing_path: str) -> str:
 
 
 def _apply_windows_msys_bash_env_defaults(env: dict) -> None:
-    """Disable MSYS argument path conversion (``/FO`` -> ``C:/.../git/FO`` breaks
-    tasklist/schtasks/wmic/``cmd /c``). Git for Windows honors ``MSYS_NO_PATHCONV``;
-    MSYS2/Cygwin bash honor ``MSYS2_ARG_CONV_EXCL`` — set both; users can override.
+    """Windows child-env defaults: UTF-8 Python children.
 
-    Git Bash rewrites arguments that look like Unix paths (``/FO``, ``/TN``, ``/Create``) into
-    ``C:/.../git/FO``-style paths, which breaks native Windows commands such as ``tasklist``, ``schtasks``,
-    and ``wmic``. Hermes runs terminal commands through bash on Windows, so set the standard MSYS opt-out by
-    default. Refs #56700.
-    MSYS2-proper and Cygwin bash (which ``_find_bash`` can still return via the final ``shutil.which``
-    fallback) ignore it and honor ``MSYS2_ARG_CONV_EXCL`` instead, so set both. ``*`` disables all argv
-    conversion — the semantic equivalent of ``MSYS_NO_PATHCONV=1``. Also fixes ``cmd /c`` mangling (#56147).
+    MSYS argument path conversion (``MSYS_NO_PATHCONV`` / ``MSYS2_ARG_CONV_EXCL``) is
+    NOT disabled globally any more: Git Bash's default conversion turns a POSIX path
+    held in a shell variable (``/d/repo/input dir``) into the native ``D:/repo/...``
+    spelling native programs resolve, which is what most commands need.  Only the
+    commands that pass slash-flags to a native Windows tool (``tasklist /FO CSV``,
+    ``cmd /c``, ``msiexec /i`` ...) must opt out, and that decision is made per
+    command by :func:`_apply_windows_msys_pathconv_for_command` from the shell
+    parser's command words.  Refs #56700, #56147.
+
+    Python children write UTF-8 instead of the ANSI code page (CP936/GBK).
+    setdefault: callers/exports can still override; never inject JAVA_TOOL_OPTIONS
+    (it prints "Picked up JAVA_TOOL_OPTIONS" on every JVM stderr).
     """
     if _IS_WINDOWS:
-        env.setdefault("MSYS_NO_PATHCONV", "1")
-        env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
-        # Python children write UTF-8 instead of the ANSI code page (CP936/GBK).
-        # setdefault: callers/exports can still override; never inject JAVA_TOOL_OPTIONS
-        # (it prints "Picked up JAVA_TOOL_OPTIONS" on every JVM stderr).
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
 
+
+def _apply_windows_msys_pathconv_for_command(env: dict, command: str | None) -> None:
+    """Apply the per-command MSYS opt-out decision (see local_msys_pathconv)."""
+    if not _IS_WINDOWS or command is None:
+        return
+    apply_msys_pathconv_for_command(env, command)
 
 def _path_env_key(run_env: dict) -> str | None:
     """PATH env key to update without altering Windows casing (``Path`` vs ``PATH``);
@@ -999,11 +1006,13 @@ def routed_terminal_base() -> dict:
     return base
 
 
-def _make_run_env(env: dict) -> dict:
+def _make_run_env(env: dict, *, command: str | None = None) -> dict:
     """Build a run environment with a sane PATH and provider-var stripping, from
     :func:`routed_terminal_base` so the backend's own ``env`` and the served profile's own names
     are what the child sees. A local session's client toolchain (PATH, venv, nvm/pyenv/conda:
-    ``agent.session_client_env``) replaces the daemon's beneath the backend's own ``env``."""
+    ``agent.session_client_env``) replaces the daemon's beneath the backend's own ``env``.
+    ``command``: the shell command the env is for; when it invokes a slash-flag native
+    Windows tool the MSYS path-conversion opt-out is added for this spawn only."""
     from agent.session_client_env import toolchain_environ
     base = routed_terminal_base()
     run_env = _scrubbed_env(
@@ -1026,6 +1035,7 @@ def _make_run_env(env: dict) -> dict:
     if published:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
+    _apply_windows_msys_pathconv_for_command(run_env, command)
     return run_env
 
 
@@ -2430,7 +2440,7 @@ class LocalEnvironment(BaseEnvironment):
                 cmd_string, login=login, timeout=timeout, stdin_data=stdin_data
             )
         bash = shell_path or _find_bash_posix()
-        run_env = _make_run_env(self.env)
+        run_env = _make_run_env(self.env, command=cmd_string)
         # Login invocations (init_session's env snapshot) source the user's rc /
         # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
         # spawn env's dirs a resetting profile dropped are re-appended (#56634).

@@ -266,23 +266,42 @@ class TestExtractCwdFromOutputWindowsMsys:
 
 @pytest.mark.platforms("windows")
 class TestWindowsMsysPathconvDefaults:
-    def test_make_run_env_sets_msys_no_pathconv_on_windows(self):
-        run_env = _make_run_env({})
-        assert run_env.get("MSYS_NO_PATHCONV") == "1"
+    """MSYS path conversion is decided per command, not globally.
 
-    def test_sanitize_subprocess_env_sets_msys_no_pathconv_on_windows(self):
-        env = _sanitize_subprocess_env({})
-        assert env.get("MSYS_NO_PATHCONV") == "1"
+    A slash-flag native-Windows command (``tasklist /FO CSV``, ``cmd /c ...``)
+    gets ``MSYS_NO_PATHCONV=1`` / ``MSYS2_ARG_CONV_EXCL=*`` so ``/FO`` reaches the
+    tool verbatim.  Every other command removes those opt-outs so Git Bash converts
+    a POSIX path held in a shell variable to the native spelling Python/Node open.
+    """
 
-    def test_hermes_subprocess_env_sets_msys_no_pathconv_on_windows(self):
-        env = hermes_subprocess_env()
-        assert env.get("MSYS_NO_PATHCONV") == "1"
+    def test_make_run_env_opts_out_only_for_slash_flag_commands(self, monkeypatch):
+        monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
+        monkeypatch.delenv("MSYS2_ARG_CONV_EXCL", raising=False)
+        native = _make_run_env({}, command="tasklist /FO CSV")
+        assert native.get("MSYS_NO_PATHCONV") == "1"
+        assert native.get("MSYS2_ARG_CONV_EXCL") == "*"
+        normal = _make_run_env({}, command="python script.py /tmp/x")
+        assert "MSYS_NO_PATHCONV" not in normal
+        assert "MSYS2_ARG_CONV_EXCL" not in normal
 
+    def test_inherited_opt_out_does_not_leak_to_a_normal_command(self, monkeypatch):
+        monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+        monkeypatch.setenv("MSYS2_ARG_CONV_EXCL", "*")
+        normal = _make_run_env({}, command="python script.py")
+        assert "MSYS_NO_PATHCONV" not in normal
+        assert "MSYS2_ARG_CONV_EXCL" not in normal
 
-    def test_msys2_arg_conv_excl_respects_user_override(self, monkeypatch):
-        monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
-        run_env = _make_run_env({"MSYS2_ARG_CONV_EXCL": "/custom"})
-        assert run_env.get("MSYS2_ARG_CONV_EXCL") == "/custom"
+    def test_sanitize_and_subprocess_env_no_longer_set_msys_opt_out_globally(self, monkeypatch):
+        monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
+        monkeypatch.delenv("MSYS2_ARG_CONV_EXCL", raising=False)
+        for env in (_sanitize_subprocess_env({}), hermes_subprocess_env()):
+            assert "MSYS_NO_PATHCONV" not in env
+            assert "MSYS2_ARG_CONV_EXCL" not in env
+
+    def test_msys_decision_ignores_data_arguments(self):
+        assert local_mod.needs_msys_no_pathconv("python -c \"print('tasklist')\"") is False
+        assert local_mod.needs_msys_no_pathconv("echo tasklist /FO CSV") is False
+        assert local_mod.needs_msys_no_pathconv("timeout 5 tasklist /FO CSV") is True
 
 
 # ---------------------------------------------------------------------------

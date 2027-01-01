@@ -1,7 +1,7 @@
 """Spans, edits, and diagnostics — the coordinate layer of the lossless shell IR.
 
 Part of Phase 2 of the ``bash_fix`` refactor (plan §3.2) and of the lossless
-tolerant-IR ``shell_compat`` implementation package behind the stable
+tolerant-IR ``tools.environments.shell_compat`` implementation package behind the stable
 ``bash_fix`` facade: every IR node references the single source string
 through these primitives; nothing here copies, normalizes, or re-encodes
 source text.

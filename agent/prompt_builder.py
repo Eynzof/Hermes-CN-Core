@@ -387,6 +387,25 @@ TASK_COMPLETION_GUIDANCE = (
     "couldn't actually produce."
 )
 
+# Universal verification discipline (ALL models): contract-first checks, no self-confirming
+# test edits, no verification claims without a real run, and clean stateful-object teardown.
+VERIFICATION_DISCIPLINE_GUIDANCE = (
+    "# Verification discipline\n"
+    "- Contract first: before editing, turn each requirement sentence into a concrete check, "
+    "including edge cases (empty input, explicit close or abort, end-of-input, nested calls, "
+    "malformed/Unicode/CRLF data). Reproduce the failure first (red), apply the fix, then rerun "
+    "the same check plus the project's tests.\n"
+    "- Never edit a self-written test's expectation to make it pass. If a test you wrote disagrees "
+    "with the code, re-read the requirement first and fix the code, not the expectation; never "
+    "silently drop or weaken assertions.\n"
+    "- A claim of verification is valid only for a command you actually ran in this session and "
+    "saw exit 0; never report a test as passed otherwise. After a scripted edit or replacement, "
+    "re-read the changed lines or assert the replacement took effect.\n"
+    "- Stateful objects: clear or consume transient state (buffers, stacks, cursors) on entry and "
+    "after use so repeated and cross-method calls on the same instance stay clean; assert that "
+    "state in the self-test."
+)
+
 # Universal parallel-tool-call guidance (ALL models): the runtime already executes independent calls
 # concurrently. Supersedes the former Google-only bullet so no model receives the steer twice.
 # Why this matters for cost: every assistant turn resends the entire accumulated conversation (and, on

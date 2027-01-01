@@ -24,6 +24,11 @@ except ModuleNotFoundError as exc:
 # ``_early_recovery`` is stdlib-only and imported unguarded on purpose: same package
 # dir, so if IT can't import nothing in hermes_cli can.
 from hermes_cli import _early_recovery as _early_recovery_mod
+from hermes_cli.main_headless import (
+    apply_no_skills_env as _apply_no_skills_env,
+    no_skills_requested as _no_skills_requested,
+    run_oneshot_from_args as _run_oneshot_from_args,
+)
 
 if _early_recovery_mod.restore_interrupted_pull():
     _early_recovery_mod.relaunch_after_restore()
@@ -899,6 +904,8 @@ def _sync_bundled_skills_for_startup() -> bool:
     storage. The git/ref stamp keeps post-update correctness: a changed
     checkout revision forces one real sync, then later starts skip it.
     """
+    if _no_skills_requested():
+        return False
     if _is_termux_startup_environment() and not _termux_bundled_skills_sync_needed():
         return False
 
@@ -1557,6 +1564,8 @@ def _start_chat_background_prefetch() -> None:
     on the very first launch), so the first run syncs in the foreground and
     drops the banner's skills cache.
     """
+    if _no_skills_requested():
+        return  # --no-skills: no banner skills scan and no bundled-skills sync on a cold start
     if _termux_should_prefetch_update_check():
         try:
             from hermes_cli.banner import prefetch_banner_data, prefetch_update_check
@@ -1634,12 +1643,13 @@ _CHAT_PASSTHROUGH = (
     ("provider", None), ("toolsets", None), ("skills", None), ("verbose", None),
     ("quiet", False), ("query", None), ("image", None), ("resume", None),
     ("worktree", False), ("checkpoints", False), ("pass_session_id", False),
-    ("max_turns", None),
+    ("max_turns", None), ("no_skills", False),
 )
 
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
+    _apply_no_skills_env(args)
     from hermes_cli.stream_json import stream_json_requested
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the
     # classic CLI (interactive, -q/-Q) is main's HermesCLI with a gateway-backed agent (gateway_agent.py).
@@ -1694,6 +1704,8 @@ def cmd_chat(args):
 
     passthrough = {k: getattr(args, k, d) for k, d in _CHAT_PASSTHROUGH}
     if use_tui:
+        # --no-skills rides HERMES_NO_SKILLS (applied above); _launch_tui has no such parameter.
+        passthrough.pop("no_skills", None)
         _launch_tui(
             passthrough.pop("resume"),
             tui_dev=getattr(args, "tui_dev", False),
@@ -3040,15 +3052,6 @@ def _set_chat_arg_defaults(args) -> None:
     ]:
         if not hasattr(args, attr):
             setattr(args, attr, default)
-
-
-def _run_oneshot_from_args(args) -> None:
-    """Top-level --oneshot / -z: single-shot mode, stdout = final response only.
-
-    Bypasses cli.py entirely; the transport launcher never returns.
-    """
-    from hermes_cli.gateway_chat_startup import launch_gateway_chat
-    sys.exit(launch_gateway_chat(args))
 
 
 def _enable_cpu_profile(args) -> None:

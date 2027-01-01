@@ -528,9 +528,11 @@ def test_lexer_region_ends_match_legacy_oracles(source: str) -> None:
             elif kind is WordPartKind.BACKQUOTE_SUBSTITUTION or kind is WordPartKind.ANSI_C_QUOTE:
                 expected = eof if value == -1 else value
             elif kind is WordPartKind.PARAMETER_EXPANSION:
-                expected = eof if value is None else value + 1
+                # _match_parameter_braces returns the index AFTER the closing }.
+                expected = eof if value is None else value
             else:  # ARITHMETIC_EXPANSION
-                expected = eof if value is None else value + 2
+                # _match_arithmetic_span returns the index AFTER the closing )).
+                expected = eof if value is None else value
             # embedded regions inside ${ } / $(( )) are rejected by the
             # oracle contract (returns None) — those parts extend to EOF in
             # both lexer and expectation.

@@ -2,10 +2,10 @@
   "cli-code.claude": {
     "prompt_tokens": {
       "context": 134,
-      "stable": 1499,
+      "stable": 1751,
       "volatile": 1134
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -25,10 +25,10 @@
   "cli.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1096,
+      "stable": 1348,
       "volatile": 1134
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -48,10 +48,10 @@
   "cli.gemini": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1518,
+      "stable": 1770,
       "volatile": 1132
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -71,10 +71,10 @@
   "cli.gpt": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2291,
+      "stable": 2543,
       "volatile": 1130
     },
-    "tool_tokens": 6580,
+    "tool_tokens": 6603,
     "tools": [
       "clarify",
       "delegate_task",
@@ -94,10 +94,10 @@
   "cli.hermes": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1096,
+      "stable": 1348,
       "volatile": 1134
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -117,10 +117,10 @@
   "cron.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1083,
+      "stable": 1335,
       "volatile": 1134
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -140,10 +140,10 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1366,
+      "stable": 1618,
       "volatile": 1135
     },
-    "tool_tokens": 6485,
+    "tool_tokens": 6508,
     "tools": [
       "clarify",
       "delegate_task",
@@ -163,10 +163,10 @@
   "discord.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1115,
+      "stable": 1367,
       "volatile": 1135
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",
@@ -186,10 +186,10 @@
   "telegram.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1202,
+      "stable": 1454,
       "volatile": 1135
     },
-    "tool_tokens": 6444,
+    "tool_tokens": 6467,
     "tools": [
       "clarify",
       "delegate_task",

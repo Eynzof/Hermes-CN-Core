@@ -309,8 +309,10 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
 
     # A finite gateway turn (`chat -q` / `-z`) is one-shot like the in-process run, whose exit
     # takes the daemon review thread with it; the long-lived gateway would otherwise fork a
-    # ~30K-token review after the viewer has already gone.
-    if safe_worker_enabled() or finite_turn_required() is True:
+    # ~30K-token review after the viewer has already gone. The in-process one-shot marker
+    # (`HERMES_SINGLE_QUERY_SESSION` / active oneshot policy) is the same default.
+    from agent.oneshot_footprint import is_single_query_session
+    if safe_worker_enabled() or finite_turn_required() is True or is_single_query_session():
         return False, {}
     try:
         from hermes_cli.config import load_config_readonly

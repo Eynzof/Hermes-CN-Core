@@ -559,7 +559,7 @@ class TestRunBashUsesShellPath:
         monkeypatch.setattr(local_mod, "_prepare_bash_cmd", lambda c: c)
         monkeypatch.setattr(local_mod, "_resolve_shell_init_files", list)
         monkeypatch.setattr(local_mod, "_resolve_safe_cwd", lambda c: c)
-        monkeypatch.setattr(local_mod, "_make_run_env", lambda env: {})
+        monkeypatch.setattr(local_mod, "_make_run_env", lambda env, command=None: {})
         with patch.object(
             local_mod.subprocess, "Popen", return_value=_FakeProc()
         ) as popen_mock:
@@ -584,7 +584,7 @@ class TestRunBashUsesShellPath:
         monkeypatch.setattr(local_mod, "_prepare_bash_cmd", lambda c: c)
         monkeypatch.setattr(local_mod, "_resolve_shell_init_files", list)
         monkeypatch.setattr(local_mod, "_resolve_safe_cwd", lambda c: c)
-        monkeypatch.setattr(local_mod, "_make_run_env", lambda env: {})
+        monkeypatch.setattr(local_mod, "_make_run_env", lambda env, command=None: {})
         with patch.object(
             local_mod.subprocess, "Popen", return_value=_FakeProc()
         ) as popen_mock:

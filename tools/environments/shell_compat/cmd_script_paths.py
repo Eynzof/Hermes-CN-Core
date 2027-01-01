@@ -7,17 +7,17 @@ The failure this rule repairs
 -----------------------------
 ``cmd.exe`` splits its command STRING at every ``/``: the argument list
 
-    cmd.exe /c .kimix_cache/tools/build.bat dxc
+    cmd.exe /c tools/build.bat dxc
 
-is parsed by cmd as the program ``.kimix_cache`` plus the switch
-``/tools/build.bat``, so ``cmd`` reports
+is parsed by cmd as the program ``tools`` plus the switch
+``/build.bat``, so ``cmd`` reports
 
-    '.kimix_cache' is not recognized as an internal or external command
+    'tools' is not recognized as an internal or external command
 
 and the batch script never runs.  Git Bash's own repairs make this worse in
 BOTH directions, because they are written for bash, not for the cmd.exe command
-string that receives the word verbatim (the tool environments disable MSYS argv
-path conversion, so nothing is translated on the way out):
+string that receives the word verbatim (the Bash tool opts a `cmd` command out of
+MSYS argv path conversion for that spawn, so nothing is translated on the way out):
 
 * a POSIX-style RELATIVE path (``tools/build.bat``, ``./tools/build.bat``)
   is not a drive path, so no Windows-path rule fires and cmd.exe still cannot
@@ -84,7 +84,7 @@ lives in :func:`tools.environments.shell_compat.post_passes.windows_post_passes`
 the ``bash_fix`` facade calls AFTER either the compiled
 ``runtime_py.bash_fix`` kernel or the pure-Python reference scanner has run and
 after the doubled-slash flag repair (so ``cmd //c`` has already become
-``cmd /c``).  The compiled kernel in kimix-base cannot express new rules from
+``cmd /c``).  The compiled kernel in hermes-base cannot express new rules from
 this repository, so the facade is the single integration point that keeps the
 native and pure-Python paths byte-equal by construction — the same contract
 :mod:`tools.environments.shell_compat.native_flags` follows.
@@ -113,13 +113,11 @@ agree on what a command string IS.
 
 from __future__ import annotations
 
-from itertools import pairwise
+import itertools
+
 from typing import Callable, List, Optional, Sequence, Tuple
 
-try:  # pragma: no cover - both spellings are stdlib-compatible
-    import regex as re
-except ImportError:  # pragma: no cover
-    import re  # stdlib: the used patterns are all stdlib-compatible
+from agent.re_compat import re
 
 #: Reserved words the tolerant parser tiles as a COMMAND word wrapping the real
 #: command in the FIRST argument (``if cmd /c x.bat; then ...``), plus the
@@ -206,6 +204,9 @@ _QUOTE_UNSAFE_BUILTINS = frozenset({"start"})
 #: A word that cannot be rewritten from a static splice: runtime expansions,
 #: glob metacharacters and an already-Windows spelling stay untouched.
 _UNSAFE_CHARS = frozenset("\\$`%!*?[]{}~\"'")
+#: Same guard minus backslash, for trailing-backslash operands that already
+#: carry Windows separators (e.g. ``C:\dev\repo\ `` inside ``zsh -c``).
+_UNSAFE_CHARS_ALLOW_BS = frozenset("$`%!*?[]{}~\"'")
 
 #: A gap between two words of a degraded tiling that still holds a command
 #: separator: the tolerant parser drops the operator from the child list, so the
@@ -221,6 +222,7 @@ __all__ = [
     "cmd_script_path_fix",
     "for_each_cmd_command_string",
     "path_changes_after_cmd_repair",
+    "rewrite_embedded_scripts",
 ]
 
 
@@ -308,6 +310,28 @@ def _needs_backslashes(
     return path_operand
 
 
+def _safe_cmd_quoted_path(converted: str) -> str:
+    """Wrap a backslash-converted path in bash double quotes safely.
+
+    Never emit a bare trailing ``\\`` right before the closing ``"`` (bash
+    would treat ``\\"`` as an escaped quote and swallow the rest of the
+    command).  A drive root (``C:\\``) or bare ``\\`` keeps its backslash
+    doubled so bash hands the literal trailing separator to cmd.exe; non-root
+    paths drop their trailing backslash (which also avoids CRT ``\\"``
+    argument-parsing hazards in tools like ``where.exe`` and ``robocopy``).
+    """
+    if len(converted) == 3 and converted[1:] == ":\\":
+        return f'"{converted[:-1]}\\\\"' 
+    if converted == "\\":
+        return '"\\\\"'
+    trimmed = converted.rstrip("\\")
+    if trimmed:
+        if len(trimmed) == 2 and trimmed[1] == ":":
+            return f'"{trimmed}\\\\"' 
+        return '"' + trimmed + '"'
+    return '"\\\\"'
+
+
 def _rewrite_word(
     raw: str,
     literal: Optional[str],
@@ -323,7 +347,45 @@ def _rewrite_word(
     word for bash (the quotes are removed, the backslashes survive) and one
     quoted token for cmd.exe — the only spelling both shells agree on.
     """
-    if not raw or "/" not in raw or raw[0] in "-/":
+    if not raw:
+        return None
+    if (
+        path_operand
+        and len(raw) >= 2
+        and raw[0] not in "-/"
+        and raw[-1] in " \t"
+        and raw[-2] == "\\"
+        and literal is not None
+    ):
+        trailing_ws = raw[-1]
+        trimmed = raw[:-1]
+        body = trimmed.rstrip("\\")
+        if (
+            len(trimmed) - len(body) == 1
+            and body
+            and not any(ch in _UNSAFE_CHARS_ALLOW_BS for ch in body)
+            and ("\\" not in body or _DRIVE_ABSOLUTE_RE.match(trimmed) is not None)
+        ):
+            return _safe_cmd_quoted_path(trimmed.replace("/", "\\")) + trailing_ws
+    if (
+        path_operand
+        and len(raw) >= 2
+        and raw[0] not in "-/"
+        and raw[-1] == "\\"
+    ):
+        # Trailing backslash at EOF (e.g. ``cmd.exe /c dir /b bin\`` or
+        # ``C:\dev\dir\`` inside a nested ``sh``/``zsh``/``pwsh`` script): quote
+        # without the trailing backslash so bash does not discard it as a line
+        # continuation or leave an invalid escape.
+        body = raw.rstrip("\\")
+        if (
+            len(raw) - len(body) == 1
+            and body
+            and not any(ch in _UNSAFE_CHARS_ALLOW_BS for ch in body)
+            and ("\\" not in body or _DRIVE_ABSOLUTE_RE.match(raw) is not None)
+        ):
+            return _safe_cmd_quoted_path(raw.replace("/", "\\"))
+    if "/" not in raw or raw[0] in "-/":
         # Switches and absolute paths: the Windows-path rules own the latter
         # (``/c/x`` -> ``C:/x``, which cmd.exe resolves), the former must not
         # be touched.
@@ -336,7 +398,7 @@ def _rewrite_word(
         converted = _rewrite_bare(
             inner, is_program=is_program, path_operand=path_operand
         )
-        return None if converted is None else '"' + converted + '"'
+        return None if converted is None else _safe_cmd_quoted_path(converted)
     if raw[0] in "'" or literal is None or literal != raw:
         # Single-quoted words: cmd.exe has no single-quote quoting, so the
         # quotes would reach it as literal characters and the word cannot be
@@ -344,7 +406,7 @@ def _rewrite_word(
         # means quoting/escaping/expansion that must not be re-emitted.
         return None
     converted = _rewrite_bare(raw, is_program=is_program, path_operand=path_operand)
-    return None if converted is None else '"' + converted + '"'
+    return None if converted is None else _safe_cmd_quoted_path(converted)
 
 
 def _rewrite_bare(
@@ -357,9 +419,13 @@ def _rewrite_bare(
     if "/" not in candidate or any(ch in _UNSAFE_CHARS for ch in candidate):
         return None
     if _DRIVE_ABSOLUTE_RE.match(candidate) is not None:
-        # ``cmd /c C:/dev/x.bat``: verified to run (cmd resolves forward
-        # slashes in a drive-qualified path), so keep the author's spelling.
-        return None
+        # ``cmd /c C:/dev/x.bat`` (program token) runs directly in cmd.exe,
+        # but cmd builtins (``dir``, ``type``, ``where``, ...) split operands
+        # at ``/`` and reject ``C:/dev/...`` as an invalid switch or syntax
+        # error, so rewrite drive-absolute paths when they are path operands.
+        if not path_operand:
+            return None
+        return candidate.replace("/", "\\")
     if not _needs_backslashes(
         candidate, is_program=is_program, path_operand=path_operand
     ):
@@ -438,6 +504,52 @@ def _command_words(
     return list(arguments)[start:]
 
 
+def _wrapped_command_index(
+    wrapper_name: str,
+    arguments: object,
+    source: str,
+) -> Optional[int]:
+    """Return index of the wrapped command word inside a wrapper's arguments.
+
+    Reuses ``bash_core``'s wrapper option/operand tables so ``timeout 10
+    cmd.exe /c ...``, ``env -C dir FOO=1 cmd.exe /c ...``, ``nohup cmd.exe /c
+    ...`` and ``nice -n 5 cmd.exe /c ...`` all locate the inner ``cmd.exe``.
+    """
+    try:
+        from .bash_core import (
+            _ASSIGNMENT_RE,
+            _WRAPPER_OPERAND_COUNTS,
+            _WRAPPER_OPTIONS_WITH_VALUE,
+        )
+    except ImportError:  # pragma: no cover
+        return None
+    value_opts = _WRAPPER_OPTIONS_WITH_VALUE.get(wrapper_name, frozenset())
+    operands_left = _WRAPPER_OPERAND_COUNTS.get(wrapper_name, 0)
+    skip_next = False
+    options_ended = False
+    for index, arg in enumerate(arguments):
+        raw = source[arg.span.start : arg.span.end]
+        value = arg.literal_value if arg.literal_value is not None else raw
+        if skip_next:
+            skip_next = False
+            continue
+        if not options_ended:
+            if value == "--":
+                options_ended = True
+                continue
+            if value.startswith("-") and value != "-":
+                if value in value_opts:
+                    skip_next = True
+                continue
+            if wrapper_name == "env" and _ASSIGNMENT_RE.match(value):
+                continue
+        if operands_left > 0:
+            operands_left -= 1
+            continue
+        return index
+    return None
+
+
 def _handle_command(command: object, source: str, handler: CommandStringHandler) -> None:
     """Visit the command string(s) of one COMMAND node (any tiling shape)."""
     word = getattr(command, "command_word", None)
@@ -454,6 +566,16 @@ def _handle_command(command: object, source: str, handler: CommandStringHandler)
         inner = _command_words(command.arguments[0], command.arguments[1:], source)
         if inner is not None:
             handler(inner, source)
+    wrapper_name = getattr(command, "wrapper", None)
+    wrapper_hint = getattr(command, "wrapper_hint", None)
+    if wrapper_name and wrapper_hint in ("command", "fallback") and command.arguments:
+        idx = _wrapped_command_index(wrapper_name, command.arguments, source)
+        if idx is not None and idx < len(command.arguments):
+            inner = _command_words(
+                command.arguments[idx], command.arguments[idx + 1 :], source
+            )
+            if inner is not None:
+                handler(inner, source)
 
 
 def _degraded_words(node: object) -> Optional[list[object]]:
@@ -482,7 +604,7 @@ def _degraded_regions(words: list[object], source: str) -> list[list[object]]:
     """Split degraded container *words* at the operator gaps between them."""
     regions: list[list[object]] = []
     current: list[object] = [words[0]]
-    for previous, word in pairwise(words):
+    for previous, word in itertools.pairwise(words):
         gap = source[previous.span.end : word.span.start]
         if _REGION_BREAK_RE.search(gap) is not None:
             regions.append(current)
@@ -608,6 +730,114 @@ def cmd_script_path_fix(source: str) -> Optional[tuple[str, tuple[str, ...]]]:
     for start, end, replacement in sorted(edits, reverse=True):
         fixed = fixed[:start] + replacement + fixed[end:]
     return fixed, originals
+
+
+def _requote_embedded(
+    inner: str,
+    quote_kind: object,
+) -> Optional[str]:
+    """Re-quote a rewritten embedded script to match its outer quote kind.
+
+    Single-quoted operands round-trip any text exactly (via ``'\\''``).
+    Double-quoted operands are only re-emitted when free of ``$`` / `` ` ``
+    so no runtime expansion can be introduced or altered.
+    """
+    from .models import WordPartKind
+
+    if quote_kind == WordPartKind.SINGLE_QUOTE:
+        return "'" + inner.replace("'", "'\\''") + "'"
+    if quote_kind == WordPartKind.DOUBLE_QUOTE:
+        if "$" in inner or "`" in inner:
+            return None
+        escaped = inner.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + escaped + '"'
+    return None
+
+
+def rewrite_embedded_scripts(
+    source: str,
+    transform: Callable[[str], Optional[tuple[str, tuple[str, ...]]]],
+    *,
+    _depth: int = 0,
+    _max_depth: int = _MAX_WALK_DEPTH,
+) -> Optional[tuple[str, tuple[str, ...]]]:
+    """Apply *transform* inside embedded shell scripts (``bash -c``, ``eval``, ...).
+
+    Recurses cleanly up to ``_max_depth`` levels so nested wrappers such as
+    ``bash -c 'cmd.exe /c "..."'`` receive the same post-passes as top-level
+    commands.  Returns ``(fixed_source, notes)`` when at least one embedded
+    script changed, else ``None``.
+    """
+    if _depth >= _max_depth or not source:
+        return None
+    if not any(q in source for q in ("'", '"')):
+        return None
+    try:
+        from .models import EmbeddedScriptNode, NodeKind
+        from .parser import parse
+    except ImportError:  # pragma: no cover - package half-installed
+        return None
+
+    def _collect(node: object, out: list[object], depth: int) -> None:
+        if depth > _MAX_WALK_DEPTH:
+            return
+        if isinstance(node, EmbeddedScriptNode):
+            out.append(node)
+            return
+        kind = getattr(node, "kind", None)
+        if kind in (NodeKind.HEREDOC, NodeKind.RAW):
+            return
+        for attr in ("children", "commands", "expansions", "embedded"):
+            for child in getattr(node, attr, ()) or ():
+                _collect(child, out, depth + 1)
+        if kind == NodeKind.EXPANSION:
+            child = getattr(node, "child", None)
+            if child is not None:
+                _collect(child, out, depth + 1)
+        if kind == NodeKind.COMPOUND:
+            for _part_name, part in getattr(node, "parts", ()) or ():
+                _collect(part, out, depth + 1)
+
+    embedded: list[object] = []
+    _collect(parse(source), embedded, 0)
+    if not embedded:
+        return None
+
+    edits: list[Edit] = []
+    notes: list[str] = []
+    for node in embedded:
+        inner_node = getattr(node, "inner", None)
+        if inner_node is None:
+            continue
+        inner_src = inner_node.source
+        if not inner_src:
+            continue
+        direct = transform(inner_src)
+        cur_src = inner_src
+        cur_notes: tuple[str, ...] = ()
+        if direct is not None:
+            cur_src, cur_notes = direct
+        nested = rewrite_embedded_scripts(
+            cur_src, transform, _depth=_depth + 1, _max_depth=_max_depth
+        )
+        if nested is not None:
+            cur_src, nested_notes = nested
+            cur_notes = cur_notes + nested_notes
+        if cur_src == inner_src:
+            continue
+        requoted = _requote_embedded(cur_src, getattr(node, "quote_kind", None))
+        if requoted is None:
+            continue
+        span = node.span
+        edits.append((span.start, span.end, requoted))
+        notes.extend(cur_notes)
+
+    if not edits:
+        return None
+    fixed = source
+    for start, end, replacement in sorted(edits, reverse=True):
+        fixed = fixed[:start] + replacement + fixed[end:]
+    return fixed, tuple(notes)
 
 
 def path_changes_after_cmd_repair(

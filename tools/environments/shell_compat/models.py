@@ -1,6 +1,6 @@
 r"""Lossless, tolerant shell IR node types (plan §3.2).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Every node represents source *by reference*: a ``SourceSpan`` into the single
@@ -628,7 +628,7 @@ def walk_nodes(node: Node) -> Iterator[Node]:
 _LITERAL_SPECIAL_RE = re.compile(r"[\\'\"$`*?[{~]")
 
 
-def decode_word_literal(raw: str) -> Optional[str]:  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+def decode_word_literal(raw: str) -> Optional[str]:
     """Return the word value produced solely by bash quote removal.
 
     The contract is the legacy scanner's (``_BashFixScanner._literal_word_value``):
@@ -671,7 +671,7 @@ def decode_word_literal(raw: str) -> Optional[str]:  # health: allow CC -- faith
             i += 1
             while i < n and raw[i] != '"':
                 inner = raw[i]
-                if inner in "$`*?[":
+                if inner in "$`":
                     return None  # runtime expansion inside the region
                 if inner == "\\":
                     if i + 1 >= n:

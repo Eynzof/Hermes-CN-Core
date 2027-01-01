@@ -1193,11 +1193,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return argv
 
     @staticmethod
-    def _spawn_env(env_vars: dict) -> dict:
-        """Sanitized child env from the served profile's base, as foreground commands; PYTHONUNBUFFERED."""
+    def _spawn_env(env_vars: dict, command: str | None = None) -> dict:
+        """Sanitized child env from the served profile's base, as foreground commands; PYTHONUNBUFFERED.
+
+        ``command`` lets the Windows-local path opt out of MSYS argv conversion only for
+        commands that invoke a slash-flag native tool (same decision as foreground commands).
+        """
         from agent.session_client_env import toolchain_environ
         env = _terminal_env(_sanitize_subprocess_env(toolchain_environ(routed_terminal_base()), env_vars))
         env["PYTHONUNBUFFERED"] = "1"
+        if command:
+            from tools.environments.local import _apply_windows_msys_pathconv_for_command
+            _apply_windows_msys_pathconv_for_command(env, command)
         return env
 
     def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
@@ -1228,7 +1235,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             from ptyprocess import PtyProcess as _PtyProcessCls
         pty_argv = self._scope_argv(session, safe_command, session.id, "PTY", cwd_file=cwd_file,
  shell=_shell_for_spawn(shell_mode))
-        pty_env = self._spawn_env(env_vars)
+        pty_env = self._spawn_env(env_vars, command=safe_command)
         if session.systemd_unit:
             pty_env = systemd_user_bus_env(pty_env)
         # A PTY is a real TTY, so pager-happy tools (git log/diff, man) WILL page and
@@ -1290,7 +1297,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
                                       unit_suffix, "Local", cwd_file=cwd_file,
  shell=_shell_for_spawn(shell_mode))
-        spawn_env = self._spawn_env(env_vars)
+        spawn_env = self._spawn_env(env_vars, command=safe_command)
         if session.systemd_unit:
             spawn_env = systemd_user_bus_env(spawn_env)
         # start_new_session is REQUIRED with systemd-run --scope too: the scope does not

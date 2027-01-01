@@ -1,13 +1,13 @@
 r"""Path, null-device, and ``cd /d`` translation rules (Phase 4).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Phase 4 of the ``bash_fix`` refactor (plan section 3.1 / Phase 4 / section
 3.5 rule 6 "path and ``cd /d`` normalization" and rule 7 "output-redirection
 ``nul`` normalization").  The Windows-path recognition, Git Bash virtual-path
 rewrite, null-device redirection rule, and the cmd.exe ``cd /d`` flag drop lived
-as methods on :class:`shell_compat.bash_core._BashFixScanner` and as
+as methods on :class:`tools.environments.shell_compat.bash_core._BashFixScanner` and as
 module helpers next to it.  This module owns their canonical implementation.
 
 Two shapes are exposed on purpose:
@@ -52,7 +52,7 @@ also relies on — never re-implemented here.  The ``$'...'`` ANSI-C decode used
 by the null-device rule is the legacy scanner decoder (``_BashFixScanner._ansi_c_literal_span``),
 imported here as a bound classmethod so an ANSI-C spelling of ``nul``
 (``$'nul'``, ``$'\156ul'``) decodes to ``nul`` exactly like the live scanner
-resolves it (the IR's :func:`~shell_compat.models.decode_word_literal`
+resolves it (the IR's :func:`~tools.environments.shell_compat.models.decode_word_literal`
 deliberately returns ``None`` for ANSI-C because it only performs *static quote
 removal*; the null-device rewrite is allowed to use the literal — not runtime —
 value, which is why the legacy predicate decodes ANSI-C).
@@ -60,6 +60,8 @@ value, which is why the legacy predicate decodes ANSI-C).
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+
+from agent.re_compat import re
 
 if TYPE_CHECKING:  # pragma: no cover
     from .models import CommandNode, RedirectionNode, WordNode
@@ -77,6 +79,7 @@ if TYPE_CHECKING:  # pragma: no cover
 # null-device and cd rules must mirror exactly; importing it is safe because
 # bash_core does NOT import this module at load time.
 from .bash_core import (
+    _ASSIGNMENT_RE,
     _ESCAPED_LITERAL_CHARS,
     _OPERATOR_CHARS,
     _PATH_DRIVE_RE,
@@ -115,9 +118,13 @@ __all__ = [
     "decode_unquoted_word",
     "decode_virtual_path_span",
     "git_bash_abs_path_replacement",
+    "has_path_assignment_translation",
+    "has_python_owned_path_translation",
     "is_effective_nul_word",
     "normalize_windows_path",
     "nul_replacement_for_redirection",
+    "path_assignment_edit",
+    "path_assignment_edits",
     "path_replacement",
     # IR-driven pure functions (Phase 4 design surface)
     "path_replacement_for_word",
@@ -125,6 +132,7 @@ __all__ = [
     "quote_path_word",
     "quote_virtual_path",
     "split_virtual_path_expansions",
+    "virtual_path_variable_references",
     # pure string primitives (ported)
     "windows_path_replacement",
 ]
@@ -344,6 +352,17 @@ def windows_path_replacement(raw: str) -> Optional[str]:
     """
     if not raw or "\\" not in raw:
         return None
+    # A trailing backslash followed by a separator space/tab (e.g.
+    # ``cd /d C:\dir\ && ...``): ``_read_word`` swallowed the separator space
+    # because the path's trailing backslash preceded it.  Windows paths cannot
+    # end in whitespace, so keep the separator outside the rewritten path.
+    trailing_ws = ""
+    if len(raw) >= 2 and raw[-1] in " \t" and raw[-2] == "\\":
+        trimmed = raw[:-1]
+        bs_run = len(trimmed) - len(trimmed.rstrip("\\"))
+        if bs_run % 2 == 1:
+            trailing_ws = raw[-1]
+            raw = trimmed
     backslashes = 0
     for ch in raw:
         if ch == "\\":
@@ -373,7 +392,7 @@ def windows_path_replacement(raw: str) -> Optional[str]:
             return None
     else:
         return None
-    return quote_path_word(normalize_windows_path(raw))
+    return quote_path_word(normalize_windows_path(raw)) + trailing_ws
 
 
 def quote_virtual_path(normalized: str) -> Optional[str]:
@@ -396,14 +415,41 @@ def quote_virtual_path(normalized: str) -> Optional[str]:
     return "".join(out)
 
 
+def _virtual_prefix_rewrite_is_safe(raw: str) -> bool:
+    """Whether replacing only the virtual root preserves the word's value.
+
+    ``..`` does not commute with a mount rewrite (``/tmp/..`` is the Git Bash
+    root, not the parent of Windows TEMP).  A literal colon can join several
+    path values (classpaths, host:guest pairs); rewriting only the first prefix
+    would silently produce a half-translated list.  Expansion spans are opaque
+    data here, so a parameter operator such as ``${x:-default}`` is not mistaken
+    for a literal list separator.
+    """
+    spans = split_virtual_path_expansions(raw)
+    if spans is None:
+        return True  # the existing quoting validator will reject the word
+    for is_expansion, span in spans:
+        if is_expansion:
+            continue
+        decoded = decode_virtual_path_span(span)
+        if decoded is None:
+            return True  # preserve the existing conservative rejection path
+        if ":" in decoded or any(
+            segment == ".." for segment in decoded.split("/")
+        ):
+            return False
+    return True
+
+
 def git_bash_abs_path_replacement(
     raw: str, temp_dir: Optional[str] = None
 ) -> Optional[str]:
     """Return the native Windows spelling of a Git Bash virtual absolute path.
 
-    Byte-for-byte identical to ``_BashFixScanner._git_bash_abs_path_replacement``
-    (``/tmp/...`` -> the real Windows temp dir, ``/c/...`` -> ``C:/...``), with a
-    single behavioral addition for testability: when an explicit ``temp_dir`` is
+    Implements ``_BashFixScanner._git_bash_abs_path_replacement``
+    (``/tmp/...`` -> the real Windows temp dir, ``/c/...`` -> ``C:/...``).
+    Non-commuting ``..`` segments and literal colon-joined words are rejected
+    before the prefix rewrite.  When an explicit ``temp_dir`` is
     passed it is used instead of the late-binding resolver.  When ``temp_dir`` is
     ``None`` (the live scanner path) the rewrite reads the temp dir through
     :func:`bash_core._windows_temp_dir_from_namespace`, honoring a facade
@@ -411,8 +457,10 @@ def git_bash_abs_path_replacement(
     """
     if not raw:
         return None
-    if raw.startswith("/tmp"):  # no-tmp: ok — detects the Git Bash virtual `/tmp` mount (a Windows path-alias rewrite), not scratch storage.
-        if raw != "/tmp" and not raw.startswith("/tmp/"):
+    if not _virtual_prefix_rewrite_is_safe(raw):
+        return None
+    if raw.startswith("/tmp"):  # no-tmp: ok — detects the Git Bash virtual /tmp mount (a Windows path-alias rewrite), not scratch storage.
+        if raw != "/tmp" and not raw.startswith("/tmp/"):  # no-tmp: ok — same Git Bash virtual /tmp mount detection.
             return None
         base = temp_dir if temp_dir is not None else _windows_temp_dir_from_namespace()
         return quote_virtual_path(base + raw[4:])
@@ -424,8 +472,8 @@ def git_bash_abs_path_replacement(
 def path_replacement(raw: str, temp_dir: Optional[str] = None) -> Optional[str]:
     """Return the Git Bash spelling for a Windows path word.
 
-    Byte-for-byte identical to ``_BashFixScanner._path_replacement`` (covers the
-    native backslash spelling and the Git Bash virtual POSIX absolute spelling);
+    Covers the native backslash spelling and safe Git Bash virtual POSIX
+    absolute spellings for ``_BashFixScanner._path_replacement``;
     ``temp_dir`` is threaded to :func:`git_bash_abs_path_replacement` for direct
     unit testing and is ``None`` on the live scanner path.
     """
@@ -438,8 +486,278 @@ def path_replacement(raw: str, temp_dir: Optional[str] = None) -> Optional[str]:
 
 
 # ======================================================================
-# null-device rule (ported from _is_effective_nul_target / the redirection arm)
+# usage-aware virtual-path assignments
 # ======================================================================
+
+# ``L=/c/dev/x; clang++ -I $L/include`` needs the same /c/ -> C:/ rewrite as a
+# literal clang++ operand: native Windows programs do not understand Git Bash's
+# virtual drive mounts.  Assignments remain data by default, however; the mere
+# spelling ``x=/tmp/x`` is not proof that x will be consumed as a path.  The
+# analysis below therefore activates the rule only for a LATER executable-word
+# reference that appends a path suffix (``$L/...`` or ``${L}/...``).
+_PLAIN_PATH_REFERENCE_RE = re.compile(
+    r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)(?=/)"
+)
+_BRACED_PATH_REFERENCE_RE = re.compile(
+    r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?=/)"
+)
+_BRACED_PARAMETER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z")
+_PLAIN_PARAMETER_AT_END_RE = re.compile(
+    r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)\Z"
+)
+_BRACED_PARAMETER_AT_END_RE = re.compile(
+    r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z"
+)
+_VIRTUAL_ASSIGNMENT_GATE_RE = re.compile(r"=/[A-Za-z]/")
+_MAX_PATH_WALK_DEPTH = 16
+
+
+def _executable_commands(node: object, depth: int = 0):
+    """Yield commands whose words and spans belong to the same source string.
+
+    Command/process substitutions are executable child contexts and share the
+    root coordinates.  Heredocs and runtime-reparsed quoted scripts are not
+    entered: the former are data, while the latter's inner nodes index a
+    different source string.  The explicit depth bound keeps malformed input a
+    conservative no-op.
+    """
+    if depth > _MAX_PATH_WALK_DEPTH:
+        return
+    from .models import NodeKind
+
+    kind = node.kind
+    if kind == NodeKind.COMMAND:
+        yield node
+        for expansion in node.expansions:
+            yield from _executable_commands(expansion, depth + 1)
+        return
+    if kind == NodeKind.EXPANSION:
+        child = node.child
+        if child is not None:
+            yield from _executable_commands(child, depth + 1)
+        return
+    if kind in (NodeKind.EMBEDDED, NodeKind.HEREDOC, NodeKind.RAW):
+        return
+    for attr in ("children", "commands"):
+        for child in getattr(node, attr, ()) or ():
+            yield from _executable_commands(child, depth + 1)
+    if kind == NodeKind.COMPOUND:
+        for _part_name, part in node.parts:
+            yield from _executable_commands(part, depth + 1)
+
+
+def _command_words(command: object):
+    """Yield executable words, excluding heredoc delimiters and bodies."""
+    yield from command.assignments
+    if command.command_word is not None:
+        yield command.command_word
+    yield from command.arguments
+    for redirection in command.redirections:
+        if redirection.target is not None:
+            yield redirection.target
+
+
+def _record_word_path_references(
+    word: object, source: str, references: dict[str, list[int]]
+) -> None:
+    """Collect simple variable expansions immediately followed by ``/``.
+
+    Lexer parts provide the quote boundaries: single/ANSI-C quotes and escaped
+    characters are never searched, while literal and double-quoted regions may
+    contain expansions.  A braced parameter split from its suffix is handled
+    from its exact source span.  More complex parameter operators are opaque.
+    """
+    from .models import WordPartKind
+
+    searchable = {
+        WordPartKind.LITERAL,
+        WordPartKind.DOUBLE_QUOTE,
+        WordPartKind.LOCALE_QUOTE,
+        WordPartKind.PARAMETER_EXPANSION,
+    }
+    for kind, span in word.parts:
+        if kind not in searchable:
+            continue
+        text = span.text(source)
+        for pattern in (_PLAIN_PATH_REFERENCE_RE, _BRACED_PATH_REFERENCE_RE):
+            for match in pattern.finditer(text):
+                name = match.group(1)
+                references.setdefault(name, []).append(span.start + match.start())
+        if kind == WordPartKind.PARAMETER_EXPANSION:
+            match = _BRACED_PARAMETER_RE.fullmatch(text)
+            if (
+                match is not None
+                and span.end < len(source)
+                and source[span.end] == "/"
+            ):
+                references.setdefault(match.group(1), []).append(span.start)
+        if (
+            kind in (WordPartKind.DOUBLE_QUOTE, WordPartKind.LOCALE_QUOTE)
+            and span.end < len(source)
+            and source[span.end] == "/"
+        ):
+            # The suffix may follow the closing quote: both ``"$L"/include``
+            # and ``"${L}"/include`` are executable path uses, just like
+            # ``"$L/include"``.  Inspect only the expansion at the END of the
+            # quoted region; an earlier variable is not the path-root segment
+            # directly joined to the suffix.  Single/ANSI-C quotes never enter
+            # this branch and remain data.
+            prefix_len = 2 if kind == WordPartKind.LOCALE_QUOTE else 1
+            prefix = '$"' if prefix_len == 2 else '"'
+            if not (text.startswith(prefix) and text.endswith('"')):
+                continue
+            inner = text[prefix_len:-1]
+            for pattern in (
+                _PLAIN_PARAMETER_AT_END_RE,
+                _BRACED_PARAMETER_AT_END_RE,
+            ):
+                match = pattern.search(inner)
+                if match is not None:
+                    position = span.start + prefix_len + match.start()
+                    references.setdefault(match.group(1), []).append(position)
+
+
+def _may_have_virtual_path_assignment(source: str) -> bool:
+    """Cheap pre-parse gate; never decides whether a rewrite is legal."""
+    return (
+        "=" in source
+        and "$" in source
+        and (
+            "=/tmp" in source  # no-tmp: ok — detects a Git Bash virtual /tmp assignment for rewriting, not scratch storage.
+            or _VIRTUAL_ASSIGNMENT_GATE_RE.search(source) is not None
+        )
+    )
+
+
+def _path_assignment_analysis(source: str):
+    """Parse once and return ``(commands, later-path-reference positions)``."""
+    if not _may_have_virtual_path_assignment(source):
+        return (), {}
+    try:
+        from .parser import parse
+
+        commands = tuple(_executable_commands(parse(source)))
+    except (ImportError, RecursionError):  # pragma: no cover - defensive fallback
+        return (), {}
+    references: dict[str, list[int]] = {}
+    for command in commands:
+        for word in _command_words(command):
+            _record_word_path_references(word, source, references)
+    return commands, references
+
+
+def virtual_path_variable_references(source: str) -> dict[str, list[int]]:
+    """Return executable ``$NAME/...`` / ``${NAME}/...`` reference positions."""
+    return _path_assignment_analysis(source)[1]
+
+
+def path_assignment_edit(
+    raw: str,
+    references: dict[str, list[int]],
+    assignment_start: int = 0,
+) -> Optional[tuple[int, str, str]]:
+    """Return ``(value_offset, original, replacement)`` for a proven path root.
+
+    Only a plain, unquoted ``NAME=VALUE`` assignment is eligible (not ``+=``),
+    VALUE must independently satisfy :func:`path_replacement`, and at least one
+    path-suffix reference must occur AFTER the complete assignment word.  The
+    caller splices only the value span, leaving the variable name and ``=``
+    byte-for-byte intact.
+    """
+    match = _ASSIGNMENT_RE.match(raw)
+    if match is None:
+        return None
+    name = raw[: match.end() - 1]
+    if name.endswith("+"):
+        return None
+    assignment_end = assignment_start + len(raw)
+    if not any(
+        position >= assignment_end for position in references.get(name, ())
+    ):
+        return None
+    value_offset = match.end()
+    original = raw[value_offset:]
+    replacement = path_replacement(original)
+    if replacement is None:
+        return None
+    return value_offset, original, replacement
+
+
+def path_assignment_edits(source: str) -> list[tuple[int, int, str]]:
+    """Return source-coordinate value edits for all proven path assignments."""
+    commands, references = _path_assignment_analysis(source)
+    edits: list[tuple[int, int, str]] = []
+    for command in commands:
+        for word in command.assignments:
+            raw = word.span.text(source)
+            decision = path_assignment_edit(raw, references, word.span.start)
+            if decision is None:
+                continue
+            offset, _original, replacement = decision
+            edits.append((word.span.start + offset, word.span.end, replacement))
+    return edits
+
+
+def has_path_assignment_translation(source: str) -> bool:
+    """Whether the source or an embedded script needs the Python-owned rule.
+
+    Embedded scripts have independent source coordinates and are deliberately
+    excluded from ``path_assignment_edits``.  Inspect their own source strings
+    here so the native facade still selects the reference engine when a nested
+    shell/eval operand would exercise the new rule.
+    """
+    if path_assignment_edits(source):
+        return True
+    if not _may_have_virtual_path_assignment(source):
+        return False
+    try:
+        from .models import EmbeddedScriptNode, walk_nodes
+        from .parser import parse
+
+        for node in walk_nodes(parse(source)):
+            if not isinstance(node, EmbeddedScriptNode) or node.inner is None:
+                continue
+            inner_source = node.inner.source
+            if inner_source != source and path_assignment_edits(inner_source):
+                return True
+    except (ImportError, RecursionError):  # pragma: no cover - defensive fallback
+        return False
+    return False
+
+
+# The compiled kernel predates command-role and non-commuting-path guards.  A
+# cheap source predicate routes only potentially affected inputs through the
+# reference implementation; quoted/data false positives merely lose acceleration,
+# never change behavior.  Keeping this decision here avoids rule logic in the
+# stable facade.
+_CONTEXT_PATH_COMMAND_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:find|test|wsl(?:\.exe)?|wslpath(?:\.exe)?)"
+    r"(?![A-Za-z0-9_])|\["
+)
+_VIRTUAL_PATH_CANDIDATE_RE = re.compile(
+    r"/tmp(?![A-Za-z0-9_])|/[A-Za-z]/"  # no-tmp: ok — detects Git Bash virtual /tmp paths for rewriting, not scratch storage.
+)
+_TRAILING_ESCAPED_WS_RE = re.compile(r"\\[ \t](?:$|[ \t\r\n;&|()<>\"'])")
+
+
+def has_python_owned_path_translation(source: str) -> bool:
+    """Whether a source may exercise a rule absent from the native kernel."""
+    if _TRAILING_ESCAPED_WS_RE.search(source) is not None:
+        return True
+    if has_path_assignment_translation(source):
+        return True
+    has_virtual_path = _VIRTUAL_PATH_CANDIDATE_RE.search(source) is not None
+    if _CONTEXT_PATH_COMMAND_RE.search(source) is not None and (
+        has_virtual_path or "\\" in source
+    ):
+        return True
+    return has_virtual_path and (":" in source or ".." in source)
+
+
+# ======================================================================
+# null-device rule (ported from _is_effective_nul_word / the redirection arm)
+# ======================================================================
+
 
 
 def is_effective_nul_word(raw: str) -> bool:

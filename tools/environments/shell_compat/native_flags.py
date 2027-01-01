@@ -3,15 +3,17 @@ r"""Doubled-slash flag repair for native Windows tools (``msiexec //a`` -> ``msi
 Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
-Background: the Bash/Pwsh tool environments on Windows deliberately disable
-MSYS argv path conversion (``MSYS_NO_PATHCONV`` / ``MSYS2_ARG_CONV_EXCL``) so
-that native Windows tools receive ``/flag`` switches verbatim instead of
-having them rewritten into ``C:/.../Git/flag`` paths.  A side effect is that
-the classic Git Bash workaround of doubling the slash — ``msiexec //a``,
-meant to collapse back to ``/a`` — no longer collapses: the ``//a`` spelling
-reaches the native tool verbatim, and tools like ``msiexec``/``cmd`` reject
-it as an invalid switch (msiexec exits non-zero, classically 103 for an
-unparseable command line, or 1639 "invalid command line").
+Background: the Bash tool on Windows opts a command that invokes a slash-flag
+native Windows tool out of MSYS argv path conversion (``MSYS_NO_PATHCONV`` /
+``MSYS2_ARG_CONV_EXCL``) for that spawn only, so that native Windows tools
+receive ``/flag`` switches verbatim instead of having them rewritten into
+``C:/.../Git/flag`` paths.  A side effect is that the classic Git Bash
+workaround of doubling the slash — ``msiexec //a``, meant to collapse back to
+``/a`` — no longer collapses: the ``//a`` spelling reaches the native tool
+verbatim, and tools like ``msiexec``/``cmd`` reject it as an invalid switch
+(msiexec exits non-zero, classically 103 for an unparseable command line, or
+1639 "invalid command line").  Commands outside the slash-flag tool table keep
+MSYS conversion ON and are never candidates for this repair.
 
 This module repairs that one spelling, conservatively:
 
@@ -40,7 +42,7 @@ The rule runs as a post-pass in the ``bash_fix`` facade over the shared
 :class:`~tools.environments.shell_compat.bash_core.BashFix` value, AFTER either the
 compiled ``runtime_py.bash_fix`` kernel or the pure-Python reference scanner
 has run, so both execution paths apply it exactly once and stay byte-equal
-with each other.  The compiled kernel in kimix-base cannot express new rules
+with each other.  The compiled kernel in hermes-base cannot express new rules
 from this repository; the facade is the single integration point that keeps
 native and pure-Python behavior identical by construction.
 """
@@ -49,19 +51,18 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
-try:
-    import regex as re
-except ImportError:  # pragma: no cover
-    import re  # stdlib: the patterns are stdlib-compatible
+from agent.re_compat import re
 
 #: Native Windows tools whose command line uses single-slash switches and
-#: which agents commonly drive from the Bash tool (the ``MSYS_NO_PATHCONV``
-#: environment makes doubled-slash ``//flag`` spellings reach them verbatim,
-#: where they are rejected as invalid switches).  Only command words whose
-#: path stem matches one of these (case-insensitively, optional ``.exe``)
-#: have their ``//flag`` arguments rewritten.  Deliberately excludes POSIX
-#: userland names and tools without slash-flag syntax (``net``, ``netsh``,
-#: ``sc`` use bare subcommands; ``ping`` is ambiguous).
+#: which agents commonly drive from the Bash tool (the per-command
+#: ``MSYS_NO_PATHCONV`` opt-out makes doubled-slash ``//flag`` spellings reach
+#: them verbatim, where they are rejected as invalid switches).  Only command
+#: words whose path stem matches one of these (case-insensitively, optional
+#: ``.exe``) have their ``//flag`` arguments rewritten, and only they (plus
+#: the unlisted ``.exe`` / ``C:\Windows\...`` switch heuristic in
+#: ``shell_compat.msys_policy``) opt out of MSYS path conversion.  Deliberately
+#: excludes POSIX userland names, tools without slash-flag syntax (``ping`` is
+#: ambiguous) and bash's own MSYS ``timeout``.
 _NATIVE_SLASH_TOOLS = frozenset(
     {
         "msiexec",
@@ -99,6 +100,33 @@ _NATIVE_SLASH_TOOLS = frozenset(
         "fsutil",
         "vssadmin",
         "dism",
+        # Windows administration / query tools with single-slash switches.
+        "sc",
+        "net",
+        "netsh",
+        "netstat",
+        "where",
+        "fc",
+        "tree",
+        "certutil",
+        "runas",
+        "tskill",
+        "expand",
+        "extract",
+        "openfiles",
+        "subst",
+        "w32tm",
+        "label",
+        "vol",
+        "gpresult",
+        "gpupdate",
+        "route",
+        "at",
+        "doskey",
+        "choice",
+        "sqlcmd",
+        "nltest",
+        "query",
     }
 )
 
@@ -120,15 +148,24 @@ def _tool_name(raw: str, literal: Optional[str]) -> Optional[str]:
     ``literal`` is the quote-removed value (``None`` when the word carries
     expansions); when unavailable the raw spelling is used.  Directory
     components and a trailing ``.exe`` are dropped so
-    ``C:/Windows/System32/msiexec.exe`` resolves to ``msiexec``.
+    ``C:/Windows/System32/msiexec.exe`` resolves to ``msiexec``.  An UNQUOTED
+    backslash path (``C:\\Windows\\System32\\msiexec.exe``) loses its
+    backslashes in ``literal`` (bash reads them as escapes), so the raw
+    spelling is tried as well; a stem still carrying a drive colon is not a
+    tool name.
     """
-    candidate = literal if literal is not None else raw
-    stem = candidate.replace("\\", "/").rsplit("/", 1)[-1]
-    if not stem:
-        return None
-    if stem.lower().endswith(".exe"):
-        stem = stem[:-4]
-    return stem.lower() if stem else None
+    for candidate in (literal, raw):
+        if not candidate:
+            continue
+        text = candidate
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+            text = text[1:-1]
+        stem = text.replace("\\", "/").rsplit("/", 1)[-1]
+        if stem.lower().endswith(".exe"):
+            stem = stem[:-4]
+        if stem and ":" not in stem:
+            return stem.lower()
+    return None
 
 
 #: Reserved words that the tolerant parser tiles as a COMMAND word wrapping

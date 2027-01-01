@@ -15,10 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-try:
-    import regex as re
-except ImportError:  # pragma: no cover
-    import re  # stdlib: the used patterns are all stdlib-compatible
+from agent.re_compat import re
 
 # The code-region mask is the same scanner the PS7->PS5.1 transformer uses
 # (in the original single-file implementation the pwsh_fix and pwsh_transform
@@ -330,7 +327,7 @@ class _PwshScanner:
 
     # -- main scan -----------------------------------------------------------
 
-    def fix(self) -> PwshFix | None:  # health: allow CC -- faithful port of the vendored shell_compat scanner; keep the upstream state machine intact
+    def fix(self) -> PwshFix | None:
         s, n = self.s, self.n
         mode = _NORMAL
         here_quote = ""   # opening quote of the current here-string

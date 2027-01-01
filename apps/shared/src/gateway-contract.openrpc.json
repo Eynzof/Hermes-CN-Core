@@ -8859,6 +8859,11 @@
             "title": "Pass Session Id",
             "type": "boolean"
           },
+          "no_skills": {
+            "default": false,
+            "title": "No Skills",
+            "type": "boolean"
+          },
           "editor": {
             "anyOf": [
               {
@@ -38677,6 +38682,11 @@
           "follow_profile_config": {
             "default": false,
             "title": "Follow Profile Config",
+            "type": "boolean"
+          },
+          "no_skills": {
+            "default": false,
+            "title": "No Skills",
             "type": "boolean"
           },
           "idempotency_key": {

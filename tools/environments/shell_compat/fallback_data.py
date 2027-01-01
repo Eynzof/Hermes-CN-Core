@@ -8,7 +8,7 @@ fallback-data section, former lines 26-762, plus the
 because it maps fallback names to wrapper kinds and belongs with the
 fallback tables).  ``tools/environments/bash_fix.py`` is the stable
 compatibility FACADE over this package — the implementation lives here, in
-``shell_compat.fallback_data`` — and re-exports this surface.
+``tools.environments.shell_compat.fallback_data`` — and re-exports this surface.
 """
 
 from __future__ import annotations
@@ -760,7 +760,7 @@ _UNSUPPORTED_BODIES = {
 # Fallback names that behave like command wrappers too: the word itself
 # needs its fallback definition recorded AND its first non-option operand
 # is a command the wrapper executes (consumed by the bash scanner; see
-# shell_compat.bash_core).  The wrapper-semantics note for
+# tools.environments.shell_compat.bash_core).  The wrapper-semantics note for
 # each name lives next to _COMMAND_WRAPPERS in bash_core.
 _FALLBACK_COMMAND_WRAPPERS = {
     "gtimeout": "timeout",

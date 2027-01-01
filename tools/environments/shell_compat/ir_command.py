@@ -1,6 +1,6 @@
 """Phase-7 genuine IR per-command decision engine (plan 3.5, slots 4-8).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Option A keeps the LIVE fix_bash_command orchestration in the engine reader (the
@@ -18,7 +18,7 @@ Slot partition (the 3.5 handler order; ONE shared EditPlan).  Reports are
 bucketed by the slot that discovers them so the dispatcher (priority 4-8) over an
 orchestrator's source-ordered command walk reproduces the live scanner's
 per-command discovery order and global order byte-for-byte (the translate_ir
-battery gate, the phase-7 broad TIR battery: 511/511).
+battery gate).
 
 Every bash_core / wrappers / paths / heredoc / cmd_translator import is LAZY
 (inside function bodies) - those modules import bash_core at load and bash_core
@@ -285,9 +285,30 @@ def _harvest_span(d: CommandDecision, source: str, ss: int, se: int) -> None:
 # ── slot 6: path rules ────────────────────────────────────────────────────────
 
 
+def _walk_assignment_paths(
+    d: CommandDecision,
+    source: str,
+    command: CommandNode,
+    references: dict[str, list[int]],
+) -> None:
+    """slot 6: assignments proven to be path roots by later IR references."""
+    from tools.environments.shell_compat import paths as P
+
+    for word in command.assignments:
+        raw = _raw(word, source)
+        decision = P.path_assignment_edit(raw, references, word.span.start)
+        if decision is None:
+            continue
+        offset, original, replacement = decision
+        d.slot6_edits.append(
+            (word.span.start + offset, word.span.end, replacement)
+        )
+        d.paths6.append(original)
+
+
 def _cmd_word_path(d: CommandDecision, source: str, command: CommandNode) -> None:
     """slot 6: a command word can itself be a Windows / virtual path."""
-    from . import paths as P, wrappers as W
+    from tools.environments.shell_compat import paths as P, wrappers as W
     from .bash_core import _COMMAND_WRAPPERS, _SHELL_WRAPPERS
 
     cw = command.command_word
@@ -305,7 +326,7 @@ def _cmd_word_path(d: CommandDecision, source: str, command: CommandNode) -> Non
 
 
 def _add_arg_path(d: CommandDecision, source: str, word: Any, slot: int) -> None:
-    from . import paths as P
+    from tools.environments.shell_compat import paths as P
 
     araw = _raw(word, source)
     pr = P.path_replacement(araw)
@@ -320,30 +341,41 @@ def _walk_arguments(
     d: CommandDecision, source: str, command: CommandNode, *, start_after: int = 0,
     pattern_word: Optional[str] = None,
 ) -> None:
-    """slot 6: the argument-word path rule with the pattern-consumer suppression
-    when the EFFECTIVE command word is a pattern program (grep/sed/awk/rg).
-    ``pattern_word`` is the effective command-word literal value the scanner uses
-    (the raw word for a plain command, the stripped word after an ``@`` strip,
-    the post-unwrap word after a redundant shell); it defaults to the command
-    node's own command word decoded."""
-    from . import wrappers as W
-    from .bash_core import _PATTERN_PROGRAM_COMMANDS
+    """slot 6: argument paths using the EFFECTIVE command's operand policy.
+
+    ``pattern_word`` is the decoded plain/@-stripped/unwrapped/wrapped command.
+    Grep-family patterns, find/test operand roles, and WSL's guest namespace all
+    delegate to the same wrappers.py decisions as the live scanner.
+    """
+    from tools.environments.shell_compat import wrappers as W
 
     if pattern_word is None:
         cw = command.command_word
         pattern_word = _decode(_raw(cw, source)) if cw is not None else None
-    pattern_family = (
-        pattern_word
-        if (pattern_word is not None and pattern_word in _PATTERN_PROGRAM_COMMANDS)
-        else None
-    )
+    pattern_family = W.path_operand_family_of(pattern_word)
     pending: Optional[str] = None
     bare = 0
-    for a in command.arguments:
+    arguments = command.arguments
+    for index, a in enumerate(arguments):
         if a.span.start < start_after:
             continue
         araw = _raw(a, source)
         path_ok = True
+        if pattern_family in W._CONTEXTUAL_PATH_FAMILIES:
+            value = _decode(araw)
+            word = value if value is not None else araw
+            next_word = None
+            if pattern_family == "test" and index + 1 < len(arguments):
+                next_raw = _raw(arguments[index + 1], source)
+                next_value = _decode(next_raw)
+                next_word = next_value if next_value is not None else next_raw
+            replacement, pending = W.contextual_path_replacement(
+                pattern_family, araw, word, pending, next_word
+            )
+            if replacement is not None:
+                d.slot6_edits.append((a.span.start, a.span.end, replacement))
+                d.paths6.append(araw)
+            continue
         if pattern_family is not None:
             value = _decode(araw)
             word = value if value is not None else araw
@@ -369,18 +401,23 @@ def _walk_arguments(
             _add_arg_path(d, source, a, 6)
 
 
-def _walk_arguments_after(d: CommandDecision, source: str, command: CommandNode, consumed_to: int) -> None:
-    """slot 6: the words after the wrapped command keep the path rule."""
-    for a in command.arguments:
-        if a.span.start < consumed_to:
-            continue
-        _add_arg_path(d, source, a, 6)
+def _walk_arguments_after(
+    d: CommandDecision,
+    source: str,
+    command: CommandNode,
+    consumed_to: int,
+    pattern_word: Optional[str] = None,
+) -> None:
+    """slot 6: words after a wrapped command use its own operand policy."""
+    _walk_arguments(
+        d, source, command, start_after=consumed_to, pattern_word=pattern_word
+    )
 
 
 def _walk_redirections(d: CommandDecision, source: str, command: CommandNode) -> None:
     """slots 6/7: redirection-target decisions (nul -> /dev/null is slot 7; else
     the slot-6 path rule)."""
-    from . import paths as P
+    from tools.environments.shell_compat import paths as P
 
     for r in command.redirections:
         if r.target is None:
@@ -403,7 +440,7 @@ def _consume_wrapper(d: CommandDecision, source: str, command: CommandNode, *, w
     """slot 5: drive the wrapper operand state machine over the IR argument
     words; the wrapped command word is registered (slot5 name) and runner-swapped
     when the wrapping executable cannot invoke shell functions."""
-    from . import paths as P, wrappers as W
+    from tools.environments.shell_compat import paths as P, wrappers as W
     from .bash_core import (
         _FALLBACK_COMMAND_WRAPPERS,
         _SAME_SHELL_WRAPPERS,
@@ -481,13 +518,15 @@ def _consume_wrapper(d: CommandDecision, source: str, command: CommandNode, *, w
         idx += 1
         wrapped_done = True
     if wrapped_done:
-        _walk_arguments_after(d, source, command, consumed_to)
+        _walk_arguments_after(
+            d, source, command, consumed_to, pattern_word=wval
+        )
 
 
 def _shell_operand(d: CommandDecision, source: str, command: CommandNode, shell_word: Any) -> bool:
     """slot 5: a shell invoked as a wrapper operand (env bash -c) or by an
     exec-operand command (find -exec sh -c): in-place -c repair."""
-    from . import wrappers as W
+    from tools.environments.shell_compat import wrappers as W
 
     found = W.shell_c_script_range(_reader(source), source, shell_word.span.end, len(source))
     if found is None:
@@ -501,7 +540,7 @@ def _reparse_operand_words(d: CommandDecision, source: str, command: CommandNode
     """slot 5: eval (count=-1, every operand) / trap (count=1, first operand)
     inline-script operands - re-scan + re-emit the quoted operand, and register
     the unquoted LEADING word's fallback (mirrors the scanner reparse branch)."""
-    from . import wrappers as W
+    from tools.environments.shell_compat import wrappers as W
 
     remaining = count
     leading = True
@@ -534,7 +573,7 @@ def _handle_shell_command_word(d: CommandDecision, source: str, command: Command
     """slot 5: a command-position redundant shell - unwrap (drop the shell word)
     or repair the -c inline script in place, dispatching to the SAME
     unwrap_decision / shell_c_script_range ported functions the scanner calls."""
-    from . import wrappers as W
+    from tools.environments.shell_compat import wrappers as W
 
     decision = W.unwrap_decision(
         _reader(source),
@@ -596,7 +635,7 @@ def _classify_command_word(
     """Run the scanner's per-command word machine for one command word (slot 4-8
     buckets).  Shared by the plain command word and the leading-@ strip's
     continuation."""
-    from . import paths as P, wrappers as W
+    from tools.environments.shell_compat import paths as P, wrappers as W
     from .bash_core import (
         _COMMAND_WRAPPERS,
         _SHELL_WRAPPERS,
@@ -643,7 +682,12 @@ def _classify_command_word(
         else:
             # the EFFECTIVE command word is ``val`` (the @-strip / plain word);
             # it drives the pattern-program suppression for the arguments.
-            _walk_arguments(d, source, command, pattern_word=val)
+            _walk_arguments(
+                d,
+                source,
+                command,
+                pattern_word=val if val is not None else raw,
+            )
     _walk_redirections(d, source, command)
     _emit_embedded(d, source, command)
     _walk_expansions(d, source, command)
@@ -691,7 +735,7 @@ def _at_cmd_control(d: CommandDecision, command: CommandNode, source: str,
     """Fold a stripped cmd if/for's structural edits + note (+ the exist
     operand's path) into the slot-5 buckets - the slot-2 rule re-dispatched at
     the keyword's own start index (the @-continuation)."""
-    from . import cmd_translator as CT
+    from tools.environments.shell_compat import cmd_translator as CT
     from .bash_core import _BashFixScanner
 
     reader = _BashFixScanner(source)
@@ -731,7 +775,11 @@ def _at_cmd_control(d: CommandDecision, command: CommandNode, source: str,
     return True
 
 
-def decide_command(command: CommandNode, source: str) -> CommandDecision:
+def decide_command(
+    command: CommandNode,
+    source: str,
+    path_variable_references: Optional[dict[str, list[int]]] = None,
+) -> CommandDecision:
     """Compute command's IR decisions (the scanner's per-command word machine)
     bucketed across 3.5 slots 4-8.  Pure and deterministic: the five slot
     handlers each call this and commit only their bucket, so the dispatcher
@@ -743,6 +791,10 @@ def decide_command(command: CommandNode, source: str) -> CommandDecision:
     RuleResult.dispatch continuation).  Substitution child contexts recurse (they
     share the OUTER coordinate string)."""
     d = CommandDecision()
+    if path_variable_references is not None:
+        # Assignments precede the command word, so their edits/reports are
+        # discovered before slot-6 command-word and argument paths.
+        _walk_assignment_paths(d, source, command, path_variable_references)
     cw = command.command_word
     if cw is None:
         _walk_redirections(d, source, command)
@@ -876,7 +928,11 @@ def rule_path(command: CommandNode, source: str, context: TranslationContext) ->
     cmd cd /d flag deletion (slot 6)."""
     from .translator import RuleResult
 
-    d = decide_command(command, source)
+    d = decide_command(
+        command,
+        source,
+        path_variable_references=context.path_variable_references(source),
+    )
     if d.is_cmd_owned or not d.slot6_edits:
         return None
     return RuleResult(

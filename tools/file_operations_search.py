@@ -454,6 +454,10 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
                             total_count=0)
     if result.exit_code == 2 and not payload.strip():
         error_msg = diagnostics.strip() or result.stdout.strip() or "Search error"
+        from tools.search_pattern_validation import engine_regex_error_message
+        translated = engine_regex_error_message(error_msg)
+        if translated:
+            return SearchResult(error=f"Search failed: {translated}", total_count=0)
         if _is_permission_only_error(error_msg):
             # Pure unreadable-path failure: rg read nothing but the invocation was
             # sound. Degrade to an explicit empty result instead of failing — the

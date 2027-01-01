@@ -24,7 +24,8 @@ lazy from agent.prompt_builder import (
     HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
     PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
     SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
-    TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
+    TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, VERIFICATION_DISCIPLINE_GUIDANCE,
+    drain_truncation_warnings,
 )
 lazy from agent import prompt_builder as _pb
 lazy from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
@@ -314,6 +315,8 @@ def _skills_prompt(agent: Any) -> str:
     categories to names-only — never hidden, every name stays visible. A one-shot
     coding session demotes the non-coding categories under ``auto`` and renders the
     whole index names-only (``names_only``; hermes_defection.md H-5)."""
+    if getattr(agent, "skip_skills", False):
+        return ""  # --no-skills: no <available_skills> catalog for this launch
     names = reachable_tool_names(agent)
     if not any(name in names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
@@ -348,6 +351,8 @@ def _auto_load_parts(agent: Any) -> list[str]:
     Same gate as ``_skills_prompt``: nothing without the skills toolset, and nothing for agents that skip
     context files (delegate children, curator/review forks, gateway hygiene agents) — pinned skills are
     operator guidance for the user's session, not payload for every internal fork."""
+    if getattr(agent, "skip_skills", False):
+        return []  # --no-skills: no auto-loaded skill blocks for this launch
     if getattr(agent, "skip_context_files", False) or not any(
             name in reachable_tool_names(agent) for name in ("skills_list", "skill_view", "skill_manage")):
         return []
@@ -649,7 +654,8 @@ def _guidance_parts(agent: Any) -> list[str]:
     # A one-shot run pays for the prompt once and ends: it gets the compact forms of the two
     # universal blocks (same rules, no examples) — the interactive prompt keeps the long ones.
     from agent.oneshot_footprint import (
-        ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE, agent_is_oneshot,
+        ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE,
+        ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE, agent_is_oneshot,
     )
     _oneshot = agent_is_oneshot(agent)
     if agent.valid_tool_names:
@@ -659,6 +665,8 @@ def _guidance_parts(agent: Any) -> list[str]:
                  ONESHOT_TASK_COMPLETION_GUIDANCE if _oneshot else TASK_COMPLETION_GUIDANCE),
                 ("_parallel_tool_call_guidance",
                  ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE if _oneshot else PARALLEL_TOOL_CALL_GUIDANCE),
+                ("_verification_discipline_guidance",
+                 ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE if _oneshot else VERIFICATION_DISCIPLINE_GUIDANCE),
             ) if getattr(agent, flag, True)
         ]
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier

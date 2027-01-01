@@ -16,6 +16,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'provider', 'base_url', 'reasoning', 'max_turns', 'ignore_rules', 'api_key', 'editor',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
+                           'no_skills',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'client_env',
                            'client'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
@@ -329,6 +330,11 @@ class LocalSessionPolicy:
         return json.loads(self.request_json).get('pass_session_id', False)
 
     @property
+    def no_skills(self):
+        """`--no-skills`: exclude the <available_skills> catalog and auto-loaded skills for this session."""
+        return bool(json.loads(self.request_json).get('no_skills'))
+
+    @property
     def checkpoints_enabled(self):
         """Frozen `checkpoints.enabled` (`--checkpoints` folds into it); legacy bool form accepted."""
         section = self.config().get('checkpoints', {})
@@ -626,7 +632,7 @@ def _apply_launch_overrides(params, config):
                     _refuse('base_url', 'must be an http(s) URL without credentials, query or fragment')
             config.setdefault('model', {})[key] = value
     bad_flag = next((flag for flag in ('ignore_rules', 'yolo', 'checkpoints', 'accept_hooks', 'pass_session_id',
-                                      'follow_profile_config', 'cwd_explicit', 'verbose')
+                                         'follow_profile_config', 'cwd_explicit', 'verbose', 'no_skills')
                      if flag in params and type(params[flag]) is not bool), None)
     if bad_flag:
         _refuse(bad_flag, 'must be a boolean')

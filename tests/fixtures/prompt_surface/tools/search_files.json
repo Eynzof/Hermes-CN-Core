@@ -48,7 +48,7 @@
         "type": "string"
       },
       "pattern": {
-        "description": "Regex for content search; glob (e.g. '*.py', '*config*') for file search.",
+        "description": "Regex for content search (not a file glob: filter paths with file_glob, or use target='files' for a glob like '*.py'); glob (e.g. '*.py', '*config*') for file search.",
         "type": "string"
       },
       "target": {

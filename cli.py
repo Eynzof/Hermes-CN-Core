@@ -945,11 +945,12 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         checkpoints: bool = False,
         pass_session_id: bool = False,
         ignore_rules: bool = False,
+        no_skills: bool = False,
     ):
         """CLI args win over config; ``reasoning`` is per-run only; ``resume`` restores history from SQLite."""
         self._init_display_options(verbose, compact)
         self._init_model_routing(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget,
-                                 checkpoints, pass_session_id, ignore_rules)
+                                 checkpoints, pass_session_id, ignore_rules, no_skills)
         self._init_runtime_state(resume)
 
 
@@ -1558,7 +1559,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             relaunch(self._pending_relaunch, preserve_inherited=False)
 
 
-def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget, verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills):
+def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget, verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills, no_skills=False):
     """Resolve the toolset list (explicit / coding posture / platform default), construct HermesCLI, and start the background skills preload."""
     toolsets_list = None
     if isinstance(toolsets, str) and toolsets:
@@ -1596,6 +1597,7 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
             checkpoints=checkpoints,
             pass_session_id=pass_session_id,
             ignore_rules=ignore_rules,
+            no_skills=no_skills,
         )
     except ImportError as e:
         # Direct `python cli.py` bypasses cmd_chat's partial-update ImportError handler.
@@ -1610,13 +1612,15 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
     cli._typed_toolsets = toolsets_list if toolsets else None
 
     # skills.auto_load rides the same background preload as -s; --ignore-rules skips it with
-    # the rest of the auto-injected context. Resolved here (not lazily in the agent) so the
+    # the rest of the auto-injected context, and --no-skills skips every skill read for this
+    # launch (the prompt excludes them too). Resolved here (not lazily in the agent) so the
     # session id is real for ${HERMES_SESSION_ID} and -s can dedupe against it.
     from agent.skill_commands import build_auto_load_prompt, resolve_auto_load_skills
-    auto_load_names = [] if getattr(cli, "ignore_rules", ignore_rules) else resolve_auto_load_skills(CLI_CONFIG)
+    skills_skipped = bool(getattr(cli, "no_skills", no_skills) or getattr(cli, "ignore_rules", ignore_rules))
+    auto_load_names = [] if skills_skipped else resolve_auto_load_skills(CLI_CONFIG)
     if not auto_load_names:
         cli._auto_load_skills_result = ("", [], [])
-    if parsed_skills or auto_load_names:
+    if not skills_skipped and (parsed_skills or auto_load_names):
         cli._preload_skills_requested = [*auto_load_names, *(s for s in parsed_skills if s not in auto_load_names)]
         from hermes_cli.gateway_session_store import GatewaySessionStore
         if isinstance(getattr(cli, "_session_db", None), GatewaySessionStore):
@@ -1739,6 +1743,7 @@ def main(
     output_format: str = "text",
     ignore_user_config: bool = False,
     ignore_rules: bool = False,
+    no_skills: bool = False,
 ):
     """
     Hermes Agent CLI - Interactive AI Assistant
@@ -1806,7 +1811,7 @@ def main(
             raise ValueError("--format stream-json requires -q/--query")
         quiet = True
     cli = _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget,
-                               verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills)
+                              verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills, no_skills)
 
     # Join the background worktree creation before anything consumes TERMINAL_CWD.
     # A requested worktree whose setup failed aborts: never silently run without isolation.

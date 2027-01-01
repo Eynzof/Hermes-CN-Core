@@ -106,3 +106,8 @@ from .pwsh_transform import (
     _build_region_mask,
     pwsh_transform,
 )
+
+from .msys_policy import (
+    msys_path_conversion_disabled,
+    native_slash_tool_name,
+)

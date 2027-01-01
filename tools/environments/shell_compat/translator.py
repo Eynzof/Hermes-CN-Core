@@ -1,14 +1,14 @@
 r"""Ordered Git Bash compatibility translator: the single ``translate`` orchestration
 entry and the shared render/prefix contracts (plan §3.5).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Phase 5 wired the FALLBACK / WRAPPER / REPARSE / UNWRAP rules (ported to
-:mod:`shell_compat.wrappers`) behind the §3.5 source-order rule
+:mod:`tools.environments.shell_compat.wrappers`) behind the §3.5 source-order rule
 dispatcher; Phase 6 filled the cmd ``@`` / ``if`` / ``for`` / jump slots
-(:mod:`shell_compat.cmd_translator`) and Phase 7 the heredoc
-repair slot (:mod:`shell_compat.heredoc`) and switched the
+(:mod:`tools.environments.shell_compat.cmd_translator`) and Phase 7 the heredoc
+repair slot (:mod:`tools.environments.shell_compat.heredoc`) and switched the
 orchestration: :func:`translate` is now the single entry
 ``bash_core.fix_bash_command`` delegates to.  Under Option A the entry drives
 the engine reader (the ``_BashFixScanner`` compatibility adapter) for the scan
@@ -164,6 +164,7 @@ class TranslationContext:
     """
 
     __slots__ = (
+        "_path_variable_references",
         "cmd_conditional_notes",
         "consumed_end",
         "heredoc_events",
@@ -197,6 +198,17 @@ class TranslationContext:
         #: heredoc handler for the final trailing-operator repair (mirrors the
         #: LIVE scanner's ``heredoc_events``).
         self.heredoc_events: list[tuple[int, int]] = []
+        self._path_variable_references: Optional[dict[str, list[int]]] = None
+
+    def path_variable_references(self, source: str) -> dict[str, list[int]]:
+        """Cached IR analysis shared by every per-command path dispatch."""
+        if self._path_variable_references is None:
+            from .paths import (
+                virtual_path_variable_references,
+            )
+
+            self._path_variable_references = virtual_path_variable_references(source)
+        return self._path_variable_references
 
     # ── recording (source order preserved by construction) ────────────────
 

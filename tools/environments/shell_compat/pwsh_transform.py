@@ -22,10 +22,7 @@ from typing import Callable
 # ======================================================================
 
 
-try:
-    import regex as re
-except ImportError:  # pragma: no cover
-    import re  # stdlib: the used patterns are all stdlib-compatible
+from agent.re_compat import re
 
 
 # ===========================================================================
@@ -1112,7 +1109,7 @@ def _brace_open_depths(line: str, mask: bytearray) -> list[int]:
     return depths
 
 
-def _transform_ternary_line(line: str) -> tuple[str, list[str]]:  # health: allow CC -- faithful port of the vendored shell_compat scanner; keep the upstream state machine intact
+def _transform_ternary_line(line: str) -> tuple[str, list[str]]:
     """Rewrite ternary ``$cond ? $true : $false`` into an ``if`` statement."""
     warnings: list[str] = []
     if "?" not in line:

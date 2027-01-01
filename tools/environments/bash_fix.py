@@ -71,11 +71,15 @@ in ``tools/environments/local.py``.
 from __future__ import annotations
 
 import sys
+from dataclasses import replace as _dc_replace
 
 from agent.re_compat import re
 
 from tools.environments.shell_compat import bash_core as _bc
 from tools.environments.shell_compat import fallback_data as _fd
+from tools.environments.shell_compat.post_passes import (
+    windows_post_passes as _windows_post_passes,
+)
 
 # Re-export the historical surface from the implementation package.
 _REV_PERL = _fd._REV_PERL
@@ -126,6 +130,7 @@ _ESCAPED_LITERAL_CHARS = _bc._ESCAPED_LITERAL_CHARS
 _windows_temp_dir = _bc._windows_temp_dir
 BashFix = _bc.BashFix
 bash_compatibility_prelude = _bc.bash_compatibility_prelude
+windows_post_passes = _windows_post_passes
 _read_shell_control_operator = _bc._read_shell_control_operator
 _apply_heredoc_operator_move = _bc._apply_heredoc_operator_move
 _fix_heredoc_trailing_operators = _bc._fix_heredoc_trailing_operators
@@ -155,7 +160,16 @@ def fix_bash_command(command: str) -> BashFix:
     # The translator is shell-aware and linear: it exits without allocating
     # generated shell code when nothing changes, and repairs misplaced heredoc
     # control operators internally.
-    return _bc.fix_bash_command(command)
+    result = _bc.fix_bash_command(command)
+    # Windows-only post-passes (doubled-slash native flags, cmd.exe command-string
+    # repairs, nested cross-shell operands) run once over the shared BashFix value,
+    # after the kernel, so the pure-Python reference and any future compiled kernel
+    # stay byte-equal by construction; a no-op (same object) off Windows.
+    result = _windows_post_passes(result)
+    # Pass-through identity: an unchanged command comes back as the original object.
+    if result.command is not command and result.command == command:
+        result = _dc_replace(result, command=command)
+    return result
 
 __all__ = [
     "_ASSIGNMENT_RE",
@@ -215,4 +229,5 @@ __all__ = [
     "bash_compatibility_prelude",
     "fix_bash_command",
     "re",
+    "windows_post_passes",
 ]

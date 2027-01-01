@@ -98,6 +98,19 @@ ONESHOT_TASK_COMPLETION_GUIDANCE = (
     "going past a first failure, try an alternative, never fabricate output."
 )
 
+# Compact verification discipline for finite one-shot runs (same rules as the interactive block).
+ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE = (
+    "# Verification\n"
+    "- Contract first: turn each requirement sentence into a check (edge cases: empty input, "
+    "explicit close/abort, end-of-input, nested calls, malformed/Unicode/CRLF); reproduce the "
+    "failure (red), fix, rerun the check plus the suite.\n"
+    "- Never edit a self-written test's expectation to make it pass — re-read the requirement and "
+    "fix the code, not the test; never weaken assertions. Claim verification only for a command "
+    "you ran this session and saw exit 0; after scripted replacements, re-read or assert the change.\n"
+    "- Stateful objects: clear or consume transient state (buffers, stacks, cursors) on entry and "
+    "after use so repeated and cross-method calls stay clean."
+)
+
 ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE = (
     "# Parallel tool calls\n"
     "Batch independent reads, searches and commands into ONE response — each extra round trip "
@@ -115,8 +128,8 @@ ONESHOT_CODING_GUIDANCE = (
     # method that appends to a self.* buffer must start from a clean one — generalising the T11
     # failure (calculate() left 5 postfix tokens behind, prepare() extended them to 10).
     "Stateful classes: a method that fills self.<buffer> resets it first (clear or assign — never "
-    "extend a previous call's), and the self-test calls the SAME instance twice (calculate → "
-    "prepare). Maven: scope runs (-Dtest=Class#method, -pl module). Env vars inline; "
+    "extend a previous call's), and the self-test calls the SAME instance twice (producer then "
+    "consumer). Maven: scope runs (-Dtest=Class#method, -pl module). Env vars inline; "
     "terminal(workdir=...) over cd; no commit/push; never print secrets; cite path:line; prefer "
     "stdlib parsers."
 )

@@ -1,13 +1,13 @@
 r"""cmd.exe structural translation and refusal rules (Phase 6, plan §3.5).
 
-Part of the lossless tolerant-IR ``shell_compat`` implementation
+Part of the lossless tolerant-IR ``tools.environments.shell_compat`` implementation
 package behind the stable ``bash_fix`` facade.
 
 Phase 6 of the ``bash_fix`` refactor (plan §3.5 handler priorities 1-3:
 cmd leading ``@``, cmd ``if``/``for`` structural rules, and the unsupported
 jump refusals).  The recognition, validation and commit logic for the cmd.exe
 control-flow constructs lived inline as methods on
-:class:`shell_compat.bash_core._BashFixScanner` (the ``_try_at_prefix``
+:class:`tools.environments.shell_compat.bash_core._BashFixScanner` (the ``_try_at_prefix``
 / ``_match_cmd_if`` / ``_commit_cmd_if`` / ``_try_cmd_for`` / ``_match_cmd_for`` /
 ``_commit_cmd_for`` / ``_record_cmd_jump`` family and their helpers).  This module
 owns their canonical implementation as pure, testable functions, and the LIVE
@@ -26,7 +26,7 @@ Two shapes are exposed on purpose:
   methods) plus the source string and the index spans.  ``validate_*`` are a
   strictly read-only pass that produces the match object; ``commit_*`` is the
   guaranteed-to-succeed edit/scan pass whose every edit pair is disjoint by
-  construction (design the cmd control-flow design §3.2/§4.3).
+  construction.
 * **IR-side pure predicates + dispatcher handlers** (``cmd_if_node``,
   ``cmd_for_node``, ``cmd_at_decision``, ``cmd_jump_refusal``,
   ``rule_cmd_at`` / ``rule_cmd_control`` / ``rule_cmd_jump``) — the §3.5
@@ -346,14 +346,14 @@ def cmd_if_branch_ok(source: str, start: int, stop: int) -> bool:
 # ── cmd ``if`` validation + commit (plan §3.5 priority 2) ─────────────────────
 
 
-def validate_cmd_if(  # health: allow CC -- faithful port of the upstream `shell_compat` package (the old single-file bash_fix.py already exceeded this cap); splitting it here would re-implement vendored scanner logic
+def validate_cmd_if(
     reader: Any, source: str, if_start: int, pos: int, end: int
 ) -> Optional[_CmdIfMatch]:
     """Validate the cmd conditional shape; strictly read-only.
 
     Byte-for-byte port of ``_BashFixScanner._match_cmd_if``.  *if_start* is the
     start of the command-position ``if`` word and *pos* the index just past it.
-    The shape (design the cmd-if-exist design §2): horizontal
+    The shape: horizontal
     whitespace only between every token, an optional literal ``not``, the
     literal word ``exist``, exactly one operand decoding to a non-empty literal,
     a mandatory ``(`` anchor (the guaranteed-error marker), a matched ``)``, and
@@ -810,7 +810,7 @@ def validate_cmd_for(
     name = token.group(2)
 
     # 2. ``in``
-    lit, _in_start, in_end = word(tok_end)
+    lit, _, in_end = word(tok_end)
     if lit != "in":
         return None
 
@@ -921,8 +921,7 @@ def cmd_jump_record(
     Byte-for-byte port of the DECISION part of
     ``_BashFixScanner._record_cmd_jump`` (the unsupported-append stays at the
     call site / reader).  ``goto``, glued ``:label`` lines, ``call :label`` /
-    ``call x.bat`` and ``exit /b`` have no faithful bash equivalent (design
-    the cmd control-flow design §3.3): arbitrary jumps would run
+    ``call x.bat`` and ``exit /b`` have no faithful bash equivalent: arbitrary jumps would run
     linearly past the target, and a translated ``exit N`` kills the persistent
     session / the interactive ``exec bash -i`` startup.  They are refused
     through the existing unsupported channel (``_UNSUPPORTED_BODIES`` ->

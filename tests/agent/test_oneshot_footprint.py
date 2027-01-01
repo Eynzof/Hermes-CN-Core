@@ -394,7 +394,9 @@ def test_oneshot_coding_brief_carries_the_stateful_class_reset_rule():
     assert "resets it first" in ONESHOT_CODING_GUIDANCE
     assert "SAME instance twice" in ONESHOT_CODING_GUIDANCE
     assert "never extend a previous call" in ONESHOT_CODING_GUIDANCE
-    assert "calculate" in ONESHOT_CODING_GUIDANCE and "prepare" in ONESHOT_CODING_GUIDANCE
+    # Generic wording only: a producer then a consumer method on the same instance.
+    assert "producer then" in ONESHOT_CODING_GUIDANCE and "consumer" in ONESHOT_CODING_GUIDANCE
+    assert "calculate" not in ONESHOT_CODING_GUIDANCE and "prepare" not in ONESHOT_CODING_GUIDANCE
 
 
 # ── P-104: one-shot prompt diet round 3 (hermes_defection.md 2026-12-24, defect 5) ─────────────
@@ -408,7 +410,7 @@ def test_oneshot_prompt_round_three_diet_is_measured_and_pinned(monkeypatch, tmp
     from agent.oneshot_footprint import (
         ONESHOT_AGENT_IDENTITY, ONESHOT_CLI_PLATFORM_HINT, ONESHOT_CODING_GUIDANCE,
         ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE,
-        ONESHOT_WINDOWS_BASH_SHELL_HINT,
+        ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE, ONESHOT_WINDOWS_BASH_SHELL_HINT,
     )
 
     assert len(ONESHOT_AGENT_IDENTITY) <= 260
@@ -418,6 +420,10 @@ def test_oneshot_prompt_round_three_diet_is_measured_and_pinned(monkeypatch, tmp
     assert len(ONESHOT_CODING_GUIDANCE) <= 660
     assert len(ONESHOT_CLI_PLATFORM_HINT) <= 80
     assert len(ONESHOT_WINDOWS_BASH_SHELL_HINT) <= 180
+    assert len(ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE) <= 700
+    assert "Never edit a self-written test" in ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE
+    assert "saw exit 0" in ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE
+    assert "Stateful objects" in ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE
     # the rules that carried the measured wins still survive the cut
     assert "SAME instance twice" in ONESHOT_CODING_GUIDANCE
     assert "prefer stdlib parsers" in ONESHOT_CODING_GUIDANCE
@@ -438,5 +444,7 @@ def test_oneshot_prompt_round_three_diet_is_measured_and_pinned(monkeypatch, tmp
                           "skills_list", "skill_view", "skill_manage"],
     )
     full = "\n\n".join(p for p in sp.build_system_prompt_parts(agent).values() if p)
-    # the same harness measured 2,753 chars before this trim
-    assert len(full) <= 2_400, f"one-shot coding prompt is {len(full)} chars:\n{full}"
+    # the same harness measured 2,753 chars before the round-3 trim; the P0 verification
+    # discipline block adds 673 chars of contract-first/no-self-confirming-test rules (2,946 total).
+    assert ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE in full
+    assert len(full) <= 3_000, f"one-shot coding prompt is {len(full)} chars:\n{full}"

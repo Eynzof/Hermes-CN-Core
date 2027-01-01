@@ -530,6 +530,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE", "HELP")
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS", "HELP")
     monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "STEER")
+    monkeypatch.setattr(system_prompt, "VERIFICATION_DISCIPLINE_GUIDANCE", "VERIFY")
     monkeypatch.setattr(system_prompt, "get_hermes_home", lambda: Path("/hermes"))
     monkeypatch.setattr(system_prompt, "get_default_hermes_root", lambda: Path("/hermes"))
 
@@ -547,6 +548,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     expected = "\n\n".join((
         "IDENTITY",
         "HELP",
+        "VERIFY",
         "STEER",
         "CODING_STABLE",
         "SYSTEM_MESSAGE",
@@ -575,7 +577,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
         prompt = build_system_prompt(agent, system_message="SYSTEM_MESSAGE")
 
     assert prompt == expected
-    assert agent._cached_system_prompt_static == "\n\n".join(expected.split("\n\n")[:4])
+    assert agent._cached_system_prompt_static == "\n\n".join(expected.split("\n\n")[:5])
 
 
 class TestTelegramRichMessagesHint:
@@ -1020,3 +1022,14 @@ def test_response_language_injects_directive_into_stable_tier(monkeypatch, value
     parts = _response_language_prompt(monkeypatch, value)
     assert expected in parts["stable"]
     assert "Always respond in" not in parts["volatile"]
+
+
+def test_verification_discipline_guidance_is_gated_by_its_config_key(monkeypatch):
+    """The verification-discipline block follows the universal-guidance config gate."""
+    from agent import system_prompt
+
+    monkeypatch.setattr(system_prompt, "VERIFICATION_DISCIPLINE_GUIDANCE", "VERIFY-DISCIPLINE")
+    on = _make_agent(valid_tool_names=["read_file"], _verification_discipline_guidance=True)
+    off = _make_agent(valid_tool_names=["read_file"], _verification_discipline_guidance=False)
+    assert "VERIFY-DISCIPLINE" in system_prompt._guidance_parts(on)
+    assert "VERIFY-DISCIPLINE" not in system_prompt._guidance_parts(off)

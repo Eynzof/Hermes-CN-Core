@@ -136,21 +136,11 @@ def _recover_from(agent, retry, status_code, message):
         )
 
 
-@pytest.mark.parametrize(("rotated_url", "moved"), [("https://second.example/v1", True), (None, False)])
-def test_a_rotation_to_another_endpoint_gives_its_effort_rejection_a_recovery(rotated_url, moved):
-    """A rejects ``effort: max``, the repaired retry hits a 429 and the pool rotates. On another
-    endpoint the verdict resets and the configured effort goes out again: when that endpoint rejects
-    it too, the same call repairs it again instead of taking the fallback chain. A rotation that keeps
-    the endpoint keeps the verdict and the spent guard, so recovery stays one shot per route."""
-    from agent.turn_retry_state import TurnRetryState
-    from tests.agent.test_reasoning_disable_recovery import _STRUCTURED_LEVEL_400, _wire_reasoning_config
-
+@pytest.mark.parametrize("rotated_url", ["https://second.example/v1", None])
+def test_a_rotation_to_another_account_gives_its_effort_rejection_a_recovery(rotated_url):
+    """Even on the same host, a different credential may select a different backend."""
     agent = _rotation_agent()
-    retry = TurnRetryState()
-    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "max"}  # the request A rejects
-    assert _recover_from(agent, retry, 400, _STRUCTURED_LEVEL_400)[0] is True
-    assert _wire_reasoning_config(agent) is None
-
+    retry = _spent_effort_repair(agent)
     entry = SimpleNamespace(runtime_api_key="key-b", runtime_base_url=rotated_url or agent.base_url, id="b")
 
     def rotate(**kwargs):
@@ -160,16 +150,7 @@ def test_a_rotation_to_another_endpoint_gives_its_effort_rejection_a_recovery(ro
 
     with patch.object(agent, "_recover_with_credential_pool", side_effect=rotate):
         assert _recover_from(agent, retry, 429, "rate limit exceeded") == (True, True)
-
-    if moved:
-        assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "max"}  # the request B rejects
-        assert _recover_from(agent, retry, 400, _STRUCTURED_LEVEL_400)[0] is True
-        assert _wire_reasoning_config(agent) is None
-    else:
-        assert _wire_reasoning_config(agent) is None
-        assert retry.reasoning_mandatory_retry_visit is not None
-        assert _recover_from(agent, retry, 400, _STRUCTURED_LEVEL_400)[0] is False
-    assert agent.activated == []
+    _destination_effort_repaired(agent, retry, True)
 
 
 _ENC_400 = "Encrypted content for item rs_1 could not be verified. code: invalid_encrypted_content"
@@ -178,24 +159,24 @@ _B_URL = "https://second.example/v1"
 
 def _spent_effort_repair(agent):
     """A rejects ``effort: max`` and its one-shot repair runs: the retry goes out without it."""
-    from agent.chat_completion_helpers import _reasoning_config_for_wire
+    from tests.agent.test_reasoning_disable_recovery import _wire_reasoning_config
     from agent.turn_retry_state import TurnRetryState
     from tests.agent.test_reasoning_disable_recovery import _STRUCTURED_LEVEL_400
 
     retry = TurnRetryState()
-    assert _reasoning_config_for_wire(agent) == {"enabled": True, "effort": "max"}
+    assert _wire_reasoning_config(agent, retry) == {"enabled": True, "effort": "max"}
     assert _recover_from(agent, retry, 400, _STRUCTURED_LEVEL_400)[0] is True
-    assert _reasoning_config_for_wire(agent) is None
+    assert _wire_reasoning_config(agent, retry) is None
     return retry
 
 
 def _destination_effort_repaired(agent, retry, moved):
     """On another endpoint the configured effort goes out again and its rejection gets its own repair;
     on the same endpoint the verdict holds and the spent repair stays spent."""
-    from agent.chat_completion_helpers import _reasoning_config_for_wire
+    from tests.agent.test_reasoning_disable_recovery import _wire_reasoning_config
     from tests.agent.test_reasoning_disable_recovery import _STRUCTURED_LEVEL_400
 
-    assert _reasoning_config_for_wire(agent) == ({"enabled": True, "effort": "max"} if moved else None)
+    assert _wire_reasoning_config(agent, retry) == ({"enabled": True, "effort": "max"} if moved else None)
     assert _recover_from(agent, retry, 400, _STRUCTURED_LEVEL_400)[0] is moved
     assert agent.activated == []
 
@@ -235,7 +216,7 @@ def test_a_codex_soft_auth_failure_refresh_onto_another_endpoint_rearms_its_effo
     agent.api_mode = "codex_responses"
     retry = _spent_effort_repair(agent)
     _soft_auth_failure_refresh(agent, retry, _B_URL if moved else agent.base_url)
-    _destination_effort_repaired(agent, retry, moved)
+    _destination_effort_repaired(agent, retry, True)  # fresh account
 
 
 @pytest.mark.parametrize("moved", [True, False])
@@ -280,7 +261,7 @@ def test_a_nous_401_refresh_onto_another_host_rearms_its_effort_repair(new_url, 
     with patch("hermes_cli.auth.resolve_nous_runtime_credentials", return_value={"api_key": "fresh", "base_url": new_url}):
         assert _recover_from(agent, retry, 401, "invalid api key")[0] is True
     assert agent.base_url == new_url
-    _destination_effort_repaired(agent, retry, moved)
+    _destination_effort_repaired(agent, retry, True)  # fresh account
 
 
 @pytest.mark.parametrize("moved", [True, False])

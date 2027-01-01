@@ -15,7 +15,7 @@ from agent.reasoning_effort import (
     XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model, is_gpt62_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts,
+    codex_supported_efforts, custom_endpoint, route_effort, v41_template,
 )
 from agent.message_metadata import data_use_requirement
 from agent.transports.base import ProviderTransport
@@ -292,6 +292,11 @@ _UNPROJECTABLE_DISABLE_WARNED: set[str] = set()
 _PROMPT_CACHE_OPTIONS_DROP_WARNED = False
 
 
+def _custom_responses(params: dict) -> bool:
+    return (not params.get("is_codex_backend") and not params.get("is_xai_responses")
+            and params.get("profile_reasoning") is None and custom_endpoint(params.get("provider"), params.get("base_url")))
+
+
 def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     """``(effort, enabled)`` for the request, effort clamped (never escalated) to the endpoint's vocabulary.
 
@@ -301,6 +306,14 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     resolves to ``("none", False)`` so the disable goes on the wire instead of being omitted — omitting
     it re-enables the model's default effort (gpt-5.6 defaults to ``medium``, #75227).
     """
+    # [CN-fork] P-242: an unknown Responses endpoint owns its default just like Chat.
+    if _custom_responses(params):
+        cfg = params.get("reasoning_config")
+        if not cfg:
+            return None, False
+        if v41_template(params.get("provider"), model, params.get("base_url")) and cfg.get("effort"):
+            effort = route_effort(cfg["effort"], params.get("provider"), model, "codex_responses", params.get("base_url"))
+            params = {**params, "reasoning_config": {**cfg, "effort": effort}}
     reasoning_effort, reasoning_enabled = "medium", True
     reasoning_config = params.get("reasoning_config")
     if reasoning_config and isinstance(reasoning_config, dict):
@@ -651,7 +664,8 @@ def _reasoning_fields(
             fields["reasoning"] = {"effort": effort, "summary": "auto", **({"context": "all_turns"} if all_turns else {})}
             fields["include"] = include
     elif not profile_reasoning and not is_xai_responses:
-        fields["include"] = []
+        # A custom endpoint's implicit effort is independent of encrypted history replay.
+        fields["include"] = include if _custom_responses(params) and not params.get("reasoning_config") else []
         if effort == "none":
             fields["reasoning"] = {"effort": "none"}
     return fields

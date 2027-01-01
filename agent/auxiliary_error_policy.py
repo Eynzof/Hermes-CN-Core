@@ -88,6 +88,10 @@ def fallback_label(failure: Failure, *, rung_spent: bool = False) -> Optional[st
     structured = "structured provider error" if context.get("statusless_structured") else None
     if context.get("hook_declines_fallback"):
         return None
+    # Keep buffered stream timeouts on their normal transport path. A parameter refusal
+    # after output cannot replay the call, even if an earlier repair spent a rung.
+    if failure.rejects_parameter and getattr(failure.error, "_reasoning_delivered", False):
+        return None
     if benches_provider(verdict):
         return PAYMENT_ERROR
     if reason is _R.timeout:
@@ -114,6 +118,6 @@ def ladder_accepts(failure: Failure, *, rung_spent: bool = False) -> bool:
 def stream_negotiation_reraises(verdict: ClassifiedError) -> bool:
     """A failed stream negotiation that is the provider's answer (or a certificate no stream flag repairs):
     re-raised, not re-sent non-streaming."""
-    return (verdict.reason in _PROVIDER_REFUSALS or verdict.reason is _R.ssl_cert_verification
+    return (verdict.reason in _PROVIDER_REFUSALS or verdict.reason in {_R.ssl_cert_verification, _R.reasoning_mandatory}
             or verdict.status_code == 429 or benches_provider(verdict) or "welcome_refusal" in verdict.error_context
             or resend_cannot_help(verdict))

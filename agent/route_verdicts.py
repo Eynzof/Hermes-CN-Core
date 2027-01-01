@@ -1,7 +1,6 @@
 """What a route taught this session about itself, and the reset when the session changes route.
 
-A route verdict is set after one endpoint/model rejected something: a reasoning disable, a
-reasoning effort, the ``stream_options`` usage extension, a stream (``_disable_streaming``), or its
+A route verdict is set after one endpoint/model rejected the ``stream_options`` usage extension, a stream (``_disable_streaming``), or its
 own Codex encrypted-reasoning replay (``_codex_reasoning_replay_enabled`` and
 ``_codex_reasoning_replay_rejected``, #61552). It is a fact about that route, not about the
 session. These start the new route without the old route's verdicts: a ``/model`` switch, a
@@ -15,6 +14,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+# Legacy flags may still appear in old runtime snapshots. Clear them on a move but never
+# consult them when building a request. Only verified, expiring actions may cross turns.
 ROUTE_REJECTION_FIELDS = (
     "_reasoning_disable_rejected", "_reasoning_floor_required", "_reasoning_effort_rejected",
     "_stream_options_unsupported", "_native_compaction_rejected",
@@ -70,6 +71,17 @@ def route_endpoint(agent: Any) -> str:
     """``agent.base_url`` normalized: the key a route verdict and a one-shot repair are bound to."""
     from hermes_cli.route_identity import normalize_route_base_url
     return normalize_route_base_url(getattr(agent, "base_url", "") or "")
+
+
+def reasoning_route(agent: Any):
+    """Include profile and account, including moves that leave the URL unchanged."""
+    from agent.reasoning.cache import route
+    mode = getattr(agent, "api_mode", "")
+    base = getattr(agent, "_anthropic_base_url", None) if mode == "anthropic_messages" else None
+    credential = getattr(agent, "api_key", None)
+    if not isinstance(credential, str):
+        credential = vars(agent).get("_credential_pool_entry_id")
+    return route(agent.provider, base or agent.base_url, mode, agent.model, credential)
 
 
 def route_visit(agent: Any) -> int:

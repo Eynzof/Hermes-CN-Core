@@ -35,7 +35,6 @@ from agent.error_classifier import (
     FailoverReason,
     UNSUPPORTED_PARAM_MARKERS,
     is_reasoning_field_rejection,
-    is_reasoning_required_rejection,
 )
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
@@ -43,9 +42,9 @@ from agent.auxiliary_custom_credentials import (
 from agent.errors import InvalidProviderResponseError
 from agent.auxiliary_fallback_recovery import reapply_repairs
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
-from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
+from agent.reasoning import auxiliary as aux_reasoning
 from agent.auxiliary_profile_gates import (
-    PROFILE_REASONING_KEYS, contains_profile_reasoning_fields, profile_forwards_max_tokens, resolve_aux_extra_body_reasoning,
+    contains_profile_reasoning_fields, profile_forwards_max_tokens, resolve_aux_extra_body_reasoning,
 )
 from agent.auxiliary_structured_output import _route_key, _without_structured_output_format, remember_structured_output_rejection
 from agent.codex_headers import (
@@ -1348,7 +1347,7 @@ class _CodexStreamGuard:
             _close_quietly(self._client, "owner-thread close after timeout failed")
 
 
-def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, route: Any, is_xai: bool) -> dict[str, Any]:
+def _responses_fields_from_extra_body(extra_body: Any, is_xai: bool) -> dict[str, Any]:
     """Responses fields carried by chat ``extra_body``; Codex rejects max_output_tokens/temperature (400), so neither maps."""
     if not isinstance(extra_body, dict):
         return {}
@@ -1359,20 +1358,6 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
         fields["service_tier"] = service_tier.strip()
     if isinstance(extra_body.get("provider"), dict):
         fields["extra_body"] = {"provider": dict(extra_body["provider"])}
-    reasoning_cfg = extra_body.get("reasoning")
-    if isinstance(reasoning_cfg, dict):
-        # Shared per-model vocabulary with the main transport ("minimal"/"ultra" clamp to a listed level; ``()`` = no
-        # ``reasoning`` field at all, #76255); ``enabled: False`` is ``effort: none`` where listed (#75227).
-        from agent.reasoning_effort import clamp_effort
-        from agent.transports.codex import _codex_efforts_for_route
-        supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-        if supported and reasoning_cfg.get("enabled") is not False:
-            # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-            effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
-            fields["reasoning"] = {"effort": effort, "summary": "auto"}
-            fields["include"] = ["reasoning.encrypted_content"]
-        elif "none" in supported and not is_xai:
-            fields["reasoning"] = {"effort": "none"}
     return fields
 
 
@@ -1466,7 +1451,8 @@ class _CodexCompletionsAdapter:
             resp_kwargs["timeout"] = timeout
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             resp_kwargs["extra_headers"] = dict(kwargs["extra_headers"])
-        resp_kwargs.update(_responses_fields_from_extra_body(kwargs.get("extra_body"), model, host, route, is_xai))
+        resp_kwargs.update(_responses_fields_from_extra_body(kwargs.get("extra_body"), is_xai))
+        resp_kwargs.update(aux_reasoning.responses_fields(kwargs, model, host, route))
         if wire_tools:
             resp_kwargs["tools"] = wire_tools
         if wire_aliases:
@@ -1557,6 +1543,8 @@ class _CodexCompletionsAdapter:
                     tc.function.name = wire_aliases[tc.function.name]
         except Exception as exc:
             if not guard.timed_out.is_set():
+                if guard.saw_content.is_set():
+                    aux_reasoning.mark_partial(exc)
                 logger.debug("Codex auxiliary Responses API call failed: %s", exc)
                 raise
             deadline_hit = True
@@ -1681,12 +1669,7 @@ class _AnthropicCompletionsAdapter:
         temperature = kwargs.get("temperature")
         # Reasoning priority: explicit per-call _reasoning_config (MoA per-slot) wins over
         # extra_body.reasoning; build_anthropic_kwargs translates to ``thinking``.
-        reasoning_cfg = kwargs.get("_reasoning_config")
-        if reasoning_cfg is None:
-            _eb = kwargs.get("extra_body")
-            _rc = _eb.get("reasoning") if isinstance(_eb, dict) else None
-            if isinstance(_rc, dict):
-                reasoning_cfg = _rc
+        reasoning_cfg = aux_reasoning.native_config(kwargs)
         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
         tool_choice = kwargs.get("tool_choice")
         if isinstance(tool_choice, dict):
@@ -1817,7 +1800,7 @@ class _BedrockCompletionsAdapter:
             # None lets build_converse_kwargs send Claude's ceiling (Bedrock's own default is 4096).
             # Truthiness mirrors the Anthropic shim: explicit 0 means omit.
             max_tokens=int(max_tokens) if max_tokens else None, temperature=kwargs.get("temperature"),
-            top_p=kwargs.get("top_p"), stop_sequences=stop,
+            top_p=kwargs.get("top_p"), stop_sequences=stop, reasoning_config=aux_reasoning.native_config(kwargs),
         )
         # Converse is complete-response here: mark provider progress only after
         # return so TTFP reflects real Bedrock latency, not dispatch/setup.
@@ -3272,35 +3255,6 @@ def _is_reasoning_field_rejection(exc: Exception) -> bool:
     return is_reasoning_field_rejection(str(exc))
 
 
-def _is_reasoning_required_rejection(exc: Exception) -> bool:
-    """Provider 400 refusing to switch reasoning OFF ("Reasoning is mandatory for this endpoint and cannot
-    be disabled"): the field is understood, only the disable is refused, so the rung steps the effort up to
-    the floor instead of dropping the field (agent/auxiliary_reasoning_floor.py)."""
-    status = getattr(exc, "status_code", None)
-    if status is not None and status not in {400, 422}:
-        return False
-    return is_reasoning_required_rejection(str(exc))
-
-
-def _without_reasoning_fields(kwargs: dict) -> Optional[dict]:
-    """Copy *kwargs* without reasoning wire controls (top-level ``reasoning_effort``, the adapter's
-    private ``_reasoning_config`` and every ``extra_body`` reasoning key); None when nothing was
-    removed, so call sites don't retry an unchanged request."""
-    retry_kwargs = dict(kwargs)
-    changed = retry_kwargs.pop("reasoning_effort", None) is not None
-    changed = retry_kwargs.pop("_reasoning_config", None) is not None or changed
-    extra_body = retry_kwargs.get("extra_body")
-    if isinstance(extra_body, dict):
-        remaining = {k: v for k, v in extra_body.items() if str(k).strip().lower() not in PROFILE_REASONING_KEYS}
-        if len(remaining) != len(extra_body):
-            if remaining:
-                retry_kwargs["extra_body"] = remaining
-            else:
-                retry_kwargs.pop("extra_body", None)
-            changed = True
-    return retry_kwargs if changed else None
-
-
 # Tasks on a user-visible critical path (compression blocks resuming an oversized session; vision
 # stalls the serialised turn queue). A same-provider retry after a full-budget timeout costs another
 # whole ``timeout`` window, so they skip straight to fallback; fast blips still retry.
@@ -3963,7 +3917,7 @@ def _call_fallback_candidate_sync(
         client, request_kwargs, dest = step.args
         return send_with_parameter_rungs(
             lambda c, kw: _send(c, kw, dest), client, request_kwargs, task=task, provider=provider,
-            base_url=dest.base_url)
+            base_url=dest.base_url, api_mode=dest.api_mode, config=reasoning_config)
     return _drive_ladder(_fallback_candidate_ladder(
         fb_client, fb_kwargs, destination, rebuild, task=task, fb_label=fb_label, tag="", async_mode=False),
         _attempt)
@@ -3997,7 +3951,7 @@ async def _call_fallback_candidate_async(
         client, request_kwargs, dest = step.args
         return await send_with_parameter_rungs_async(
             lambda c, kw: _send(c, kw, dest), client, request_kwargs, task=task, provider=provider,
-            base_url=dest.base_url)
+            base_url=dest.base_url, api_mode=dest.api_mode, config=reasoning_config)
     return await _drive_ladder_async(_fallback_candidate_ladder(
         fb_client, fb_kwargs, destination, rebuild, task=task, fb_label=fb_label, tag=" (async)", async_mode=True), _attempt)
 
@@ -6630,7 +6584,7 @@ def _build_call_kwargs(
             if reasoning_config is None:
                 reasoning_config = task_reasoning
     caller_disabled = isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False
-    reasoning_config = clamp_chat_reasoning(known_reasoning_floor(reasoning_config, provider_norm, effective_base, model, task), model, effective_base)
+    reasoning_config = clamp_chat_reasoning(known_reasoning_floor(reasoning_config, provider_norm, effective_base, model, task), model, effective_base, provider_norm)
     projection = _project_provider_profile(
         provider, provider_norm, model, effective_base, reasoning_config, data_use_requirement(messages) | session_data_use())
     kwargs.update(projection.top_level)
@@ -7044,6 +6998,9 @@ def _aggregate_chat_stream(
         model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline)
     try:
         consume_chat_stream(chunks, acc, no_progress)
+    except Exception as exc:
+        aux_reasoning.mark_partial(exc, acc)
+        raise
     finally:
         _close_chunk_stream(chunks)
     return acc.finish()
@@ -7201,6 +7158,9 @@ async def _aggregate_chat_stream_async(
     try:
         async for chunk in chunks:
             acc.feed(chunk)
+    except Exception as exc:
+        aux_reasoning.mark_partial(exc, acc)
+        raise
     finally:
         from agent.auxiliary_stream_watchdog import _close_chunk_stream
         pending = _close_chunk_stream(chunks, allow_aclose=True)
@@ -7305,6 +7265,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    reasoning: Any = None
 
 
 def _prepare_aux_request(
@@ -7367,10 +7328,12 @@ def _prepare_aux_request(
     client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(request_provider, client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
+    state, kwargs = aux_reasoning.start(client, kwargs, request_provider, base_info or resolved_base_url,
+                                        resolved_api_mode, reasoning_config, resolved_api_key)
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, state)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -7418,6 +7381,8 @@ def _classify_failure(exc: Exception, provider: Optional[str], client: Any, mode
     provider = _classification_provider(client, provider or "", main_runtime)
     verdict = aux_errors.classify_attempt(exc, provider, client, model, base_url)
     failure = aux_errors.Failure(exc, verdict, any(rung[0](exc) for rung in _parameter_rungs(client, 0)), client)
+    if aux_reasoning.fact_for(failure):
+        failure = failure._replace(rejects_parameter=True)
     _note_relay_auxiliary_error(exc, failure)
     return failure
 
@@ -7488,18 +7453,6 @@ def _parameter_rungs(client: Any, max_tokens: Optional[int]) -> tuple:
         (_is_structured_output_rejection, _without_structured_output_format,
          "provider rejected the structured-output format field; retrying without it "
          "(schema enforcement degrades to prompt compliance)", remember_structured_output_rejection),
-        # A chat-only model on an OpenAI-compatible relay rejects the profile's thinking-off encoding
-        # (top-level ``reasoning_effort: none``), and strict-schema gateways reject the generic
-        # ``extra_body.reasoning`` fallback outright (#109774); the caller only wanted "no thinking",
-        # so retry with every reasoning field omitted and let the route default apply (#112781).
-        # The endpoint refuses the *disable* rather than the field (Nous Portal gpt-6-astra: "Reasoning is
-        # mandatory ... cannot be disabled"): step the effort up to the floor and remember the route so
-        # the next thinking-off aux call starts there. Ordered before the strip so a floor that still
-        # 400s falls through to it.
-        (_is_reasoning_required_rejection, with_reasoning_floor,
-         "provider requires reasoning; retrying at the floor effort", remember_reasoning_floor),
-        (_is_reasoning_field_rejection, _without_reasoning_fields,
-         "provider rejected the reasoning field; retrying without it (route default applies)", None),
         (lambda exc: max_tokens is not None and _is_max_tokens_rejection(exc, client), _without_max_tokens,
          "provider rejected the output cap; retrying without it", None),
     )
@@ -7514,6 +7467,7 @@ class _ParameterRepair(NamedTuple):
 
 def _ladder_parameter_rungs(
     first_err: aux_errors.Failure, route: _LadderRoute, kwargs: dict[str, Any], max_tokens: Optional[int],
+    reasoning=None,
 ):
     """Parameter rungs: retry without temperature / structured-output format / reasoning field /
     max_tokens. Rungs chain in whichever order the provider raises them (reasoning models reject
@@ -7522,15 +7476,25 @@ def _ladder_parameter_rungs(
     Returns a :class:`_ParameterRepair`."""
     client, task, tag = route.client, route.task, route.tag
     rungs, repairs = list(_parameter_rungs(client, max_tokens)), ()
-    while rungs and not aux_errors.resend_cannot_help(first_err.verdict):
-        hit = next((rung for rung in rungs
-                    if rung[0](first_err.error) and rung[1](kwargs) is not None), None)
-        if hit is None:
-            break
-        rungs.remove(hit)
-        _matches, strip, message, remember = hit
-        retry_kwargs = strip(kwargs)
-        logger.info("Auxiliary %s%s: %s: %s", task or "call", tag, message, first_err.error)
+    if reasoning is None:
+        reasoning, _ = aux_reasoning.start(client, kwargs, route.resolved_provider, route.base_info,
+                                           route.resolved_api_mode, key=route.resolved_api_key)
+    while not aux_errors.resend_cannot_help(first_err.verdict):
+        if aux_reasoning.fact_for(first_err):
+            retry_kwargs = aux_reasoning.retry(reasoning, first_err, kwargs)
+            if retry_kwargs is None:
+                break
+            # Mark the parameter rung spent, but do not replay a provisional action after rotation.
+            strip, remember = None, None
+        else:
+            hit = next((rung for rung in rungs
+                        if rung[0](first_err.error) and rung[1](kwargs) is not None), None)
+            if hit is None:
+                break
+            rungs.remove(hit)
+            _matches, strip, message, remember = hit
+            retry_kwargs = strip(kwargs)
+            logger.info("Auxiliary %s%s: %s", task or "call", tag, message)
         rejection = first_err.error
         resp, first_err = yield from _rung(
             _LadderStep("call", (client, retry_kwargs)), _param_rung_accepts, route)
@@ -7540,6 +7504,7 @@ def _ladder_parameter_rungs(
                 # memory hits when the client exposes no base_url but the task resolved one.
                 remember(route.resolved_provider, route.base_info or route.resolved_base_url,
                          kwargs, rejection)
+            aux_reasoning.accept(reasoning, resp)
             return _ParameterRepair(resp, None, retry_kwargs, (*repairs, strip))
         kwargs, repairs = retry_kwargs, (*repairs, strip)
     return _ParameterRepair(None, first_err, kwargs, repairs)
@@ -7801,7 +7766,7 @@ def _aux_recovery_ladder(
     async_mode: bool, base_info: str, resolved_provider: str, resolved_model: Optional[str],
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], final_model: Optional[str], max_tokens: Optional[int],
-    main_runtime: Optional[dict[str, Any]], route_info: Optional[dict[str, str]],
+    main_runtime: Optional[dict[str, Any]], route_info: Optional[dict[str, str]], reasoning=None,
 ):
     """Ordered recovery rungs after the primary request failed (generator): parameter
     strips → Nous heal/refresh → credential refresh/pool rotation → provider fallback.
@@ -7813,7 +7778,7 @@ def _aux_recovery_ladder(
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
         kwargs.get("timeout"))
     resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(
-        _failure(route, first_err), route, kwargs, max_tokens)
+        _failure(route, first_err), route, kwargs, max_tokens, reasoning)
     if first_err is None:
         return resp
     client_is_nous = (resolved_provider == "nous"
@@ -8022,7 +7987,7 @@ def _start_recovery_ladder(
         resolved_model=req.resolved_model, resolved_base_url=req.resolved_base_url,
         resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
         final_model=req.final_model, max_tokens=retry_kwargs["max_tokens"],
-        main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
+        main_runtime=retry_kwargs["main_runtime"], route_info=route_info, reasoning=req.reasoning)
 
 
 def _call_llm_impl(

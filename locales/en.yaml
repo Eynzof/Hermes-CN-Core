@@ -4163,3 +4163,18 @@ commands:
   platforms_messaging_only: "`/platforms {action}` acts on a running gateway's adapter: send it from a messaging chat."
   backup_usage: "Usage: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — state snapshots of Hermes config/state\n/backup export [profile] [-o output.tar.gz] — export a profile to a shareable archive\n/backup import <archive.tar.gz> [--name <name>] — import a shared profile archive as a new profile"
   reload_usage: "Usage: /reload <mcp|skills>\n/reload mcp — Reload MCP servers from config\n/reload skills — Re-scan ~/.hermes/skills/ for newly installed or removed skills"
+
+reasoning_adjustment:
+  changed: "This model does not support {requested} reasoning. Using {applied} instead."
+  auto: "Using {applied} reasoning for this model."
+  floor: "This model requires reasoning. Using the lowest available level."
+  omitted: "This model rejected the reasoning setting. Using its default."
+  exhausted: "This model rejected the reasoning settings. Choose another reasoning level or switch models."
+  none: "Off"
+  minimal: "Minimal"
+  low: "Low"
+  medium: "Medium"
+  high: "High"
+  xhigh: "Extra-high"
+  max: "Max"
+  ultra: "Ultra"

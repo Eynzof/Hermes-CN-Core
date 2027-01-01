@@ -332,10 +332,7 @@ def settle_unrecovered_error(
     shrink_spent = classified.reason == FailoverReason.image_too_large and bool(
         getattr(_retry, "image_shrink_retry_attempted", False)
     )
-    # Same shape for the reasoning-disable rung: the retry already went out without the disable,
-    # so a second reasoning-field rejection means the route refuses the configured reasoning
-    # controls themselves — nothing left to drop, so take the fallback chain now instead of
-    # replaying the identical request ``max_retries`` times (#114460).
+    # The reasoning loop returns here only if it could not prepare another distinct request.
     reasoning_spent = (
         classified.reason == FailoverReason.reasoning_mandatory
         and getattr(_retry, "reasoning_mandatory_retry_visit", None) == route_visit(agent)
@@ -361,7 +358,7 @@ def settle_unrecovered_error(
         # non-auth error (the profile's ``is_stale_credential_error``), not a 401. Fresh
         # credential + client rebuild, one retry, SAME provider.
         if (
-            not _retry.provider_stale_refresh_attempted
+            not reasoning_spent and not _retry.provider_stale_refresh_attempted
             and (profile := _credential_refresh_profile(agent)) is not None
             and ask_on_error_path(
                 profile, "is_stale_credential_error", False,
@@ -381,7 +378,11 @@ def settle_unrecovered_error(
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
         # A provider error-classifier hook that declined fallback vetoes every eager reason below.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if not _hook_declines_fallback and (
+        no_replay = reasoning_spent and (
+            getattr(getattr(_retry, "reasoning", None), "delivered", False)
+            or getattr(agent, "_interrupt_requested", False) is True
+        )
+        if not _hook_declines_fallback and not no_replay and (
             classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
         ):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies

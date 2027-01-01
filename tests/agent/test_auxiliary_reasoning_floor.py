@@ -8,9 +8,9 @@ The recovery is a step UP (``low``), memoised per (route, model) so the next thi
 on that route starts at the floor without the guaranteed 400.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from agent import auxiliary_reasoning_floor
 from agent.auxiliary_client import call_llm
@@ -21,11 +21,7 @@ _PORTAL_400 = (
 )
 
 
-@pytest.fixture(autouse=True)
-def _fresh_memo():
-    auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
-    yield
-    auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
+_OK = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")])
 
 
 def _call(client):
@@ -47,16 +43,16 @@ def test_reasoning_required_400_steps_effort_up_to_the_floor_and_remembers_the_r
     same route+model: the floor goes out up front, no 400 round-trip."""
     client = MagicMock()
     client.base_url = "http://127.0.0.1:8765/v1"
-    client.chat.completions.create.side_effect = [RuntimeError(_PORTAL_400), {"ok": True}, {"ok": True}]
+    client.chat.completions.create.side_effect = [RuntimeError(_PORTAL_400), _OK, _OK]
 
-    assert _call(client) == {"ok": True}
+    assert _call(client) == _OK
     first, retry = (c.kwargs for c in client.chat.completions.create.call_args_list[:2])
     assert first["reasoning_effort"] == "none"
     assert retry["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
     assert retry["extra_body"]["response_format"] == {"type": "json_object"}
     assert retry["model"] == first["model"]
 
-    assert _call(client) == {"ok": True}
+    assert _call(client) == _OK
     assert client.chat.completions.create.call_count == 3
     upfront = client.chat.completions.create.call_args_list[2].kwargs
     assert upfront["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
@@ -68,12 +64,12 @@ def test_field_rejection_still_strips_instead_of_stepping_up():
     client = MagicMock()
     client.base_url = "https://relay.example/v1"
     client.chat.completions.create.side_effect = [
-        RuntimeError("Error code: 400 - Unrecognized request argument supplied: reasoning_effort"), {"ok": True},
+        RuntimeError("Error code: 400 - Unrecognized request argument supplied: reasoning_effort"), _OK,
     ]
-    assert _call(client) == {"ok": True}
+    assert _call(client) == _OK
     retry = client.chat.completions.create.call_args_list[1].kwargs
     assert "reasoning_effort" not in retry
-    assert not auxiliary_reasoning_floor._FLOORED_ROUTES
+    assert "reasoning" not in retry["extra_body"]
 
 
 # Live body from the firstVDS qwencloud route (Alibaba token-plan, deepseek-v4.1-flash, 2026-09-21):
@@ -96,21 +92,21 @@ def test_tokenplan_level_rejection_is_a_reasoning_rejection_not_a_field_rejectio
     assert not is_reasoning_field_rejection(_TOKENPLAN_400)
 
 
-def test_tokenplan_level_rejection_steps_up_to_the_floor_and_remembers_the_route():
-    """Alibaba token-plan (qwencloud) on deepseek-v4.1-flash: ``none`` → 400 → retry at ``low`` → ok,
+def test_tokenplan_level_rejection_uses_the_declared_floor_and_remembers_the_route():
+    """Alibaba token-plan (qwencloud) on deepseek-v4.1-flash: ``none`` → 400 → retry at ``minimal`` → ok,
     and the next thinking-off aux call on that route starts at the floor."""
     client = MagicMock()
     client.base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
     client.chat.completions.create.side_effect = [
-        RuntimeError(_TOKENPLAN_400), {"ok": True}, {"ok": True},
+        RuntimeError(_TOKENPLAN_400), _OK, _OK,
     ]
 
-    assert _call(client) == {"ok": True}
+    assert _call(client) == _OK
     first, retry = (c.kwargs for c in client.chat.completions.create.call_args_list[:2])
     assert first["reasoning_effort"] == "none"
-    assert retry["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert retry["reasoning_effort"] == "minimal"
     assert retry["extra_body"]["response_format"] == {"type": "json_object"}
 
-    assert _call(client) == {"ok": True}
+    assert _call(client) == _OK
     upfront = client.chat.completions.create.call_args_list[2].kwargs
-    assert upfront["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert upfront["reasoning_effort"] == "minimal"

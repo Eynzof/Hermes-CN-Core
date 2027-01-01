@@ -270,7 +270,7 @@ def _fits(agent: Any, messages: list[dict[str, Any]], system_prompt: str) -> boo
 def _lowest_effort(agent: Any) -> Optional[str]:
     """The weakest enabled level the active route accepts when it cannot switch reasoning OFF, else
     None (OFF goes on the wire as configured). Static knowledge only; a route that 400s on the disable
-    anyway is learned by turn_recovery and remembered by ``end_voice_turn_route``."""
+    anyway is handled by the same verified route cache as text turns."""
     from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT, known_reasoning_floor
     off = {"enabled": False}
     if known_reasoning_floor(off, agent.provider, agent.base_url, agent.model, TASK) is not off:
@@ -423,10 +423,6 @@ def end_voice_turn_route(agent: Any) -> None:
     agent._turn_route_task = ""
     try:
         if "snapshot" in state:
-            if getattr(agent, "_reasoning_floor_required", False):
-                # The voice model 400'd on the disable this turn: start the next voice turn at the floor.
-                from agent.auxiliary_reasoning_floor import remember_reasoning_floor
-                remember_reasoning_floor(agent.provider, agent.base_url, {"model": agent.model}, None)
             _reinstall(agent, state)
     except Exception:
         logger.warning("Voice turn route restore failed; the next turn re-resolves the main runtime",

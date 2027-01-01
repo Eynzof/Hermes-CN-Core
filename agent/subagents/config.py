@@ -716,7 +716,8 @@ def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> A
             logger.warning("Unknown delegation.reasoning_effort '%s', inheriting parent level", delegation_effort)
         else:
             child_reasoning = parsed
-    return child_reasoning
+    # Each child projects the requested setting on its own route. Never copy a parent wire repair.
+    return dict(child_reasoning) if isinstance(child_reasoning, dict) else child_reasoning
 
 
 def _resolve_child_runtime(

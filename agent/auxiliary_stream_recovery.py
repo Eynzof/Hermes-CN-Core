@@ -5,8 +5,8 @@ ladder that refreshes or rotates a pooled credential for complete-response calls
 and the caller's own retry loop is bound to the virtual ``moa`` provider's empty pool. Opening the
 stream is the one point where nothing has been delivered yet, so a refusal there runs the ladder's
 own credential rungs (OAuth refresh of the failed key, same-key wait for a plain rate limit, pool
-rotation, one re-send on the rebuilt client) with a stream opener as the performer. Parameter
-strips and the provider-fallback chain stay out: they assume a complete response. Only a call
+rotation, one re-send on the rebuilt client) with a stream opener as the performer. Reasoning rejections
+are handled inside the individual seat before delivery. Only a call
 whose key the auxiliary layer selected itself is recovered: a caller-pinned key is the caller's
 account decision, and a rebuilt client would carry the same key anyway.
 """
@@ -15,13 +15,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent.reasoning.auxiliary import stream as recover_stream
 
-def _open(aux: Any, client: Any, kwargs: dict[str, Any], req: Any, task: str | None) -> Any:
+
+def _open_once(aux: Any, client: Any, kwargs: dict[str, Any], req: Any, task: str | None) -> Any:
     if task == "moa_aggregator" and isinstance(client, aux.CodexAuxiliaryClient):
         # Responses-shim clients consume the stream internally and return a completed
         # object Relay's managed stream would iterate; the MoA facade wraps it as one chunk.
         return client.chat.completions.create(**kwargs)
     return aux._relay_sync_stream(client, kwargs, provider=req.request_provider, api_mode=req.resolved_api_mode)
+
+
+def _open(aux, client, kwargs, req, task):
+    return recover_stream(_open_once, aux, req, client, kwargs, task)
 
 
 def _performer(aux: Any, req: Any, retry_kwargs: dict[str, Any], task: str | None):

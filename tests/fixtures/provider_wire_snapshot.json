@@ -2276,11 +2276,6 @@
   "api_mode": "chat_completions",
   "base_url": "https://api.moonshot.ai/v1",
   "high": {
-   "extra_body": {
-    "thinking": {
-     "type": "enabled"
-    }
-   },
    "messages": [
     {
      "content": "You are a test agent.",
@@ -2404,11 +2399,6 @@
    ]
   },
   "unset": {
-   "extra_body": {
-    "thinking": {
-     "type": "enabled"
-    }
-   },
    "messages": [
     {
      "content": "You are a test agent.",
@@ -5631,7 +5621,6 @@
     }
    ],
    "model": "my-local-model",
-   "reasoning_effort": "medium",
    "timeout": 1800.0,
    "tools": [
     {

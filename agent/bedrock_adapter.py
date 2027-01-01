@@ -1467,6 +1467,7 @@ def call_converse(
     region: str, model: str, messages: list[dict], tools: Optional[list[dict]] = None,
     max_tokens: Optional[int] = 4096, temperature: Optional[float] = None, top_p: Optional[float] = None,
     stop_sequences: Optional[list[str]] = None, guardrail_config: Optional[dict] = None,
+    reasoning_config: Optional[dict] = None,
 ) -> SimpleNamespace:
     """Non-streaming Converse call → OpenAI-compatible response. Retries once without a rejected cachePoint
     placement; evicts the cached client on stale-connection errors."""
@@ -1476,7 +1477,7 @@ def call_converse(
     # Converse rejects toolUse/toolResult without toolConfig: a tools-free aux request sends that history as text.
     messages = tool_history_for_request(messages, bool(tools) and _model_supports_tool_use(model))
     kwargs = build_converse_kwargs(model, messages, tools, max_tokens, temperature, top_p, stop_sequences, guardrail_config,
-                                   prompt_cache=not is_one_shot_request(messages, tools))
+                                   reasoning_config=reasoning_config, prompt_cache=not is_one_shot_request(messages, tools))
     try:
         response = client.converse(**kwargs)
     except Exception as exc:

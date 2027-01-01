@@ -14,6 +14,7 @@ import pytest
 
 import hermes_cli.models as models_mod
 from agent import auxiliary_reasoning_floor
+from agent.reasoning import recovery
 from agent.auxiliary_client import call_llm
 from hermes_cli import models_reasoning_caps
 
@@ -29,14 +30,13 @@ _CATALOG = [
 def fresh_process(monkeypatch):
     """Module state of a newly started process (catalog neither in memory nor memo); disk untouched."""
     def _reset():
-        auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
+        monkeypatch.setattr(recovery, "VERIFIED", recovery.VerifiedCache())
         for name in ("_openrouter_reasoning_caps_cache", "_openrouter_reasoning_caps_failed_at"):
             monkeypatch.setattr(models_mod, name, None)
         for name in ("_openrouter_caps_disk_checked", "_openrouter_caps_warm_started"):
             monkeypatch.setattr(models_mod, name, False)
     _reset()
     yield _reset
-    auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
 
 
 def _title_request(model):

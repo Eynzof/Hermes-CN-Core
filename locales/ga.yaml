@@ -4051,3 +4051,18 @@ commands:
   platforms_messaging_only: "Oibríonn `/platforms {action}` ar oiriúnaitheoir geata atá ag rith: seol é ó chomhrá teachtaireachtaí."
   backup_usage: "Úsáid: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — pictiúir staide de chumraíocht Hermes\n/backup export [profile] [-o output.tar.gz] — easpórtáil próifíl go cartlann inroinnte\n/backup import <archive.tar.gz> [--name <name>] — iompórtáil cartlann próifíle roinnte mar phróifíl nua"
   reload_usage: "Úsáid: /reload <mcp|skills>\n/reload mcp — Athlódáil freastalaithe MCP ón gcumraíocht\n/reload skills — Athscan ~/.hermes/skills/ do scileanna nuashuiteáilte nó bainte"
+
+reasoning_adjustment:
+  changed: "Ní thacaíonn an tsamhail seo leis an leibhéal réasúnaíochta “{requested}”. Roghnaíodh “{applied}” go huathoibríoch."
+  auto: "Úsáidfidh an tsamhail seo an leibhéal réasúnaíochta “{applied}”."
+  floor: "Teastaíonn réasúnaíocht ón tsamhail seo. Úsáidfear an leibhéal is ísle atá ar fáil."
+  omitted: "Ní thacaíonn an tsamhail seo leis an leibhéal réasúnaíochta a roghnaíodh. Úsáidfear socrú réamhshocraithe na samhla."
+  exhausted: "Ní ghlacann an tsamhail seo leis an socrú réasúnaíochta seo. Roghnaigh leibhéal eile nó samhail eile."
+  none: "Múchta"
+  minimal: "Íosta"
+  low: "Íseal"
+  medium: "Meánach"
+  high: "Ard"
+  xhigh: "An-ard"
+  max: "Uasta"
+  ultra: "Sárard"

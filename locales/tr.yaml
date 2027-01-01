@@ -4051,3 +4051,18 @@ commands:
   platforms_messaging_only: "`/platforms {action}` çalışan bir ağ geçidinin bağdaştırıcısına etki eder: bir mesajlaşma sohbetinden gönderin."
   backup_usage: "Kullanım: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — Hermes yapılandırma/durum anlık görüntüleri\n/backup export [profile] [-o output.tar.gz] — bir profili paylaşılabilir bir arşive aktar\n/backup import <archive.tar.gz> [--name <name>] — paylaşılan bir profil arşivini yeni profil olarak içe aktar"
   reload_usage: "Kullanım: /reload <mcp|skills>\n/reload mcp — MCP sunucularını yapılandırmadan yeniden yükle\n/reload skills — Yeni kurulan veya kaldırılan skill'ler için ~/.hermes/skills/ dizinini yeniden tara"
+
+reasoning_adjustment:
+  changed: "Bu model “{requested}” akıl yürütme düzeyini desteklemiyor. Düzey “{applied}” olarak değiştirildi."
+  auto: "Bu model için “{applied}” akıl yürütme düzeyi kullanılacak."
+  floor: "Bu modelde akıl yürütme kapatılamıyor. Desteklenen en düşük düzey kullanılacak."
+  omitted: "Bu model seçilen akıl yürütme düzeyini desteklemiyor. Modelin varsayılan ayarı kullanılacak."
+  exhausted: "Bu model seçilen akıl yürütme ayarını kabul etmiyor. Başka bir düzey veya model seçin."
+  none: "Kapalı"
+  minimal: "En düşük"
+  low: "Düşük"
+  medium: "Orta"
+  high: "Yüksek"
+  xhigh: "Çok yüksek"
+  max: "En yüksek"
+  ultra: "Ultra"

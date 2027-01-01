@@ -68,36 +68,16 @@ class TestReasoningOffOneShotOverride:
         cfg = _reasoning_config_for_wire(agent)
         assert cfg == {"enabled": False, "effort": "none"}
 
-    def test_rejected_disable_resends_users_config_verbatim(self):
-        """After a 'reasoning is mandatory' 400 the retry must land on the
-        SAME provider cache key as every prior request: the ephemeral
-        continuation override is discarded and the user's own config goes
-        out unchanged. A config that is itself a disable is omitted."""
+    def test_stale_route_verdicts_cannot_override_a_new_request(self):
         from agent.chat_completion_helpers import _reasoning_config_for_wire
 
         agent = _AgentStandIn({"enabled": True, "effort": "high"})
-        agent._reasoning_disable_rejected = True
+        agent._reasoning_disable_rejected = agent._reasoning_floor_required = True
         agent._ephemeral_reasoning_off = True
+        assert _reasoning_config_for_wire(agent) == {"enabled": False, "effort": "none"}
         assert _reasoning_config_for_wire(agent) == {"enabled": True, "effort": "high"}
-        assert agent._ephemeral_reasoning_off is False
-
         agent.reasoning_config = {"enabled": False}
-        assert _reasoning_config_for_wire(agent) is None
-
-    def test_mandatory_reasoning_route_steps_a_disable_up_to_the_floor(self):
-        """"Reasoning is mandatory ... cannot be disabled" understands the field: the session's
-        disable becomes the floor effort (closest to what the user asked for), while a config that
-        already reasons still goes out verbatim (cache key preserved)."""
-        from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT
-        from agent.chat_completion_helpers import _reasoning_config_for_wire
-
-        agent = _AgentStandIn({"enabled": False})
-        agent._reasoning_disable_rejected = True
-        agent._reasoning_floor_required = True
-        assert _reasoning_config_for_wire(agent) == {"enabled": True, "effort": REASONING_FLOOR_EFFORT}
-
-        agent.reasoning_config = {"enabled": True, "effort": "high"}
-        assert _reasoning_config_for_wire(agent) == {"enabled": True, "effort": "high"}
+        assert _reasoning_config_for_wire(agent) == {"enabled": False}
 
 
 @pytest.fixture()

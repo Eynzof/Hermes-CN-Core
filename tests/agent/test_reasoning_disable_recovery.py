@@ -113,6 +113,7 @@ class _WireAgent(_Agent):
     api_mode = "chat_completions"
     base_url = "http://relay.example/v1"
     request_overrides = None
+    api_key = "test"
 
     def __init__(self, reasoning_config):
         super().__init__()
@@ -129,15 +130,24 @@ class _WireAgent(_Agent):
         self.notices.append(line)
 
 
-def _wire_reasoning_config(agent):
-    """What the main-loop request builder hands the transport as ``reasoning_config``."""
-    from agent.chat_completion_helpers import _build_api_kwargs_for_mode
+def _wire_reasoning_config(agent, retry=None):
+    """Exercise the actual late projection, including hidden SDK overrides."""
+    from agent.chat_completion_helpers import _reasoning_config_for_wire
+    from agent.reasoning.turn import prepare
+    from agent.transports.chat_completions import ChatCompletionsTransport
+    from providers import get_provider_profile
 
-    def _capture(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id):
-        return {"reasoning_config": reasoning_config}
-
-    with patch("agent.chat_completion_helpers._build_chat_completions_kwargs", _capture):
-        return _build_api_kwargs_for_mode(agent, [], [])["reasoning_config"]
+    cfg = _reasoning_config_for_wire(agent)
+    if retry is None:
+        retry = vars(agent).get("retry")
+    if retry is None:
+        retry = TurnRetryState()
+    agent.retry = retry
+    kwargs = ChatCompletionsTransport().build_kwargs(
+        agent.model, [], provider_profile=get_provider_profile("custom"),
+        reasoning_config=cfg, base_url=agent.base_url)
+    value = prepare(agent, retry, kwargs).get("reasoning_effort")
+    return {"enabled": value != "none", "effort": value} if value else None
 
 
 def _recover(agent, message, retry=None, expect_retry=True):
@@ -146,7 +156,9 @@ def _recover(agent, message, retry=None, expect_retry=True):
     err = _FakeApiError(400, message)
     classified = classify_api_error(err, provider="custom", model=agent.model)
     assert classified.reason == FailoverReason.reasoning_mandatory
-    retry = retry if retry is not None else TurnRetryState()
+    retry = retry or agent.retry
+    if not retry.reasoning:
+        _wire_reasoning_config(agent, retry)
     with patch("hermes_cli.models_reasoning_caps.refresh_reasoning_caps_async", lambda provider: None):
         retry_now, _ = recover_after_classification(
             agent, err, classified, retry, status_code=400, error_context={}, messages=[], api_messages=[],
@@ -160,17 +172,14 @@ def test_rejected_reasoning_level_retries_without_the_effort():
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "max"}  # the request that 400ed
     _recover(agent, _STRUCTURED_LEVEL_400)
     assert _wire_reasoning_config(agent) is None, "retry must not resend reasoning.effort=max"
-    assert any("rejects reasoning effort max" in n for n in agent.notices)
-    assert not any("rejects disabling reasoning" in n for n in agent.notices)
+    assert not agent.notices  # no pre-success warnings
 
-    # Control: a rejected DISABLE keeps the existing contract — the user's own enabled config
-    # goes out verbatim on the retry and the notice names the disable.
-    agent = _WireAgent({"enabled": True, "effort": "high"})
-    agent._ephemeral_reasoning_off = True
-    assert _wire_reasoning_config(agent) == {"enabled": False, "effort": "none"}  # the request that 400ed
+    # A rejected disable does not change the requested effort on the next call.
+    agent = _WireAgent({"enabled": False, "effort": "none"})
+    assert _wire_reasoning_config(agent) == {"enabled": False, "effort": "none"}
     _recover(agent, _REVERSED_400)
-    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "high"}
-    assert any("rejects disabling reasoning" in n for n in agent.notices)
+    assert _wire_reasoning_config(agent) is None
+    assert _wire_reasoning_config(agent, TurnRetryState()) == {"enabled": False, "effort": "none"}
 
 
 # #164122: llama-server checks the level against the model's chat template and lists the ones it
@@ -187,9 +196,9 @@ def test_rejection_listing_levels_retries_at_the_nearest_listed_level():
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "medium"}  # the request that 400ed
     _recover(agent, _LLAMACPP_TEMPLATE_400)
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "low"}
-    assert any("using low (it accepts low, high, xhigh)" in n for n in agent.notices)
+    assert not agent.notices
     agent.reasoning_config = {"enabled": True, "effort": "max"}  # a later /reasoning pick on the same route
-    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "xhigh"}
+    assert _wire_reasoning_config(agent, TurnRetryState()) == {"enabled": True, "effort": "max"}
     agent.reasoning_config = {"enabled": False, "effort": "none"}  # a disable passes through untouched
     assert _wire_reasoning_config(agent) == {"enabled": False, "effort": "none"}
     from agent.route_verdicts import reset_route_verdicts
@@ -231,7 +240,7 @@ def test_structured_supported_list_retries_at_the_nearest_listed_level():
     _recover(agent, _VLLM_TEMPLATE_400)
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "xhigh"}
     agent.reasoning_config = {"enabled": True, "effort": "medium"}  # a later pick the server lacks
-    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "low"}
+    assert _wire_reasoning_config(agent, TurnRetryState()) == {"enabled": True, "effort": "medium"}
 
 def test_refused_listed_level_drops_reasoning_once():
     """A server that lists a level and then refuses it too: the retry at that learned level 400s, so
@@ -254,15 +263,12 @@ def test_supported_list_needs_the_json_key_and_whole_level_tokens():
     assert rejection_listed_efforts('{"error": {"message": "x", "supported": ["LOW", "high"]}}') == ("low", "high")
 
 
-def test_refused_floor_retry_on_a_learned_route_is_not_dropped():
-    """Levels learned on an earlier turn do not make a floor-effort retry a clamp: once the disable's
-    floor step is refused too, the rung is spent as on main (no drop to the route default)."""
-    agent = _WireAgent({"enabled": True, "effort": "high"})
-    agent._reasoning_effort_levels = ("low", "high")
-    agent._ephemeral_reasoning_off = True
+def test_mandatory_disable_does_not_pollute_another_call():
+    agent = _WireAgent({"enabled": False, "effort": "none"})
     retry = TurnRetryState()
-    _wire_reasoning_config(agent)  # the disable that 400s
+    _wire_reasoning_config(agent, retry)
     _recover(agent, "Reasoning is mandatory for this endpoint and cannot be disabled", retry)
-    agent._wire_reasoning_config = {"enabled": True, "effort": "low"}  # the floor retry, refused as well
-    _recover(agent, "Reasoning is mandatory for this endpoint and cannot be disabled", retry, expect_retry=False)
-    assert not vars(agent).get("_reasoning_effort_rejected")
+    assert _wire_reasoning_config(agent, retry)["effort"] == "low"
+    _recover(agent, _REVERSED_400, retry)
+    assert _wire_reasoning_config(agent, retry) is None
+    assert _wire_reasoning_config(agent, TurnRetryState())["effort"] == "none"

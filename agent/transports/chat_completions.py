@@ -541,10 +541,10 @@ class ChatCompletionsTransport(ProviderTransport):
             _pareto_score_f = _pareto_score(params.get("openrouter_min_coding_score"))
             if _pareto_score_f is not None:
                 extra_body["plugins"] = [{"id": "pareto-router", "min_coding_score": _pareto_score_f}]
-        if is_kimi:
+        if is_kimi and "reasoning_effort" not in api_kwargs:
             extra_body["thinking"] = {"type": "disabled" if thinking_off else "enabled"}
 
-        if supports_reasoning:
+        if supports_reasoning and not is_kimi:
             # An endpoint claimed by a profile (providers.profile_for_host) takes its verbatim payload.
             if params.get("profile_endpoint", False):
                 if params.get("endpoint_reasoning") is not None:
@@ -579,7 +579,7 @@ class ChatCompletionsTransport(ProviderTransport):
         sanitized = _swap_developer_role(profile.prepare_messages(sanitized), compat.system_role)
         api_kwargs = _base_kwargs(model, sanitized, tools, params, profile=profile)
 
-        reasoning_config = _reasoning_config_for_model(model, params.get("reasoning_config"), params.get("base_url"))
+        reasoning_config = clamp_chat_reasoning(params.get("reasoning_config"), model, params.get("base_url"), profile.name)
         # Profiles fronting several backends override get_max_tokens() per model.
         _apply_max_tokens(api_kwargs, model, reasoning_config, params, compat, profile_max=profile.get_max_tokens(model))
 

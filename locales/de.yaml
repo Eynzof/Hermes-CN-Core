@@ -4051,3 +4051,18 @@ commands:
   platforms_messaging_only: "`/platforms {action}` wirkt auf den Adapter eines laufenden Gateways: sende es aus einem Messaging-Chat."
   backup_usage: "Verwendung: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — Zustands-Snapshots der Hermes-Konfiguration\n/backup export [profile] [-o output.tar.gz] — ein Profil in ein teilbares Archiv exportieren\n/backup import <archive.tar.gz> [--name <name>] — ein geteiltes Profilarchiv als neues Profil importieren"
   reload_usage: "Verwendung: /reload <mcp|skills>\n/reload mcp — MCP-Server aus der Konfiguration neu laden\n/reload skills — ~/.hermes/skills/ erneut nach neu installierten oder entfernten Skills durchsuchen"
+
+reasoning_adjustment:
+  changed: "Dieses Modell unterstützt die Denkstufe „{requested}“ nicht. Die Stufe wurde auf „{applied}“ geändert."
+  auto: "Für dieses Modell wird die Denkstufe „{applied}“ verwendet."
+  floor: "Bei diesem Modell lässt sich das Denken nicht abschalten. Die niedrigste Stufe wird verwendet."
+  omitted: "Dieses Modell unterstützt die gewählte Denkstufe nicht. Die Standardeinstellung wird verwendet."
+  exhausted: "Dieses Modell akzeptiert die gewählte Einstellung nicht. Wähle eine andere Denkstufe oder ein anderes Modell."
+  none: "Aus"
+  minimal: "Minimal"
+  low: "Niedrig"
+  medium: "Mittel"
+  high: "Hoch"
+  xhigh: "Sehr hoch"
+  max: "Maximal"
+  ultra: "Ultra"

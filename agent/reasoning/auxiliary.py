@@ -113,8 +113,11 @@ def retry(state, failure, kwargs):
     from agent.auxiliary_client import _aux_interrupt_cancel_requested
 
     fact = fact_for(failure)
-    if not fact or getattr(failure.error, "_reasoning_delivered", False):
+    if not fact:
         return None
+    if getattr(failure.error, "_reasoning_delivered", False):
+        # reject() still invalidates a stale cache hit before declining a replay.
+        state.delivered = True
     if not state.reject(fact, cancelled=_aux_interrupt_cancel_requested(), allowed=OPENAI_COMPAT_WIRE_EFFORTS):
         return None
     try:

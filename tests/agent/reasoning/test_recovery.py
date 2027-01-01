@@ -249,3 +249,35 @@ def test_execution_override_reselects_cache_before_a_repair_is_applied():
     assert prepare(agent, retry, changed) == changed
     assert retry.reasoning.sent == {"reasoning_effort": "high"}
     assert original["reasoning_effort"] == "medium"
+
+
+def test_partial_auxiliary_rejection_evicts_without_resending_even_after_a_rung():
+    from agent.auxiliary_client import _aggregate_chat_stream, _classify_failure
+    from agent.auxiliary_error_policy import fallback_label
+    from agent.reasoning.auxiliary import retry
+
+    body = {"reasoning_effort": "medium"}
+    dest = endpoint(model="partial-aux")
+    state = Recovery.start(dest, "medium", body)
+    state.prepare(body)
+    assert state.reject(Rejection("reasoning_effort", ("low", "high")))
+    state.prepare(body)
+    state.accept()
+    cached = Recovery.start(dest, "medium", body)
+    assert cached.prepare(body)["reasoning_effort"] == "low"
+
+    class InvalidEffort(Exception):
+        status_code = 400
+        body = {"error": {"param": "reasoning_effort", "message": "Unknown parameter"}}
+
+    def chunks():
+        delta = SimpleNamespace(content="partial")
+        yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+        raise InvalidEffort("Unknown parameter: reasoning_effort")
+
+    with pytest.raises(InvalidEffort) as exc:
+        _aggregate_chat_stream(chunks())
+    failure = _classify_failure(exc.value, "custom", None, dest.model)
+    assert retry(cached, failure, body) is None
+    assert recovery.VERIFIED.get(cached.key) is None
+    assert fallback_label(failure, rung_spent=True) is None

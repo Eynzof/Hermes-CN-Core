@@ -49,8 +49,7 @@ def classify_attempt(error: Exception, provider: Optional[str], client: Any = No
     import httpx  # late: this module sits on the bootstrap/conftest import chain, which has no httpx
 
     url, key = getattr(client, "base_url", None), getattr(client, "api_key", None)
-    if is_cancellation(error) or getattr(error, "_reasoning_delivered", False):
-        # A cancelled task or a partial stream must not be replayed on any provider.
+    if is_cancellation(error):  # a cancelled task: no retry, no other provider
         return ClassifiedError(_R.unknown, provider=slug, retryable=False, message=str(error),
                                error_context={"interrupted": True})
     return classify_api_error(
@@ -88,6 +87,10 @@ def fallback_label(failure: Failure, *, rung_spent: bool = False) -> Optional[st
     reason, context = verdict.reason, verdict.error_context
     structured = "structured provider error" if context.get("statusless_structured") else None
     if context.get("hook_declines_fallback"):
+        return None
+    # Keep buffered stream timeouts on their normal transport path. A parameter refusal
+    # after output cannot replay the call, even if an earlier repair spent a rung.
+    if failure.rejects_parameter and getattr(failure.error, "_reasoning_delivered", False):
         return None
     if benches_provider(verdict):
         return PAYMENT_ERROR

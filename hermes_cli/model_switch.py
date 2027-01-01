@@ -13,6 +13,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Optional
 
+from agent.credential_pool_errors import redact_error_text
+from hermes_cli.debug_redaction import redact_debug_support_text
 from hermes_cli.providers import (
     LLAMACPP_ALIASES, ProviderDef, custom_provider_aliases, determine_api_mode, get_label,
     host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
@@ -746,7 +748,7 @@ def _ambiguous_alias_message(err: AmbiguousAliasError) -> str:
     hidden = len(err.candidates) - len(shown)
     more = f"\n  … and {hidden} more" if hidden > 0 else ""
     return (
-        f"'{err.alias}' matches {len(err.candidates)} models on "
+        f"Ambiguous alias '{err.alias}' matches {len(err.candidates)} models on "
         f"{err.provider} — not switching automatically:\n{lines}{more}\n"
         f"Pick one with /model <exact-model-name>.")
 
@@ -1197,14 +1199,20 @@ def _moa_default_preset() -> str:
         return "default"
 
 
+def redact_switch_error(message: str, credentials: list[object]) -> str:
+    """[CN-fork] P-241: scrub diagnostics before a caller logs or truncates them."""
+    known = {value.strip() for value in credentials if isinstance(value, str) and value.strip()}
+    text = redact_error_text(str(message or ""), known)
+    # The shared redactor skips short values. Mask standalone echoes without damaging words.
+    for value in sorted(known, key=len, reverse=True):
+        if value in text:
+            text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "***", text)
+    return redact_debug_support_text(text)
+
+
 @dataclass
 class _Switch:
-    """Mutable state threaded through the ``switch_model`` steps.
-
-    The routing steps settle ``target_provider`` / ``new_model`` / ``resolved_alias`` (and may
-    promote a config-routed ``providers.<slug>`` to ``explicit_provider`` so the credential step
-    resolves its block); the credential step fills ``api_key`` / ``base_url`` / ``api_mode`` /
-    ``validation_headers``."""
+    """Routing may promote a configured provider to explicit so credential lookup uses its block."""
     raw_input: str
     current_provider: str
     current_model: str
@@ -1228,11 +1236,16 @@ class _Switch:
     # [CN-fork] P-101: provider slugs the caller's UI selected, best first.
     preferred_providers: tuple = ()
 
-    def fail(self, message: str, **fields) -> ModelSwitchResult:
+    def fail(self, message: str, *, headers: Optional[dict] = None, **fields) -> ModelSwitchResult:
+        # A failure result carries no credentials. Only this step knows what the probe used.
+        known = [self.current_api_key, self.api_key]
+        for group in (self.validation_headers, headers):
+            if isinstance(group, dict):
+                known.extend(group.values())
+        message = redact_switch_error(message, known)
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
 
     def fail_on_target(self, message: str) -> ModelSwitchResult:
-        """Failure carrying the already-settled ``target_provider`` / ``provider_label``."""
         return self.fail(message, target_provider=self.target_provider, provider_label=self.provider_label)
 
     @property
@@ -1240,8 +1253,7 @@ class _Switch:
         return self.target_provider != self.current_provider
 
     def resolve_runtime(self, **kwargs) -> None:
-        """Fill api_key / base_url / api_mode / validation_headers from ``resolve_runtime_provider``
-        for ``new_model``; headers keep their current value when the resolver returns none."""
+        """Preserve existing headers if the runtime supplies none."""
         from hermes_cli.runtime_provider import resolve_runtime_provider
         rt = resolve_runtime_provider(target_model=self.new_model, **kwargs)
         self.api_key, self.base_url = rt.get("api_key", ""), rt.get("base_url", "")
@@ -1910,8 +1922,7 @@ def _openrouter_mirror_base_url() -> str:
 
 
 def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
-    """COMMON PATH part 1: credentials, direct-alias endpoint override, and the api_mode for the
-    final (provider, base_url) before validation."""
+    """Resolve credentials and the alias endpoint before settling the wire protocol."""
     st.provider_label = _switch_provider_label(st)
     st.api_key, st.base_url = st.current_api_key, st.current_base_url
     if st.provider_changed or st.explicit_provider:
@@ -1921,7 +1932,6 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
     else:
         _creds_for_current_provider(st)
 
-    # Direct alias override: use the alias's exact base_url if set.
     if st.resolved_alias:
         _ensure_direct_aliases()
         da = DIRECT_ALIASES.get(st.resolved_alias)
@@ -1929,10 +1939,8 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
             _apply_direct_alias_endpoint(st, da)
             st.alias_endpoint_applied = True
 
-    # Fills an empty mode (alias cleared it) and overrides a STALE mode carried from previous
-    # session state when the host mandates one wire protocol (e.g. gpt-5.x on api.openai.com
-    # would otherwise 400 on tools+reasoning). ``codex_app_server`` is the resolver's
-    # ``model.openai_runtime`` opt-in, not a wire protocol the host can mandate: keep it.
+    # Host wire requirements override stale session modes. Preserve the explicit
+    # model.openai_runtime opt-in for codex_app_server.
     from hermes_cli.providers import is_actual_route
     mandated_mode = "chat_completions" if is_actual_route(st.target_provider, st.base_url) else host_mandated_api_mode(st.base_url)
     if mandated_mode is not None and st.api_mode != "codex_app_server":
@@ -1942,8 +1950,7 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
 
 
 def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
-    """COMMON PATH part 2: normalize the model name for the target provider, validate it, and
-    accept config-declared models the remote catalog lacks."""
+    """Validate the normalized model, accepting configured models absent from the catalog."""
     from hermes_cli.models_local import _get_ollama_request_headers
     from hermes_cli.models_validate import validate_requested_model
     st.new_model = _resolve_named_custom_model_id(st.new_model, st.target_provider, st.custom_providers)
@@ -1964,16 +1971,12 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         headers = st.validation_headers or (
             _extra_headers_from_config(st.user_providers.get(st.target_provider))
             if st.user_providers and st.target_provider in st.user_providers else None)
-    # A ``providers.<key>`` endpoint is the user's own: validate it as a custom endpoint (an id its
-    # listing lacks is soft-accepted) whether the slug arrived as ``custom:<key>`` or the bare key
-    # the picker rows carry — otherwise the bare spelling fell into the built-in live-listing
-    # branch and hard-rejected the very model the user selected.
+    # Picker rows use bare slugs. User endpoints still need custom validation so an
+    # incomplete live listing cannot rule out the selected model.
     validate_as = st.target_provider
     if not validate_as.lower().startswith("custom"):
         pdef = resolve_provider_full(validate_as, st.user_providers, st.custom_providers, allow_network=False)  # [CN-fork] P-211 / P-028
-        # A settings-only ``providers.<slug>`` block (no endpoint of its own) is not a
-        # user-defined endpoint: only a block declaring a base_url takes the custom
-        # validation branch (#120020; mirrors ``_lap_lmstudio_row``'s endpoint test).
+        # Settings-only entries keep built-in validation (#120020, as in _lap_lmstudio_row).
         if pdef is not None and pdef.source == "user-config" and (pdef.base_url or ""):
             validate_as = f"custom:{validate_as}"
     # [CN-fork] a model the user's config declares for this provider is trusted before any live
@@ -1999,7 +2002,7 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         if not _config_declares_model(
                 st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers):
             return st.fail(
-                validation.get("message", "Invalid model"),
+                validation.get("message", "Invalid model"), headers=headers,
                 new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
         validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
     st.validation = validation
@@ -2102,14 +2105,10 @@ def switch_model(
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
     user_providers: dict | None = None, custom_providers: list | None = None,
     preferred_providers: tuple[str, ...] | list[str] | None = None) -> ModelSwitchResult:
-    """Core model-switching pipeline shared between CLI and gateway.
+    """Shared CLI and gateway switch using the profile's providers and custom_providers.
 
-    Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
-    step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
-    ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
-    ``custom_providers:`` list. ``preferred_providers`` ([CN-fork] P-101): provider slugs the
-    caller's UI has selected, best first; only consulted when several configured providers declare
-    a typed model and the current provider is not one of them."""
+    [CN-fork] P-101: preferred_providers ranks UI selections first when multiple providers
+    declare the typed model and the current provider is absent from those candidates."""
     st = _Switch(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,

@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from typing import NamedTuple
 
 from gateway.session_route_identity import ROUTE_BOUND_KEYS
+from hermes_cli.model_switch import redact_switch_error
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
 from persistence.core.errors import AuthorityRefusal
 
@@ -70,6 +71,27 @@ def _repair_reset(authority, prepared, old, current, config, report):
     return dict(prepared, policy=asdict(old), selected_route=selected, model_report=report, same_route=True)
 
 
+def _resolution_detail(result, current, providers, resolution):
+    """[CN-fork] P-241: scrub before AuthorityRefusal bounds the shared RPC/log detail."""
+    # Early routing failures can mention settings before the switch resolves a key.
+    # The compatibility list omits aliases and providers without a base URL.
+    known = [current.api_key]
+    entries = list(providers)
+    model = resolution.get('model')
+    for section in (resolution.get('providers'), resolution.get('model_aliases'),
+                    model.get('aliases') if isinstance(model, dict) else None):
+        if isinstance(section, dict):
+            entries.extend(section.values())
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        known.append(entry.get('api_key'))
+        headers = entry.get('extra_headers')
+        if isinstance(headers, dict):
+            known.extend(headers.values())
+    return redact_switch_error(result.error_message, known).strip() or 'Check the model name, provider and credentials.'
+
+
 def _resolve_pick(authority, old, config, current, payload):
     """[CN-fork] P-209: one provider, alias and transport resolver for preview and commit."""
     from gateway.route_guard.view import route_values
@@ -77,13 +99,15 @@ def _resolve_pick(authority, old, config, current, payload):
     from hermes_cli.model_switch import switch_model
     resolution = config if old.follows_profile else _provider_resolution_config(
         authority, config, old.ignore_user_config)
+    providers = get_compatible_custom_providers(resolution)
     result = switch_model(raw_input=payload['model'], current_provider=current.provider,
                           current_model=current.model, current_base_url=current.base_url,
                           current_api_key=current.api_key, explicit_provider=payload.get('provider', ''),
                           is_global=False, user_providers=resolution.get('providers'),
-                          custom_providers=get_compatible_custom_providers(resolution))
+                          custom_providers=providers)
     if not result.success:
-        raise AuthorityRefusal('model_resolution_failed')
+        detail = _resolution_detail(result, current, providers, resolution)
+        raise AuthorityRefusal('model_resolution_failed', detail=detail)
     selected = route_values(result.new_model, {'provider': result.target_provider, 'base_url': result.base_url,
                                                'api_mode': result.api_mode}, resolution)
     return resolution, result, selected
@@ -414,7 +438,8 @@ def _alias_credential(authority, result):
             for part in (*section, written, 'api_key'):
                 value = value.get(part) if isinstance(value, dict) else None
             if not value:
-                raise AuthorityRefusal('model_resolution_failed')
+                raise AuthorityRefusal('model_resolution_failed', detail=(
+                    'Model alias API key is missing or could not be loaded. Check its api_key in config.yaml.'))
             return None, (*section, written, 'api_key'), value
     return None, None, None
 

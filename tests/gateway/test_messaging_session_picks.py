@@ -6,6 +6,8 @@ never got a level. The pick is the chat's own ``/model`` / ``/reasoning`` overri
 turn runs it and every viewer reads it back, also when the chat was compressed and the viewer named
 the compression segment. Real GatewayRunner, SessionAuthority and SQLite store.
 """
+import json
+
 import pytest
 
 from gateway.run import GatewayRunner
@@ -22,7 +24,6 @@ def _home(tmp_path, monkeypatch):
 
 async def _compressed_chat(tmp_path):
     """A Telegram chat compressed once; the viewer resumes it by its segment id, as history pickers do."""
-    import json
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource
     from gateway.session_authority import initialize_session_authority
@@ -93,6 +94,41 @@ async def test_a_model_pick_on_a_messaging_chat_is_the_chats_next_turn_model(tmp
         assert level and level.get('effort') == 'low', level
         info = await viewer.dispatch({'id': 3, 'method': 'session.info', 'params': {'session_id': root}})
         assert (info['result']['model'], info['result']['reasoning_effort']) == ('picked', 'low'), info
+    finally:
+        await viewer.close()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['opaque-messaging-target-6137', 'v9f3t7'], ids=['opaque', 'short'])
+async def test_messaging_pick_redacts_the_target_key_and_diagnostic_url(tmp_path, monkeypatch, caplog, key):
+    """The messaging path forwards the shared switch result without the local picker's scrub."""
+    from gateway import run
+
+    monkeypatch.setattr(run, '_hermes_home', tmp_path)
+    (tmp_path / 'config.yaml').write_text(json.dumps({
+        'model': {'provider': 'custom', 'default': 'original', 'base_url': 'http://127.0.0.1:9/v1'},
+        'providers': {'relay': {'base_url': 'https://relay.example.invalid/v1', 'api_key': key}},
+    }))
+    seen = []
+
+    def reject(*args, api_key, **kwargs):
+        seen.append(api_key)
+        raise ValueError(f'Probe rejected {api_key} https://user:private-pass@example.invalid/v1?token=url-value')
+
+    monkeypatch.setattr('hermes_cli.models_validate.validate_requested_model', reject)
+    runner, _, _, viewer, root, fences = await _compressed_chat(tmp_path)
+    try:
+        payload = {'model': 'picked', 'provider': 'relay'}
+        reply = await viewer.dispatch(_mutate(root, fences, 'model', payload, 'pick'))
+        assert seen == [key]
+        data = reply['error']['data']
+        assert data['reason'] == 'model_resolution_failed'
+        assert 'Probe rejected' in data['detail']
+        assert 'Probe rejected' in caplog.text
+        for secret in (key, 'private-pass', 'url-value'):
+            assert secret not in json.dumps(reply)
+            assert secret not in caplog.text
     finally:
         await viewer.close()
         runner.session_store.close_all_db_handles()

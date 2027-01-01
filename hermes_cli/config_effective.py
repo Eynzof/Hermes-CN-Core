@@ -28,7 +28,7 @@ from agent.runtime_scope import bind_profile_scope
 from agent.safe_worker_policy import worker_config_snapshot
 from hermes_cli import config as _config
 from hermes_cli import managed_scope
-from hermes_cli.config_backend import config_cache_version_or_none, read_config_doc, user_config_ignored
+from hermes_cli.config_backend import config_cache_version_or_none, config_inspection_active, read_config_doc, user_config_ignored
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
 from hermes_cli.config_read_errors import FailedConfigRead, _warn_config_parse_failure, section_mapping
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -116,6 +116,7 @@ def _recover_user_raw(
     *,
     want_deepcopy: bool = True,
     include_raw_cache: bool = False,
+    backup: bool = True,
 ) -> dict[str, Any]:
     """Last-known-good raw user mapping after a parse failure: this process's newest good parse
     (raw cache first when ``include_raw_cache`` is set, then ``_LAST_GOOD_USER_RAW``), else the
@@ -128,7 +129,7 @@ def _recover_user_raw(
         from hermes_cli.config_backups import load_newest_good_backup
         raw = load_newest_good_backup(config_path)
         fallback = "last-known-good-backup"
-    _warn_config_parse_failure(config_path, exc, fallback=fallback if raw is not None else "defaults")
+    _warn_config_parse_failure(config_path, exc, fallback=fallback if raw is not None else "defaults", backup=backup)
     if raw is None:
         return {}
     return copy.deepcopy(raw) if want_deepcopy else raw
@@ -153,6 +154,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     caches untouched, so a caller that may only read never suppresses a later default read's backup."""
     from agent.safe_worker_policy import worker_config_snapshot
 
+    backup = backup and not config_inspection_active()
     # A frozen-policy worker is detached from the profile's files: the owner-supplied
     # snapshot IS the user layer (same seam load_config / read_raw_config honour).
     snapshot = worker_config_snapshot()
@@ -192,7 +194,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
             except Exception as exc:
                 if fail_closed:
                     raise
-                raw, recovered = _recover_user_raw(config_path, path_key, exc), True
+                raw, recovered = _recover_user_raw(config_path, path_key, exc, backup=backup), True
             else:
                 root_is_mapping = loaded is None or isinstance(loaded, dict)
                 if fail_closed and not root_is_mapping:
@@ -246,7 +248,7 @@ def load_user_config_raw_last_good() -> dict[str, Any]:
         recovered = _recover_user_raw(
             config_path, path_key, error, want_deepcopy=False, include_raw_cache=True
         )
-        if not isinstance(error, OSError) and raw.cache_key is not None:
+        if not config_inspection_active() and not isinstance(error, OSError) and raw.cache_key is not None:
             _RAW_RECOVERED[path_key] = (raw.cache_key, recovered)
         return recovered
 

@@ -21,7 +21,9 @@ from hermes_cli.archive_safe import (
     archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz, write_staged_archive_file)
 from hermes_cli import config_backend as _config_backend
 from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
-from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, is_proxy_token_path, provider_plugin_snapshot_dir
+from hermes_cli.home_data_layout import (
+    CREDENTIAL_STORE_DIRS, HOME_SECRET_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS,
+    PROFILE_EXCLUDED_SUFFIXES, SECRET_CACHE_STORES, is_proxy_token_path, provider_plugin_snapshot_dir)
 from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
 from hermes_cli.profiles_export_scrub import (
     GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
@@ -121,7 +123,7 @@ def _non_exportable_entries(directory: str, contents: list) -> set:
     ``[Errno 6] No such device or address``. Symlinks survive — copytree recreates them."""
     ignored: set = set()
     for entry in contents:
-        if entry == "__pycache__" or entry.endswith((".sock", ".tmp", ".pyc", ".pyo")):
+        if entry == "__pycache__" or entry.endswith(PROFILE_EXCLUDED_SUFFIXES):
             ignored.add(entry)
             continue
         try:
@@ -165,10 +167,8 @@ _OS_CREDENTIAL_STORES = (*HOME_CREDENTIAL_DIRS, ".envrc")
 # keeps recovery copies of them. Never shipped in a profile export, and user-owned (never
 # overwritten) on a distribution install. Add a store here when a writer or loader starts using one.
 PROFILE_CREDENTIAL_PATHS = frozenset({
-    "auth.json", "auth/google_oauth.json",
-    *HOME_ENV_FILES,                # .env + the 1Password service-account token (env_loader)
+    *HOME_SECRET_FILES, "auth/google_oauth.json",
     "npmrc",                        # npm registry auth (source_build)
-    ".anthropic_oauth.json",        # Anthropic OAuth tokens (credential_sources)
     "google_token.json", "google_oauth_pending.json", "google_client_secret.json",
     "google_chat_user_tokens", "google_chat_user_client_secret.json", "google_chat_user_oauth_pending.json",
     "google_chat_user_token.json", "google_chat_user_oauth_pending",  # legacy single-user layouts

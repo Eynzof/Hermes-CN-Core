@@ -68,7 +68,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import HOME_ENV_FILES
+from hermes_cli.backup_integrity import is_sqlite_database
+from hermes_cli.home_data_layout import HOME_SECRET_FILES, profile_home_parts
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +109,7 @@ _ROOT_HOST_FILES = frozenset({("config.yaml",), (".env",), ("auth.json",)})
 # carries them. A replace never removes these root entries; the archive's own copies still land.
 # Hermes' own root dot-files (credentials, CLI history) are agent files and are replaced as usual.
 _HOME_ENTRIES = frozenset({"workspace", "home"})
-_AGENT_DOTFILES = frozenset({*HOME_ENV_FILES, ".anthropic_oauth.json", ".hermes_history"})
-_DB_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
+_AGENT_DOTFILES = frozenset({*HOME_SECRET_FILES, ".hermes_history"})
 
 _UNDO_PREFIX = "pre-transfer-"
 _UNDO_KEEP = 3
@@ -290,11 +290,6 @@ def _live(path: Path) -> bytes:
         return b""
 
 
-def _home_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
-    """``parts`` relative to the profile home they sit in (the root or ``profiles/<name>``)."""
-    return parts[2:] if len(parts) >= 3 and parts[0] == "profiles" else parts
-
-
 def _is_auth_store(parts: tuple[str, ...]) -> bool:
     return parts == ("auth.json",) or (len(parts) == 3 and parts[0] == "profiles" and parts[2] == "auth.json")
 
@@ -361,8 +356,10 @@ def _hold_external_originals(undo: Path, external_targets: Mapping[str, Path]) -
             with open(fd, "wb") as out, undo.open("rb") as src:
                 shutil.copyfileobj(src, out)
             with zipfile.ZipFile(staged, "a", zipfile.ZIP_DEFLATED) as zf:
+                from hermes_cli.backup import _write_zip_entry
                 for name, target in missing.items():
-                    zf.write(target, name)
+                    if _write_zip_entry(zf, target, Path(name), undo, track_bytes=False) is None:
+                        raise OSError(f"Could not snapshot {target} for the undo point")
             with open(staged, "rb+") as flushed:
                 os.fsync(flushed.fileno())
             os.replace(staged, undo)  # the copy fallbacks of atomic_replace() write over the undo point
@@ -493,7 +490,7 @@ class KeepHostImport:
 
     def skips(self, parts: tuple[str, ...]) -> bool:
         """Members the destination keeps its own copy of."""
-        home = _home_parts(parts)
+        home = profile_home_parts(parts)
         return (parts[-2:] == _SHARED_NOUS_STORE or (len(parts) == 1 and parts[0] in _HOST_ROOT_FILES)
                 or parts == (_PROFILES_MANIFEST,)
                 or (len(parts) > 1 and parts[0] in _HOST_ROOT_DIRS)
@@ -505,9 +502,9 @@ class KeepHostImport:
         from hermes_yaml import YAMLError
         if parts == ("config.yaml",):
             handler = partial(_publish_config, policy=self)
-        elif self.messaging_off and _home_parts(parts) == ("config.yaml",):
+        elif self.messaging_off and profile_home_parts(parts) == ("config.yaml",):
             handler = partial(_publish_profile_config, policy=self)
-        elif self.routines_paused and _home_parts(parts) == ("cron", "jobs.json"):
+        elif self.routines_paused and profile_home_parts(parts) == ("cron", "jobs.json"):
             label = f"profile {parts[1]}" if parts[0] == "profiles" else "root"
             handler = partial(_publish_jobs, policy=self, label=label)
         elif parts == (".env",):
@@ -673,10 +670,10 @@ class KeepHostImport:
             return False
         if parts[0] in _HOME_ENTRIES or (parts[0].startswith(".") and parts[0] not in _AGENT_DOTFILES):
             return False
-        home = _home_parts(parts)
+        home = profile_home_parts(parts)
         return not (parts in _ROOT_HOST_FILES or _is_auth_store(parts) or self.skips(parts)
                     or home[0] in _RUNTIME_ENTRIES or home in _RUNTIME_FILES
-                    or parts[-1].endswith(_DB_SUFFIXES) or _import_skipped("/".join(parts)))
+                    or _import_skipped("/".join(parts)) or is_sqlite_database(self.root.joinpath(*parts)))
 
     def _prune(self) -> int:
         """Remove what the archive does not carry. The walk is the backup's own: it never enters a
@@ -779,7 +776,7 @@ def paused_jobs_copy(jobs_file: Path, stage_parent: Path):
 
 def routine_stores(files: list[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
     """The ``cron/jobs.json`` of the root and of each profile among a backup's ``(path, rel)``."""
-    return [entry for entry in files if _home_parts(entry[1].parts) == ("cron", "jobs.json")]
+    return [entry for entry in files if profile_home_parts(entry[1].parts) == ("cron", "jobs.json")]
 
 
 def write_paused_routines(zf: zipfile.ZipFile, jobs_files: list[tuple[Path, Path]], hermes_root: Path,

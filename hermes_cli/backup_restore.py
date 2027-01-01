@@ -18,7 +18,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -32,8 +32,11 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
-from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import external_lands_on_proxy_token
+from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
+from hermes_cli.backup_integrity import (
+    SQLITE_JOURNAL_SUFFIXES, SQLITE_SIDECAR_SUFFIXES, _is_store_file, is_sqlite_database,
+)
+from hermes_cli.home_data_layout import GATEWAY_LOCK_FILE, external_lands_on_proxy_token
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
 from persistence_assembly import open_store_admin
@@ -45,15 +48,6 @@ from utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-# The database files the storage backend owns, by the names they keep in backups and snapshots: each profile's
-# state.db and the root shared-state.db. Their copies, checks and restores go through the store admin.
-_STORE_FILE_NAMES = frozenset({"state.db", "shared-state.db"})
-
-
-def _is_store_file(path: Path) -> bool:
-    """Whether *path* names a file the storage backend owns, as given or once resolved."""
-    return path.name in _STORE_FILE_NAMES or path.resolve().name in _STORE_FILE_NAMES
 
 
 def _foreign_db_holder_pids(db_path: Path) -> Optional[list[int]]:
@@ -198,19 +192,27 @@ def before_store_publish(fn: Callable[[], None]):
         _before_store_publish.reset(token)
 
 
-def _safe_restore_db(src: Path, dst: Path) -> bool:
-    """Restore only while holding the destination authority's maintenance reservation.
+def _restore_reservation(target: Path, reserve_parent: bool):
+    """A provider's own directory is not a gateway home. Reserving it would leave a gateway.lock."""
+    from gateway.runtime_ownership import exclusive_maintenance
+    if not reserve_parent:
+        return nullcontext()
+    return exclusive_maintenance([target.absolute().parent, target.resolve().parent])
+
+
+def _safe_restore_db(src: Path, dst: Path, *, reserve_parent: bool = True) -> bool:
+    """Reserve Hermes destinations and restore provider databases without creating gateway state.
 
     Returns ``False``, without touching *dst*, when *src* fails the SQLite
     integrity check, when the runtime owns the profile, or when a canonical
     ``state.db`` epoch floor cannot be proven. A store file is restored by its
     store admin, which carries the runtime-epoch floor and the ``before_store_publish`` hook.
     """
-    if _is_store_file(dst):
+    if reserve_parent and _is_store_file(dst):
         admin = open_store_admin(dst, read_only=False)
         return not isinstance(admin, AdminUnsupported) and admin.restore_from(
             src, before_publish=_before_store_publish.get())
-    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from gateway.runtime_ownership import OwnershipConflict
     from hermes_cli.backup import verify_sqlite_integrity
 
     # backup() copies pages without validating their contents; its fallback
@@ -221,7 +223,7 @@ def _safe_restore_db(src: Path, dst: Path) -> bool:
         logger.error("Refusing SQLite restore from %s: %s", src, source_check["message"])
         return False
     try:
-        with exclusive_maintenance([dst.absolute().parent, dst.resolve().parent]):
+        with _restore_reservation(dst, reserve_parent):
             return _restore_db_pages(src, dst)
     except (OwnershipConflict, OSError, sqlite3.Error) as exc:
         logger.error("%s", exc)
@@ -370,7 +372,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
                 # open and the database comes up "malformed" (or silently
                 # resurrects post-snapshot rows). Same reasoning as
                 # ``_EXCLUDED_SUFFIXES``, applied to the restore destination.
-                for _sidecar_suffix in ("-wal", "-shm", "-journal"):
+                for _sidecar_suffix in SQLITE_JOURNAL_SUFFIXES:
                     dst.with_name(dst.name + _sidecar_suffix).unlink(missing_ok=True)
                 shutil.move(str(tmp), str(dst))
             return True
@@ -389,7 +391,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
     try:
-        if dst.suffix == ".db":
+        if is_sqlite_database(src):
             # Restore through SQLite backup API so live connections
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
@@ -513,6 +515,15 @@ def rerun_lines(args: Any, archive: Path) -> list[str]:
     return ["the same `hermes import` command again, adding --force; the archive:", display_text(str(archive))]
 
 
+def _skip_external_member(member: str) -> bool:
+    """Use the same rule in the restore plan and the integrity preflight, including Windows paths."""
+    parts = archive_parts_or_empty(member)
+    if not parts:
+        return False  # The plan reports unsafe paths.
+    name = parts[-1].casefold()
+    return name == GATEWAY_LOCK_FILE or name.endswith(SQLITE_SIDECAR_SUFFIXES)
+
+
 @dataclass(frozen=True)
 class ExternalRestoreRoots:
     """Where ``_external/`` members may restore: the paths, relative to the user's home, that the
@@ -553,6 +564,9 @@ class ExternalRestoreRoots:
         undeclared: set[str] = set()
         skipped: set[str] = set()
         for member in (m for m in members if m.startswith(prefix)):
+            if _skip_external_member(member[len(prefix):]):
+                skipped.add(member)
+                continue
             try:
                 targets[member] = self.target(member[len(prefix):])
             except _ProxyToken:
@@ -574,7 +588,7 @@ class ExternalPlan:
     targets: Mapping[str, Path]  # member -> the path it is written to
     refused: Mapping[str, str]  # member -> why it is not restored
     undeclared: frozenset[str] = frozenset()  # refused: no installed memory provider declares them
-    skipped: frozenset[str] = frozenset()  # proxy tokens: left out without a warning, as on a plain restore
+    skipped: frozenset[str] = frozenset()  # proxy tokens, gateway locks and SQLite sidecars
     rerun: frozenset[str] = frozenset()  # undeclared members a second run of the same import may restore
     arrived: tuple[str, ...] = ()  # memory provider plugin folders this import added
 
@@ -886,11 +900,17 @@ def _import_db_member(
     target: Path,
     new_file_mode: Optional[int] = None,
     count_staged: Optional[Callable[[Path], Any]] = None,
+    *,
+    reserve_parent: bool = True,
 ) -> Any:
-    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from gateway.runtime_ownership import OwnershipConflict
+    # An external declaration can overlap the actual installation. Keep its store guards in that case.
+    if not reserve_parent and target.resolve().is_relative_to(get_default_hermes_root().resolve()):
+        reserve_parent = True
     try:
-        with exclusive_maintenance([target.absolute().parent, target.resolve().parent]):
-            return _import_db_member_exclusive(zf, member, target, new_file_mode, count_staged)
+        with _restore_reservation(target, reserve_parent):
+            return _import_db_member_exclusive(zf, member, target, new_file_mode, count_staged,
+                                               reserve_parent=reserve_parent)
     except OwnershipConflict as exc:
         raise OSError(str(exc)) from exc
 
@@ -901,8 +921,10 @@ def _import_db_member_exclusive(
     target: Path,
     new_file_mode: Optional[int] = None,
     count_staged: Optional[Callable[[Path], Any]] = None,
+    *,
+    reserve_parent: bool,
 ) -> Any:
-    """Publish a SQLite ``.db`` member onto *target* without replacing its inode.
+    """Publish a SQLite member onto *target* without replacing its inode.
 
     ``_extract_member_atomically`` publishes with a rename.  For an ordinary
     file that is the safest write available; for a live SQLite database it is
@@ -937,13 +959,13 @@ def _import_db_member_exclusive(
                 f"{', '.join(str(pid) for pid in sorted(holders))}; publishing a new file would "
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
-        _extract_member_atomically(zf, member, target, new_file_mode)
-        return None
+        if reserve_parent and _is_store_file(target):
+            # A fresh profile has no store authority or epoch yet. Its bootstrap publishes the image.
+            _extract_member_atomically(zf, member, target, new_file_mode)
+            return None
 
-    # The database keeps its own mode/ownership: the bytes come from the
-    # archive but the file does not, so the archive has no say in either.
-    mode = preserve_file_mode(target)
-    owner = preserve_file_owner(target)
+    # Validate even a first Desktop restore. Never install arbitrary bytes over a SQLite path.
+    owner, mode = _restored_file_metadata(target, new_file_mode)
 
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=".dbimport"
@@ -956,7 +978,7 @@ def _import_db_member_exclusive(
                 shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
-        if not _safe_restore_db(Path(tmp_name), target):
+        if not _safe_restore_db(Path(tmp_name), target, reserve_parent=reserve_parent):
             from hermes_cli.backup import verify_sqlite_integrity
 
             # Re-check only on failure so the user gets the real cause; the

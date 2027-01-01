@@ -1447,9 +1447,7 @@ class TestSafeCopyDb:
         conn.close()
         assert rows == [(42,)]
 
-    def test_aborts_when_source_remains_busy_past_deadline(
-        self, tmp_path, monkeypatch
-    ):
+    def test_aborts_when_source_remains_busy_past_deadline(self, tmp_path, monkeypatch, caplog):
         from hermes_cli import backup as backup_mod
 
         src = tmp_path / "locked.db"
@@ -1460,6 +1458,10 @@ class TestSafeCopyDb:
         clock = iter((100.0, 100.5, 101.1))
 
         class FakeSourceConnection:
+            def execute(self, sql):
+                from types import SimpleNamespace
+                return SimpleNamespace(fetchone=lambda: ("delete",))
+
             def backup(self, _destination, *, pages, progress, sleep):
                 assert pages > 0
                 assert sleep > 0
@@ -1493,11 +1495,9 @@ class TestSafeCopyDb:
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
+        assert "database remained locked" in caplog.text
         assert connect_calls[0][1]["timeout"] == 0.0
         assert not dst.exists()
-
-
-
 
     def test_is_zeroed_sqlite_file_detects_nul_header(self, tmp_path):
         from hermes_cli.backup import is_zeroed_sqlite_file
@@ -2686,7 +2686,7 @@ class TestImportLiveSessionDatabase:
         import hermes_cli.backup_restore as backup_restore_mod
 
         _home, live_db, zip_path = self._prepare(tmp_path, monkeypatch)
-        monkeypatch.setattr(backup_restore_mod, "_safe_restore_db", lambda src, dst: False)
+        monkeypatch.setattr(backup_restore_mod, "_safe_restore_db", lambda src, dst, **kwargs: False)
 
         assert backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True)) == 1
 

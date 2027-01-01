@@ -66,8 +66,8 @@ def test_a_writer_refilling_the_board_after_the_restore_does_not_hide_the_rollba
 
     restore = backup_restore._safe_restore_db
 
-    def restore_then_dispatcher_writes(src, dst):
-        ok = restore(src, dst)
+    def restore_then_dispatcher_writes(src, dst, **kwargs):
+        ok = restore(src, dst, **kwargs)
         with kbc.connect_closing(dst) as conn:
             for i in range(2):
                 kb.create_task(conn, title=f"Concurrent {i}", workspace_kind="scratch")

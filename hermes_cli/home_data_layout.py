@@ -42,9 +42,18 @@ SECRET_CACHE_STORES = (*SECRET_CACHE_FILES, *LEGACY_SECRET_CACHE_PATHS)
 # `hermes proxy start`'s caller token and the ``.proxy_token.<random>.tmp`` file it stages beside it
 # (hermes_cli.proxy.cli). Valid only for the proxy that wrote it, so a backup neither archives nor restores them.
 PROXY_TOKEN_FILE = "proxy_token"
+# The maintenance lock belongs to the running gateway, never to a provider's portable state.
+GATEWAY_LOCK_FILE = "gateway.lock"
 # The home's dotenv files: provider secrets, and the 1Password service-account token that
 # load_hermes_dotenv() bootstraps from (it resolves every op:// reference the account can read).
 HOME_ENV_FILES = (".env", ".op.env")
+HOME_SECRET_FILES = (*HOME_ENV_FILES, "auth.json", ".anthropic_oauth.json")
+INSTALLATION_SHARED_FILES = ("shared-state.db",)
+
+# Profile exports also omit temporary files. A full backup preserves ordinary user .tmp files.
+BYTECODE_SUFFIXES = (".pyc", ".pyo")
+PROFILE_EXCLUDED_SUFFIXES = (*BYTECODE_SUFFIXES, ".sock", ".tmp")
+
 # Credential trees under a home, as POSIX paths relative to it. Stores resolved by get_hermes_dir()
 # are listed at both the current platforms/... location and the legacy one.
 CREDENTIAL_STORE_DIRS = (
@@ -76,11 +85,14 @@ BRIDGE_LOG_PARTS = frozenset(
     (*parent, name) for parent in (("platforms", "whatsapp"), ("whatsapp",)) for name in ("bridge.log", "bridge.log.1"))
 
 
+def profile_home_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Path within the default or named profile, preserving deeper user-owned names."""
+    return parts[2:] if len(parts) >= 3 and parts[0] == "profiles" else parts
+
+
 def profile_root_entry(parts: tuple[str, ...]) -> str | None:
     """Locate a home-root entry without excluding same-named skill/plugin data."""
-    if len(parts) >= 3 and parts[0] == "profiles":
-        return parts[2]
-    return parts[0] if parts else None
+    return profile_home_parts(parts)[0] if parts else None
 
 
 def is_proxy_token_path(parts: tuple[str, ...]) -> bool:
@@ -89,7 +101,7 @@ def is_proxy_token_path(parts: tuple[str, ...]) -> bool:
     not matched. Case-folded like the profile credential paths: on a case-insensitive filesystem
     ``Profiles/work/PROXY_TOKEN`` IS the token."""
     folded = tuple(part.casefold() for part in parts)
-    name = folded[2] if len(folded) >= 3 and folded[0] == "profiles" else (folded[0] if folded else "")
+    name = profile_root_entry(folded) or ""
     return name == PROXY_TOKEN_FILE or (name.startswith(f".{PROXY_TOKEN_FILE}.") and name.endswith(".tmp"))
 
 

@@ -21,9 +21,11 @@ def clone_staging_dir(profile_dir: Path) -> Path:
 
 
 def is_profile_staging(parts: tuple[str, ...]) -> bool:
-    """True for a root-relative path in ``profiles/.<name>.staging-*``: a create's (:func:`clone_staging_dir`)
-    or an import's unpublished tree, which a backup must neither archive nor restore."""
-    return len(parts) >= 2 and parts[0] == "profiles" and parts[1].startswith(".") and ".staging-" in parts[1]
+    """Exclude unpublished profile creates/imports and Desktop's sibling restore staging trees."""
+    if len(parts) < 2 or parts[0].casefold() != "profiles":
+        return False
+    name = parts[1].casefold()
+    return name.startswith(".") and (".staging-" in name or ".backup-staging-" in name)
 
 
 def publish_staging(staging: Path, profile_dir: Path, exists_error: Callable[[], Exception]) -> None:

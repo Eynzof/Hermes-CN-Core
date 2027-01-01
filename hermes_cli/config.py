@@ -51,7 +51,7 @@ from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_r
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
 from hermes_cli.config_backend import (
-    ConfigWriteError, config_cache_version, config_destination, config_exists,
+    ConfigWriteError, config_cache_version, config_destination, config_exists, config_inspection_active,
     get_config_backend, probe_config_readable, read_config_doc, refuse_ignored_write,
     supports_file_tooling, user_config_ignored, write_config_document)
 from hermes_cli.config_read_errors import (
@@ -1992,14 +1992,14 @@ def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str, 
 @one_override_scope_per_read
 def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
     snapshot = _worker_config_snapshot()
+    if snapshot is None and config_inspection_active():
+        from hermes_cli.config_effective import load_user_config_effective
+        snapshot = load_user_config_effective(fail_closed=True, backup=False)
     if snapshot is not None:
         return _deep_merge(copy.deepcopy(DEFAULT_CONFIG), snapshot)
     ignored = user_config_ignored()
 
-    # Lock-free fast path for cache hits — same publication contract as `_read_raw_config_impl`
-    # above (whole-tuple replace, `_CONFIG_LOCK` only serializes rebuilds and writers). A hit costs
-    # ~0.024ms; behind a lock held by `save_config()` the same read measured 10010ms, and on a
-    # gateway that stalls every inbound message's hook path. A lost race falls through to the lock.
+    # Whole-tuple publication lets cache hits bypass writers holding _CONFIG_LOCK, as in _read_raw_config_impl.
     try:
         config_path = get_config_path()
         path_key = f"{config_path}\0ignored" if ignored else str(config_path)

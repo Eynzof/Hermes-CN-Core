@@ -8,7 +8,6 @@ import stat
 import sys
 import time
 import zipfile
-import zlib
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -25,14 +24,18 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
-from hermes_cli.backup_integrity import verify_sqlite_integrity
+from hermes_cli.backup_integrity import (
+    SQLITE_SIDECAR_SUFFIXES as _SQLITE_SIDECAR_SUFFIXES, SQLITE_SUFFIXES, _ZIP_MEMBER_READ_ERRORS,
+    _find_corrupt_members, _is_store_file, is_sqlite_database, is_sqlite_sidecar, verify_sqlite_integrity,
+)
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.home_data_layout import (
-    BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES,
-    external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+    BRIDGE_LOG_PARTS, BYTECODE_SUFFIXES, GATEWAY_LOCK_FILE, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS,
+    PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path,
+    profile_home_parts)
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
@@ -45,13 +48,13 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file,
     _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_destination_epoch,
     _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
+    _skip_external_member,
     _validate_backup_zip,
 )
 
@@ -107,7 +110,8 @@ _EXCLUDED_DIRS = {
 
 # Hermes-managed runtime downloads are regenerable. Match only profile roots:
 # a deeper directory of the same name (such as a skill's models/) is user data.
-_EXCLUDED_ROOT_DIRS = LOCAL_RUNTIME_ROOT_DIRS | (PM_RUNTIME_ROOT_DIRS - {"cache"})
+_PM_EXCLUDED_ROOT_DIRS = PM_RUNTIME_ROOT_DIRS - {"cache"}
+_EXCLUDED_ROOT_DIRS = LOCAL_RUNTIME_ROOT_DIRS | _PM_EXCLUDED_ROOT_DIRS
 
 # Browser Use CLI profile dir (browser.backend: browser-use): Chromium user-data with Login Data / Cookies;
 # the secret caches and Photon sidecar token. Root-scoped like models/ — a skill's own browser_profiles/ is
@@ -125,29 +129,28 @@ _KEPT_CACHE_SUBDIRS = {
 _CN_EXCLUDED_ROOT_DIRS = frozenset({"overrides", "extensions"})
 
 
-def _in_excluded_root_dir(rel_path: Path) -> bool:
-    """True when *rel_path* is inside a regenerable tree at a profile-home root, a host-managed tree at
-    the Hermes root, or is the bridge log."""
-    parts = rel_path.parts
-    # CN fork: Desktop-installed optional components (``overrides/``, ``extensions/`` at the Hermes
-    # root — replaceable TTS, on-demand external memory wheels) are re-installable, never backed up.
-    if parts and parts[0] in _CN_EXCLUDED_ROOT_DIRS:
-        return True
-    root_entry = profile_root_entry(parts)
-    if (root_entry in _EXCLUDED_ROOT_DIRS or root_entry in _EXCLUDED_BACKUP_ROOT_DIRS or is_proxy_token_path(parts)
-            or parts[0] in HOST_MANAGED_ROOT_DIRS or is_profile_staging(parts)):
-        return True
-    if len(parts) >= 3 and parts[0] == "profiles":
-        parts = parts[2:]
-    return (parts in BRIDGE_LOG_PARTS or parts[:2] == PROVIDER_PLUGIN_SNAPSHOT_PARTS
-            or (len(parts) >= 2 and parts[0] == "cache" and parts[1] not in _KEPT_CACHE_SUBDIRS))
+def _excluded_cache_entry(home: tuple[str, ...], *, directory: bool = False) -> bool:
+    """Walk through cache/ and its kept directories, but only accept files *inside* those directories."""
+    if home[0].casefold() != "cache":
+        return False
+    if len(home) == 1:
+        return not directory
+    return home[1].casefold() not in _KEPT_CACHE_SUBDIRS or (len(home) == 2 and not directory)
 
 
-# SQLite sidecars are excluded because ``*.db`` is snapshotted via ``sqlite3.backup()``:
-# shipping the live WAL/SHM/journal alongside would pair a fresh snapshot with stale sidecar
-# state and produce a torn restore on next open. They are regenerated on first connection.
-_SQLITE_SIDECAR_SUFFIXES = (".db-wal", ".db-shm", ".db-journal")
-_EXCLUDED_SUFFIXES = (".pyc", ".pyo", *_SQLITE_SIDECAR_SUFFIXES)
+def _in_excluded_root_dir(rel_path: Path, *, directory: bool = True) -> bool:
+    """Only the installation owns CN optional components. Every profile owns its own cache."""
+    parts = tuple(part.casefold() for part in rel_path.parts)
+    home = profile_home_parts(parts)
+    return (parts[0] in _CN_EXCLUDED_ROOT_DIRS or parts[0] in HOST_MANAGED_ROOT_DIRS
+            or home[0] in _EXCLUDED_ROOT_DIRS or home[0] in _EXCLUDED_BACKUP_ROOT_DIRS
+            or is_proxy_token_path(parts) or is_profile_staging(parts)
+            or home in BRIDGE_LOG_PARTS or home[:2] == PROVIDER_PLUGIN_SNAPSHOT_PARTS
+            or _excluded_cache_entry(home, directory=directory))
+
+
+# Never pair a SQLite snapshot with a live or archived journal from a different generation.
+_EXCLUDED_SUFFIXES = (*BYTECODE_SUFFIXES, *_SQLITE_SIDECAR_SUFFIXES)
 
 # File names to skip (runtime state that's meaningless on another machine)
 _EXCLUDED_NAMES = {".backup.lock", "gateway.pid", "cron.pid"}
@@ -170,18 +173,7 @@ _EXCLUDED_PREFIXES = (
 # disconnected from the Nous portal); PID/lock/registry files reference source PIDs. Mirrors
 # ``container_boot._STALE_RUNTIME_FILES``; import filters too because older backups predate the
 # backup-side exclusions.
-_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
-
-try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
-    import lzma
-    _LZMA_ERRORS: tuple[type[BaseException], ...] = (lzma.LZMAError,)
-except ImportError:  # pragma: no cover
-    _LZMA_ERRORS = ()
-
-# What reading a member's data raises when the archive itself is bad (a bzip2 bad stream and a
-# media read error are OSError, caught alongside): bad deflate stream, bad CRC, truncated stream.
-_ZIP_MEMBER_READ_ERRORS: tuple[type[BaseException], ...] = (
-    zipfile.BadZipFile, zlib.error, EOFError, *_LZMA_ERRORS)
+_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", GATEWAY_LOCK_FILE, "processes.json"}
 
 # zipfile.open() drops Unix mode bits on extract; restore tightens these to 0600.
 # vault.key / vault.json.enc: the local credential vault (agent/vault_store.py)
@@ -277,16 +269,20 @@ def _collect_memory_provider_external_paths() -> list[Path]:
 def _iter_external_files(base: Path) -> list[Path]:
     """Regular files under *base* (a file or a directory), skipping symlinks, caches, and pyc."""
     if base.is_file() and not base.is_symlink():
-        return [base]
+        return [] if base.name.casefold() == GATEWAY_LOCK_FILE or is_sqlite_sidecar(base) else [base]
     if not base.is_dir():
         return []
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = prune_backup_staging(
-            Path(dirpath), [d for d in dirnames if d not in _EXCLUDED_DIRS])
-        files.extend(fp for fp in (Path(dirpath) / f for f in filenames)
-                     if not (_is_non_regular_path(fp) or fp.name in _EXCLUDED_NAMES
-                             or fp.name.endswith(_EXCLUDED_SUFFIXES)))
+            Path(dirpath), [d for d in dirnames if d.casefold() not in _EXCLUDED_DIRS])
+        for filename in filenames:
+            name = filename.casefold()
+            if name == GATEWAY_LOCK_FILE or name in _EXCLUDED_NAMES or name.endswith(_EXCLUDED_SUFFIXES):
+                continue
+            path = Path(dirpath) / filename
+            if not _is_non_regular_path(path) and not is_sqlite_sidecar(path):
+                files.append(path)
     return files
 
 
@@ -317,13 +313,13 @@ def _is_link_path(path: Path) -> bool:
 
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
-    parts = rel_path.parts
-    if _in_excluded_root_dir(rel_path):
+    parts = tuple(part.casefold() for part in rel_path.parts)
+    if _in_excluded_root_dir(rel_path, directory=False):
         return True
     # ``hermes-agent`` only matches at the root level; nested same-named dirs are preserved.
     if any(p in _EXCLUDED_DIRS and (p != "hermes-agent" or p == parts[0]) for p in parts):
         return True
-    name = rel_path.name
+    name = parts[-1]
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
@@ -340,7 +336,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         is_root = rel_dir == Path(".")
         kept = [
             d for d in dirnames
-            if (d not in _EXCLUDED_DIRS or (d == "hermes-agent" and not is_root))
+            if (d.casefold() not in _EXCLUDED_DIRS or (d.casefold() == "hermes-agent" and not is_root))
             and not _in_excluded_root_dir(rel_dir / d)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
@@ -354,7 +350,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             # copy data from outside HERMES_HOME; never archive the output zip into itself.
             if _should_exclude(rel):
                 continue
-            if _is_non_regular_path(fpath):
+            if _is_non_regular_path(fpath) or is_sqlite_sidecar(fpath):
                 continue
             with suppress(OSError, ValueError):
                 if fpath.resolve() == out_path.resolve():
@@ -418,10 +414,21 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
         return tmp_db.stat().st_size
 
 
+def _write_zip_entry(zf: zipfile.ZipFile, source: Path, rel: Path, output: Path, *, track_bytes: bool) -> int | None:
+    """Share snapshot and journal handling with keep-host undo points. None means a failed snapshot."""
+    if is_sqlite_sidecar(source):
+        return 0
+    if is_sqlite_database(source):
+        return _zip_sqlite_snapshot(zf, source, rel, output)
+    warn_legacy_backup_file(source)
+    _write_zip_file(zf, source, str(rel))
+    return source.stat().st_size if track_bytes else 0
+
+
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
     *, on_db_failure, on_error, on_progress, track_bytes: bool) -> int:
-    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
+    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for SQLite; return bytes archived.
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
     ``on_error(rel_path, exc)`` records a read failure; ``on_progress(i)`` fires every 500 files;
@@ -430,17 +437,11 @@ def _write_zip_entries(
     total_bytes = 0
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
-            if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path)
-                if size is None:
-                    on_db_failure(rel_path)
-                    continue
-                total_bytes += size
-            else:
-                warn_legacy_backup_file(abs_path)
-                _write_zip_file(zf, abs_path, str(rel_path))
-                if track_bytes:
-                    total_bytes += abs_path.stat().st_size
+            size = _write_zip_entry(zf, abs_path, rel_path, out_path, track_bytes=track_bytes)
+            if size is None:
+                on_db_failure(rel_path)
+                continue
+            total_bytes += size
         except (PermissionError, OSError, ValueError) as exc:
             on_error(rel_path, exc)
             continue
@@ -559,18 +560,11 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         jobs_files = routine_stores(files_to_add) if getattr(args, "routines_paused", False) else []
         total_bytes = _write_zip_entries(
-            zf, [entry for entry in files_to_add if entry not in jobs_files], out_path, on_progress=_progress,
+            zf, [entry for entry in files_to_add if entry not in jobs_files]
+            + [(path, Path(name)) for path, name in external_to_add], out_path, on_progress=_progress,
             track_bytes=True, on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"))
         paused = write_paused_routines(zf, jobs_files, hermes_root, errors)
-        # External memory-provider state never includes ``.db`` files in practice, so no
-        # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
-        for abs_path, arcname in external_to_add:
-            try:
-                _write_zip_file(zf, abs_path, arcname)
-                total_bytes += abs_path.stat().st_size
-            except (PermissionError, OSError, ValueError) as exc:
-                errors.append(f"{arcname}: {exc}")
     elapsed = time.monotonic() - t0
     zip_size = out_path.stat().st_size
     logger.info("backup phase=archive status=complete duration_ms=%.1f files=%d errors=%d bytes=%d",
@@ -605,41 +599,21 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 
 # --- Import ---
 
-def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
-    """Return ``"<member>: <error>"`` for every member whose data does not decompress or
-    fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
-    held in memory.
-
-    ``is_zipfile()``/``namelist()`` only read the central directory, so an archive with a
-    rotten member passes them and the damage surfaces as ``zlib.error``/``BadZipFile`` in
-    the middle of the restore, after earlier members already replaced the user's files
-    (#121258). Not ``zf.testzip()``: it lets ``zlib.error`` escape and names at most the
-    first bad member.
-    """
-    bad: list[str] = []
-    for member in members:
-        try:
-            with zf.open(member) as src:
-                while src.read(1 << 20):  # CRC is checked when the stream hits EOF
-                    pass
-        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-            bad.append(f"{member}: {exc}")
-    return bad
-
-
 def _import_skipped(rel: str) -> bool:
     """True for a HERMES_HOME-relative member the import deliberately does not restore: runtime
     state (``_IMPORT_SKIP_NAMES``, the proxy token and its staging file), the host's own root trees (``HOST_MANAGED_ROOT_DIRS``), PM-local
-    interpreter/dependency roots, or an archived SQLite WAL/SHM/journal. A ``.db`` member is
+    interpreter/dependency roots, or an archived SQLite WAL/SHM/journal. A database is
     page-restored into the live file, and a sidecar from a different image would replay a foreign
     WAL on next open (older archives may ship these)."""
     try:
-        parts = tuple(normalize_archive_parts(rel))
+        parts = tuple(part.casefold() for part in normalize_archive_parts(rel))
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
-    return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
-            profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
-            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts))
+    home = profile_home_parts(parts)
+    return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS
+            or home[0] in _PM_EXCLUDED_ROOT_DIRS or _excluded_cache_entry(home)
+            or is_proxy_token_path(parts) or is_profile_staging(parts)
+            or parts[-1].endswith(_SQLITE_SIDECAR_SUFFIXES))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
@@ -647,7 +621,8 @@ def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
     members are home-relative and left to the import's :class:`ExternalPlan` (declared paths, proxy tokens); the
     others are HERMES_HOME-relative after ``prefix``."""
     if member.startswith(_EXTERNAL_PREFIX):
-        return member[len(_EXTERNAL_PREFIX):], False
+        rel = member[len(_EXTERNAL_PREFIX):]
+        return rel, _skip_external_member(rel)
     rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
     return rel, _import_skipped(rel)
 
@@ -720,8 +695,9 @@ def run_import(args) -> Optional[int]:
         # Refuse damaged archives before writing any user files; members the restore skips cannot block it.
         print("\nChecking archive integrity ...")
         live_records = _records_of_live_profiles(members, prefix, hermes_root)
-        corrupt = _find_corrupt_members(zf, [m for m in members if not _import_member_rel(m, prefix)[1]
-                                             and _archived_record_name(m, prefix) not in live_records])
+        verified = _find_corrupt_members(zf, [m for m in members if not _import_member_rel(m, prefix)[1]
+                                              and _archived_record_name(m, prefix) not in live_records])
+        corrupt = verified.errors
         if corrupt:
             _print_capped(f"Error: backup archive is damaged ({len(corrupt)} member(s) fail to "
                           f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
@@ -736,7 +712,8 @@ def run_import(args) -> Optional[int]:
             with restoring_profile_homes(), keep_host_import(args, zf, members, prefix, hermes_root, external.undo_names()) as keep_host:
                 hermes_root.mkdir(parents=True, exist_ok=True)
                 restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk = _import_members(
-                    zf, listed, prefix, hermes_root, file_count, keep_host, unchecked_records=live_records, external=external)
+                    zf, verified.without_sidecars(listed), prefix, hermes_root, file_count, keep_host,
+                    unchecked_records=live_records, external=external, databases=verified.databases)
         except (OwnershipConflict, KeepHostRefused) as exc:
             print(f"\nImport refused; no files restored: {exc}")
             sys.exit(1)
@@ -830,31 +807,37 @@ def run_import(args) -> Optional[int]:
 
 
 def _import_members(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *, unchecked_records=frozenset(), external: ExternalPlan,
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *,
+    unchecked_records=frozenset(), external: ExternalPlan, databases: frozenset[str] = frozenset(),
 ) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
     """Reserve all affected profiles before publishing even the first config file."""
     from gateway.runtime_ownership import exclusive_maintenance
     root_res = hermes_root.resolve()
     homes = {hermes_root}
+    databases = databases.union(m for m in members if m.lower().endswith(SQLITE_SUFFIXES))
     for member in members:
-        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
-        if member.startswith(_EXTERNAL_PREFIX) or is_profile_staging(parts := Path(rel).parts):
-            continue  # restored under $HOME, outside every runtime authority; a staging tree is never restored
-        if len(parts) >= 3 and parts[0] == "profiles":
+        rel, skipped = _import_member_rel(member, prefix)
+        if skipped or member.startswith(_EXTERNAL_PREFIX):
+            continue
+        parts = archive_parts_or_empty(rel)
+        if not parts:
+            continue  # The writer reports rejected paths without reserving any home for them.
+        if len(parts) >= 3 and parts[0].casefold() == "profiles":
             home = hermes_root / parts[0] / parts[1]
             if home.resolve().is_relative_to(root_res):
                 homes.add(home)
-        target = hermes_root / rel
-        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
+        target = hermes_root.joinpath(*parts)
+        if member in databases and target.resolve().is_relative_to(root_res):
             homes.update([target.absolute().parent, target.resolve().parent])
     homes.update(keep_host.homes() if keep_host else ())
     with exclusive_maintenance(homes):
         restore = keep_host.around(_import_members_exclusive) if keep_host else _import_members_exclusive
-        return restore(zf, members, prefix, hermes_root, file_count, unchecked_records=unchecked_records, external=external)
+        return restore(zf, members, prefix, hermes_root, file_count,
+                       unchecked_records=unchecked_records, external=external, databases=databases)
 
 
 def _import_external_member(
-    zf: zipfile.ZipFile, member: str, external: ExternalPlan, new_file_mode: int, errors: list[str]
+    zf: zipfile.ZipFile, member: str, external: ExternalPlan, new_file_mode: int, errors: list[str], *, database: bool
 ) -> bool:
     """Publish one ``_external/`` member under the user's home; False when the plan left it out as a proxy token, or
     (with ``errors`` appended) refused it, its folder changed since, or it cannot be written."""
@@ -867,7 +850,10 @@ def _import_external_member(
         return False
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        _extract_member_atomically(zf, member, target, new_file_mode)
+        if database:
+            _import_db_member(zf, member, target, new_file_mode, reserve_parent=False)
+        else:
+            _extract_member_atomically(zf, member, target, new_file_mode)
         # External provider configs commonly hold credentials.
         if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
             try:
@@ -881,7 +867,8 @@ def _import_external_member(
 
 
 def _import_members_exclusive(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *, unchecked_records=frozenset(), external: ExternalPlan,
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *,
+    unchecked_records=frozenset(), external: ExternalPlan, databases: frozenset[str] = frozenset(),
 ) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
     """Publish every member; return ``(restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk)``.
 
@@ -905,7 +892,7 @@ def _import_members_exclusive(
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
                 continue
-            if _import_external_member(zf, member, external, new_file_mode, errors):
+            if _import_external_member(zf, member, external, new_file_mode, errors, database=member in databases):
                 restored += 1
                 restored_external += 1
             if restored % 500 == 0:
@@ -945,7 +932,7 @@ def _import_members_exclusive(
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db":
+            if member in databases:
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)
@@ -1220,7 +1207,7 @@ def _create_quick_snapshot_locked(
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
-    failed_dbs: list[str] = []  # present *.db that could not be snapshotted
+    failed_dbs: list[str] = []  # present databases that could not be snapshotted
     # #68805: track protected DB files skipped for size — they are snapshot
     # incompleteness just like a failed copy, so pruning must be suppressed
     # to preserve the older complete snapshot that may contain the only
@@ -1237,7 +1224,7 @@ def _create_quick_snapshot_locked(
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
             for sub in src.rglob("*"):
-                if not sub.is_file():
+                if not sub.is_file() or is_sqlite_sidecar(sub):
                     continue
                 sub_rel = sub.relative_to(home).as_posix()
                 # Skip heavy, regenerable per-board subtrees (scratch
@@ -1246,7 +1233,7 @@ def _create_quick_snapshot_locked(
                 if "/workspaces/" in f"/{sub_rel}/" or "/attachments/" in f"/{sub_rel}/":
                     continue
                 if _too_large(sub, sub_rel):
-                    if sub.suffix == ".db":
+                    if is_sqlite_database(sub):
                         oversized_skipped.append(sub_rel)
                     continue
                 dst = staging_dir / sub_rel
@@ -1255,7 +1242,7 @@ def _create_quick_snapshot_locked(
                     # Route SQLite DBs through the WAL-safe backup() path so a
                     # board DB with an open WAL (the gateway may hold it at
                     # snapshot time) is captured consistently.
-                    if sub.suffix == ".db":
+                    if is_sqlite_database(sub):
                         if not _snapshot_db(sub, dst):
                             failed_dbs.append(sub_rel)
                             print(
@@ -1279,7 +1266,7 @@ def _create_quick_snapshot_locked(
             continue
 
         if _too_large(src, rel):
-            if src.suffix == ".db":
+            if is_sqlite_database(src):
                 oversized_skipped.append(rel)
             continue
 
@@ -1287,7 +1274,7 @@ def _create_quick_snapshot_locked(
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         try:
-            if src.suffix == ".db":
+            if is_sqlite_database(src):
                 if not _snapshot_db(src, dst):
                     failed_dbs.append(rel)
                     print(
@@ -1507,7 +1494,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     homes = {home}
     for rel in meta.get("files", {}):
         entry = _entry_paths(rel)
-        if entry and entry[1].suffix == ".db":
+        if entry and entry[0].is_file() and is_sqlite_database(entry[0]):
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
     with exclusive_maintenance(homes):
         # Epoch safety is a whole-profile preflight: copying config first would
@@ -1525,6 +1512,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                     auth_restore_failed = True
                 continue
             src, dst = entry
+            if is_sqlite_sidecar(src):
+                continue  # Older quick snapshots may include live journals.
             if not src.exists():
                 if rel == "auth.json":
                     logger.error("Snapshot auth.json listed in manifest is missing: %s", src)

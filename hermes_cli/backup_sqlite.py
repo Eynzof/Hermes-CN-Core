@@ -46,11 +46,21 @@ _ROLLBACK_MAX_RESTARTS = 20
 _ROLLBACK_LOCK_HOLD_SECONDS = 0.25
 
 
-def _uses_wal(src: Path) -> bool:
-    # Header byte 18 (file format write version) is 2 for WAL; reading it takes no lock.
-    with open(src, "rb") as handle:
-        header = handle.read(19)
-    return len(header) == 19 and header[18] == 2
+def uses_wal(conn: sqlite3.Connection, check_busy) -> bool:
+    """Resolve the journal mode under the same busy deadline as the copy itself."""
+    # Closing a separate descriptor on the live file releases *all* our POSIX locks.
+    while True:
+        try:
+            return conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            if code == sqlite3.SQLITE_BUSY_RECOVERY:
+                return True  # Index recovery is WAL-specific. The one-step copier waits it out.
+            if code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # An exclusive lock can hide either journal mode. A guess here can block a live writer.
+            check_busy(code, 0, 0)
+            time.sleep(0.05)
 
 
 class _CopyRate:
@@ -195,7 +205,7 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
             else:
                 busy_deadline = now + max(0.0, timeout_seconds)
 
-        if _uses_wal(src):
+        if uses_wal(conn, _check_backup_progress):
             # One step: SQLite restarts a multi-step backup whenever another connection writes the
             # source, and a WAL reader never blocks a writer however long the copy takes.
             # Run off the main thread so a SIGTERM is serviced during the copy (_OffThreadCopy).

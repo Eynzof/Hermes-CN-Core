@@ -23,6 +23,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from hermes_cli.backup_contract import build_backup_data_contract
 from hermes_cli.config import redact_key
 from hermes_cli.config_backend import ConfigBackendUnavailable, require_file_tooling
 from hermes_cli.web_deps import late
@@ -769,6 +770,17 @@ def refuse_without_config_file(what: str) -> None:
         require_file_tooling(what)
     except ConfigBackendUnavailable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/api/ops/backup-contract")
+async def get_backup_contract(request: Request):
+    """Share the portable policy with Desktop, and scope discovery to the authenticated principal."""
+    _require_token(request)
+    refuse_without_config_file("Backup")
+    grant = getattr(request.state, "native_http_principal", None)
+    granted_home = Path(grant["profile_id"]) if grant is not None else None
+    return await config_scoped_to_thread(
+        None, lambda: build_backup_data_contract(include_runtime_discovery=True, granted_home=granted_home))
 
 
 @router.post("/api/ops/backup")

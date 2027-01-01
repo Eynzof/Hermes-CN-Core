@@ -34,10 +34,19 @@ hermes skills uninstall <skill-name>
 | [**agent-merge-conflict-arbiter**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-agent-merge-conflict-arbiter.md) | Neutral arbiter for merge conflicts between two agents. |
 | [**antigravity-cli**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-antigravity-cli.md) | Operate the Antigravity CLI (agy): plugins, auth, sandbox. |
 | [**blackbox**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-blackbox.md) | Delegate coding tasks to the Blackbox AI multi-model CLI. |
+| [**codebuddy**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-codebuddy.md) | Delegate coding to CodeBuddy Code CLI (features, PRs). |
+| [**cursor-agent**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-cursor-agent.md) | Delegate coding to Cursor CLI (features, edits, PRs). |
 | [**dynamic-workflow**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-dynamic-workflow.md) | Plan-in-code fan-outs, adversarial verification, waves. |
 | [**grok**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-grok.md) | Delegate coding to xAI Grok Build CLI (features, PRs). |
+| [**kimi-code**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-kimi-code.md) | Delegate coding to Kimi Code CLI (features, PR reviews). |
+| [**mcode**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-mcode.md) | Delegate coding to MiniMax Code CLI (features, PRs). |
 | [**opencode**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-opencode.md) | Delegate coding to OpenCode CLI (features, PR review). |
 | [**openhands**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-openhands.md) | Delegate coding to OpenHands CLI (model-agnostic, LiteLLM). |
+| [**pi**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-pi.md) | Delegate coding to Pi Coding Agent CLI (JSON/RPC, edits). |
+| [**qoder**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-qoder.md) | Delegate coding to Qoder CLI (features, PRs, Alibaba). |
+| [**qwen-code**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-qwen-code.md) | Delegate coding to Qwen Code CLI (features, PR reviews). |
+| [**traecli**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-traecli.md) | Delegate coding to ByteDance TRAE CLI (features, PRs). |
+| [**zcode**](../user-guide/skills/optional/autonomous-ai-agents/autonomous-ai-agents-zcode.md) | Delegate coding to Z Code CLI (GLM coding, edits, PRs). |
 
 ## blockchain
 

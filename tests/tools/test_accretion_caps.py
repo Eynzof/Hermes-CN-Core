@@ -35,7 +35,6 @@ class TestReadTrackerCaps:
         from tools import file_tools_read_tracking as rt
 
         monkeypatch.setattr(rt, "_READ_HISTORY_CAP", 3)
-        monkeypatch.setattr(rt, "_DEDUP_CAP", 3)
         monkeypatch.setattr(rt, "_READ_TIMESTAMPS_CAP", 3)
 
         # Create 10 distinct files and read each once.
@@ -47,7 +46,6 @@ class TestReadTrackerCaps:
         with rt._read_tracker_lock:
             td = rt._read_tracker["long-session"]
             assert len(td["read_history"]) <= 3
-            assert len(td["dedup"]) <= 3
             # read_timestamps is populated lazily (via setdefault) only
             # when os.path.getmtime() succeeds. On some CI filesystems
             # that stat can race with file creation — skip rather than

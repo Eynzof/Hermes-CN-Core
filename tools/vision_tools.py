@@ -1020,16 +1020,29 @@ async def _handle_vision_analyze(args: dict[str, Any], **kw: Any) -> str:
     task_id = kw.get("task_id")
     # No concurrency gate around the whole analysis — the CPU burst is bounded inside the
     # encode/resize step, so multi-image fan-out keeps full request concurrency.
-    if _should_use_native_vision_fast_path():
+    native = _should_use_native_vision_fast_path()
+    model = None if native else _configured_aux_model(("vision",), ("AUXILIARY_VISION_MODEL",))
+    route = "native" if native else f"aux:{model or ''}"
+    # Repeat analysis of the same image/question/region on the same route returns a pointer
+    # instead of the image again; the check runs before the per-image call budget, so a hit
+    # never spends a max_calls_per_image slot.
+    from tools.result_dedup_policies import media_dedup_hit, media_dedup_record
+    stub = media_dedup_hit("vision_analyze", task_id, source=image_url, question=question,
+                           region=region, route=route)
+    if stub is not None:
+        return stub
+    if native:
         logger.info("vision_analyze: native fast path")
-        return await _vision_analyze_native(image_url, question, task_id=task_id, region=region)
-
-    # Legacy path: aux LLM describes the image and we return its text.
-    full_prompt = (
-        "Fully describe and explain everything about this image, then answer the "
-        f"following question:\n\n{question}")
-    model = _configured_aux_model(("vision",), ("AUXILIARY_VISION_MODEL",))
-    return await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id, region=region)
+        result = await _vision_analyze_native(image_url, question, task_id=task_id, region=region)
+    else:
+        # Legacy path: aux LLM describes the image and we return its text.
+        full_prompt = (
+            "Fully describe and explain everything about this image, then answer the "
+            f"following question:\n\n{question}")
+        result = await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id, region=region)
+    media_dedup_record("vision_analyze", task_id, source=image_url, question=question,
+                       result=result, region=region, route=route)
+    return result
 
 
 registry.register(
@@ -1184,14 +1197,23 @@ VIDEO_ANALYZE_SCHEMA = {
 }
 
 
-def _handle_video_analyze(args: dict[str, Any], **kw: Any) -> Awaitable[str]:
+async def _handle_video_analyze(args: dict[str, Any], **kw: Any) -> str:
     video_url, question = args.get("video_url", ""), args.get("question", "")
+    task_id = kw.get("task_id")
+    model = _configured_aux_model(("video", "vision"), ("AUXILIARY_VIDEO_MODEL", "AUXILIARY_VISION_MODEL"))
+    from tools.result_dedup_policies import media_dedup_hit, media_dedup_record
+    route = f"aux:{model or ''}"
+    stub = media_dedup_hit("video_analyze", task_id, source=video_url, question=question, route=route)
+    if stub is not None:
+        return stub
     full_prompt = (
         "Fully describe and explain everything happening in this video, "
         "including visual content, motion, audio cues, text overlays, and scene "
         f"transitions. Then answer the following question:\n\n{question}")
-    model = _configured_aux_model(("video", "vision"), ("AUXILIARY_VIDEO_MODEL", "AUXILIARY_VISION_MODEL"))
-    return video_analyze_tool(video_url, full_prompt, model, task_id=kw.get("task_id"))
+    result = await video_analyze_tool(video_url, full_prompt, model, task_id=task_id)
+    media_dedup_record("video_analyze", task_id, source=video_url, question=question,
+                       result=result, route=route)
+    return result
 
 
 registry.register(

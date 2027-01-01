@@ -296,7 +296,7 @@ class CellAuthority:
 
     def _invoke(self, tool_name: str, tool_args: dict) -> str:
         from model_tools import handle_function_call
-        from tools.file_tools_read_tracking import programmatic_file_read
+        from tools.file_tools_read_tracking import programmatic_tool_call
         previous = None
         if self._callbacks:
             try:
@@ -313,7 +313,7 @@ class CellAuthority:
                 identity["turn_id"] = self.turn_id
             if self.conversation_id is not None:
                 identity["conversation_id"] = self.conversation_id
-            with programmatic_file_read():
+            with programmatic_tool_call():
                 return handle_function_call(tool_name, tool_args, task_id=self.task_id, **identity)
         finally:
             if previous is not None:

@@ -309,27 +309,30 @@ class TestCommittedPruneIsDedupBoundary:
 
     @staticmethod
     def _seed_dedup(tmp_path, task_id):
-        from tools.file_tools_read_tracking import _read_tracker, _read_tracker_lock, _task_data
-        from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
+        from tools.result_dedup import (
+            DedupEntry, dedup_task_key, get_result_dedup_store, reset_all_result_dedup,
+        )
+        from tools.result_dedup_policies import dedup_skill_view_result
 
         skill_md = tmp_path / "SKILL.md"
         skill_md.write_text("# s\n", encoding="utf-8")
-        reset_skill_view_dedup(task_id)
-        dedup_skill_view(task_id, "bigskill", None, {"name": "bigskill"}, '{"success": true, "content": "# s"}')
-        with _read_tracker_lock:
-            _read_tracker.pop(task_id, None)
-            td = _task_data(task_id)
-            td["dedup"][("/x/big.txt", 1, 2000)] = 1.0
-            td["dedup_generation_reads"].add(("/x/big.txt", 1, 2000))
+        reset_all_result_dedup()
+        dedup_skill_view_result(task_id, "bigskill", None, {"name": "bigskill"},
+                                '{"success": true, "content": "# s"}')
+        get_result_dedup_store().record(dedup_task_key(task_id), DedupEntry(
+            namespace="read_file", key=("/x/big.txt", 1, 2000), digest="", tool="read_file",
+            path="/x/big.txt",
+            meta={"version": "v1", "offset": 1, "limit": 2000, "end_line": 1, "total_lines": 1}))
         return skill_md
 
     @staticmethod
     def _dedup_state(task_id):
-        from tools.file_tools_read_tracking import _read_tracker
-        from tools.skills_tool_dedup import _skill_view_tracker
+        from tools.result_dedup import dedup_task_key, get_result_dedup_store
 
-        skill_stubbed = ("bigskill", "") in _skill_view_tracker.get(task_id, {})
-        file_in_generation = ("/x/big.txt", 1, 2000) in _read_tracker[task_id]["dedup_generation_reads"]
+        store = get_result_dedup_store()
+        task_key = dedup_task_key(task_id)
+        skill_stubbed = store.is_served(task_key, "skill_view", ("bigskill", ""))
+        file_in_generation = store.is_served(task_key, "read_file", ("/x/big.txt", 1, 2000))
         return skill_stubbed, file_in_generation
 
     def test_committed_prune_releases_skill_and_file_dedup(self, agent, tmp_path):

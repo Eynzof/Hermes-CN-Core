@@ -336,13 +336,16 @@ def test_codex_compaction_releases_the_live_sessions_read_dedup(tmp_path, entry,
     """Both out-of-turn codex compaction entry points reset the read_file dedup under the LIVE
     session row id — the task_id the main turn hands to run_conversation — not the "default"
     bucket, so a post-compaction re-read returns content instead of a stub (#98206)."""
-    from tools import file_tools_read_tracking as tracking
+    from tools.result_dedup import (
+        DedupEntry, dedup_task_key, get_result_dedup_store, reset_all_result_dedup,
+    )
 
-    tracker = {
-        "sess-1": {"dedup_generation_reads": {"/live/file.py"}},
-        "default": {"dedup_generation_reads": {"/other/file.py"}},
-    }
-    monkeypatch.setattr(tracking, "_read_tracker", tracker)
+    reset_all_result_dedup()
+    store = get_result_dedup_store()
+    live_key, default_key = dedup_task_key("sess-1"), dedup_task_key("default")
+    for key, path in ((live_key, "/live/file.py"), (default_key, "/other/file.py")):
+        store.record(key, DedupEntry(namespace="read_file", key=(path, 1, 2000), digest="",
+                                     tool="read_file", path=path))
     agent = LiveCodexAgent(mode="hermes")
 
     if entry == "hygiene":
@@ -355,8 +358,9 @@ def test_codex_compaction_releases_the_live_sessions_read_dedup(tmp_path, entry,
         reply = asyncio.run(_slash_host(agent)._compress_codex_app_server_session("tg:123", agent.session_id))
         assert "compacted" in reply
 
-    assert tracker["sess-1"]["dedup_generation_reads"] == set()
-    assert tracker["default"]["dedup_generation_reads"] == {"/other/file.py"}
+    assert store.is_served(live_key, "read_file", ("/live/file.py", 1, 2000)) is False
+    assert store.is_served(default_key, "read_file", ("/other/file.py", 1, 2000)) is True
+    reset_all_result_dedup()
 
 
 

@@ -618,6 +618,22 @@ DEFAULT_CONFIG = {
         "max_calls": 2,
         "hard_gate": False,
     },
+    # Cross-turn tool-result dedup (result_dedup): a tool result whose content is already in the
+    # conversation context returns a short JSON pointer (stub) instead of the body again. One
+    # shared store covers every builtin tool (read_file, skill_view, vision/video, search_files,
+    # skills_list, session_search, todo_list, kanban reads, web_*, ...); an entry expires with its
+    # TTL or when the file changes, and a context boundary re-arms the first full read. Hits are
+    # always a stub — never a refusal. min_tokens: global floor for fingerprint tools (todo_list
+    # keeps its own 500-token floor); tools: per-tool overrides {enabled, min_tokens, ttl_minutes}.
+    "result_dedup": {
+        "enabled": True,
+        "min_tokens": 120,
+        # null = follow web.cache_ttl_minutes (default 20); image/video URL results use vision_ttl_minutes.
+        "web_ttl_minutes": None,
+        "vision_ttl_minutes": 30,
+        "cross_tool": True,
+        "tools": {},
+    },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.
     "tool_loop_guardrails": {

@@ -814,15 +814,16 @@ class TestDedupInvalidationTaskResolution:
         assert correct != buggy, "test precondition: cwds must diverge"
 
         # Populate the dedup cache via a real read.
+        from tools.result_dedup import dedup_task_key, get_result_dedup_store
+        store = get_result_dedup_store()
+        task_key = dedup_task_key(task_id)
         ft.read_file_tool("data.txt", task_id=task_id)
-        keys = [k[0] for k in _read_tracker.get(task_id, {}).get("dedup", {})]
-        assert correct in keys, keys
+        assert store.is_served(task_key, "read_file", (correct, 1, 400)), "entry resolved into the workspace"
 
         # Invalidate as write_file_tool does; the entry must be gone.
         from tools.file_tools_read_tracking import _invalidate_dedup_for_path
         _invalidate_dedup_for_path("data.txt", task_id)
-        remaining = [k[0] for k in _read_tracker.get(task_id, {}).get("dedup", {})]
-        assert correct not in remaining, remaining
+        assert not store.is_served(task_key, "read_file", (correct, 1, 400))
 
         _read_tracker.pop(task_id, None)
 

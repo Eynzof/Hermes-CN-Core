@@ -16,9 +16,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools.file_tools_read_tracking import _read_tracker, _read_tracker_lock, _task_data
+from tools.file_tools_read_tracking import _read_tracker, _read_tracker_lock
 from tools.skills_tool import _skill_view_with_bump
-from tools.skills_tool_dedup import _skill_view_tracker, reset_skill_view_dedup
+from tools.result_dedup import (
+    DedupEntry, dedup_task_key, get_result_dedup_store, reset_all_result_dedup,
+)
 
 TASK = "rewrite-boundary-task"
 FILE_KEY = ("/x/big.txt", 1, 2000)
@@ -33,30 +35,31 @@ def served(tmp_path, monkeypatch):
     (skill_dir / "SKILL.md").write_text(
         "---\nname: demo-skill\ndescription: Demo.\n---\n# demo-skill\n\nDo the demo steps.\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    reset_skill_view_dedup()
+    reset_all_result_dedup()
     call = {"id": "call_skill", "type": "function",
             "function": {"name": "skill_view", "arguments": json.dumps({"name": "demo-skill"})}}
     body = _skill_view_with_bump({"name": "demo-skill"}, task_id=TASK)
     with _read_tracker_lock:
         _read_tracker.pop(TASK, None)
-        td = _task_data(TASK)
-        td["dedup"][FILE_KEY] = 1.0
-        td["dedup_generation_reads"].add(FILE_KEY)
+    get_result_dedup_store().record(dedup_task_key(TASK), DedupEntry(
+        namespace="read_file", key=FILE_KEY, digest="", tool="read_file", path="/x/big.txt",
+        meta={"version": "v1", "offset": 1, "limit": 2000, "end_line": 1, "total_lines": 1}))
     assert _dedup_state() == (True, True)
     yield [{"role": "user", "content": "load the skill"},
            {"role": "assistant", "content": "", "tool_calls": [call]},
            {"role": "tool", "tool_call_id": "call_skill", "content": body},
            {"role": "assistant", "content": "loaded"}]
-    reset_skill_view_dedup()
+    reset_all_result_dedup()
     with _read_tracker_lock:
         _read_tracker.pop(TASK, None)
 
 
 def _dedup_state():
     """(a skill_view repeat would get the stub, a read_file repeat would get the stub)."""
-    with _read_tracker_lock:
-        file_stubbed = FILE_KEY in _read_tracker.get(TASK, {}).get("dedup_generation_reads", ())
-    return ("demo-skill", "") in _skill_view_tracker.get(TASK, {}), file_stubbed
+    store = get_result_dedup_store()
+    task_key = dedup_task_key(TASK)
+    return (store.is_served(task_key, "skill_view", ("demo-skill", "")),
+            store.is_served(task_key, "read_file", FILE_KEY))
 
 
 def _run(agent, history, monkeypatch):

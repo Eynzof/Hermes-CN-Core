@@ -1,22 +1,22 @@
 """Per-task read/search bookkeeping for the file tools.
 
-Process-lifetime state behind read_file/search_files/write_file/patch.
-Per task_id ``_read_tracker``
-stores: ``last_key``/``consecutive`` (loop detection; reset by any OTHER tool
-call), ``read_history`` (diagnostics), ``dedup`` (key -> file metadata; survives context
-compression), ``dedup_generation_reads`` (keys whose full content was served since
-the last compaction boundary; cleared on compression so one recovery read returns
-full content), ``dedup_hits`` (stub-loop breaker), ``read_timestamps``
-(staleness warnings), ``read_coverage`` (per resolved path: the line ranges the
-task has paged through at one file version — contiguous pages that reach the last line
-count as a whole-file read), ``full_write_baselines`` (resolved paths whose
-whole-file content this task saw via unredacted read_file page(s) or wrote via
-write_file, or patched from a baseline it already held; required before write_file
-may overwrite an existing file), ``blind_patches`` (resolved path -> sha256 a patch
-of this task wrote without such a baseline, for the refusal wording) and
-``not_found`` (short-TTL negative cache). Every
-container is hard-capped (``_cap_read_tracker_data``) so long sessions stay small.
-"""
+  Process-lifetime state behind read_file/search_files/write_file/patch.
+  Per task_id ``_read_tracker``
+  stores: ``last_key``/``consecutive`` (loop detection; reset by any OTHER tool
+  call), ``read_history`` (diagnostics), ``read_timestamps``
+  (staleness warnings), ``read_coverage`` (per resolved path: the line ranges the
+  task has paged through at one file version — contiguous pages that reach the last line
+  count as a whole-file read), ``full_write_baselines`` (resolved paths whose
+  whole-file content this task saw via unredacted read_file page(s) or wrote via
+  write_file, or patched from a baseline it already held; required before write_file
+  may overwrite an existing file), ``blind_patches`` (resolved path -> sha256 a patch
+  of this task wrote without such a baseline, for the refusal wording) and
+  ``not_found`` (short-TTL negative cache). Every
+  container is hard-capped (``_cap_read_tracker_data``) so long sessions stay small.
+
+  Repeat-read dedup state moved to ``tools/result_dedup.py`` (P-110): ``reset_file_dedup``
+  and ``_invalidate_dedup_for_path`` still are the file-side entry points and forward to it.
+  """
 
 import contextlib
 import contextvars
@@ -75,7 +75,6 @@ _PATCH_FAILURE_PATHS_CAP = 64
 # Only the most recent reads matter for dedup, loop detection and external-edit
 # warnings; caps bound accretion regardless of session length.
 _READ_HISTORY_CAP = 500
-_DEDUP_CAP = 1000
 _READ_TIMESTAMPS_CAP = 1000
 _FULL_WRITE_BASELINES_CAP = 1000
 _NOT_FOUND_CAP = 500
@@ -87,10 +86,8 @@ def _task_data(task_id: str) -> dict:
     (search_tool / tests create partial entries). Lock must be held."""
     task_data = _read_tracker.setdefault(task_id, {
         "last_key": None, "consecutive": 0, "read_history": set()})
-    for key in ("dedup", "dedup_hits", "read_timestamps", "read_coverage", "full_write_baselines",
-                "blind_patches"):
+    for key in ("read_timestamps", "read_coverage", "full_write_baselines", "blind_patches"):
         task_data.setdefault(key, {})
-    task_data.setdefault("dedup_generation_reads", set())
     return task_data
 
 
@@ -120,9 +117,6 @@ def _cap_read_tracker_data(task_data: dict) -> None:
     # Caps are read at call time so tests can monkeypatch the module constants.
     for key, cap in (
         ("read_history", _READ_HISTORY_CAP),
-        ("dedup", _DEDUP_CAP),
-        ("dedup_hits", _DEDUP_CAP),
-        ("dedup_generation_reads", _DEDUP_CAP),
         ("read_timestamps", _READ_TIMESTAMPS_CAP),
         ("read_coverage", _READ_TIMESTAMPS_CAP),
         ("full_write_baselines", _FULL_WRITE_BASELINES_CAP),
@@ -185,43 +179,30 @@ def _record_not_found(op: str, resolved_str: str, task_id: str, error_json: str)
 # Set while an ``execute_code`` cell dispatches a tool. The cell consumes the result in code, so
 # the "you already have this" stub only breaks it (``result["content"]`` raises), and the read
 # shows the model nothing, so it must not count as content the conversation has seen.
-_programmatic_read: contextvars.ContextVar[bool] = contextvars.ContextVar("programmatic_file_read", default=False)
+_programmatic_tool_call: contextvars.ContextVar[bool] = contextvars.ContextVar("programmatic_tool_call", default=False)
 
 
 @contextlib.contextmanager
-def programmatic_file_read():
-    token = _programmatic_read.set(True)
+def programmatic_tool_call():
+    token = _programmatic_tool_call.set(True)
     try:
         yield
     finally:
-        _programmatic_read.reset(token)
+        _programmatic_tool_call.reset(token)
 
 
-def _dedup_lookup(task_id: str, dedup_key: tuple) -> tuple[dict, object, bool]:
-    """``(task_data, cached_version, stub_eligible)`` for a read. Eligible means the model was
-    already served this region since the last compaction boundary (the summary may have dropped
-    exact bytes, so the first read after one serves content); never for a programmatic read."""
-    with _read_tracker_lock:
-        task_data = _task_data(task_id)
-        return (task_data, task_data["dedup"].get(dedup_key),
-                dedup_key in task_data["dedup_generation_reads"] and not _programmatic_read.get())
+# Legacy name: the file tools' original seam (code_execution_rpc / code_kernel / older tests).
+programmatic_file_read = programmatic_tool_call
 
 
-def _note_read_served(task_data: dict, dedup_key: tuple, path: str, offset: int, limit: int) -> tuple[int, dict]:
-    """Record that a read's content was served; returns ``(consecutive count, dedup map)``. Lock
-    must be held. A programmatic read leaves the model-facing state alone: count 1 and a
-    throwaway map, so a later read by the model is never told it already has these bytes."""
-    if _programmatic_read.get():
-        return 1, {}  # the map is discarded: nothing is remembered as shown to the model
-    task_data["dedup_hits"].pop(dedup_key, None)
-    task_data["dedup_generation_reads"].add(dedup_key)
-    return _bump_consecutive(task_data, ("read", path, offset, limit)), task_data["dedup"]
+def is_programmatic_tool_call() -> bool:
+    return bool(_programmatic_tool_call.get())
 
 
 def _bump_consecutive(task_data: dict, key: tuple) -> int:
     """Update last_key/consecutive for *key* and return the new count. Lock must be held.
     A cell repeating a read or search in a loop is code, not a model stuck re-asking: count 1."""
-    if _programmatic_read.get():
+    if _programmatic_tool_call.get():
         return 1
     if task_data["last_key"] == key:
         task_data["consecutive"] += 1
@@ -232,25 +213,21 @@ def _bump_consecutive(task_data: dict, key: tuple) -> int:
 
 
 def reset_file_dedup(task_id: str | None = None):
-    """Advance the read-dedup generation after context compression (one task, or all
-    when ``task_id`` is None). The per-key ``dedup`` metadata map is PRESERVED so unchanged
-    files keep returning stubs instead of re-bloating the reclaimed context; the
-    generation-read set is cleared so the FIRST unchanged read of each key after
-    compaction returns full content the summary may have dropped. Stub-hit counters
-    are cleared so the hard block restarts fresh. write_file baselines survive
-    exactly like the dedup map does — while the file metadata still matches the
-    stamp this task recorded; byte identity is checked before overwriting. A baseline
+    """Advance the result-dedup generation after context compression (one task, or all
+    when ``task_id`` is None), then drop write_file baselines whose file changed on disk.
+
+    Entries survive in ``tools/result_dedup.py`` (unchanged files keep returning stubs);
+    the boundary only clears the generation's served set, so the FIRST unchanged read of each
+    key after compaction returns full content the summary may have dropped. A baseline
     whose file changed underneath is dropped
     (the stat runs outside the lock so a hung mount cannot stall other tasks)."""
+    from tools.result_dedup import reset_result_dedup
+    reset_result_dedup(task_id)
     with _read_tracker_lock:
         if task_id:
             targets = [_read_tracker[task_id]] if _read_tracker.get(task_id) else []
         else:
             targets = list(_read_tracker.values())
-        for task_data in targets:
-            if "dedup_hits" in task_data:
-                task_data["dedup_hits"].clear()
-            task_data.setdefault("dedup_generation_reads", set()).clear()
         candidates = [(task_data, dict(task_data.get("full_write_baselines", {})))
                       for task_data in targets]
     for task_data, baselines in candidates:
@@ -266,33 +243,31 @@ def notify_other_tool_call(task_id: str = "default"):
     """Reset the consecutive read/search counter for a task.
 
     Called by the dispatcher for every tool OTHER than read_file/search_files.
-    Also clears stub-hit counters and the not-found cache: any other tool may
-    have created a previously-missing path (or flipped its permissions).
+    Also clears the not-found cache: any other tool may have created a
+    previously-missing path (or flipped its permissions).
     """
     with _read_tracker_lock:
         task_data = _read_tracker.get(task_id)
         if task_data:
             task_data["last_key"] = None
             task_data["consecutive"] = 0
-            for key in ("dedup_hits", "not_found"):
-                if task_data.get(key):
-                    task_data[key].clear()
+            not_found = task_data.get("not_found")
+            if not_found:
+                not_found.clear()
 
 
 def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
-    """Evict every dedup entry (all offset/limit ranges) and not-found entry for *filepath*
-    after a write, so the next read returns fresh content. Acquires the lock itself."""
+    """Evict every dedup entry (all offset/limit ranges, all namespaces) and not-found entry
+    for *filepath* after a write, so the next read returns fresh content. Acquires the lock itself."""
     resolved = _resolved_or_none(filepath, task_id)
     if resolved is None:
         return
+    from tools.result_dedup import invalidate_result_dedup_path
+    invalidate_result_dedup_path(task_id, resolved)
     with _read_tracker_lock:
         task_data = _read_tracker.get(task_id)
         if task_data is None:
             return
-        dedup = task_data.get("dedup")
-        if dedup:
-            for k in [k for k in dedup if k[0] == resolved]:
-                del dedup[k]
         _pop_not_found("read", resolved, task_id)
         _pop_not_found("search", resolved, task_id)
 

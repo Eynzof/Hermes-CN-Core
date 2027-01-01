@@ -3328,22 +3328,20 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
 
 
 def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
-    """Advance the file-read and skill_view repeat-read dedup to a fresh generation after a boundary.
-    The mtime map is kept: the first read of each unchanged key returns full content compaction may have
-    omitted; later reads return stubs, and stub-hit counters restart at the same boundary (#84857).
-    The computer_use screenshot dedup is session-keyed and forgets its last frame for the same reason.
+    """Advance the result-dedup generation after a boundary (file reads, skill_view, every other
+    builtin tool in the unified store). Entries are kept: the first repeat of each unchanged key
+    returns full content compaction may have omitted; later repeats return stubs (#84857).
+    The computer_use screenshot dedup stays separate and is session-keyed (it forgets its last
+    frame for the same reason).
     """
     with contextlib.suppress(Exception):
         from tools.file_tools_read_tracking import reset_file_dedup
+        # reset_file_dedup advances the unified result-dedup store (every namespace).
         reset_file_dedup(task_id)
     if session_id:
         with contextlib.suppress(Exception):
             from tools.computer_use.tool import reset_screenshot_dedup
             reset_screenshot_dedup(session_id)
-    with contextlib.suppress(Exception):
-        from tools.skills_tool import reset_skill_view_dedup
-        reset_skill_view_dedup(task_id)
-
 
 def _finish_compaction_boundary(
     agent: Any, compressed: list, *, new_system_prompt: str, old_session_id: Optional[str], in_place: bool,

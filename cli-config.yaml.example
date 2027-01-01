@@ -687,6 +687,27 @@ convergence_gate:
   hard_gate: false
 
 # =============================================================================
+# Result Dedup (cross-turn duplicate tool-result pointers)
+# =============================================================================
+# When a builtin tool result is already in the conversation context — the same
+# read_file range (or a wider range covering it), a repeat skill_view, the same
+# vision/video analysis, an identical search_files/skills_list/session_search/
+# todo_list/kanban/web_* result — the repeat returns a short JSON stub pointing
+# at the earlier result (seq, tool, lines, chars) instead of the body again. A
+# hit is always a stub, never a refusal. Context compression / prune re-arms the
+# first full read; a file edit invalidates its entries; web results expire with
+# the TTL. min_tokens is the global floor for fingerprint tools (todo_list reads
+# use 500); tools maps a tool name to {enabled, min_tokens, ttl_minutes}.
+result_dedup:
+  enabled: true
+  min_tokens: 120
+  # null = follow web.cache_ttl_minutes (default 20)
+  web_ttl_minutes: null
+  vision_ttl_minutes: 30
+  cross_tool: true
+  tools: {}
+
+# =============================================================================
 # Tool Loop Guardrails
 # =============================================================================
 # Soft warnings are enabled by default. They append guidance to repeated failed

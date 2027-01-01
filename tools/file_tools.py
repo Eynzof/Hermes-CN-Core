@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """File Tools Module - LLM agent file manipulation tools.
 
-Companions: ``file_tools_paths`` (task-aware resolution), ``file_tools_write_guards``
-(write-side guards), ``file_tools_read_tracking`` (per-task dedup / loop-detection /
-staleness state).
+  Companions: ``file_tools_paths`` (task-aware resolution), ``file_tools_write_guards``
+  (write-side guards), ``file_tools_read_tracking`` (per-task loop-detection / staleness
+  state; repeat-read dedup lives in ``tools/result_dedup.py``).
 """
 
 import base64
@@ -22,7 +22,6 @@ from pathlib import Path, PurePosixPath
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
 from agent.tool_result_classification import GUARDRAIL_REFUSAL_KEY
 from tools.binary_extensions import has_binary_extension
-from tools.skill_provenance import is_background_review
 from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
 from tools.file_operations_common import (
@@ -34,16 +33,20 @@ from tools.file_tools_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
 from tools.file_tools_write_guards import (
-    _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
+    _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
-    _check_not_found_cache, _dedup_lookup, _known_full_content_sha256,
+    _check_not_found_cache, _known_full_content_sha256,
     _file_metadata, _file_version, _on_host,
-    _mark_full_write_baseline, _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
+    _mark_full_write_baseline, _mark_verification_stale, _note_read_coverage, _patch_failure_lock,
     _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
-    _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp)
+    _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp,
+    is_programmatic_tool_call)
+from tools.result_dedup import invalidate_result_dedup_key
+from tools.result_dedup_policies import (
+    read_file_content_digest, read_file_dedup_hit, read_file_dedup_record)
 
 logger = logging.getLogger(__name__)
 
@@ -504,43 +507,11 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     return json.dumps(result_dict, ensure_ascii=False)
 
 
-def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
-    """Return the "unchanged" stub for a repeated identical read, escalating to a
-    hard BLOCK after 2 stubs so weak tool-followers don't loop forever."""
-    with _read_tracker_lock:
-        hits = task_data["dedup_hits"].get(dedup_key, 0) + 1
-        task_data["dedup_hits"][dedup_key] = hits
-        _cap_read_tracker_data(task_data)
-
-    if hits >= 2:
-        return tool_error(
-            f"BLOCKED: You have called read_file on this "
-            f"exact region {hits + 1} times and the file "
-            "has NOT changed. STOP calling read_file for "
-            "this path — the content from your earlier "
-            "read_file result in this conversation is "
-            "still current. Proceed with your task using "
-            "the information you already have.",
-            path=path,
-            already_read=hits + 1,
-            # A REFUSAL the harness chose, not a failure the tool hit: without the
-            # marker the failure classifiers count the block and a repeated read
-            # escalates to `repeated_exact_failure_block` over calls that never failed.
-            **{GUARDRAIL_REFUSAL_KEY: True})
-
-    return orjson.dumps({
-        "status": "unchanged",
-        "message": _READ_DEDUP_STATUS_MESSAGE,
-        "path": path,
-        "dedup": True,
-        "content_returned": False,
-    }).decode('utf-8')
-
-
 def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_str: str,
                             offset: int, limit: int, dedup_key: tuple, *, partial: bool,
                             redacted: bool = False, end_line: int | None = None,
-                            total_lines=None, version_before=None, snapshot=None) -> int:
+                            total_lines=None, version_before=None, snapshot=None,
+                            content: str | None = None) -> int:
     """Bookkeeping after a real (non-stub) read; returns the consecutive-read count.
 
     Per-task tracker under the lock (stub counter, history, consecutive count,
@@ -557,7 +528,7 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     stable = version is not None and version[:-1] == version_before == _file_metadata(resolved_str)
     complete = False
     with _read_tracker_lock:
-        count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit)
+        count = _bump_consecutive(task_data, ("read", path, offset, limit))
         task_data["read_history"].add((path, offset, limit))
         try:
             if _on_host(resolved_str):
@@ -567,7 +538,6 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
             pass
         baselines = task_data["full_write_baselines"]
         if stable and version is not None and count < 4:
-            dedup[dedup_key] = version_before
             # A narrower view does not undo knowledge of these same bytes. Do
             # not revive a baseline after a partial read of a different version.
             complete = baselines.get(resolved_str) == version
@@ -582,10 +552,19 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
                 task_data.setdefault("blind_patches", {}).pop(resolved_str, None)
         if not complete:
             baselines.pop(resolved_str, None)
-        if not stable or count >= 4:
-            task_data["dedup"].pop(dedup_key, None)
-            task_data["dedup_generation_reads"].discard(dedup_key)
         _cap_read_tracker_data(task_data)
+
+        # Repeat-read dedup lives in tools/result_dedup.py: record the served region when the
+        # snapshot was stable, drop a stale entry otherwise (programmatic reads touch neither).
+        if not is_programmatic_tool_call():
+            if stable and version is not None and count < 4:
+                read_file_dedup_record(
+                    task_id, resolved=resolved_str, offset=offset, limit=limit, version=version_before,
+                    path=path, end_line=end_line if isinstance(end_line, int) else offset,
+                    total_lines=total_lines, chars=len(content or ""),
+                    content_digest=read_file_content_digest(content))
+            elif not stable or count >= 4:
+                invalidate_result_dedup_key(task_id, "read_file", dedup_key)
 
     try:
         file_state.record_read(task_id, resolved_str, partial=not complete)
@@ -699,17 +678,17 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if cached_not_found is not None:
             return cached_not_found
 
-        # Dedup: identical (path, offset, limit) on an unchanged file returns a
-        # lightweight stub instead of re-sending the content.
+        # Dedup (unified store, tools/result_dedup.py): a served region — or a wider served
+        # range covering it — on an unchanged file returns a lightweight stub instead of
+        # re-sending the content. Bypassed for the review fork (its read-before-write guard
+        # needs a real read, #95976) and execute_code cells (programmatic reads).
         dedup_key = (resolved_str, offset, limit)
-        task_data, cached_version, content_served_in_generation = _dedup_lookup(task_id, dedup_key)
-        # Same rule as skill_view: the review fork shares the parent's task_id and its
-        # read-before-write guard needs a real read, which the stub path never records (#95976).
         file_ops = _get_file_ops(task_id)
         version_before = _file_metadata(resolved_str) if _file_ops_uses_host_paths(file_ops) else None
-        if (cached_version is not None and not is_background_review()
-                and version_before == cached_version and content_served_in_generation):
-            return _dedup_stub_or_block(task_data, dedup_key, path)
+        dedup_stub = read_file_dedup_hit(
+            task_id, resolved=resolved_str, offset=offset, limit=limit, version=version_before, path=path)
+        if dedup_stub is not None:
+            return dedup_stub
 
         result = file_ops.read_file(resolved_str if _file_ops_uses_host_paths(file_ops) else path, offset, limit)
         result_dict = result.to_dict()
@@ -763,12 +742,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
         _note_wide_read_hint(result_dict, len(result.content or ""), offset, end_line)
+        with _read_tracker_lock:
+            task_data = _task_data(task_id)
         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
                                         end_line=end_line, total_lines=total_lines,
                                         version_before=version_before,
-                                        snapshot=getattr(result, "_snapshot", None))
+                                        snapshot=getattr(result, "_snapshot", None),
+                                        content=result.content)
         if count >= 4:
             return tool_error(
                 f"BLOCKED: You have read this exact file region {count} times in a row. "

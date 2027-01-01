@@ -742,4 +742,8 @@ def _looks_like_read_file_line_numbered_content(content: str) -> bool:
 
 def _is_internal_file_tool_content(content: str) -> bool:
     """Return True when content is file-tool display text, not intended file bytes."""
-    return _is_internal_file_status_text(content) or _looks_like_read_file_line_numbered_content(content)
+    if _is_internal_file_status_text(content) or _looks_like_read_file_line_numbered_content(content):
+        return True
+    # A dedup stub JSON (read_file coverage pointer, unified stub shape) is display text too.
+    from tools.result_dedup import is_dedup_stub
+    return is_dedup_stub(content)

@@ -164,7 +164,7 @@ class FileStateRegistryUnitTests(unittest.TestCase):
 
         from tools import file_tools_read_tracking as rt
 
-        rt._read_tracker[task_id] = {"dedup": {}}
+        rt._read_tracker[task_id] = {"last_key": None, "consecutive": 0, "read_history": set()}
         rt._patch_failure_tracker[task_id] = {p: 2}
 
         clear_file_ops_cache(task_id)

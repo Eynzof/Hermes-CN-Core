@@ -785,6 +785,10 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
     with suppress(Exception):
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
+    # Repeat skills_list results are stale after any skill mutation; drop the namespace.
+    with suppress(Exception):
+        from tools.result_dedup import invalidate_result_dedup_namespace
+        invalidate_result_dedup_namespace(task_id, "skills_list")
     # Curator telemetry: only the background review fork marks a skill agent-created
     # (foreground creates belong to the user). A recoverable curator archive keeps its
     # record as STATE_ARCHIVED (`hermes curator status`/`restore`); only a hard delete forgets.

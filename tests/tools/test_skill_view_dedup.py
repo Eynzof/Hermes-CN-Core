@@ -6,10 +6,8 @@ import time
 
 import pytest
 
-from tools.skills_tool import (
-    _skill_view_with_bump,
-    reset_skill_view_dedup,
-)
+from tools.result_dedup import reset_all_result_dedup, reset_result_dedup
+from tools.skills_tool import _skill_view_with_bump
 
 _SETTLED_NS = time.time_ns() - 3600 * 1_000_000_000
 
@@ -33,7 +31,7 @@ def skills_home(tmp_path, monkeypatch):
     refs.mkdir()
     (refs / "guide.md").write_text("# Guide\n\nDetailed reference content here.\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    reset_skill_view_dedup()
+    reset_all_result_dedup()
     from tools.skill_manager_guards import _reset_background_review_read_marks
     _reset_background_review_read_marks()
     return home
@@ -83,7 +81,7 @@ class TestSkillViewDedup:
 
     def test_reset_returns_full_content(self, skills_home):
         _view("demo-dedup-skill")
-        reset_skill_view_dedup("t-svd")
+        reset_result_dedup("t-svd")
         r2 = _view("demo-dedup-skill")
         assert "Step one" in r2.get("content", "")
 

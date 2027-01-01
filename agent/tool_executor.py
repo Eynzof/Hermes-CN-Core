@@ -72,6 +72,11 @@ from tools.tool_result_storage import (
 )
 from tools.budget_config import BudgetConfig
 from hermes_cli.observability.shared_metrics_efficiency import note_tool_result, record_tool_batch
+from agent.tool_executor_result_dedup import (
+    apply_result_dedup,
+    finish_result_dedup,
+    record_persisted_path_for_stub as _record_persisted_path_for_stub,
+)
 
 # A tool result this large (raw stdout, file dumps) is the biggest allocation a turn ever drops.
 # The commit only flags it: the string is still referenced by the publish frames here, so the
@@ -104,20 +109,6 @@ def _dedup_reminder(agent: Any, tool_name: str, args: Any) -> str:
 
 def _tc_name(tool_call: Any) -> str:
     return getattr(getattr(tool_call, "function", None), "name", "") or "tool"
-
-
-def _record_persisted_path_for_stub(agent, tool_call_id: str, function_result) -> None:
-    """Record the spillover file path so a later result-reference stub can't dangle (best-effort)."""
-    try:
-        candidates = [function_result] if isinstance(function_result, str) else [
-            function_result.get("text_summary"),
-            *(p.get("text") for p in function_result.get("content") or [] if isinstance(p, dict)),
-        ] if _is_multimodal_tool_result(function_result) else []
-        path = next((p for p in map(extract_persisted_path, candidates) if p), None)
-        if path:
-            agent._tool_guardrails.record_persisted_result(tool_call_id, path)
-    except Exception as exc:
-        logger.debug("persisted-path record for result stub failed: %s", exc)
 
 
 def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effective_task_id: str) -> None:
@@ -1080,6 +1071,9 @@ def _commit_tool_result(
             _log_result = verbose_text(function_result)
             logging.debug("Tool result (%d chars): %s", len(_log_result), _log_result)
 
+    function_result, _dedup_plan = apply_result_dedup(
+        function_name, function_args, effective_task_id, function_result, budget, blocked, is_error)
+
     agent._current_tool = None
     _status_suffix = " (error)" if is_error else ""
     agent._touch_activity(f"tool completed: {function_name} ({tool_duration:.1f}s){_status_suffix}")
@@ -1097,6 +1091,7 @@ def _commit_tool_result(
             env=get_active_env(effective_task_id),
             config=budget,
         )
+    finish_result_dedup(_dedup_plan, persisted_result)
     _record_persisted_path_for_stub(agent, tool_call_id, persisted_result)
     note_tool_result(agent, function_name, tool_call_id, function_result, persisted_result)
 

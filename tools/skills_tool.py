@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Skills Tool — list and view skill documents (progressive disclosure). A skill is a directory
 holding SKILL.md (YAML frontmatter + instructions) plus optional references/, templates/, assets/,
-scripts/. `skills_list` returns name/description only; `skill_view` returns full content and
-linked files. Sibling modules (skills_tool_setup / _plugin / _dedup) re-export here."""
+  scripts/. `skills_list` returns name/description only; `skill_view` returns full content and
+  linked files. Sibling modules (skills_tool_setup / _plugin) re-export here; repeat-view
+  dedup lives in tools/result_dedup_policies.py."""
 
 import contextvars
 import json
@@ -25,7 +26,7 @@ from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
     _mark_background_review_read, _preprocess_skill, _read_skill_text, _safe_frontmatter,
     _serve_plugin_skill, _serve_skill_file, _truncate_description)
-from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
+from tools.result_dedup_policies import dedup_skill_view_result
 from tools.skill_provenance import is_background_review
 
 logger = logging.getLogger(__name__)
@@ -802,7 +803,7 @@ def _skill_view_with_bump(args, **kw):
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
-            if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
+            if (stub := dedup_skill_view_result(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
                 from tools.skill_usage import bump_use, bump_view

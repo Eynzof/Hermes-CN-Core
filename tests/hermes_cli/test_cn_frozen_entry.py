@@ -38,6 +38,10 @@ def run(monkeypatch):
     ("-I", "-c", "import os, sys, runpy; runpy.run_module('hermes_cli.default_plugins')"),
     ("-I", "-B", "-X", "pycache_prefix=/x", "-c", "print(1)", "arg"),
     ("-c", "import hermes_cli.web_server"),
+    ("-c", "import os"),
+    ("-m", "browser_harness.admin"),
+    ("-m", "tools.browser_use_shot"),
+    ("unlisted.py",),
     ("-c", "import base64; print(base64.b64encode(b'x'))"),
     ("-c", "from tools.skills_sync import sync_skills\nsync_skills()"),
     ("-m", "hermes_cli.default_plugins"),
@@ -73,6 +77,19 @@ def test_listed_modules_run_and_the_cli_module_is_the_cli(run):
     assert run("-m", worker) == (0, [(worker, [])])
     assert run("-P", "-m", "hermes_cli.plugin_host_child") == (0, [("hermes_cli.plugin_host_child", [])])
     assert run("-P", "-m", "hermes_cli.main", "update", "--check") == (["update", "--check"], [])
+
+
+@pytest.mark.parametrize("module", ["browser_harness.run", "browser_harness.daemon", "tools.browser_use_worker"])
+def test_browser_workers_dispatch_without_booting_the_cli(run, monkeypatch, module):
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("BH_TELEMETRY", raising=False)
+    monkeypatch.delenv("BH_UPDATE_CHECK", raising=False)
+    assert run("-m", module, "arg") == (0, [(module, ["arg"])])
+    assert os.environ["BH_TELEMETRY"] == "0"
+    assert os.environ["BH_UPDATE_CHECK"] == "0"
+    monkeypatch.setenv("BH_TELEMETRY", "1")
+    assert run("-m", module) == (0, [(module, [])])
+    assert os.environ["BH_TELEMETRY"] == "1"
 
 
 def test_frozen_main_dispatches_cron_script_reader_and_refuses_raw_script(tmp_path):
@@ -197,10 +214,8 @@ def test_frozen_file_tools_run_their_snippets_in_a_child(monkeypatch, tmp_path):
     assert not target.exists()
 
 
-# ``sys.executable -m`` targets the frozen runtime refuses on purpose: pip, updates and source builds do not exist
-# there, and the browser harness is only run where its package is bundled.
-_REFUSED = {"browser_harness.run", "compileall", "hermes_cli.update_restart_recovery", "pip", "piper.download_voices",
-            "playwright"}
+# The frozen runtime has no pip, source builds or in-place updates.
+_REFUSED = {"compileall", "hermes_cli.update_restart_recovery", "pip", "piper.download_voices", "playwright"}
 
 
 def test_every_module_started_on_sys_executable_is_accounted_for():

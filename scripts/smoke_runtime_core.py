@@ -5,9 +5,16 @@ repositories in such folders, so a runtime that passed every other check could n
 
 Run from a source checkout: ``HERMES_HOME=<empty dir> <runtime> __run-script scripts/smoke_runtime_core.py``.
 """
+import importlib.metadata
 import importlib.util
 import inspect
+import json
+import os
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +49,80 @@ def present(module):
         return False
 
 
+# [CN-fork] P-240: 0.1.13 ignores daemon --help and requires a healthy daemon even for
+# print(). Serve only the CDP handshake on loopback and exercise the actual frozen IPC.
+def _serve_cdp(ws):
+    page = {"targetId": "smoke", "type": "page", "url": "about:blank"}
+    replies = {"Target.getTargets": {"targetInfos": [page]}, "Target.attachToTarget": {"sessionId": "test"}}
+    for frame in ws:
+        request = json.loads(frame)
+        ws.send(json.dumps({"id": request["id"], "result": replies.get(request["method"], {})}))
+
+
+def _check_browser_workers(home, url):
+    from hermes_cli._subprocess_compat import windows_hide_flags
+    from tools.browser_use_cli import browser_exec_available
+    from tools.browser_use_shot import harness_command
+
+    assert browser_exec_available() is True
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BU_", "BH_", "BROWSER_HARNESS_"))}
+    env.update(BH_HOME=home, BH_RUNTIME_DIR=home, BH_REQUIRE_EXISTING_DAEMON="1", BH_RECORD="0",
+               BU_CDP_WS=url, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+
+    def run(cmd, code="", expected=0):
+        result = subprocess.run(cmd, env=env, cwd=home, input=code, capture_output=True, creationflags=windows_hide_flags(),
+                                encoding="utf-8", errors="replace", timeout=45, check=False)
+        assert result.returncode == expected, (cmd, result.returncode, result.stdout, result.stderr)
+        if expected:
+            assert "refused to run" in result.stderr, result
+        return result.stdout.strip()
+
+    cli = [sys.executable, "-m", "browser_harness.run"]
+    worker = harness_command(cli, activate="never")
+    version = importlib.metadata.version("browser-harness")
+    assert run([*cli, "--version"]) == version
+    assert run([*worker, "--version"]) == version
+    run([sys.executable, "-c", "import os"], expected=2)
+    run([sys.executable, "-m", "pip"], expected=2)
+
+    endpoint = Path(home) / ("bu.port" if os.name == "nt" else "bu.sock")
+    with subprocess.Popen([sys.executable, "-m", "browser_harness.daemon"], env=env,
+                          cwd=home, stdin=subprocess.DEVNULL, creationflags=windows_hide_flags()) as daemon:
+        try:
+            deadline = time.monotonic() + 45
+            while not endpoint.exists():
+                if daemon.poll() is not None or time.monotonic() >= deadline:
+                    log = Path(home) / "tmp" / "bu-default.log"
+                    detail = log.read_text(encoding="utf-8-sig", errors="replace") if log.exists() else ""
+                    raise RuntimeError(f"daemon did not start (exit {daemon.poll()}): {detail}")
+                time.sleep(0.05)
+            output = run(worker, """\
+from browser_harness import helpers, telemetry
+from fetch_use import fetch_sync
+from PIL import Image
+assert not telemetry.is_enabled()
+assert helpers.capture_screenshot.__module__ == 'tools.browser_use_shot'
+assert callable(capture_screenshot) and callable(inspect_compact) and callable(by_role)
+print(cdp('Target.getTargets')['targetInfos'][0]['targetId'])
+# The smoke process owns and reaps this daemon. --reload would wait on its unreaped PID.
+assert helpers._send({'meta': 'shutdown'})['ok']
+""")
+            assert output == "smoke", output
+            assert daemon.wait(timeout=15) == 0 and not endpoint.exists()
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+    print(f"Frozen browser_exec OK: browser-harness {version}, helpers, CDP, daemon shutdown and refusals")
+
+
 if getattr(sys, "frozen", False):
     sys.path[:] = [entry for entry in sys.path if Path(entry or ".").resolve() not in (ROOT, ROOT / "scripts")]
+    from hermes_constants import socket_safe_tmpdir
+    from websockets.sync.server import serve
+
+    with tempfile.TemporaryDirectory(dir=socket_safe_tmpdir()) as home, serve(_serve_cdp, "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _check_browser_workers(home, f"ws://127.0.0.1:{server.socket.getsockname()[1]}")
 modules = list(source_modules())
 missing = [module for module in modules if not present(module)]
 assert not missing, f"{len(missing)} first-party modules are not in the runtime: {missing}"

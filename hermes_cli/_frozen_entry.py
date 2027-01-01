@@ -16,7 +16,10 @@ import re
 import sys
 
 # Modules Hermes starts as ``-m <module>``. Each one boots its own dependencies.
+# [CN-fork] P-240: the harness starts its own daemon and re-enters run for video review.
+_BROWSER_WORKERS = frozenset({"browser_harness.run", "browser_harness.daemon", "tools.browser_use_worker"})
 WORKER_MODULES = frozenset({
+    *_BROWSER_WORKERS,
     "agent.managed_worker",
     "bots.dm_delivery",
     "cron.scheduler",
@@ -45,7 +48,7 @@ _FIRST_PARTY = frozenset({
 })
 # Other tools' modules started with a bare ``-m``; no model has such a name.
 _TOOL_MODULES = frozenset({
-    "browser_harness.run", "ensurepip", "pip", "piper.download_voices", "playwright", "uv", "venv", "zipfile",
+    "ensurepip", "pip", "piper.download_voices", "playwright", "uv", "venv", "zipfile",
 })
 _CODE = re.compile(r"(import|from) [^;]*;|import \w+\.\w|from [\w.]+ import ")
 _MULTIPROCESSING = ("from multiprocessing.", "import sys; from multiprocessing.")
@@ -58,7 +61,9 @@ def _refuse(what: str) -> None:
 
 def _is_code(text: str) -> bool:
     """Whether the value of ``-c`` is Python source rather than the session name ``hermes -c <name>`` takes."""
-    return "\n" in text or _CODE.match(text) is not None
+    # A bare stdlib import is code too, while "import notes" can name a session.
+    return ("\n" in text or _CODE.match(text) is not None
+            or text.startswith("import ") and text[7:].strip() in sys.stdlib_module_names)
 
 
 def _is_scratch_trampoline(text: str) -> bool:
@@ -98,10 +103,15 @@ def dispatch() -> None:
         sys.argv[1:] = rest[2:]
     elif head == "-m" and value in WORKER_MODULES:
         import runpy
+        if value in _BROWSER_WORKERS:
+            # The detached telemetry sender uses -c. The bundled package updates only with Hermes.
+            os.environ.setdefault("BH_TELEMETRY", "0")
+            os.environ.setdefault("BH_UPDATE_CHECK", "0")
         sys.argv = [value, *rest[2:]]
         runpy.run_module(value, run_name="__main__", alter_sys=True)
         raise SystemExit(0)
-    elif head == "-m" and (as_interpreter or value in _TOOL_MODULES or value.partition(".")[0] in _FIRST_PARTY and "." in value):
+    elif head == "-m" and (as_interpreter or value in _TOOL_MODULES or value.partition(".")[0] == "browser_harness"
+                          or value.partition(".")[0] in _FIRST_PARTY and "." in value):
         _refuse(f"module {value!r}")
     elif head == "-c" and value.startswith(_MULTIPROCESSING):
         _multiprocessing_child()

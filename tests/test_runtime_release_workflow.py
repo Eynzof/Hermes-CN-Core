@@ -358,14 +358,18 @@ def test_runtime_workflow_freezes_anthropic_sdk_for_minimax_cn():
     assert "anthropic" in _frozen_verify_packages()
 
 
+def _pyinstaller_options():
+    build = _workflow_step_script("build", "Build self-contained executable")
+    command = build.split("pyinstaller --noconfirm", 1)[1].replace("\\\n", "").splitlines()[0]
+    argv = shlex.split(command)
+    return set(pairwise(argv))
+
+
 def test_runtime_socks_backends_and_offline_smoke(monkeypatch):
     """The same offline gate must run in the build env and inside the shipped executable."""
     import runpy
 
-    build = _workflow_step_script("build", "Build self-contained executable")
-    command = build.split("pyinstaller --noconfirm", 1)[1].replace("\\\n", "").splitlines()[0]
-    argv = shlex.split(command)
-    options = set(pairwise(argv))
+    options = _pyinstaller_options()
     assert ("--collect-submodules", "socksio") in options
     for module in ("socks", "urllib3.contrib.socks"):
         assert ("--hidden-import", module) in options
@@ -918,6 +922,113 @@ def test_runtime_workflow_freezes_telegram_sdk_and_webhooks():
         assert pkg in verified, f"frozen-output verify list does not assert {pkg} dist-info"
     assert "__run-script scripts/smoke_runtime_core.py" in workflow
     assert "__run-script scripts/smoke_runtime_bundled_plugins.py" in workflow
+
+
+def test_frozen_runtime_excludes_gpl_codec_wheels():
+    options = _pyinstaller_options()
+    for name in ("pillow_heif", "_pillow_heif", "av"):
+        assert ("--exclude-module", name) in options
+        assert ("--collect-all", name) not in options
+
+
+def test_frozen_runtime_ships_replaceable_telegram_and_licenses():
+    import runpy
+
+    options = _pyinstaller_options()
+    hooks = "scripts/pyinstaller_hooks"
+    assert ("--additional-hooks-dir", hooks) in options
+    assert ("--runtime-hook", f"{hooks}/runtime-components.py") in options
+    assert ("--collect-submodules", "telegram") in options
+    assert ("--copy-metadata", "python-telegram-bot") in options
+    assert runpy.run_path(str(_repo_root() / hooks / "hook-telegram.py"))["module_collection_mode"] == "py"
+    assert ("--add-data", "packaging/python-telegram-bot:legal/python-telegram-bot") in options
+    folder = _repo_root() / "packaging/python-telegram-bot"
+    readme = (folder / "README.zh-CN.md").read_text(encoding="utf-8")
+    assert "<HERMES_HOME>/overrides/python/telegram/" in readme
+    assert "hermes doctor" in readme
+    assert (folder / "GPL-3.0.txt").read_bytes() == (_repo_root() / "packaging/edge-tts/GPL-3.0.txt").read_bytes()
+    # GNU's complete lgpl-3.0.txt, normalized to LF even on a CRLF checkout.
+    lgpl = (folder / "LGPL-3.0.txt").read_text(encoding="utf-8").encode()
+    assert hashlib.sha256(lgpl).hexdigest() == "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+
+
+def test_frozen_runtime_discloses_dashboard_and_bundled_components():
+    assert ("--add-data", "packaging/THIRD_PARTY_NOTICES.md:legal") in _pyinstaller_options()
+    notice = (_repo_root() / "packaging/THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    for term in ("gsap", "3.15.0", "Webflow", "non-OSI", "https://gsap.com/standard-license/",
+                 "hermes_cli/web_dist", "@nous-research/ui", "python-telegram-bot", "edge-tts", "node/LICENSE", "ripgrep"):
+        assert term in notice
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+def test_frozen_license_gate_rejects_missing_files_and_banned_wheel_payloads(tmp_path):
+    script = _workflow_step_script("build", "Verify frozen runtime licenses and exclusions")
+    script = script.replace("${{ matrix.platform }}", "linux").replace("${{ matrix.arch }}", "x64")
+    root = tmp_path / "dist/hermes-agent-cn-runtime-linux-x64"
+    internal = root / "_internal"
+    required = [
+        internal / "telegram/__init__.py",
+        internal / "legal/THIRD_PARTY_NOTICES.md",
+        *(internal / "legal/python-telegram-bot" / name for name in ("README.zh-CN.md", "LGPL-3.0.txt", "GPL-3.0.txt")),
+    ]
+    for path in required:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("present", encoding="utf-8")
+
+    def verify():
+        command = ["bash", "-e", "-o", "pipefail", "-c", script]
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    result = verify()
+    assert result.returncode == 0, result.stdout + result.stderr
+    for path in required:
+        path.unlink()
+        assert verify().returncode != 0, path
+        path.write_text("present", encoding="utf-8")
+    for name in ("libX265.217.dylib", "LIBx264.DLL", "_PILLOW_heif.pyd", "libHEIF.so"):
+        path = internal / "telegram" / name
+        path.touch()
+        assert verify().returncode != 0, name
+        path.unlink()
+    (root / "bundled-Pillow-Heif-1.8.1.dist-info").mkdir()
+    assert verify().returncode != 0
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("platform,pkg", [("linux", "linux-x64"), ("win32", "win-x64")])
+def test_stage_bundled_node_requires_license_on_every_platform(tmp_path, platform, pkg):
+    script = _workflow_step_script("build", "Stage bundled Node runtime + TUI into payload")
+    script = script.replace("${{ matrix.platform }}", platform).replace("${{ matrix.arch }}", "x64")
+    # Stand in for archive downloads and extraction. Exercise the actual copy and guard.
+    script = "NODE_RUNTIME_VERSION=1\ncurl() { :; }\ntar() { :; }\npython() { :; }\n" + script
+    src = tmp_path / f"node-v1-{pkg}"
+    (src / "bin").mkdir(parents=True)
+    (src / "lib").mkdir()
+    (tmp_path / "ui-tui/dist/scripts").mkdir(parents=True)
+    (tmp_path / "ui-tui/dist/entry.js").touch()
+    command = ["bash", "-e", "-o", "pipefail", "-c", script]
+    assert subprocess.run(command, cwd=tmp_path, capture_output=True, check=False).returncode != 0
+    (src / "LICENSE").write_text("node terms", encoding="utf-8")
+    subprocess.run(command, cwd=tmp_path, capture_output=True, check=True)
+    dest = tmp_path / f"dist/hermes-agent-cn-runtime-{platform}-x64/node"
+    assert (dest / "LICENSE").read_text(encoding="utf-8") == "node terms"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("platform,library", [("darwin", "renamed.dylib"), ("linux", "renamed.so.1")])
+def test_frozen_gate_detects_codec_links_even_when_file_is_absent(tmp_path, platform, library):
+    script = _workflow_step_script("build", "Verify frozen runtime licenses and exclusions")
+    script = script.replace("${{ matrix.platform }}", platform).replace("${{ matrix.arch }}", "x64")
+    internal = tmp_path / f"dist/hermes-agent-cn-runtime-{platform}-x64/_internal"
+    (internal / "telegram").mkdir(parents=True)
+    (internal / "telegram/__init__.py").touch()
+    shutil.copytree(_repo_root() / "packaging", internal / "legal")
+    (internal / library).touch()
+    inspector = 'otool() { test "$1" = -L && echo "$LINKS"; }\nldd() { echo "$LINKS"; }\n'
+    command = ["bash", "-e", "-o", "pipefail", "-c", inspector + script]
+    for links in ("libc.so", "libX264.so => not found", "@loader_path/libx265.dylib"):
+        result = subprocess.run(command, cwd=tmp_path, env={**os.environ, "LINKS": links}, capture_output=True, check=False)
+        assert (result.returncode == 0) == (links == "libc.so"), result.stderr
 
 
 def test_runtime_workflow_stages_optional_skills_into_frozen_payload():

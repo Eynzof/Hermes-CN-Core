@@ -2,8 +2,9 @@
 import sys
 
 from tools.frozen_hindsight import activate
-from tools.frozen_speech import load_override
+from tools.frozen_speech import COMPONENTS, load_override
 
 sys.dont_write_bytecode = True
-load_override()
+for package in COMPONENTS:
+    load_override(package)
 activate()

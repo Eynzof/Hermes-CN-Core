@@ -111,13 +111,14 @@ def _check_api_connectivity(should_fix: bool, f: Finding) -> None:
 
 @doctor_check(on_error="")
 def _check_frozen_speech(should_fix: bool, f: Finding) -> None:
-    """CN fork: where the frozen Desktop runtime's replaceable Edge TTS component is loaded from."""
+    """CN fork: report the source of each replaceable Desktop component."""
     if not getattr(sys, "frozen", False):
         return
     from hermes_cli.doctor_report import check_ok
-    from tools.frozen_speech import provider_location
+    from tools.frozen_speech import COMPONENTS, provider_location
     _section("Desktop Runtime Components")
-    check_ok(f"Edge 朗读：{provider_location()}")
+    for package, label in COMPONENTS.items():
+        check_ok(f"{label}：{provider_location(package)}")
 
 
 @doctor_check(on_error="")

@@ -955,8 +955,11 @@ def test_frozen_runtime_ships_replaceable_telegram_and_licenses():
 def test_frozen_runtime_discloses_dashboard_and_bundled_components():
     assert ("--add-data", "packaging/THIRD_PARTY_NOTICES.md:legal") in _pyinstaller_options()
     notice = (_repo_root() / "packaging/THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-    for term in ("gsap", "3.15.0", "Webflow", "non-OSI", "https://gsap.com/standard-license/",
-                 "hermes_cli/web_dist", "@nous-research/ui", "python-telegram-bot", "edge-tts", "node/LICENSE", "ripgrep"):
+    dashboard = next(paragraph for paragraph in notice.split("\n\n") if "`gsap`" in paragraph)
+    for term in ("3.15.0", "Webflow", "GSAP Standard", "non-OSI", "https://gsap.com/standard-license/",
+                 "hermes_cli/web_dist", "@nous-research/ui", "可选同级依赖", "构建", "未使用"):
+        assert term in dashboard
+    for term in ("python-telegram-bot", "edge-tts", "node/LICENSE", "ripgrep"):
         assert term in notice
 
 

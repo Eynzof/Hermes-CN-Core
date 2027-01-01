@@ -4,7 +4,7 @@
 
 ## 仪表盘
 
-`gsap` 3.15.0 是 `@nous-research/ui` 的可选同级依赖，随仪表盘打包到 `hermes_cli/web_dist`。它适用 Webflow 的 [GSAP Standard "No Charge" License](https://gsap.com/standard-license/)。该许可未获 OSI 认可（non-OSI），使用与再分发须遵守链接中的条款。
+仪表盘构建使用 `gsap` 3.15.0，它是 `@nous-research/ui` 的可选同级依赖。仪表盘产物位于 `hermes_cli/web_dist`，构建工具会移除未使用的模块。`gsap` 适用 Webflow 的 [GSAP Standard "No Charge" License](https://gsap.com/standard-license/)。该许可未获 OSI 认可（non-OSI），使用与再分发须遵守链接中的条款。
 
 ## 可替换的 Python 组件
 

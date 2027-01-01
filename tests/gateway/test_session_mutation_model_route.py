@@ -5,12 +5,18 @@ session's route is the profile's current one, so pairing its frozen creation end
 current key sends that key to a host the profile left. Real SessionStore/SessionAuthority, a real
 config.yaml and loopback catalog endpoints; only models.dev metadata is held offline.
 """
+import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
+from gateway.session_contract import SessionRef
+from gateway.session_mutation_model import _Route, _alias_credential, _resolve_pick, preview_pick
+from hermes_cli.model_switch import ModelSwitchResult
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_session_follow_profile_config import _create, _owner, _route
 from tests.fixtures.storage_read import session_row
 
@@ -323,6 +329,69 @@ async def _launch(owner, home, provider, key):
         'provider': provider, 'api_key': key, 'follow_profile_config': True}})
     assert 'result' in created, created
     return created['result']['session_id']
+
+
+UNAVAILABLE_PROVIDERS = [
+    ('absent-provider', "Unknown provider 'absent-provider'"),
+    ('xiaomi', 'hermes auth add xiaomi'),
+]
+
+
+@pytest.mark.parametrize('provider, hint', UNAVAILABLE_PROVIDERS)
+def test_resolve_pick_explains_unavailable_provider(home, provider, hint):
+    current = _Route('custom', 'original', '', 'opaque-launch-key')
+    with pytest.raises(AuthorityRefusal) as refused:
+        _resolve_pick(None, SimpleNamespace(follows_profile=True), {}, current,
+                      {'provider': provider, 'model': 'picked'})
+    assert refused.value.reason == 'model_resolution_failed'
+    assert hint in (refused.value.detail or '')
+    assert current.api_key not in refused.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('provider, hint', [*UNAVAILABLE_PROVIDERS, ('custom', 'Key rejected')])
+async def test_model_refusal_redacts_before_rpc_and_keeps_preview_deferred(home, monkeypatch, caplog, provider, hint):
+    key = 'opaque-launch-key'
+    secrets = (key, 'sk-test-0123456789abcdef', 'exampleBearer1234567890', 'url-token')
+    _configure(home, 'original', 'http://127.0.0.1:9/v1', key)
+    store, runner, authority, owner = _owner(home)
+    _bind_resolver(runner)
+    try:
+        sid = await _launch(owner, home, 'custom', key)
+        payload = {'model': 'picked', 'provider': provider}
+
+        def reject(*args, api_key, **kwargs):
+            raise ValueError(f'Key rejected {api_key} {secrets[1]} Bearer {secrets[2]} '
+                             f'https://example.invalid/?token={secrets[3]}')
+
+        monkeypatch.setattr('hermes_cli.models_validate.validate_requested_model', reject)
+        preview = await asyncio.to_thread(preview_pick, authority, SessionRef(authority.profile_id, sid), payload)
+        assert preview['pending'].items() >= dict(payload, state='queued').items()
+        assert hint not in json.dumps(preview)
+
+        reply = await _pick(owner, authority, sid, payload)
+        error = reply['error']
+        assert error['message'] == error['data']['reason'] == 'model_resolution_failed'
+        assert hint in error['data']['detail']
+        for secret in secrets:
+            assert secret not in json.dumps([reply, preview])
+            assert secret not in caplog.text
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+def test_alias_credential_refusal_identifies_the_missing_setting_without_its_value(home, monkeypatch):
+    alias = {'model': 'picked', 'api_key': 'opaque-alias-key'}
+    (home / 'config.yaml').write_text(json.dumps({'model_aliases': {'work': alias}}))
+    # The effective config lost the literal key between the two reads.
+    monkeypatch.setattr('gateway.run._load_gateway_config', lambda path: {})
+    authority = SimpleNamespace(persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=home)))
+    with pytest.raises(AuthorityRefusal) as refused:
+        _alias_credential(authority, ModelSwitchResult(success=True, resolved_via_alias='work'))
+    assert refused.value.reason == 'model_resolution_failed'
+    assert 'api_key' in (refused.value.detail or '')
+    assert alias['api_key'] not in refused.value.detail
 
 
 @pytest.mark.asyncio

@@ -30,16 +30,18 @@ What makes Hermes different:
 
 如果环境变量 `HERMES_HOME` 的路径里有 `cn.org.hermesagent.desktop`，你运行在**Hermes 中文社区桌面版**里。下面这些和本技能其余部分（按官方 CLI 安装写的）不同，以这里为准：
 
+- **回答桌面版功能与入口问题前必读导览手册**：只要用户询问中文社区桌面版的功能清单、某个功能在哪找、怎么开启或配置、快捷键、右侧预览栏、记忆星图（`WanderMemory`）、语音通话、外部工具接入等桌面端能力，**必须先读取 `references/cn-desktop-features.md`** 再作答，严禁凭记忆猜测菜单路径或套用官方 Electron 桌面端路径。
 - **外壳是 Tauri，不是 Electron**。没有 `hermes desktop` / `hermes gui`，没有 Chrome DevTools 远程调试端口（9222），也没有 `desktop-plugins/`。界面状态存在 `$HERMES_HOME/desktop-ui.sqlite`（会话列表、每轮耗时统计 `turn_stats` 等），只读查看即可，不要改它。
 - **数据目录是 `$HERMES_HOME`，不是 `~/.hermes`**。macOS 上是 `~/Library/Application Support/cn.org.hermesagent.desktop/runtime/hermes-home`。下文所有 `~/.hermes/...` 都换成 `$HERMES_HOME/...`。用户机器上如果另有 `~/.hermes`，那是另一套独立安装，不要去改它。
 - **CLI**：桌面版在 `…/runtime/desktop-bin/` 放了指向当前内置运行时的 `hermes` 启动器（Windows 是 `hermes.cmd`），并把它排在终端工具 PATH 的最前面。用 `command -v hermes`（Windows 用 `where hermes`）确认指到 `desktop-bin` 后再执行 `hermes config set ...` 等命令；如果指到了别处（例如 `~/.local/bin/hermes`），改用 `desktop-bin` 里的完整路径，否则改的是另一份配置。
-- **运行时版本**：`…/runtime/current.json` 的 `runtimeVersion`（如 `0.21.0-cn.27`）。内核由桌面版管理，不要用 `hermes update`、`pip install` 或 `git pull` 升级它。
-- **改配置后**：多数设置在桌面版「设置」里也能改；改了 `config.yaml` 的模型或提供商后，新会话才生效。
+- **运行时版本**：`…/runtime/current.json` 的 `runtimeVersion`（如 `1.0.3-cn.20`）。内核由桌面版强绑定管理，不要用 `hermes update`、`pip install` 或 `git pull` 升级它，请引导用户在「高级 → 更新与关于 → 软件更新」同步升级。
+- **改配置后**：多数设置在桌面版「配置」或「高级」里都能可视化修改；改了 `config.yaml` 的模型或提供商后，新会话才生效。
+- **中文社区文档与官网**：中文社区官网 https://hermesagent.org.cn/ （桌面版下载与更新日志 https://desktop.hermesagent.org.cn/ ），官方英文文档 https://hermesagent.com/docs/ 。
 - **协助用户上报 Bug / 功能建议**：当用户反馈桌面版或内核的 Bug、崩溃或体验问题并希望提报时，你可以先帮用户整理脱敏后的环境信息（桌面版与 `runtimeVersion`、系统版本、最小复现步骤及关键报错摘要），向用户确认标题与正文后再调用本机 `gh issue create` 上报至社区仓库：界面/外壳/安装更新类提给 `Eynzof/Hermes-CN-Desktop`，引擎/模型/工具/通道类提给 `Eynzof/Hermes-CN-Core`。提交前**必须**剔除 API Key、Token、Cookie、个人路径与聊天原文；若未登录 `gh` 或不便走 GitHub，可引导用户在桌面版「调试与排障 → 应用内反馈与诊断上报」一键提交。
 
 **This skill is a hub.** The body covers identity, quick start, spawning/orchestration, and hard invariants. Everything else lives in reference files — **load the matching reference (below) before answering**; do not answer detail questions from the body alone.
 
-**Docs:** https://hermesagent.com/docs/
+**Docs:** https://hermesagent.com/docs/ · **中文社区官网:** https://hermesagent.org.cn/
 
 ## Scope & Verification
 
@@ -101,6 +103,7 @@ Profiles use `~/.hermes/profiles/<name>/` with the same layout. When a profile i
 | User wants... | Load |
 |---|---|
 | **Anything not listed below — "can Hermes do X?", "how do I set up X?"** | **https://hermesagent.com/docs/llms.txt** |
+| **Hermes 中文社区桌面版全功能导览、导航入口（「某功能在哪 / 怎么开」）、右侧预览栏、记忆星图与快捷键** | `references/cn-desktop-features.md` |
 | Bot Mode: agents that chat, run routines, share group chats, or message each other (Agents sidebar in Desktop & Webapp; classic Bots tab) | docs: `/user-guide/bot-mode` |
 | CLI commands, subcommands, flags, "how do I run X" | `references/cli-reference.md` |
 | In-session slash commands | `references/slash-commands.md` |

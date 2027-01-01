@@ -235,34 +235,45 @@ def _no_models(name: str) -> dict:
 
 @router.get("/api/tools/toolsets")
 async def get_toolsets(profile: Optional[str] = None):
-    from hermes_cli.tools_config_providers import toolset_read_plugins
-
     def _read():
+        from hermes_cli.plugins import settled_plugin_registrations
+        from hermes_cli.tools_config import _toolset_has_keys, get_nous_subscription_features
+        from hermes_cli.tools_config_providers import toolset_read_plugins
+
         with _config_profile_scope(profile), toolset_read_plugins() as prepare:
-            return _toolset_rows(prepare)
+            config = load_config()
+            # [CN-fork] P-239: a Portal cache miss must not hold up a profile reload.
+            features = get_nous_subscription_features(config)
+            with settled_plugin_registrations():
+                rows = _toolset_rows(config, features, prepare)
+            # Non-picker checks need only the profile scope. In particular, vision can
+            # wait on the OS credential store while a concurrent browser GET needs the registry.
+            for row in rows:
+                if row["configured"] is None:
+                    row["configured"] = _toolset_has_keys(row["name"], config, features=features)
+            return rows
 
     return await run_in_threadpool(_read)
 
 
-def _toolset_rows(prepare):
+def _toolset_rows(config, features, prepare):
     """Resolve the entire response in the requested home's tool registry and secret scope."""
     from hermes_cli.tools_config import (
-        _CONFIG_ONLY_TOOLSETS, _get_effective_configurable_toolsets, _toolset_configuration_platform,
-        _toolset_has_keys, get_nous_subscription_features, gui_toolset_label)
+        TOOL_CATEGORIES, _CONFIG_ONLY_TOOLSETS, _get_effective_configurable_toolsets, _toolset_configuration_platform,
+        _toolset_has_keys, gui_toolset_label)
     from hermes_cli.platforms import platform_label
     from tools.toolsets import _get_platform_tools, resolve_toolset
     from utils import is_truthy_value
 
-    config = load_config()
     toolset_rows = _get_effective_configurable_toolsets()
     target_platforms = {_toolset_configuration_platform(name) for name, _, _ in toolset_rows}
     enabled_by_platform = {
         platform: _get_platform_tools(config, platform, include_default_mcp_servers=False)
         for platform in target_platforms}
-    features = get_nous_subscription_features(config)
     result = []
     for name, label, desc in toolset_rows:
-        configured = _toolset_has_keys(name, config, features=features, prepare=prepare)
+        configured = (_toolset_has_keys(name, config, features=features, prepare=prepare)
+                      if name in TOOL_CATEGORIES else None)
         try:
             tools = sorted(set(resolve_toolset(name)))
         except Exception:
@@ -359,18 +370,23 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
         web_provider_capabilities)
     from hermes_cli.config import get_env_value
     from hermes_cli.nous_subscription import get_nous_subscription_features
+    from hermes_cli.plugins import settled_plugin_registrations
     from hermes_cli.tools_config_providers import provider_selection_keys, toolset_read_plugins
 
     def _read():
         with _config_profile_scope(profile), toolset_read_plugins(name):
-            _require_known_toolset(name)
             config = load_config()
             cat = TOOL_CATEGORIES.get(name)
+            # [CN-fork] P-239: fetch once outside the lock, then read one settled registry.
+            features = get_nous_subscription_features(config) if cat is not None else None
+            return _matrix(config, cat, features)
+
+    def _matrix(config, cat, features):
+        with settled_plugin_registrations():
+            _require_known_toolset(name)
             providers = []
             active_provider = None
             if cat is not None:
-                # [CN-fork] P-239: a single cache-eligible snapshot for display. Selection still refreshes.
-                features = get_nous_subscription_features(config)
                 visible = _visible_providers(cat, config, features=features)
                 for prov in visible:
                     def _env_rows(entries):
@@ -450,6 +466,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                         search_backend == "firecrawl" and is_managed_route("search"))
                     extract_managed = extract_backend == "firecrawl" and is_managed_route("extract")
                 except Exception:
+                    logging.getLogger(__name__).debug("Cannot resolve active web backends", exc_info=True)
                     search_backend = extract_backend = None
                     search_managed = extract_managed = False
                 payload["active_search_backend"] = search_backend

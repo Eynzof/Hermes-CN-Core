@@ -975,7 +975,8 @@ class PluginLoaderMixin:
             ns_pkg = types.ModuleType(_NS_PARENT)
             ns_pkg.__path__ = []  # type: ignore[attr-defined]
             ns_pkg.__package__ = _NS_PARENT
-            sys.modules[_NS_PARENT] = ns_pkg
+            # [CN-fork] P-239: another profile may have published this parent while we built it.
+            sys.modules.setdefault(_NS_PARENT, ns_pkg)
         module_name = module_name or self._directory_module_name(manifest)
         # Evict stale entries for this slug (same slug cached from another Hermes home, or an earlier force
         # reload). Replacing only sys.modules[module_name] is not enough: the plugin's relative imports are

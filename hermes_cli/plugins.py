@@ -40,7 +40,8 @@ from hermes_cli.relay_plugin_cutover import RELAY_PLUGINS_CONFIG_ENV, legacy_rel
 # Sibling modules' names are re-exported here (origin) so plugins and tests keep one import path.
 from hermes_cli.plugins_manifest import (
     _CONFIG_SCHEMA_TYPES, SUPPORTED_MANIFEST_VERSION, PluginManifest, _portable_data_namespace,
-    manifest_key, parse_manifest_file, resolve_module_origin, resolve_plugin_load_order, validate_config_schema,
+    manifest_key, parse_manifest_file, plugin_dependency_keys, resolve_module_origin, resolve_plugin_load_order,
+    validate_config_schema,
 )
 from hermes_cli.plugins_discovery import (
     ENTRY_POINTS_GROUP, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
@@ -279,12 +280,38 @@ def _resolve_hook_callback_timeout() -> float:
 def _toolset_candidate(
     key: str, manifest: PluginManifest, categories: frozenset[str], *, include_tools: bool,
 ) -> bool:
+    if manifest.source != "bundled":
+        return True
     if manifest.kind == "platform":
         # Bundled client tools use the existing deferred tools.py path, never the adapter.
         return include_tools and bool(manifest.provides_tools)
-    if manifest.source != "bundled":
-        return True
     return key.partition("/")[0] in categories or (include_tools and bool(manifest.provides_tools))
+
+
+def _toolset_manifests(
+    winners: dict[str, PluginManifest], categories: frozenset[str], name: str | None,
+    disabled: set[str], enabled: set[str] | None, keys: frozenset[str],
+) -> dict[str, PluginManifest]:
+    """[CN-fork] P-239: preserve discovery order and the dependencies visible to register(ctx)."""
+    # User plugins can register tools and override providers without declaring either.
+    can_override = enabled and any(m.source != "bundled" and m.kind in {"standalone", "backend", "platform"}
+                                   for m in winners.values())
+    selected = categories if can_override else categories.intersection({name})
+    candidates = {k for k, m in winners.items()
+                  if _toolset_candidate(k, m, selected, include_tools=name not in categories)}
+    if any(winners[k].requires_plugins for k in candidates):
+        # Only follow edges from admitted plugins. The normal gate below still owns registration.
+        admitted = {k: m for k, m in winners.items()
+                    if gate_manifest(m, disabled, enabled, keys).action != "placeholder"}
+        by_id = plugin_dependency_keys(admitted)
+        pending = list(candidates.intersection(admitted))
+        while pending:
+            for dep in admitted[pending.pop()].requires_plugins:
+                key = by_id.get(dep.get("id"))
+                if key is not None and key not in candidates:
+                    candidates.add(key)
+                    pending.append(key)
+    return {k: m for k, m in winners.items() if k in candidates}
 
 
 class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
@@ -682,13 +709,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         for removed in self._plugins.keys() - keys:
             self.unload(removed)
         if categories is not None:
-            # Legacy user plugins can register providers and tools without declaring either. Load
-            # the bundled backends first when overrides are possible, as in full discovery.
-            can_override = enabled and any(m.source != "bundled" and m.kind in {"standalone", "backend"}
-                                           for m in winners.values())
-            selected = categories if can_override else categories.intersection({name})
-            winners = {k: m for k, m in winners.items()
-                       if _toolset_candidate(k, m, selected, include_tools=name not in categories)}
+            winners = _toolset_manifests(winners, categories, name, disabled, enabled, keys)
         to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, keys)}
         for lookup_key in resolve_plugin_load_order(to_load):
             manifest = to_load[lookup_key]

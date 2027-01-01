@@ -6,6 +6,9 @@ Real plugin directories, real loader, real config files under a temp home.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Event
+
 import hermes_yaml as yaml
 import pytest
 
@@ -296,3 +299,108 @@ def test_browser_read_respects_disabled_backends_without_loading_unrelated_plugi
     assert "Firecrawl" not in {p["name"] for p in matrix["providers"]}
     assert "Firecrawl" in {p["name"] for p in client.get(path).json()["providers"]}
     assert imported and all(key.startswith("browser/") for key in imported)
+
+
+@pytest.mark.parametrize("route", ["browser/config", ""])
+def test_toolset_read_waits_out_reload_but_does_not_lock_the_portal_lookup(client, monkeypatch, route):
+    """A config PUT can unload providers during a slow lookup. The GET must see the completed reload."""
+    from hermes_cli import nous_subscription, plugins, tools_config
+    from hermes_cli.plugin_identity import bundled_plugins_dir
+    from hermes_cli.web_server_profiles import _config_profile_scope
+
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", bundled_plugins_dir)
+    path = "/api/tools/toolsets" + (f"/{route}" if route else "") + "?profile=work"
+
+    def check_rows(response):
+        assert response.status_code == 200, response.text
+        if route:
+            assert {"Browserbase", "Firecrawl"} <= {p["name"] for p in response.json()["providers"]}
+        else:
+            assert "work_ping" in {row["name"]: row["tools"] for row in response.json()}.get("worktools", [])
+
+    check_rows(client.get(path))
+    with _config_profile_scope("work"):
+        manager = plugins.get_plugin_manager()
+    lookup = nous_subscription.get_nous_subscription_features
+    reload_plugins = manager._discover_and_load_inner
+    fetching, unloaded, resume = Event(), Event(), Event()
+
+    def slow_lookup(config):
+        features = lookup(config)
+        fetching.set()
+        assert unloaded.wait(15), "Portal lookup blocked plugin reload"
+        return features
+
+    def pause_after_unload():
+        unloaded.set()
+        assert resume.wait(15)
+        reload_plugins()
+
+    monkeypatch.setattr(nous_subscription if route else tools_config, "get_nous_subscription_features", slow_lookup)
+    monkeypatch.setattr(manager, "_discover_and_load_inner", pause_after_unload)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reading = pool.submit(client.get, path)
+        try:
+            assert fetching.wait(15)
+            writing = pool.submit(client.put, "/api/config?profile=work",
+                                  json={"config": {"plugins": {"disabled": ["unused-plugin"]}}})
+            assert unloaded.wait(15), "reload never reached the unregistered state"
+            wait([reading], timeout=2)  # A reader without the lock could return incomplete rows here.
+        finally:
+            resume.set()
+        response = reading.result(timeout=30)
+        assert writing.result(timeout=30).status_code == 200
+    check_rows(response)
+
+
+def test_slow_vision_probe_does_not_block_the_browser_picker(client, monkeypatch):
+    from agent import auxiliary_client
+
+    probing, resume = Event(), Event()
+
+    def probe():
+        probing.set()
+        assert resume.wait(20)
+        return "test", object(), "model"
+
+    monkeypatch.setattr(auxiliary_client, "resolve_vision_provider_client", probe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        listing = pool.submit(client.get, "/api/tools/toolsets?profile=work")
+        try:
+            assert probing.wait(15)
+            picker = pool.submit(client.get, "/api/tools/toolsets/browser/config?profile=work")
+            assert picker.result(timeout=10).status_code == 200
+        finally:
+            resume.set()
+        rows = listing.result(timeout=15).json()
+    assert next(row["configured"] for row in rows if row["name"] == "vision")
+
+
+def test_user_platform_can_register_undeclared_tools_on_first_read(client, homes):
+    _, work = homes
+    (work / "plugins" / "worktools" / "plugin.yaml").write_text(
+        "name: worktools\nkind: platform\n", encoding="utf-8")
+    listing = client.get("/api/tools/toolsets?profile=work").json()
+    assert "work_ping" in {row["name"]: row["tools"] for row in listing}.get("worktools", [])
+
+
+def test_cold_toolset_read_loads_transitive_bundled_dependencies(client, homes):
+    from hermes_cli.plugins import get_bundled_plugins_dir
+
+    _, work = homes
+    bundled = get_bundled_plugins_dir()
+    for directory, manifest, body in [
+        ("helpers/base", "name: foundation", "pass"),
+        ("bridge", "name: bridge\nrequires_plugins: [foundation]", "assert ctx.has_plugin('helpers/base')"),
+    ]:
+        plugin = bundled / directory
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.yaml").write_text(manifest, encoding="utf-8")
+        (plugin / "__init__.py").write_text(f"def register(ctx):\n    {body}\n", encoding="utf-8")
+    user = work / "plugins" / "worktools"
+    (user / "plugin.yaml").write_text("name: worktools\nrequires_plugins: [bridge]\n", encoding="utf-8")
+    (user / "__init__.py").write_text(TOOLSET_PLUGIN.replace(
+        "    ctx.register_tool(", "    assert ctx.has_plugin('bridge')\n    ctx.register_tool("), encoding="utf-8")
+    (work / "config.yaml").write_text("plugins: {enabled: [worktools, bridge, helpers/base]}\n", encoding="utf-8")
+    listing = client.get("/api/tools/toolsets?profile=work").json()
+    assert "work_ping" in {row["name"]: row["tools"] for row in listing}.get("worktools", [])

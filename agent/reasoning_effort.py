@@ -406,7 +406,7 @@ def route_effort(
 _ENUM_START = re.compile(
     r"""\b(?:supported|allowed)\s+(?:levels?|values?)(?:\s+are)?\s*[:=]|"""
     r"""['"](?:supported|allowed|enum|allowed_values)['"]\s*:\s*(?=\[)|"""
-    r"""\b(?:must be(?: one of)?|expected one of|enum|allowed)\s*:?\s*(?=[\[('"\w])"""
+    r"""\b(?:(?:must|should) be(?: one of)?|expected one of|enum|allowed)\s*:?\s*(?=[\[('"\w])"""
 )
 _ENUM_ITEM = re.compile(r"""\s*(?:(?:or|and)\s+)?['"]?([\w-]+)['"]?\s*""")
 _ENUM_SEPARATOR = re.compile(r"(?:[,|]|(?:or|and)\s+)")

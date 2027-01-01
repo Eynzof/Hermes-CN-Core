@@ -1,6 +1,7 @@
 """Read provider validation facts without inspecting reflected messages, schemas or request bodies."""
 from __future__ import annotations
 
+import json
 import re
 from typing import NamedTuple
 
@@ -19,20 +20,22 @@ class Rejection(NamedTuple):
 _FIELD = re.compile(
     r"(?<![\w./-])(?:reasoning_effort|reasoning(?:\.effort|\.context)?|thinking(?:\.type|_?config|_?budget|_?level)?"
     r"|think|enable_thinking|output_config\.effort|chat_template_kwargs\.(?:reasoning_effort|enable_thinking)"
-    r"|reasoningconfig\.maxreasoningeffort|verbosity)(?![\w./-])(?!\s+models?\b)"
+    r"|reasoningconfig\.maxreasoningeffort|verbosity)(?![\w/-]|\.\w)(?!\s+models?\b)"
 )
 _PARAM = re.compile(r"""['"]param['"]\s*:\s*['"]([^'"]+)['"]""")
 _NEGATIVE = re.compile(
     r"\b(?:tools?|tool_calls?|tool_choice|tool_schema|tool_arguments|function(?:s| calling)?|arguments|schema|properties|messages|"
     r"message history|request body|low-latency|signature|encrypted_content|reasoning_content|image|workspace|policy|permission|guardrail|context[_ ](?:length|window|overflow))\b"
-    r"|unsupported levels?\s*[:=]|not supported\s*[:=]\s*\[|must be ['\"]?none['\"]? (?:when|if)\b"
+    r"|unsupported levels?\s*[:=]|not supported\s*[:=]\s*\[|(?:must|should) be ['\"]?none['\"]? (?:when|if)\b"
 )
 _OTHER_FIELD = re.compile(
     r"\b(?:temperature|top_p|top_k|max_tokens|response_format|stop|frequency_penalty|stream_options)\b"
 )
 _UNSUPPORTED = re.compile(
     r"\b(?:unknown (?:parameter|field|argument|name)|unrecognized (?:request argument|parameter|field)|"
-    r"invalid (?:parameter|value for)|extra inputs are not permitted|unsupported(?: parameter)?|"
+    r"invalid parameter|extra inputs are not permitted|unsupported(?: parameter)?|"
+    r"""invalid\s+(?:value\s+(?:['"`][^'"`\r\n]{1,64}['"`]\s+)?for\s+(?:parameter\s+)?)?"""
+    rf"""['"`]?{_FIELD.pattern}|{_FIELD.pattern}['"`]?\s+is invalid|"""
     r"not supported|does(?: not|n't) support|is deprecated for this model|unexpected keyword argument|not permitted)\b"
 )
 _REQUIRED = re.compile(r"mandatory|can(?:not|'t) be (?:disabled|turned off)|must be enabled|is required|always enabled")
@@ -73,7 +76,38 @@ def _field_violations(error: dict):
                 yield str(violation["field"]), violation
 
 
-def _facts(body: dict, fallback: str) -> tuple[str, str, tuple[str, ...]]:
+def _provider_error(error: dict) -> dict:
+    """Unwrap one bounded OpenRouter error. Never scan serialized request data for fields."""
+    metadata = error.get("metadata")
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    if not isinstance(raw, str) or len(raw) > 16384:
+        return {}
+    try:
+        inner = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {} if raw.lstrip().startswith(("{", "[")) else {"message": raw}
+    if isinstance(inner, str):
+        return {"message": inner}
+    return inner if isinstance(inner, dict) else {}
+
+
+def _message(data: dict) -> str:
+    for key in ("message", "msg", "description", "detail", "error"):
+        value = data.get(key)
+        if key == "detail" and isinstance(value, dict):
+            value = value.get("message")
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _listed(data: dict) -> tuple[str, ...]:
+    listed = next((data[k] for k in ("supported", "allowed", "allowed_values", "enum")
+                   if isinstance(data.get(k), list)), [])
+    return rejection_listed_efforts(f'"supported": {listed[:16]}') if listed else ()
+
+
+def _facts(body: dict, fallback: str, *, unwrap: bool = True) -> tuple[str, str, tuple[str, ...]]:
     nested = body.get("error")
     error = nested if isinstance(nested, dict) else body
     path = error.get("param") or body.get("param")
@@ -83,16 +117,17 @@ def _facts(body: dict, fallback: str) -> tuple[str, str, tuple[str, ...]]:
     data = error
     if not path and details:
         path, data = details[0]
-    msg = data.get("message") or data.get("msg") or data.get("description")
+    elif not path and isinstance(error.get("detail"), dict):
+        path = error["detail"].get("param")
     code = error.get("error_code") or error.get("code")
     if not path and code == "invalid_reasoning_effort":
         path = "reasoning_effort"
-    # With a structured body do not feed str(exc) (possibly the entire request) back into classification.
-    text = (msg if isinstance(msg, str) else fallback if not body else "")[:4096].lower()
-    listed = next((data[k] for k in ("supported", "allowed", "allowed_values", "enum")
-                   if isinstance(data.get(k), list)), [])
-    levels = rejection_listed_efforts(f'"supported": {listed[:16]}') if listed else ()
-    return str(path or ""), text, levels
+    # Exception text can include the request. Use it only when there is no structured body.
+    msg = _message(data) if body else fallback
+    if unwrap and msg.strip().lower() == "provider returned error" and (not path or _control(str(path))):
+        field, text, levels = _facts(_provider_error(error), "", unwrap=False)
+        return field or str(path or ""), text, levels
+    return str(path or ""), msg[:4096].lower(), _listed(data)
 
 
 def rejection(body: dict, fallback: str = "") -> Rejection | None:

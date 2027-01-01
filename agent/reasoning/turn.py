@@ -73,6 +73,11 @@ def preview(agent, retry, body):
     return body
 
 
+def _applied_effort(state: Recovery) -> str | None:
+    """Budget-only transports encode the chosen level as a token count."""
+    return effort(state.sent) or (state.action.level if state.action and state.sent else None)
+
+
 def prepare(agent, retry, body):
     state = stage(agent, retry, body)
     if not state:
@@ -81,7 +86,7 @@ def prepare(agent, retry, body):
         raise InterruptedError()
     result = state.prepare(body, project=lambda *args: _native(agent, *args))
     if state.action and not state.action.context_only:
-        level = effort(state.sent)
+        level = _applied_effort(state)
         agent._wire_reasoning_config = {"enabled": True, "effort": level} if level else None
     return result
 
@@ -121,7 +126,7 @@ def completed(agent, retry, response, finish_reason):
     if getattr(agent, "_interrupt_requested", False) is True or state.key.route != reasoning_route(agent):
         return
     requested = state.key.requested
-    actual = effort(state.sent)
+    actual = _applied_effort(state)
     if not state.action and not (requested in EFFORT_LADDER and actual and requested != actual):
         return
     if getattr(response, "status", None) in ("failed", "incomplete", "cancelled"):
@@ -130,7 +135,7 @@ def completed(agent, retry, response, finish_reason):
     if not (normalized.tool_calls or (normalized.content or "").strip()):
         return
     state.accept()
-    if state.action and state.action.context_only:
+    if (state.action and state.action.context_only) or (actual and requested == actual):
         return
     if getattr(agent, "is_subagent", False) or getattr(agent, "suppress_status_output", False):
         return

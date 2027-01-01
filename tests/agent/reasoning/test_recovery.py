@@ -281,3 +281,46 @@ def test_partial_auxiliary_rejection_evicts_without_resending_even_after_a_rung(
     assert retry(cached, failure, body) is None
     assert recovery.VERIFIED.get(cached.key) is None
     assert fallback_label(failure, rung_spent=True) is None
+
+
+def test_budget_repair_reports_the_applied_level_and_not_omission(monkeypatch):
+    from agent.anthropic_adapter import _thinking_kwargs
+
+    monkeypatch.setenv("HERMES_LANGUAGE", "zh")
+    agent = stand_in("anthropic_messages", "claude-sonnet-4-20250514")
+    agent.session_id = "budget-level"
+    notices = []
+    agent._emit_status_kind = lambda kind, msg, **kw: notices.append((kind, msg))
+    agent._get_transport = lambda: SimpleNamespace(normalize_response=lambda r: r)
+    body = {"model": agent.model, **_thinking_kwargs({"effort": "medium"}, agent.model, 4096)}
+    retry = TurnRetryState()
+    prepare(agent, retry, body)
+    assert refuse(agent, retry, "thinking")
+    lowered = prepare(agent, retry, body)
+    assert lowered["thinking"]["budget_tokens"] < body["thinking"]["budget_tokens"]
+    completed(agent, retry, SimpleNamespace(tool_calls=[], content="ok"), "stop")
+    assert notices == [("reasoning_adjusted", "当前模型不支持「中」，已自动改用「低」。")]
+    assert agent._wire_reasoning_config == {"enabled": True, "effort": "low"}
+
+
+def test_cache_invalidation_back_to_requested_effort_is_silent():
+    agent = stand_in(model="restored-effort")
+    notices = []
+    agent._emit_status_kind = lambda kind, msg, **kw: notices.append((kind, msg))
+    agent._get_transport = lambda: SimpleNamespace(normalize_response=lambda r: r)
+    body = {"reasoning_effort": "medium"}
+    response = SimpleNamespace(tool_calls=[], content="ok")
+    first = TurnRetryState()
+    prepare(agent, first, body)
+    assert refuse(agent, first)
+    assert prepare(agent, first, body)["reasoning_effort"] == "low"
+    completed(agent, first, response, "stop")
+    assert len(notices) == 1
+
+    agent._wire_reasoning_config = {"effort": "medium"}
+    retry = TurnRetryState()
+    assert prepare(agent, retry, body)["reasoning_effort"] == "low"
+    assert refuse(agent, retry, levels=("medium", "high"))
+    assert prepare(agent, retry, body) == body
+    completed(agent, retry, response, "stop")
+    assert len(notices) == 1

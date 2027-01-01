@@ -402,8 +402,7 @@ VERIFICATION_DISCIPLINE_GUIDANCE = (
     "saw exit 0; never report a test as passed otherwise. After a scripted edit or replacement, "
     "re-read the changed lines or assert the replacement took effect.\n"
     "- Stateful objects: clear or consume transient state (buffers, stacks, cursors) on entry and "
-    "after use so repeated and cross-method calls on the same instance stay clean; assert that "
-    "state in the self-test."
+    "after use so per-operation state never leaks stale data across calls."
 )
 
 # Universal parallel-tool-call guidance (ALL models): the runtime already executes independent calls
@@ -487,8 +486,7 @@ OPENAI_MODEL_EXECUTION_GUIDANCE = (
     "</verification>\n\n"
     "<external_state_verification>\n"
     "- After any state-changing write to an external system (API call, message post, record update), verify the effect "
-    "by reading back the exact target before claiming success — a successful tool call is not a successful task. Do "
-    "NOT re-verify internal file edits a tool already confirmed.\n"
+    "by reading back the exact target before claiming success — a successful tool call is not a successful task.\n"
     "- Declared totals in responses (total, reply_count, has_more, '...N more') are hard assertions. If your "
     "enumerated count disagrees, re-fetch or parse programmatically — never finalize on 'go with what I have'.\n"
     "- When building write payloads, set fields explicitly rather than relying on provider defaults that could "
@@ -540,6 +538,16 @@ def execution_guidance_text(valid_tool_names=None) -> str:
         for line, tools in _EXECUTION_GUIDANCE_LINE_TOOLS.items():
             if not tools & valid_tool_names:
                 text = text.replace(line, "")
+        arith_line = "- Arithmetic, math, calculations → use terminal or execute_code\n"
+        if "terminal" in valid_tool_names and "execute_code" not in valid_tool_names:
+            text = text.replace(arith_line, "- Arithmetic, math, calculations → use terminal\n")
+        elif "execute_code" in valid_tool_names and "terminal" not in valid_tool_names:
+            text = text.replace(arith_line, "- Arithmetic, math, calculations → use execute_code\n")
+        files_line = "- File contents, sizes, line counts → use read_file, search_files, or terminal\n"
+        present = [t for t in ("read_file", "search_files", "terminal") if t in valid_tool_names]
+        if present and len(present) < 3:
+            names = ", ".join(present[:-1]) + ", or " + present[-1] if len(present) > 1 else present[0]
+            text = text.replace(files_line, f"- File contents, sizes, line counts → use {names}\n")
     return text
 
 
@@ -866,16 +874,16 @@ def _windows_marketing_version() -> str:
 
 
 _WINDOWS_BASH_SHELL_HINT = (
-    "Shell: on this Windows host your `terminal` tool runs commands through bash (Git Bash / MSYS), NOT PowerShell or "
-    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) — PowerShell builtins "
-    "(`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work. "
+    "Shell: on this Windows host your `terminal` tool defaults to Git Bash (POSIX shell syntax: `ls`, `$HOME`, "
+    "`&&`, `|`, single quotes); pass `shell='bash'` to force bash or `shell='pwsh'` for PowerShell (when installed; "
+    "when `terminal.shell` is `auto`, `shell='auto'` picks one shell per command from its syntax). Each command "
+    "runs in ONE shell — PowerShell builtins (`Get-ChildItem`, `$env:FOO`, `Select-String`) do NOT work inside a bash command. "
     # no-tmp: ok — illustrates the MSYS path that FAILS for native Windows tools
-    "Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS path conversion "
+    "Path arguments for NATIVE Windows programs under bash (git, rg, node, python, ...) are NOT MSYS-translated: pass "
     # no-tmp: ok — tells the model what NOT to use
-    "is disabled here, so pass `C:/Users/x`-style forward-slash native paths (never `/c/...` or a bare `/tmp`); use "
-    "`$TMPDIR` for scratch files a native tool must read. For Windows build tools that ship both an extensionless "
-    "POSIX script and a .cmd/.bat wrapper (mvn, gradle, npm, npx, yarn, pnpm), invoke the wrapper (`mvn.cmd`, "
-    "`npm.cmd`, `gradle.bat`) — the extensionless script passes MSYS POSIX paths to native java.exe/node.exe and fails."
+    "`C:/Users/x`-style forward-slash native paths (never `/c/...` or a bare `/tmp`); use `$TMPDIR` for scratch files "
+    "a native tool must read. For Windows build tools that ship both an extensionless POSIX script and a .cmd/.bat "
+    "wrapper (mvn, gradle, npm, npx, yarn, pnpm), invoke the wrapper (`mvn.cmd`, `npm.cmd`, `gradle.bat`)."
 )
 
 
@@ -1051,7 +1059,7 @@ def _windows_shell_kind() -> str:
     shell = _terminal_shell_setting()
     if shell == "bash":
         return "bash"
-    if shell == "powershell":
+    if shell in ("powershell", "pwsh"):
         return "powershell"
     try:
         from tools.environments.local import _IS_WINDOWS, _find_bash

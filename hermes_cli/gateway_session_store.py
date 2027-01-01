@@ -203,6 +203,12 @@ class GatewaySessionStore:
         if title:
             params["title"] = title
         params.update(self.client_env())
+        # Classic `-q` / `--oneshot` single-query runs carrying an explicit `--source tool`
+        # still declare finite one-shot policy (frozen once per session, cache-stable).
+        from gateway.session_context import get_session_env
+        if ("oneshot" in (self._create_parameters or ()) and
+                str(get_session_env("HERMES_SINGLE_QUERY_SESSION", "") or "") == "1"):
+            params["oneshot"] = True
         params["request_id"] = uuid.uuid4().hex
         return params
 

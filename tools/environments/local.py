@@ -62,6 +62,7 @@ logger = logging.getLogger(__name__)
 # the scratch dir: an entry goes 24h after the last write anywhere inside it.
 TERMINAL_TEMP_MAX_IDLE_HOURS = 24
 _terminal_temp_prune_lock = threading.Lock()
+_cwd_marker_lock = threading.RLock()
 _terminal_temp_pruned_once = False
 # Background artifacts come in triplets (hermes_bg_<id>.log/.pid/.exit). A live
 # server's .pid never changes mtime while its .log does, so age is judged per
@@ -2611,20 +2612,18 @@ class LocalEnvironment(BaseEnvironment):
             proc.kill()
 
     def _extract_cwd_from_output(self, result: dict):
-        """Base semantics plus: Git Bash ``pwd -P`` emits MSYS form on Windows —
-        normalize to native and require the dir to exist, else ``_run_bash`` would
-        warn every command. A stale path rolls back to the previous cwd, which this
-        command did not observe, so ``cwd_observed`` is dropped. For the PowerShell
-        shell the marker is already native, so no translation is applied.
+        """Normalize Git Bash MSYS ``pwd -P`` markers to native paths, dropping stale ones.
+
+        Locked and keyed off ``result['cwd']`` (from THIS command's stdout marker), never
+        mutable ``self.cwd`` mid-parse, so concurrent commands never cross-write ``cwd``.
         """
-        prev_cwd = self.cwd
-        super()._extract_cwd_from_output(result)
-        if self.cwd != prev_cwd:
-            normalized = (
-                _msys_to_windows_path(self.cwd)
-                if _IS_WINDOWS and self._effective_shell_type() not in ("powershell", "pwsh")
-                else self.cwd
-            )
+        with _cwd_marker_lock:
+            prev_cwd = self.cwd
+            super()._extract_cwd_from_output(result)
+            observed = result.get("cwd")
+            normalized = (_msys_to_windows_path(observed)
+                          if _IS_WINDOWS and observed and self._effective_shell_type() not in ("powershell", "pwsh")
+                          else observed)
             if normalized and os.path.isdir(normalized):
                 self.cwd = normalized
                 result["cwd"] = normalized

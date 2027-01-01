@@ -315,6 +315,11 @@ DEFAULT_CONFIG = {
         # traceback.
         "degraded_mode": "warn",
         "cwd": ".",  # Use current directory
+        # Run strictly read-only inspection/test commands (git status/diff/log/show, ls, pytest,
+        # etc. — see agent/terminal_parallel_classifier.py) concurrently with non-overlapping
+        # calls, scoped as workdir readers. Non-allowlisted commands and `cd`/redirect/chains stay
+        # sequential barriers. Set false to force a serial barrier on every terminal call.
+        "parallel_read_only": True,
         # Root for terminal session temp files (background logs/pid/exit files, code-exec
         # sandboxes). Empty = TMPDIR/TMP/TEMP if set, else HERMES_HOME/cache/terminal (auto-pruned
         # after 72h) — NOT tmpfs /tmp, which is RAM-capped and fills under load. Must be an existing
@@ -583,26 +588,23 @@ DEFAULT_CONFIG = {
     # Token-budget authority for tool results (chars/4 estimation; 0 disables a cap).
     # One <persisted-output> envelope carries head+tail previews and a recoverable archive path.
     "token_budget": {
-        "result_tokens": 2000,       # per tool result (window-scaled cap on small models)
-        "turn_tokens": 8000,         # aggregate tool-result text per request
+        "result_tokens": 2000,       # per tool result base cap (window-scaled up to 8000 on >=128K windows; explicit value wins)
+        "turn_tokens": 8000,         # aggregate tool-result text per request (window-scaled up to 24000 on >=128K windows)
         "preview_head_tokens": 500,  # inline envelope head
         "preview_tail_tokens": 300,  # inline envelope tail
         "mcp_result_tokens": 2000,   # per mcp_* tool
         "capture_bytes": 5000000,    # terminal collector safety ceiling (not a model budget)
-        "window_result_pct": 0.01,   # window scaling for result cap (clamped to result_tokens)
-        "window_turn_pct": 0.05,     # window scaling for turn cap (clamped to turn_tokens)
+        "window_result_pct": 0.01,   # window scaling for result cap (clamped to window-scaled cap)
+        "window_turn_pct": 0.05,     # window scaling for turn cap (clamped to window-scaled cap)
         "per_tool": {},              # tool name -> tokens (0 = pinned/never spill)
     },
-    # Exploration budget: read_file/search_files calls since the last edit (patch/write_file) are
-    # counted per session. At soft_calls one notice is appended to the newest tool result ("edit the
-    # file you already found, then test"); hard_gate (OPT-IN, off by default) additionally refuses
-    # search_files — and a read_file of a file this budget period already read — at hard_calls until
-    # an edit resets the budget; a fresh path stays readable. search_repeat_limit /
-    # file_read_repeat_limit / reads_per_dir_limit fire earlier notices on a repeated search target,
-    # a re-read file, or a directory read too often. hard_gate stays off so a session is never
-    # blocked mid-task to save tokens.
+    # Exploration budget: OPT-IN (enabled=False by default: exploratory reading is often required by
+    # the task contract, and forced "stop reading" nudges degrade success on hidden-contract tasks;
+    # tool_loop_guardrails still catches exact repeated loops). When enabled, notices ride inside the
+    # tool result's JSON under "_exploration_notice" (never raw text after '}'), and hard_gate (OPT-IN,
+    # off by default) can refuse repeat search/read at hard_calls until an edit resets the budget.
     "exploration_budget": {
-        "enabled": True,
+        "enabled": False,
         "soft_calls": 5,
         "hard_calls": 10,
         "search_repeat_limit": 2,
@@ -610,15 +612,13 @@ DEFAULT_CONFIG = {
         "reads_per_dir_limit": 6,
         "hard_gate": False,
     },
-    # Convergence gate: an edit that a verification-shaped terminal command (pytest/jest/mvn/go test…)
-    # confirms with exit 0 marks the run converged. The passing result carries a "[converged]" notice
-    # and further tool calls spend a max_calls budget with a reminder; a verification that fails
-    # reopens it. A zero-edit run never converges. hard_gate (OPT-IN, off by default: finishing the
-    # task comes before saving tokens) would refuse further read_file/search_files past max_calls
-    # until a new edit; patch/write_file and verification commands are never refused, and terminal
-    # commands are never replaced by a refusal because they have already run.
+    # Convergence gate: OPT-IN (enabled=False by default: any passing command exits 0, including a
+    # self-written test with a wrong expectation, so "answer now — stop probing" biases premature
+    # convergence). When enabled, an edit followed by a passing verification-shaped command marks
+    # the run converged and attaches notices inside the JSON under "_convergence_notice"; hard_gate
+    # (OPT-IN, off by default) pauses read/search past max_calls until a new edit.
     "convergence_gate": {
-        "enabled": True,
+        "enabled": False,
         "max_calls": 2,
         "hard_gate": False,
     },

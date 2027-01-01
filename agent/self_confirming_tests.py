@@ -13,7 +13,6 @@ in ``agent_init._init_turn_state``. Hand-built agent stubs without the tracker p
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -30,7 +29,6 @@ _TEST_PATH_RE = re.compile(
 )
 _JAVA_TEST_RE = re.compile(r"[a-z0-9](Test|Tests|Spec)\.[A-Za-z0-9]+$")
 _REMINDER_KEY = "_verification_reminder"
-_JSON_DECODER = json.JSONDecoder()
 
 
 def test_like_path(path: Any) -> bool:
@@ -42,25 +40,9 @@ def test_like_path(path: Any) -> bool:
 
 
 def _leading_json_object(result: Any) -> Optional[tuple[dict, int, int]]:
-    """The leading JSON object of a tool result as ``(payload, start, end)``.
-
-    Only the FIRST JSON value is decoded: other executor seams (dedup / exploration
-    reminders) may append text after the object, and that text must not hide the
-    result's fields or be lost when a notice is attached.
-    """
-    if not isinstance(result, str):
-        return None
-    stripped = result.lstrip()
-    start = len(result) - len(stripped)
-    if not stripped.startswith("{"):
-        return None
-    try:
-        payload, end = _JSON_DECODER.raw_decode(stripped)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return payload, start, start + end
+    """The leading JSON object of a tool result as ``(payload, start, end)``."""
+    from agent.tool_result_json import leading_json_object
+    return leading_json_object(result)
 
 
 def _result_payload(result: Any) -> Optional[dict]:
@@ -134,17 +116,8 @@ class SelfConfirmingTestTracker:
 
 
 def _attach_reminder(result: str, notice: str) -> str:
-    parsed = _leading_json_object(result)
-    if parsed is None:
-        return f"{result}\n\n{notice}"
-    payload, start, end = parsed
-    payload[_REMINDER_KEY] = notice
-    rendered = json.dumps(payload, ensure_ascii=False)
-    if result[end:].strip():
-        # Keep text another seam appended after the JSON object: splice the
-        # re-serialized object in front of it instead of dropping the tail.
-        return result[:start] + rendered + result[end:]
-    return rendered
+    from agent.tool_result_json import attach_json_note
+    return attach_json_note(result, _REMINDER_KEY, notice)
 
 
 def self_confirming_test_gate(agent: Any, tool_name: str, args: Any, result: Any) -> Any:

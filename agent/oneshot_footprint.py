@@ -20,6 +20,12 @@ and ``delegate_task``'s live-control surface (children are joined inside the cal
 list/steer/stop never has a running child to reach). It also skips the session auto-title call: one-shot
 sessions are hidden from every picker, so the title is never shown, and the call is a second paid request
 (a second CLI spawn on a process provider).
+
+``process_manage`` deliberately STAYS in the stock one-shot surface: ``oneshot_terminal_function``
+keeps ``background`` among the 5 core terminal parameters, so a one-shot that starts a background
+command must still be able to poll, wait on, or kill it. Offline benchmark/CI runs that want the
+minimal 5-tool schema surface (no ``process_manage``, ``web_*`` or ``todo_list``) can opt in with
+``-t coding-minimal`` (``toolsets.py``), which never starts background processes by default.
 """
 from __future__ import annotations
 
@@ -42,6 +48,23 @@ ONESHOT_PROACTIVE_PRUNE_TOKENS = 32_000
 # trigger-sized runway (their prefix cache is the sacred invariant).
 ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS = 8_000
 
+# Context window (tokens) at and above which the 32K one-shot prune trigger would rewrite the
+# cached prefix repeatedly long before the window is full. Scale the default trigger to half
+# the window with a trigger-sized runway (rearm=0) instead of the small-window 32K/8K cadence.
+ONESHOT_PRUNE_SCALING_MIN_WINDOW = 200_000
+
+
+def oneshot_prune_thresholds(context_length: int | None) -> tuple[int, int]:
+    """Default ``(proactive_prune_tokens, proactive_prune_rearm_tokens)`` for a one-shot run.
+
+    Small or unknown windows keep 32K/8K; windows >=200K prune at 50% of the window with a
+    trigger-sized runway so a 1M-context run does not break its prefix cache at 32K. Explicit
+    ``compression.proactive_prune_*`` config always overrides these defaults.
+    """
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length >= ONESHOT_PRUNE_SCALING_MIN_WINDOW:
+        return max(ONESHOT_PROACTIVE_PRUNE_TOKENS, context_length // 2), 0
+    return ONESHOT_PROACTIVE_PRUNE_TOKENS, ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
+
 
 def is_single_query_session() -> bool:
     """The finite ``-q`` marker, read through the session env so gateway-bound sessions never see it.
@@ -56,7 +79,7 @@ def is_single_query_session() -> bool:
     else:
         policy = active_policy()
         if policy is not None:
-            return policy.source == "oneshot"
+            return bool(getattr(policy, "oneshot", False)) or policy.source == "oneshot"
     try:
         from gateway.session_context import get_session_env
     except Exception:
@@ -107,8 +130,7 @@ ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE = (
     "- Never edit a self-written test's expectation to make it pass — re-read the requirement and "
     "fix the code, not the test; never weaken assertions. Claim verification only for a command "
     "you ran this session and saw exit 0; after scripted replacements, re-read or assert the change.\n"
-    "- Stateful objects: clear or consume transient state (buffers, stacks, cursors) on entry and "
-    "after use so repeated and cross-method calls stay clean."
+    "- Stateful objects: verify internal state invariants across calls, not just return values."
 )
 
 ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE = (
@@ -120,9 +142,8 @@ ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE = (
 ONESHOT_CODING_GUIDANCE = (
     "Coding agent in this repository; work through tools, never chat.\n"
     "\n"
-    "Converge: locate with search_files, read only the hits you need (read_file offset/limit), edit "
-    "with patch (write_file for a new file), run the narrowest test. After ~6 lookups without an "
-    "edit, stop searching and act.\n"
+    "Converge on the requirement: locate with search_files, read the hits you need (read_file "
+    "offset/limit), edit with patch (write_file for a new file), run the narrowest test.\n"
     "\n"
     # hermes_defection.md H-1: the same instance is reused across calls by the hidden tests, so a
     # method that appends to a self.* buffer must start from a clean one — generalising the T11
@@ -130,15 +151,15 @@ ONESHOT_CODING_GUIDANCE = (
     "Stateful classes: a method that fills self.<buffer> resets it first (clear or assign — never "
     "extend a previous call's), and the self-test calls the SAME instance twice (producer then "
     "consumer). Maven: scope runs (-Dtest=Class#method, -pl module). Env vars inline; "
-    "terminal(workdir=...) over cd; no commit/push; never print secrets; cite path:line; prefer "
+    "terminal(workdir=...) over cd; no commit/push unless asked; never print secrets; cite path:line; prefer "
     "stdlib parsers."
 )
 
 # Short shell rules for the one-shot runtime block. Same facts as the long Windows hints in
 # agent/prompt_builder.py — keep them in sync when either changes.
 ONESHOT_WINDOWS_BASH_SHELL_HINT = (
-    "Shell: `terminal` runs Git Bash (POSIX syntax, not cmd/PowerShell). Native tools need `C:/...` "
-    "paths (`/c/...` fails); call the `.cmd`/`.bat` wrappers (mvn.cmd, npm.cmd)."
+    "Shell: Git Bash default (`shell='pwsh'` runs PowerShell if installed). In bash use `C:/...` "
+    "paths (not `/c/...`) and `.cmd` wrappers (mvn.cmd, npm.cmd)."
 )
 ONESHOT_WINDOWS_POWERSHELL_SHELL_HINT = (
     "Shell: `terminal` runs PowerShell (`$env:VAR`, `Get-ChildItem`, `Select-String`, `-eq`, "

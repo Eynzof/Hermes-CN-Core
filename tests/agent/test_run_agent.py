@@ -1047,25 +1047,25 @@ class TestExecutionGuidanceConfig:
 
 
     def test_config_false_suppresses(self):
-        from agent.prompt_builder import OPENAI_MODEL_EXECUTION_GUIDANCE
         agent = self._make_agent(
             model="deepseek/deepseek-v4-pro", execution_guidance=False
         )
-        assert OPENAI_MODEL_EXECUTION_GUIDANCE not in agent._build_system_prompt()
+        prompt = agent._build_system_prompt()
+        assert "# Execution discipline" not in prompt and "<tool_persistence>" not in prompt
 
     def test_config_list_matches(self):
-        from agent.prompt_builder import OPENAI_MODEL_EXECUTION_GUIDANCE
         agent = self._make_agent(
             model="moonshotai/kimi-k3", execution_guidance=["kimi"]
         )
-        assert OPENAI_MODEL_EXECUTION_GUIDANCE in agent._build_system_prompt()
+        prompt = agent._build_system_prompt()
+        assert "# Execution discipline" in prompt and "<tool_persistence>" in prompt
 
     def test_config_list_non_match_suppresses(self):
-        from agent.prompt_builder import OPENAI_MODEL_EXECUTION_GUIDANCE
         agent = self._make_agent(
             model="openai/gpt-4.1", execution_guidance=["kimi"]
         )
-        assert OPENAI_MODEL_EXECUTION_GUIDANCE not in agent._build_system_prompt()
+        prompt = agent._build_system_prompt()
+        assert "# Execution discipline" not in prompt and "<tool_persistence>" not in prompt
 
 
 class TestTaskCompletionGuidance:

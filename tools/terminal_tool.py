@@ -2062,7 +2062,9 @@ def oneshot_terminal_function(function: dict[str, Any]) -> dict[str, Any]:
     shell, workdir, timeout, background. The handler still accepts the stripped arguments."""
     params = function.get("parameters") or {}
     properties = params.get("properties") or {}
-    kept = {k: v for k, v in properties.items() if k not in _ONESHOT_STRIPPED_TERMINAL_PARAMS}
+    kept = {k: dict(v) for k, v in properties.items() if k not in _ONESHOT_STRIPPED_TERMINAL_PARAMS}
+    if isinstance(kept.get("command"), dict):
+        kept["command"]["description"] = "Command to run."
     description = function.get("description") or ""
     description = description.replace(" pty/notify/heartbeat/persist_on_release need background=true.", "")
     return {**function, "description": description, "parameters": {**params, "properties": kept}}

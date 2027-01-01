@@ -292,9 +292,9 @@ def finalize_foreground_result(
     if approval_note and returncode == 130 and "[Command interrupted]" in output:
         approval_note = approval_note.rstrip(".") + ", then interrupted."
 
-    result_dict = {"output": output, "exit_code": returncode, "error": None}
-    # Optional fields in observable JSON key order; None means "omit". Spill
-    # metadata is present only when output overflowed the capture window.
+    # Small scalar metadata first, `output` last: even when a huge `output` is
+    # previewed/spilled, exit_code and recovery handles stay in the first bytes.
+    result_dict: dict[str, Any] = {"exit_code": returncode, "error": None}
     optional_fields: list[tuple[str, Any]] = [
         ("cwd", changed_cwd),
         ("cwd_changed", True if changed_cwd is not None else None),
@@ -314,4 +314,5 @@ def finalize_foreground_result(
     for key, value in optional_fields:
         if value is not None:
             result_dict[key] = value
+    result_dict["output"] = output
     return json.dumps(result_dict, ensure_ascii=False)

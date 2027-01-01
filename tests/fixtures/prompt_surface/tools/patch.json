@@ -1,5 +1,5 @@
 {
-  "description": "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. Returns modified line ranges (and lint status); verified on disk — do not re-read just to confirm. Auto-runs syntax checks after editing. Finds a unique string and replaces it.",
+  "description": "Targeted find-and-replace edit in a file. Use exact old_string copied from read_file without its 'N| ' line-number prefixes (exact whitespace/indentation); fuzzy matching recovers from minor whitespace/Unicode drift and reports a note on non-exact matches. old_string must be unique in the file unless replace_all=true (include surrounding context lines to make it unique). Returns modified line ranges and lint status; review any non-exact match note before assuming the change landed correctly. Concurrent edits to different files run in parallel; same-file edits serialize. Auto-runs syntax checks after editing.",
   "name": "patch",
   "parameters": {
     "properties": {

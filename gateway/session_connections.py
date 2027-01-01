@@ -150,7 +150,7 @@ def _session_toolsets(authority, ref):
     enabled = list(policy.current_toolsets(config)) if policy is not None else None
     disabled = session_disabled_toolsets(parse_config_string_list((config.get('agent') or {}).get('disabled_toolsets')) or None,
                                          policy.platform if policy is not None else 'cli',
-                                         oneshot=policy is not None and policy.source == 'oneshot')
+                                                                                    oneshot=bool(getattr(policy, 'oneshot', False)))
     return enabled, disabled
 
 

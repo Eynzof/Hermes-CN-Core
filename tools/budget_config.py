@@ -29,6 +29,13 @@ DEFAULT_CAPTURE_BYTES: int = 5_000_000
 DEFAULT_WINDOW_RESULT_PCT: float = 0.01
 DEFAULT_WINDOW_TURN_PCT: float = 0.05
 
+# Large-context models (>=128K window) get a higher ceiling for window-scaled
+# budgets (up to 8K result tokens = ~32 KB, still below OpenCode's 50 KiB, and
+# 24K turn tokens so ~3 full results fit per request before turn-level spilling).
+LARGE_WINDOW_MIN_CONTEXT: int = 128_000
+LARGE_WINDOW_MAX_RESULT_TOKENS: int = 8_000
+LARGE_WINDOW_MAX_TURN_TOKENS: int = 24_000
+
 _MIN_RESULT_TOKENS: int = 1_000
 _MIN_TURN_TOKENS: int = 4_000
 
@@ -170,12 +177,26 @@ class BudgetConfig:
 DEFAULT_BUDGET = BudgetConfig()
 
 
+def window_result_cap(context_length: int | None) -> int:
+    """Ceiling (tokens) for window-scaled per-result budgets at *context_length*."""
+    if isinstance(context_length, int) and context_length >= LARGE_WINDOW_MIN_CONTEXT:
+        return LARGE_WINDOW_MAX_RESULT_TOKENS
+    return DEFAULT_RESULT_TOKENS
+
+
+def window_turn_cap(context_length: int | None) -> int:
+    """Ceiling (tokens) for window-scaled aggregate turn budgets at *context_length*."""
+    if isinstance(context_length, int) and context_length >= LARGE_WINDOW_MIN_CONTEXT:
+        return LARGE_WINDOW_MAX_TURN_TOKENS
+    return DEFAULT_TURN_TOKENS
+
+
 def _scaled_budget(context_length: int | None) -> BudgetConfig:
-    """Pure window-scaled token budget (clamped to defaults as a CAP; floors kept)."""
+    """Pure window-scaled token budget (clamped to window-scaled caps; floors kept)."""
     if not context_length or context_length <= 0:
         return DEFAULT_BUDGET
-    result_tokens = max(_MIN_RESULT_TOKENS, min(int(context_length * DEFAULT_WINDOW_RESULT_PCT), DEFAULT_RESULT_TOKENS))
-    turn_tokens = max(_MIN_TURN_TOKENS, min(int(context_length * DEFAULT_WINDOW_TURN_PCT), DEFAULT_TURN_TOKENS))
+    result_tokens = max(_MIN_RESULT_TOKENS, min(int(context_length * DEFAULT_WINDOW_RESULT_PCT), window_result_cap(context_length)))
+    turn_tokens = max(_MIN_TURN_TOKENS, min(int(context_length * DEFAULT_WINDOW_TURN_PCT), window_turn_cap(context_length)))
     mcp_tokens = min(DEFAULT_MCP_RESULT_TOKENS, result_tokens)
     return BudgetConfig(
         result_tokens=result_tokens,

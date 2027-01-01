@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import logging
 import math
 import os
@@ -92,7 +93,8 @@ def _snap_tail(text: str, max_chars: int) -> str:
 
 
 def _build_envelope(text: str, path: str | None, *, config: BudgetConfig, source: str = "tool",
-                    tool_name: str = "") -> str:
+                    tool_name: str = "", exit_code: int | None = None,
+                    tail_source: str | None = None) -> str:
     original_chars = len(text)
     original_lines = _count_lines(text)
     original_tokens = _tokens_for_chars(original_chars)
@@ -106,10 +108,11 @@ def _build_envelope(text: str, path: str | None, *, config: BudgetConfig, source
         head_budget = int(total_budget * 0.3)
         tail_budget = total_budget - head_budget
     parts = ["<persisted-output>"]
-    parts.append(
-        f"This tool result was too large ({original_tokens:,} tokens, {original_chars:,} characters, "
-        f"{original_lines:,} lines)."
-    )
+    size_part = f"{original_tokens:,} tokens, {original_chars:,} characters, {original_lines:,} lines"
+    if exit_code is not None:
+        parts.append(f"This tool result was too large ({size_part}, exit_code={exit_code}).")
+    else:
+        parts.append(f"This tool result was too large ({size_part}).")
     if path:
         parts.append(f"Full output saved to: {path}")
         parent = str(Path(path).parent)
@@ -133,8 +136,8 @@ def _build_envelope(text: str, path: str | None, *, config: BudgetConfig, source
         parts.append(text)
     else:
         head = _snap_head(text, head_budget)
-        tail = _snap_tail(text, tail_budget)
-        if head and tail and len(head) + len(tail) >= len(text):
+        tail = _snap_tail(tail_source if tail_source is not None else text, tail_budget)
+        if tail_source is None and head and tail and len(head) + len(tail) >= len(text):
             parts.append(f"--- full content ({original_chars:,} chars; fits in head+tail preview) ---")
             parts.append(text)
         else:
@@ -194,6 +197,41 @@ def _spill_text(text: str, tool_use_id: str, env, spill_dir_override: str | os.P
     return None
 
 
+def _terminal_envelope_fields(content: str, tool_name: str) -> tuple[str, int | None, str | None, str | None]:
+    """(persist_input, exit_code, tail_source, reusable_archive) for a terminal JSON result.
+
+    Trailing non-JSON advisory text after `}` is folded into a metadata field
+    BEFORE the text so it neither breaks `_pageable_text`'s `json.loads` nor
+    monopolizes the tail preview. All metadata fields and the spill archive
+    still receive the full result content.
+    """
+    if tool_name != "terminal" and not content.lstrip().startswith("{"):
+        return content, None, None, None
+    from agent.tool_result_json import leading_json_object
+    parsed = leading_json_object(content)
+    if parsed is None:
+        return content, None, None, None
+    payload, _start, end = parsed
+    exit_code = payload.get("exit_code")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        exit_code = None
+    inner_output = payload.get("output")
+    tail_source = inner_output if isinstance(inner_output, str) and inner_output else None
+    trailing = content[end:].strip()
+    persist_input = content
+    if trailing:
+        merged = dict(payload)
+        merged["_note"] = f"{merged['_note']}\n{trailing}" if merged.get("_note") else trailing
+        persist_input = json.dumps(merged, ensure_ascii=False)
+    reusable = payload.get("full_output_path")
+    if tool_name != "terminal" or not isinstance(reusable, str) or not reusable:
+        return persist_input, exit_code, tail_source, None
+    try:
+        return persist_input, exit_code, tail_source, (reusable if Path(reusable).is_file() else None)
+    except OSError:
+        return persist_input, exit_code, tail_source, None
+
+
 def bound_tool_output(
     content: str,
     *,
@@ -233,15 +271,17 @@ def bound_tool_output(
 
     from tools.tool_result_storage import _pageable_text
 
-    persisted_text = _pageable_text(content)
-    spill_path: str | None = None
-    try:
-        spill_path = _spill_text(persisted_text, tool_use_id, env, spill_dir)
-    except Exception as exc:  # health: allow BLE001 -- the envelope is still built when the spill failed
-        logger.warning("bound_tool_output spill failed for %s: %s", tool_use_id, exc)
-        spill_path = None
+    persist_input, exit_code, tail_source, reusable_archive = _terminal_envelope_fields(content, tool_name)
+    persisted_text = _pageable_text(persist_input)
+    spill_path: str | None = reusable_archive
+    if spill_path is None:
+        try:
+            spill_path = _spill_text(persisted_text, tool_use_id, env, spill_dir)
+        except Exception as exc:  # health: allow BLE001 -- the envelope is still built when the spill failed
+            logger.warning("bound_tool_output spill failed for %s: %s", tool_use_id, exc)
+            spill_path = None
     envelope = _build_envelope(persisted_text, spill_path, config=config, source=source,
-                               tool_name=tool_name)
+                               tool_name=tool_name, exit_code=exit_code, tail_source=tail_source)
     return BoundResult(
         text=envelope,
         truncated=True,

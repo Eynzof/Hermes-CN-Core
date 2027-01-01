@@ -5222,6 +5222,7 @@ export interface CanonicalCreateParams {
   accept_hooks?: boolean
   pass_session_id?: boolean
   no_skills?: boolean
+  oneshot?: boolean
   editor?: Record<string, unknown> | null
   title?: string | null
   hidden?: boolean

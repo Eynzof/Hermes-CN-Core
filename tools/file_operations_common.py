@@ -7,6 +7,7 @@ the model.
 
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 
@@ -405,3 +406,54 @@ def normalize_search_pagination(offset: Any = DEFAULT_SEARCH_OFFSET,
                                 limit: Any = DEFAULT_SEARCH_LIMIT) -> tuple[int, int]:
     """Return safe search pagination bounds for shell head/tail pipelines."""
     return max(0, _coerce_int(offset, DEFAULT_SEARCH_OFFSET)), max(1, _coerce_int(limit, DEFAULT_SEARCH_LIMIT))
+
+
+def _lcs_line_endings(orig_parts: list[str], norm_parts: list[str], new_parts: list[str],
+                      default_crlf: bool) -> str:
+    """Splice new line content onto original per-line terminators (CRLF iff element ends with ``\\r``)."""
+    out: list[str] = []
+    prev_crlf = default_crlf
+    last_idx = len(new_parts) - 1
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, norm_parts, new_parts, autojunk=False).get_opcodes():
+        if tag == "equal":
+            out.extend(orig_parts[i1:i2])
+            if i2 > i1:
+                prev_crlf = orig_parts[i2 - 1].endswith("\r")
+            continue
+        for k in range(j1, j2):
+            text = new_parts[k]
+            if k == last_idx:
+                out.append(text)  # trailing element after last '\n' carries no terminator
+                continue
+            if tag == "replace" and (k - j1) < (i2 - i1):
+                crlf = orig_parts[i1 + (k - j1)].endswith("\r")
+            else:
+                crlf = prev_crlf
+            crlf = crlf and not text.endswith("\r")
+            out.append(text + ("\r" if crlf else ""))
+            prev_crlf = crlf
+    return "\n".join(out)
+
+
+def restore_mixed_line_endings(original: str, match_content: str, new_content: str,
+                               default_ending: str = "\r\n") -> str:
+    """Keep unchanged lines' exact CRLF or LF endings in a mixed-ending file; give
+    edited/inserted lines the aligned original line's ending (else previous/default)."""
+    norm_parts = match_content.split("\n")
+    new_parts = new_content.split("\n")
+    orig_parts = original.split("\n")
+    if len(orig_parts) != len(norm_parts) or len(orig_parts) > 50_000:
+        return _normalize_line_endings(new_content, default_ending)
+    return _lcs_line_endings(orig_parts, norm_parts, new_parts, default_ending == "\r\n")
+
+
+def patch_new_content_endings(original: str, match_content: str, new_content: str,
+                              old_string: str, file_ending: Optional[str]) -> str:
+    """Line endings for a completed patch_replace: pure CRLF normalized fast path, mixed LCS restore."""
+    if not file_ending:
+        return new_content
+    if file_ending == "\r\n" and "\r" not in old_string:
+        if "\n" in original.replace("\r\n", ""):
+            return restore_mixed_line_endings(original, match_content, new_content, file_ending)
+        return _normalize_line_endings(new_content, file_ending)
+    return _normalize_line_endings(new_content, file_ending)

@@ -330,10 +330,19 @@ def boundary_note(strategies: Iterable[Optional[str]], target: str = "old_string
 
 def is_already_applied(content: str, old_string: str, new_string: str) -> bool:
     """True when the edit is already present (re-sent edit -> success-shaped no-op).
-    Conservative: new_string non-trivial (>= 8 chars) and present EXACTLY; old_string gone."""
-    if not new_string or len(new_string.strip()) < 8 or new_string not in content:
+
+    Conservative: new_string non-trivial (>= 8 chars) and present with exact
+    whitespace (typographic quotes/dashes mapped via UNICODE_MAP); old_string gone.
+    Whitespace differences never count as already applied.
+    """
+    if not new_string or len(new_string.strip()) < 8:
         return False
-    return old_string == new_string or old_string not in content
+    if old_string == new_string:
+        return new_string in content
+    norm_content = _unicode_normalize(content)
+    if _unicode_normalize(new_string) not in norm_content:
+        return False
+    return _unicode_normalize(old_string) not in norm_content
 
 
 def _matched_regions(content: str, matches: list[Span]) -> str:
@@ -798,47 +807,48 @@ def _visualize_whitespace(line: str) -> str:
     return prefix.replace("\t", "→").replace(" ", "·") + stripped
 
 
+def _anchor_fallback_windows(old_lines: list[str], content_lines: list[str],
+                             context_lines: int, max_results: int) -> list[tuple[int, int]]:
+    anchor = old_lines[0].strip() or next((l.strip() for l in old_lines if l.strip()), "")
+    if not anchor or max_results <= 0:
+        return []
+    scored = sorted(((SequenceMatcher(None, anchor, line.strip()).ratio(), i)
+                     for i, line in enumerate(content_lines) if line.strip()), key=lambda x: -x[0])
+    windows: list[tuple[int, int]] = []
+    for ratio, line_idx in scored:
+        if ratio <= 0.3:
+            break
+        start = max(0, line_idx - context_lines)
+        end = min(len(content_lines), line_idx + len(old_lines) + context_lines)
+        if (start, end) not in windows:
+            windows.append((start, end))
+        if len(windows) >= max_results:
+            break
+    return windows
+
+
 def find_closest_lines(old_string: str, content: str, context_lines: int = 2, max_results: int = 3) -> str:
-    """Numbered snippets of the lines most similar to old_string's anchor line, or ''."""
-    if not old_string or not content:
+    """Numbered snippets near where old_string belongs (multi-line vote → Dice bigram → anchor)."""
+    if not old_string or not content or max_results <= 0:
         return ""
     old_lines = old_string.splitlines()
     content_lines = content.splitlines()
     if not old_lines or not content_lines:
         return ""
 
-    anchor = old_lines[0].strip() or next((l.strip() for l in old_lines if l.strip()), "")
-    if not anchor:
+    from tools.miss_hints import (
+        dice_bigram_windows, format_windows, multi_line_windows, whitespace_difference_note,
+    )
+    windows = multi_line_windows(old_lines, content_lines, max_results=max_results)
+    if not windows:
+        windows = dice_bigram_windows(old_lines, content_lines, max_results=max_results,
+                                      context_lines=context_lines)
+    if not windows:
+        windows = _anchor_fallback_windows(old_lines, content_lines, context_lines, max_results)
+    if not windows:
         return ""
-
-    scored = sorted(((SequenceMatcher(None, anchor, line.strip()).ratio(), i)
-                     for i, line in enumerate(content_lines) if line.strip()), key=lambda x: -x[0])
-    top = [s for s in scored if s[0] > 0.3][:max_results]
-    if not top:
-        return ""
-
-    parts = []
-    seen_ranges = set()
-    for _, line_idx in top:
-        start = max(0, line_idx - context_lines)
-        end = min(len(content_lines), line_idx + len(old_lines) + context_lines)
-        if (start, end) in seen_ranges:
-            continue
-        seen_ranges.add((start, end))
-        parts.append("\n".join(
-            f"{start + j + 1:4d}| {content_lines[start + j]}" for j in range(end - start)))
-    result = "\n---\n".join(parts)
-
-    # Whitespace-shaped miss: best line equals the anchor once stripped. Show
-    # both with visible leading whitespace so the model copies the file's.
-    best_line = content_lines[top[0][1]]
-    if best_line.strip() == anchor and best_line != old_lines[0]:
-        result += (
-            "\n\nWhitespace difference detected (→ = tab, · = space):\n"
-            f"  file has: {_visualize_whitespace(best_line)}\n"
-            f"  you sent: {_visualize_whitespace(old_lines[0])}\n"
-            "Use the exact whitespace shown in 'file has'.")
-    return result
+    result = format_windows(content_lines, windows)
+    return result + whitespace_difference_note(old_lines, content_lines, windows)
 
 
 def format_no_match_hint(error: Optional[str], match_count: int,

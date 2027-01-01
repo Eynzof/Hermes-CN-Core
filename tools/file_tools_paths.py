@@ -8,6 +8,7 @@ edits to the agent process cwd, e.g. the main repo during a worktree session).
 
 import logging
 import os
+from difflib import SequenceMatcher
 import posixpath
 import sys
 import time
@@ -411,3 +412,94 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
             f"checkout), pass an absolute path under the workspace instead.")
     except Exception:
         return None
+
+
+# ── Missing-path recovery for read_file ──────────────────────────────────────
+
+
+def _edit_distance_at_most(a: str, b: str, limit: int = 2) -> int | None:
+    """Levenshtein distance when <= *limit*, else None (row-min early exit; bounded length)."""
+    a, b = a[:200], b[:200]
+    if abs(len(a) - len(b)) > limit:
+        return None
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(cur[-1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > limit:
+            return None
+        prev = cur
+    return prev[-1] if prev[-1] <= limit else None
+
+
+def _name_rank_key(name: str, target_lower: str, stem_lower: str) -> tuple[int, int, str] | None:
+    lf = name.lower()
+    if lf == target_lower:
+        return (0, 0, lf)
+    if os.path.splitext(lf)[0] == stem_lower and stem_lower:
+        return (1, 0, lf)
+    if target_lower and (target_lower in lf or (lf in target_lower and len(lf) > 2)):
+        return (2, 0, lf)
+    dist = _edit_distance_at_most(lf, target_lower, 2)
+    if dist is not None:
+        return (3, dist, lf)
+    ratio = SequenceMatcher(None, lf, target_lower).ratio()
+    if ratio >= 0.6:
+        return (4, -int(ratio * 100), lf)
+    return None
+
+
+def _rank_names(names: list[str], target_name: str) -> list[str]:
+    target_lower = target_name.lower()
+    stem_lower = os.path.splitext(target_lower)[0]
+    scored = [(key, f) for f in dict.fromkeys(names) if f and (key := _name_rank_key(f, target_lower, stem_lower)) is not None]
+    scored.sort(key=lambda item: item[0])
+    return [f for _key, f in scored]
+
+
+def _nearest_existing_dir(dir_path: str, list_dir):
+    """Walk up to 12 parent levels for an existing directory: ``(path, listing_text)`` or ``(None, '')``."""
+    probe = dir_path
+    for _ in range(12):
+        stripped = probe.rstrip("/\\")
+        parent = os.path.dirname(stripped) if stripped else ""
+        if not parent or parent == probe:
+            return None, ""
+        probe = parent
+        ls = list_dir(probe)
+        if ls.exit_code == 0:
+            return probe, (ls.stdout or "")
+    return None, ""
+
+
+def _format_did_you_mean(paths: list[str]) -> str:
+    if not paths:
+        return ""
+    return "Did you mean one of these paths?\n" + "\n".join(f"  - {p}" for p in paths[:3])
+
+
+def missing_path_recovery(path: str, list_dir):
+    """``(similar_files, hint)`` for a missing *path* using *list_dir(dir) -> ExecuteResult*.
+
+    In an existing folder: ranked tiers (case-insensitive exact → same stem → substring →
+    edit distance <= 2) with top-3 ``Did you mean`` hint and top-5 ``similar_files``. When the
+    containing folder is missing: names the missing folder and the nearest existing parent,
+    plus any ranked filename matches in that nearest folder.
+    """
+    dir_path = os.path.dirname(path) or "."
+    filename = os.path.basename(path)
+    first = list_dir(dir_path)
+    if first.exit_code == 0:
+        names = [n for n in (first.stdout or "").splitlines() if n]
+        ranked = _rank_names(names, filename)
+        sims = [os.path.join(dir_path, f) for f in ranked[:5]]
+        return sims, (_format_did_you_mean(sims) or None)
+    nearest, listing = _nearest_existing_dir(dir_path, list_dir)
+    if not nearest:
+        return [], f"The folder {dir_path} does not exist (and no existing parent folder was found)."
+    names = [n for n in listing.splitlines() if n]
+    near_sims = [os.path.join(nearest, f) for f in _rank_names(names, filename)[:5]]
+    hint = f"The folder {dir_path} does not exist. The nearest folder that does is {nearest}."
+    extra = _format_did_you_mean(near_sims)
+    return near_sims, (f"{hint}\n{extra}" if extra else hint)

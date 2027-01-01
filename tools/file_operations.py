@@ -36,7 +36,7 @@ from tools.file_operations_common import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
     _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
-    normalize_search_pagination, prepare_line_ending_match, summarize_unified_diff)
+    normalize_search_pagination, patch_new_content_endings, prepare_line_ending_match, summarize_unified_diff)
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
@@ -1703,42 +1703,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return None
 
     def _suggest_similar_files(self, path: str) -> ReadResult:
-        """"File not found" result listing up to 5 similar names from the same directory."""
-        dir_path = os.path.dirname(path) or "."
-        filename = os.path.basename(path)
-        basename_no_ext = os.path.splitext(filename)[0].lower()
-        ext = os.path.splitext(filename)[1].lower()
-        lower_name = filename.lower()
-        ls_result = self._prim_list_dir(dir_path)
-        scored: list = []  # (score, filepath) — higher is better
-        if ls_result.exit_code == 0 and ls_result.stdout.strip():
-            for f in ls_result.stdout.strip().split('\n'):
-                if not f:
-                    continue
-                lf = f.lower()
-                score = 0
-                if lf == lower_name:
-                    score = 100
-                elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
-                    score = 90
-                elif lf.startswith(lower_name) or lower_name.startswith(lf):
-                    score = 70
-                elif lower_name in lf:
-                    score = 60
-                elif lf in lower_name and len(lf) > 2:
-                    score = 40
-                elif ext and os.path.splitext(f)[1].lower() == ext:
-                    common = set(lower_name) & set(lf)
-                    if len(common) >= max(len(lower_name), len(lf)) * 0.4:
-                        score = 30
-                # Near-miss spelling (AGENT.md -> AGENTS.md) the substring checks miss.
-                if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
-                    score = 50
-                if score > 0:
-                    scored.append((score, os.path.join(dir_path, f)))
-        scored.sort(key=lambda x: -x[0])
-        return ReadResult(error=f"File not found: {path}", not_found=True,
-                          similar_files=[fp for _, fp in scored[:5]])
+        """"File not found" result with ranked suggestions and nearest existing parent folder."""
+        from tools.file_tools_paths import missing_path_recovery
+        similar, hint = missing_path_recovery(path, self._prim_list_dir)
+        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=similar, hint=hint)
 
     def read_file_raw(self, path: str) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping)."""
@@ -2089,8 +2057,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             if refused is not None:
                 return refused
         # read_file strips the BOM and models send bare-LF text, so a round-trip would
-        # otherwise normalize CRLF files and drop the BOM (prepend only when absent).
-        if original_ending == "\r\n":
+        # otherwise normalize pure-CRLF files and drop the BOM (prepend only when absent).
+        # Mixed CRLF/LF files keep the supplied per-line endings (patch_replace aligns them by LCS).
+        if original_ending == "\r\n" and not (pre_content and "\n" in pre_content.replace("\r\n", "")):
             content = _normalize_line_endings(content, "\r\n")
         if has_bom and not _has_bom(content):
             content = _UTF8_BOM + content
@@ -2191,8 +2160,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             match_content, old_string, match_new, replace_all, correction_notes=correction_notes)
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
-        if file_ending:
-            new_content = _normalize_line_endings(new_content, file_ending)
+        new_content = patch_new_content_endings(content, match_content, new_content, old_string, file_ending)
         write_result = self.write_file(path, new_content, pre_content=raw_content)
         if write_result.error:
             return PatchResult(error=f"Failed to write changes: {write_result.error}")

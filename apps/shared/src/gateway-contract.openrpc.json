@@ -8864,6 +8864,11 @@
             "title": "No Skills",
             "type": "boolean"
           },
+          "oneshot": {
+            "default": false,
+            "title": "Oneshot",
+            "type": "boolean"
+          },
           "editor": {
             "anyOf": [
               {

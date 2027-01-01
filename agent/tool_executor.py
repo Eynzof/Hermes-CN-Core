@@ -10,8 +10,7 @@ from __future__ import annotations
 
 lazy from agent.tool_executor_tool_search import _unwrap_tool_search_call, _tool_search_scoped_names
 from agent.tool_executor_budget import _budget_for_agent  # moved out for the line cap; re-exported for the patch seam
-from agent.exploration_budget import exploration_gate; from agent.convergence_gate import convergence_gate  # P-093/P-100 seams
-from agent.self_confirming_tests import self_confirming_test_gate  # advisory: no refusal
+from agent.tool_result_json import apply_post_tool_gates  # JSON-safe post-tool notices (gates default advisory-off)
 
 import concurrent.futures
 import contextlib
@@ -1327,11 +1326,7 @@ class _ConcurrentBatch:
             )
             result, ref.args, ref.trace = managed.result, managed.args, managed.middleware_trace
             blocked, dispatched, data_use = managed.blocked, managed.dispatched, managed.data_use
-            # Dedup check: detect consecutive identical tool calls.
-            dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
-            if dedup_reminder and isinstance(result, str):
-                result += dedup_reminder
-            result = self_confirming_test_gate(agent, ref.name, ref.args, convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, result)))
+            result = apply_post_tool_gates(agent, ref.name, ref.args, result, _dedup_reminder(agent, ref.name, ref.args))
         except _BatchAbandoned:
             logger.info("tool %s abandoned at start-order gate; skipping dispatch", ref.name)
             return None
@@ -1886,13 +1881,8 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     # Multimodal dict results (_multimodal=True) are not sliceable as strings.
     _result_len = len(function_result) if isinstance(function_result, str) else len(str(function_result))
     _is_error_result, _ = _detect_tool_failure(ref.name, function_result)
-    # Dedup check: detect consecutive identical tool calls across API
-    # iterations.  Appends reminder text if this call repeats a previous
-    # step's call.
-    dedup_reminder = _dedup_reminder(agent, ref.name, ref.args)
-    if dedup_reminder and isinstance(function_result, str):
-        function_result += dedup_reminder
-    function_result = self_confirming_test_gate(agent, ref.name, ref.args, convergence_gate(agent, ref.name, ref.args, exploration_gate(agent, ref.name, ref.args, function_result)))
+    # Advisory notices attach inside a JSON result object (never raw text after '}').
+    function_result = apply_post_tool_gates(agent, ref.name, ref.args, function_result, _dedup_reminder(agent, ref.name, ref.args))
     # Inline-dispatched runtime tools never reach handle_function_call, so the
     # executor owns the one terminal post_tool_call per tool_call_id (the inner
     # observer is suppressed); also stops an abandoned timeout worker reporting late.

@@ -16,7 +16,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'provider', 'base_url', 'reasoning', 'max_turns', 'ignore_rules', 'api_key', 'editor',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
-                           'no_skills',
+                           'no_skills', 'oneshot',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'client_env',
                            'client'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
@@ -335,6 +335,14 @@ class LocalSessionPolicy:
         return bool(json.loads(self.request_json).get('no_skills'))
 
     @property
+    def oneshot(self):
+        """Finite single-query run (`--oneshot` / `-z` / `-q`), independent of the stored `source` label.
+
+        Kept in `request_json` (frozen at creation) rather than a dataclass field so `asdict` /
+        `restore_policy` round-trip it unchanged and `source='tool'` stays intact for telemetry."""
+        return self.source == 'oneshot' or bool(json.loads(self.request_json).get('oneshot'))
+
+    @property
     def checkpoints_enabled(self):
         """Frozen `checkpoints.enabled` (`--checkpoints` folds into it); legacy bool form accepted."""
         section = self.config().get('checkpoints', {})
@@ -632,7 +640,7 @@ def _apply_launch_overrides(params, config):
                     _refuse('base_url', 'must be an http(s) URL without credentials, query or fragment')
             config.setdefault('model', {})[key] = value
     bad_flag = next((flag for flag in ('ignore_rules', 'yolo', 'checkpoints', 'accept_hooks', 'pass_session_id',
-                                         'follow_profile_config', 'cwd_explicit', 'verbose', 'no_skills')
+                                         'follow_profile_config', 'cwd_explicit', 'verbose', 'no_skills', 'oneshot')
                      if flag in params and type(params[flag]) is not bool), None)
     if bad_flag:
         _refuse(bad_flag, 'must be a boolean')

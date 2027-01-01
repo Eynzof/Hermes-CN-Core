@@ -187,6 +187,16 @@ TOOLSETS = {
         _CODING_TOOLS,
         posture=True,
     ),
+    # Opt-in offline/headless coding preset (-t coding-minimal or toolsets: [coding-minimal]):
+    # just the 5 file+terminal coding schemas, dropping web_*, process_manage, todo, skills.
+    # Not a posture and never default: interactive and stock oneshot surfaces are unchanged.
+    "coding-minimal": _ts(
+        "Minimal offline coding preset: terminal plus read_file, write_file, patch, "
+        "search_files (no web, process_manage, todo, skills or browser schemas). "
+        "Opt in with -t coding-minimal; terminal background=true processes cannot be "
+        "polled or stopped via process_manage under this preset.",
+        ["terminal", "read_file", "write_file", "patch", "search_files"],
+    ),
 
     # Full Hermes toolsets (CLI + messaging platforms). All share the core tools;
     # there is deliberately no agent-callable send_message tool. hermes-acp is the

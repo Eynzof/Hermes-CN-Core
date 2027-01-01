@@ -51,6 +51,8 @@ class CanonicalCreateParams(ProfileParams):
     pass_session_id: bool = False
     # `--no-skills`: exclude the <available_skills> catalog and auto-loaded skills.
     no_skills: bool = False
+    # `--oneshot` with an explicit `--source` (e.g. `tool`): keep `source`, apply one-shot footprint.
+    oneshot: bool = False
     editor: dict[str, JsonValue] | None = None
     title: str | None = None
     hidden: bool = False

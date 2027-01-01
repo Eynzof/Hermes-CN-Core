@@ -180,6 +180,19 @@ def _peel_bridge_call(tool_name: str, function_args: dict) -> tuple[str, dict]:
         return tool_name, function_args
 
 
+def _terminal_admission(function_args: dict, execution_cwd: Optional[Path]) -> tuple[str, list[Path], bool] | None:
+    """Admit strictly read-only inspection/test terminal commands as workdir readers."""
+    from agent.terminal_parallel_classifier import (
+        is_parallel_safe_terminal_command,
+        terminal_parallel_read_only_enabled,
+    )
+    if not terminal_parallel_read_only_enabled() or not is_parallel_safe_terminal_command(function_args):
+        return None
+    raw_wd = function_args.get("workdir")
+    workdir = raw_wd if isinstance(raw_wd, str) and raw_wd.strip() else "."
+    return ("terminal", [_canonical_path(workdir, execution_cwd)], False)
+
+
 def _batch_admission(tool_call, execution_cwd: Optional[Path]) -> tuple[str, list[Path], bool] | None:
     """Classify one call for the planner: ``None`` = sequential barrier, else
     ``(effective_name, scoped_paths, is_writer)`` (empty paths = unscoped parallel-safe)."""
@@ -205,6 +218,8 @@ def _batch_admission(tool_call, execution_cwd: Optional[Path]) -> tuple[str, lis
     if name in _PATH_SCOPED_TOOLS:
         scoped = _extract_parallel_scope_paths(name, args, execution_cwd=execution_cwd)
         return (name, scoped, name in _PATH_SCOPED_WRITERS) if scoped else None
+    if name == "terminal":
+        return _terminal_admission(args, execution_cwd)
     if name in _PARALLEL_SAFE_TOOLS or name in _PARALLEL_SAFE_BRIDGE_LOOKUPS or _is_mcp_tool_parallel_safe(name):
         return name, [], False
     return None

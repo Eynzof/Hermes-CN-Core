@@ -6,12 +6,12 @@ benchmark, 40% of one client's tool calls were exploration (93 ``read_file`` + 6
 of 398), and the tasks it lost to the other client were exactly the ones with 15+ exploration calls
 before the first edit.
 
-This module is the deterministic counter behind the nudge. It is pure bookkeeping — no I/O, no
-config reads in ``observe`` — and is consumed by the tool executor: an observation returns a notice
-text to append to the newest tool result (cache-safe, same one-shot channel as the delegation
-budget notice) and, once the hard line is crossed, a refusal for further ``search_files`` calls
-until an edit resets the slate. ``read_file`` on a path this session has not read is never refused
-(patch context must stay reachable).
+  Opt-in via ``enabled: true`` (off by default; ``tool_loop_guardrails`` still catches exact loops).
+  This module is the deterministic counter behind the nudge. It is pure bookkeeping — no I/O, no
+  config reads in ``observe`` — and is consumed by the tool executor: the gate attaches a notice
+  inside the newest tool result's JSON under ``_exploration_notice`` (never raw text after ``}``;
+  cache-safe) and, once the hard line is crossed (opt-in ``hard_gate``), returns a refusal for
+  ``search_files`` calls until an edit resets the slate. ``read_file`` on an unread path is never refused.
 
 Round 2 (the next benchmark run): 43% of the calls were still exploration against 19% for the other
 client and the 8/16 lines never bit (T24 spent 21 tool calls, T30 14 reads + 2 searches), so the
@@ -30,9 +30,9 @@ calls without any edit force a notice even when ``soft_calls`` already fired.
 tokens, so a session is never refused a read/search mid-task unless the operator turns it on. A
 failed edit does not reset the budget (nothing changed on disk).
 
-Config (``exploration_budget`` in config.yaml): ``enabled``, ``soft_calls``, ``hard_calls``,
-``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``, ``hard_gate`` (default
-false).
+  Config (``exploration_budget`` in config.yaml): ``enabled`` (default false), ``soft_calls``,
+  ``hard_calls``, ``search_repeat_limit``, ``file_read_repeat_limit``, ``reads_per_dir_limit``,
+  ``hard_gate`` (default false).
 """
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def _as_bool(value: Any, default: bool) -> bool:
 class ExplorationBudget:
     """Resolved knobs for one session (clamped; a typo falls back to the default)."""
 
-    enabled: bool = True
+    enabled: bool = False
     soft_calls: int = DEFAULT_SOFT_CALLS
     hard_calls: int = DEFAULT_HARD_CALLS
     search_repeat_limit: int = DEFAULT_SEARCH_REPEAT_LIMIT
@@ -400,7 +400,10 @@ def exploration_gate(agent: Any, tool_name: str, args: Any, result: Any) -> Any:
         return result
     if outcome.blocked:
         return outcome.blocked_result(tool_name, budget=tracker.budget)
-    return result + outcome.notice if outcome.notice else result
+    if not outcome.notice:
+        return result
+    from agent.tool_result_json import attach_json_note
+    return attach_json_note(result, "_exploration_notice", outcome.notice)
 
 
 __all__ = [

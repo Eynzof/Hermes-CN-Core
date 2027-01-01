@@ -160,6 +160,15 @@ async def _resume_latest(client, args):
                                  "or list sessions with `hermes sessions list`.") from None
 
 
+def _oneshot_create_flag(parameters, oneshot: bool) -> dict:
+    """``{"oneshot": True}`` when one-shot and the gateway advertises the field, else ``{}``.
+
+    Decouples one-shot semantics from an explicit ``--source tool`` label while older
+    gateways without the parameter keep their source-based fallback.
+    """
+    return {"oneshot": True} if oneshot and "oneshot" in parameters else {}
+
+
 async def run_gateway_chat(args, emitter=None):
     from hermes_cli.gateway_chat_view import GatewayChatView
     query = getattr(args, "query", None) or getattr(args, "q", None)
@@ -211,6 +220,7 @@ async def run_gateway_chat(args, emitter=None):
                 policy["title"] = title
             policy.update(env_launch_flags())
             policy.update(client_env_policy(parameters))
+            policy.update(_oneshot_create_flag(parameters, oneshot))
             cwd = await asyncio.to_thread(_caller_cwd, args)
             if "cwd" in parameters:
                 policy["cwd"] = cwd

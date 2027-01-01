@@ -74,9 +74,8 @@ _EDIT_FORMAT_GUIDANCE: dict[str, tuple[tuple[str, ...], str]] = {
          "gemini", "gemma", "deepseek", "qwen", "kimi", "glm", "grok",
          "hermes", "llama", "mistral", "devstral", "minimax"),
         "- Edit format: author new files with `write_file`; for edits to "
-        "existing code prefer `patch` in `mode='replace'` — match a unique "
-        "snippet and swap it. Reach for `mode='patch'` (V4A) only when an edit "
-        "genuinely spans several files at once.",
+        "existing code use `patch` — match a unique snippet with `old_string` "
+        "and replace it with `new_string`.",
     ),
 }
 
@@ -95,12 +94,10 @@ CODING_AGENT_GUIDANCE = (
     "Prefer standard library parsers/utilities (e.g. urllib.parse, json, pathlib) over hand-rolled "
     "string splitting for standard formats.\n"
     "\n"
-    "Verify and stop: use `terminal` for git/builds/tests; confirm tests/linter/build pass before "
-    "claiming done. Pass per-command env vars inline and prefer terminal(workdir=...) for "
-    "subdirectory builds/tests instead of stateful cd. For stateful classes/objects (stacks, queues, "
-    "caches, buffers, counters), test repeated and interleaved calls on the same instance and assert "
-    "observable internal state invariants (never rely on print-only checks or return values alone); "
-    "ensure per-operation buffers reset cleanly rather than accumulating stale state across calls. "
+    "Verify and stop: run tests/linter via `terminal` (pass env vars inline and prefer "
+    "terminal(workdir=...) for subdirectory builds/tests instead of stateful cd). For stateful "
+    "objects, test repeated and interleaved calls on the same instance and assert observable "
+    "internal state invariants (never rely on print-only checks or return values alone). "
     "Fix root-cause classes — check sibling call paths. Stop after ~3 linter "
     "attempts on a file, then ask. Track multi-step work with `todo_list`; reference code as `path:line`.\n"
     "\n"
@@ -182,9 +179,63 @@ def _resolve_cwd(cwd: Optional[str | Path]) -> Path:
         return Path(os.getcwd())
 
 
+def _git_ceilings() -> frozenset[Path]:
+    """Resolved GIT_CEILING_DIRECTORIES entries (os.pathsep-delimited; empty entries ignored)."""
+    raw = ""
+    try:
+        from tools.terminal_scope import terminal_env
+        raw = terminal_env("GIT_CEILING_DIRECTORIES", "") or ""
+    except ImportError:
+        raw = ""
+    except Exception:  # health: allow BLE001 -- refusal scope must never borrow process env
+        return frozenset()
+    if not raw:
+        raw = os.environ.get("GIT_CEILING_DIRECTORIES", "") or ""
+    ceilings: set[Path] = set()
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if not entry or "\x00" in entry:
+            continue
+        try:
+            ceilings.add(Path(entry).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    return frozenset(ceilings)
+
+
+def _git_marker_kind(marker: Path) -> str:
+    """``valid`` (HEAD-bearing dir or `gitdir:` file), ``invalid`` (present but broken: boundary), or ``absent``."""
+    try:
+        if marker.is_dir():
+            return "valid" if (marker / "HEAD").is_file() else "invalid"
+        if marker.is_file():
+            text = _read_small(marker)
+            return "valid" if text.startswith("gitdir:") and bool(text[len("gitdir:"):].strip()) else "invalid"
+        if marker.is_symlink():
+            return "invalid"
+    except OSError:
+        return "invalid"
+    return "absent"
+
+
 def _git_root(cwd: Path) -> Optional[Path]:
+    """Nearest git root at or above *cwd* honouring git's GIT_CEILING_DIRECTORIES and isolation markers.
+
+    Like git, a ceiling directory itself may be the cwd (checked), while upward traversal never
+    crosses INTO an ancestor ceiling. A present-but-invalid `.git` (empty dir, missing HEAD, empty
+    or non-`gitdir:` file) is an isolation boundary: stop rather than leak an outer harness repo.
+    """
     current = cwd.resolve()
-    return next((p for p in (current, *current.parents) if (p / ".git").exists()), None)
+    ceilings = _git_ceilings()
+    for p in (current, *current.parents):
+        if p != current and p in ceilings:
+            return None
+        kind = _git_marker_kind(p / ".git")
+        if kind == "valid":
+            return p
+        if kind == "invalid":
+            return None
+    return None
 
 
 def _home() -> Optional[Path]:
@@ -204,7 +255,12 @@ def _marker_root(cwd: Path) -> Optional[Path]:
     except Exception:
         temp_root = None
     skip = (_home(), temp_root)
+    ceilings = _git_ceilings()
     for parent in (current, *current.parents)[:7]:
+        if (parent != current and parent in ceilings) or (
+            parent != current and _git_marker_kind(parent / ".git") == "invalid"
+        ):
+            break  # do not inherit manifests from above an isolation ceiling / invalid .git
         if parent not in skip and any((parent / marker).exists() for marker in _PROJECT_MARKERS):
             return parent
     return None
@@ -593,8 +649,8 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None, *, compact: b
             on_branch = f" on branch {head}" if head and head != "(detached)" else ""
             lines.append(
                 f"- Worktree: linked, isolated{on_branch} (git state shared with primary tree). Changes here do"
-                " not affect the main working tree or other agents; commit and push your changes, and open a"
-                " PR if appropriate.")
+                " not affect the main working tree or other agents; commit and push only if asked, and open"
+                " a PR only if asked.")
 
         dirty = [f"{n} {label}" for label, n in counts.items() if n]
         lines.append(f"- Status: {', '.join(dirty) if dirty else 'clean'}")

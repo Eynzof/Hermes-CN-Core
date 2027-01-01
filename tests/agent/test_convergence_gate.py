@@ -89,15 +89,16 @@ def test_past_max_calls_exploration_is_refused_but_edits_and_verification_still_
     assert reopened.blocked is False and reopened.notice == ""
 
 
-def test_gate_seam_appends_notices_and_refusals_are_guardrail_refusals():
+def test_gate_seam_attaches_json_notices_and_refusals_are_guardrail_refusals():
     from agent.tool_result_classification import is_guardrail_refusal
 
     tracker = _tracker(max_calls=1)
     agent = _agent(tracker)
     convergence_gate(agent, "write_file", {"path": "a.py"}, json.dumps({"success": True}))
     result = convergence_gate(agent, "terminal", {"command": "npx jest --ci"}, _terminal(0, "Tests: 398 passed"))
-    assert result.startswith("{") and "[converged]" in result and json.loads(
-        result.split("\n\n[converged]")[0])["exit_code"] == 0
+    payload_result = json.loads(result)
+    assert result.startswith("{") and "[converged]" in payload_result["_convergence_notice"]
+    assert payload_result["exit_code"] == 0
 
     convergence_gate(agent, "terminal", {"command": "node -e 1"}, _terminal(0))
     blocked = convergence_gate(agent, "read_file", {"path": "src/a.js"}, json.dumps({"content": "x"}))
@@ -156,8 +157,13 @@ def test_terminal_probes_spend_the_post_convergence_budget_and_never_lose_their_
     assert tracker.observe("read_file", {"path": "src/y.py"}, json.dumps({"content": "y"})).blocked is False
 
 
-def test_default_gate_only_notices_and_never_blocks_or_claims_a_pause():
-    tracker = ConvergenceTracker()  # shipped defaults
+def test_default_gate_is_advisory_off_and_enabled_gate_never_blocks_or_claims_a_pause():
+    shipped = ConvergenceTracker()  # shipped defaults: advisory-off
+    shipped.observe("patch", {"path": "a.py"}, json.dumps({"success": True}))
+    quiet = shipped.observe("terminal", {"command": "pytest -q"}, _terminal(0, "4 passed"))
+    assert quiet.notice == "" and quiet.blocked is False
+
+    tracker = ConvergenceTracker(ConvergenceBudget(enabled=True))
     tracker.observe("patch", {"path": "a.py"}, json.dumps({"success": True}))
     conv = tracker.observe("terminal", {"command": "pytest -q"}, _terminal(0, "4 passed"))
     assert "[converged]" in conv.notice and "pause" not in conv.notice

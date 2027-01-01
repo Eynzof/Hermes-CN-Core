@@ -26,6 +26,8 @@ from tools.budget_config import (
     _MIN_RESULT_TOKENS,
     _MIN_TURN_TOKENS,
     budget_for_context_window,
+    window_result_cap,
+    window_turn_cap,
 )
 
 
@@ -133,12 +135,12 @@ def load_token_budget(context_length: int | None) -> BudgetConfig:
         result_tokens = max(1, (legacy_max_bytes + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN)
     elif has_window and explicit_pct_result:
         result_tokens = max(_MIN_RESULT_TOKENS, min(
-            int(context_length * window_result_pct), DEFAULT_RESULT_TOKENS))
+            int(context_length * window_result_pct), window_result_cap(context_length)))
     if explicit_turn:
         turn_tokens = _positive_or_zero_int(_value("turn_tokens"), DEFAULT_TURN_TOKENS)
     elif has_window and explicit_pct_turn:
         turn_tokens = max(_MIN_TURN_TOKENS, min(
-            int(context_length * window_turn_pct), DEFAULT_TURN_TOKENS))
+            int(context_length * window_turn_pct), window_turn_cap(context_length)))
 
     preview_head = (max(0, _positive_or_zero_int(_value("preview_head_tokens"), DEFAULT_PREVIEW_HEAD_TOKENS))
                     if _explicit("preview_head_tokens") else base.preview_head_tokens)

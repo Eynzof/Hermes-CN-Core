@@ -11,10 +11,12 @@ side (a zero-edit hard stop, kimix_defection.md K-1), so the rule here is delibe
 * a verification-shaped terminal command (`pytest`, `jest`, `mvn`, `gradle`, `npm test`, `node
   --test`, `go test`, `cargo test`, `unittest`, `bin/test`, `dotnet test`, `ctest`) must exit 0.
 
-Then the result carries a ``[converged]`` notice (the one-shot channel: the newest tool row is the
-only mutable one, so the prompt-cache prefix holds) and further tool calls spend a ``max_calls``
-budget with a reminder on each result; a verification command that FAILS reopens the run (the edit
-is not verified after all). Terminal probes spend the same budget as a read.
+  Opt-in via ``enabled: true`` (off by default so a self-written passing test never pressures the
+  model into premature convergence). When enabled, the result carries a ``[converged]`` notice
+  inside its JSON under ``_convergence_notice`` (never raw text after ``}``; prompt-cache prefix holds)
+  and further tool calls spend a ``max_calls`` budget with a reminder on each result; a verification
+  command that FAILS reopens the run (the edit is not verified after all). Terminal probes spend
+  the same budget as a read.
 
 ``hard_gate`` is an OPT-IN refusal: when true and past ``max_calls``, further ``read_file`` /
 ``search_files`` calls are answered with a guardrail refusal (``guardrail_refusal``, so the failure
@@ -29,8 +31,8 @@ a converged model answered the pause with ``python -c`` / ``node -e`` probes —
 across 8 runs burned 348,821 tokens (16.1% of the run's total). A terminal probe now spends the same
 budget as a read, and a verification command that FAILS reopens the run.
 
-Config (``convergence_gate`` in config.yaml): ``enabled``, ``max_calls``, ``hard_gate`` (default
-false).
+  Config (``convergence_gate`` in config.yaml): ``enabled`` (default false), ``max_calls``,
+  ``hard_gate`` (default false).
 """
 from __future__ import annotations
 
@@ -224,7 +226,7 @@ def _int_at_least(value: Any, default: int, minimum: int) -> int:
 class ConvergenceBudget:
     """Resolved knobs for one session (clamped; a typo falls back to the default)."""
 
-    enabled: bool = True
+    enabled: bool = False
     max_calls: int = DEFAULT_MAX_CALLS
     # Opt-in refusal; off by default so a running session is never blocked mid-task.
     hard_gate: bool = False
@@ -458,7 +460,10 @@ def convergence_gate(agent: Any, tool_name: str, args: Any, result: Any) -> Any:
         return result
     if outcome.blocked:
         return outcome.blocked_result()
-    return result + outcome.notice if outcome.notice else result
+    if not outcome.notice:
+        return result
+    from agent.tool_result_json import attach_json_note
+    return attach_json_note(result, "_convergence_notice", outcome.notice)
 
 
 __all__ = [

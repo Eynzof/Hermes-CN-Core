@@ -20,16 +20,27 @@ def _clamped_config_float(value: Any, default: float, lo: float, hi: float) -> f
     return max(lo, min(hi, parsed))
 
 
-def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
+def _oneshot_prune_context_length(agent, context_length: int | None) -> int | None:
+    if isinstance(context_length, int) and context_length > 0:
+        return context_length
+    configured = getattr(agent, "_config_context_length", None)
+    if isinstance(configured, int) and configured > 0:
+        return configured
+    try:  # cached metadata only — never probes an endpoint from config parsing
+        from agent.model_metadata import get_cached_context_length
+        return get_cached_context_length(getattr(agent, "model", "") or "", getattr(agent, "base_url", "") or "")
+    except Exception:  # health: allow BLE001 -- unreadable cache simply keeps the small-window default
+        return None
+
+
+def _parse_compression_config(agent, _agent_cfg, context_length: int | None = None) -> CompressionSettings:
     """Parse the ``compression`` section. Defaults here MUST match DEFAULT_CONFIG."""
     from agent.agent_init import (
         DEFAULT_CONFIG, CompressionSettings, _cfg_dict, _cfg_flag, _compression_codex_settings,
         _compression_threshold, _parse_config_int, _positive_int, cfg_get, is_truthy_value,
     )
     cfg = _cfg_dict(_agent_cfg, "compression")
-    from agent.oneshot_footprint import (
-        ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS, ONESHOT_PROACTIVE_PRUNE_TOKENS, agent_is_oneshot,
-    )
+    from agent.oneshot_footprint import agent_is_oneshot, oneshot_prune_thresholds
     threshold, autoraise_notice_enabled = _compression_threshold(agent, cfg)
     soft_threshold = _clamped_config_float(cfg.get("soft_threshold", 0.60), 0.60, 0.05, 0.98)
     hard_threshold = _clamped_config_float(cfg.get("hard_threshold", 0.92), 0.92, 0.05, 0.98)
@@ -69,21 +80,21 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     else:
         prepare_ahead = is_truthy_value(raw_prepare_ahead, default=True)
     min_prepare_turns = max(0, min(100, _parse_config_int(cfg.get("min_prepare_turns", 2), 2)))
-    # hermes_defection.md H-2/H-8: a one-shot coding run has nobody to notice a 65K prompt, and its
-    # long tail (T30) replayed 30-65K on every request. The deterministic tool-result prune costs no
-    # LLM call, so a one-shot session arms it at ONESHOT_PROACTIVE_PRUNE_TOKENS unless the config
-    # already names its own trigger.
+    # hermes_defection.md H-2/H-8: a one-shot coding run has nobody to notice a 65K prompt. The
+    # deterministic tool-result prune costs no LLM call; oneshot_prune_thresholds scales its
+    # default trigger to large windows (32K/8K for small/unknown windows), explicit config wins.
     _prune_cfg = cfg.get("proactive_prune_tokens", cfg_get(DEFAULT_CONFIG, "compression", "proactive_prune_tokens"))
-    if _prune_cfg in (None, 0) and agent_is_oneshot(agent):
-        _prune_cfg = ONESHOT_PROACTIVE_PRUNE_TOKENS
-    # hermes_defection.md 2026-12-24 defect 4: after a prune committed, the next one waited for a
-    # trigger-sized regrowth (T30: 55,614 tokens) and never ran again. A one-shot session re-arms
-    # at 8K instead; an explicit config value wins.
     _rearm_cfg = cfg.get(
         "proactive_prune_rearm_tokens",
         cfg_get(DEFAULT_CONFIG, "compression", "proactive_prune_rearm_tokens"))
-    if _rearm_cfg in (None, 0) and agent_is_oneshot(agent):
-        _rearm_cfg = ONESHOT_PROACTIVE_PRUNE_REARM_TOKENS
+    if agent_is_oneshot(agent) and (_prune_cfg in (None, 0) or _rearm_cfg in (None, 0)):
+        # Large windows (>=200K) prune at half the window with trigger-sized runway so a long
+        # one-shot run does not rewrite its cached prefix at 32K; small windows keep 32K / 8K.
+        trigger, rearm = oneshot_prune_thresholds(_oneshot_prune_context_length(agent, context_length))
+        if _prune_cfg in (None, 0):
+            _prune_cfg = trigger
+        if _rearm_cfg in (None, 0):
+            _rearm_cfg = rearm
     min_prepare_growth_ratio = _clamped_config_float(
         cfg.get("min_prepare_growth_ratio", 0.15), 0.15, 0.0, 1.0)
     return CompressionSettings(

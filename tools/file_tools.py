@@ -58,6 +58,11 @@ _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 # read in the measured run was 25,324 chars). Larger reads are trimmed at a line boundary with a
 # next_offset continuation, never rejected. Configurable: file_read_max_chars.
 _DEFAULT_MAX_READ_CHARS = 24_000
+# A single oversized line (e.g. a 100 KB minified bundle) is excerpted at most this many
+# characters rather than dumping the whole 24K read budget on one line (~6K wasted tokens).
+_MAX_SINGLE_LINE_EXCERPT_CHARS = 2_000
+
+
 def _get_max_read_chars() -> int:
     """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid). No module
     cache: ``load_config_readonly`` is already mtime+path cached, and a process-lifetime slot
@@ -97,7 +102,7 @@ def _truncate_to_char_budget(content: str, max_chars: int) -> tuple[str, int, bo
         kept.append(line)
         running += addition
     if not kept:
-        kept.append(lines[0][:max_chars])
+        kept.append(lines[0][:min(max_chars, _MAX_SINGLE_LINE_EXCERPT_CHARS)])
     return "\n".join(kept), len(kept), True
 
 
@@ -114,11 +119,15 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
         f"Output truncated at the {max_chars:,}-char read budget after "
         f"{lines_kept} line(s) (showing lines {offset}-{next_offset - 1} of "
         f"{total_lines}). Use offset={next_offset} to continue.")
-    if len(trimmed.split("\n", 1)[0]) >= max_chars:
+    first_line_chars = len(content.split("\n", 1)[0])
+    shown_chars = len(trimmed.split("\n", 1)[0])
+    if shown_chars < first_line_chars:
         result_dict["truncated_lines"] = True
         result_dict["hint"] += (
-            " Note: the first line alone exceeded the budget and was "
-            "clamped mid-line; its remainder is not retrievable via offset.")
+            f" Note: line {offset} is {first_line_chars:,} characters; only its first "
+            f"{shown_chars:,} characters are shown (clamped mid-line to a "
+            f"{min(max_chars, _MAX_SINGLE_LINE_EXCERPT_CHARS):,}-char per-line excerpt; "
+            "its remainder is not retrievable via offset).")
     return trimmed
 
 
@@ -1125,6 +1134,14 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 task_id: str = "default") -> str:
     """Search for content or files."""
     try:
+        if not isinstance(pattern, str) or not pattern.strip():
+            if target == "files":
+                return tool_error(
+                    "search_files pattern must be a non-empty glob for target='files' "
+                    "(for example '*.py' or '*' to list files).")
+            return tool_error(
+                "search_files pattern must be a non-empty regular expression for content search "
+                "(to list files by name use target='files' with pattern='*').")
         offset, limit = normalize_search_pagination(offset, limit)
         try:
             _raw_context = int(context)
@@ -1252,13 +1269,13 @@ READ_FILE_SCHEMA = {
     # route we trust (_read_file_schema_overrides). Scanned-page coverage
     # teaching lives in the response-time NEEDS-OCR warning
     # (read_extract.py); the schema doesn't pre-teach it.
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~24K characters are trimmed on a line boundary and return a next_offset; continue with offset to read the rest. Do not re-read a file just edited with patch/write_file to confirm — those verify on disk themselves. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~24K characters (default file_read_max_chars budget) are trimmed on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary directly.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 400, max: 2000). Locate symbols with search_files first and read targeted offset/limit slices rather than re-reading whole files. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 400, max: 2000). Locate symbols with search_files first and read targeted offset/limit slices rather than re-reading whole files. Reads exceeding the configured read char budget (default ~24K characters via file_read_max_chars) are trimmed on a line boundary with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
         },
         "required": ["path"]
     }
@@ -1266,7 +1283,7 @@ READ_FILE_SCHEMA = {
 
 WRITE_FILE_SCHEMA = {
     "name": "write_file",
-    "description": "Write content to a file, completely replacing existing content. Use this instead of echo/cat heredoc in terminal. Creates parent directories automatically. OVERWRITES the entire file — use 'patch' for targeted edits. For an EXISTING file, call read_file first: write_file refuses (file untouched) when this task has no current full read/write of the file or the file changed on disk since; on refusal, read_file, merge, then retry. Auto-runs syntax checks on .py/.json/.yaml/.toml and other linted languages; only NEW errors introduced by this write are surfaced (pre-existing errors are filtered out). The result's verified:true means the on-disk content hash was confirmed — do NOT re-read the file to check the write landed.",
+    "description": "Write content to a file, completely replacing existing content. Use this instead of echo/cat heredoc in terminal. Creates parent directories automatically. OVERWRITES the entire file — use 'patch' for targeted edits. For an EXISTING file, call read_file first: write_file refuses (file untouched) when this task has no current full read/write of the file or the file changed on disk since; on refusal, read_file, merge, then retry. Auto-runs syntax checks on .py/.json/.yaml/.toml and other linted languages; only NEW errors introduced by this write are surfaced (pre-existing errors are filtered out). The result's verified:true confirms the written bytes match disk; verify behavior with tests (and re-read if merging or checking surrounding context).",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1293,10 +1310,14 @@ PATCH_SCHEMA = {
     # from any model regardless (replay compat + strong models that know
     # V4A anyway): mode defaults to 'replace' when omitted.
     "description": (
-        "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. "
-        "Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. "
-        "Returns modified line ranges (and lint status); verified on disk — do not re-read just to confirm. "
-        "Auto-runs syntax checks after editing. Finds a unique string and replaces it."
+        "Targeted find-and-replace edit in a file. Use exact old_string copied from read_file "
+        "without its 'N| ' line-number prefixes (exact whitespace/indentation); fuzzy matching "
+        "recovers from minor whitespace/Unicode drift and reports a note on non-exact matches. "
+        "old_string must be unique in the file unless replace_all=true (include surrounding "
+        "context lines to make it unique). Returns modified line ranges and lint status; "
+        "review any non-exact match note before assuming the change landed correctly. "
+        "Concurrent edits to different files run in parallel; same-file edits serialize. "
+        "Auto-runs syntax checks after editing."
     ),
     "parameters": {
         "type": "object",
@@ -1423,8 +1444,8 @@ def _handle_write_file(args, **kw):
             "write_file: missing required field 'content'. The tool call included a "
             "path but no content argument — this is almost always a dropped-arg bug "
             "under context pressure. Re-emit the tool call with the full content "
-            "payload, or use execute_code with hermes_tools.write_file() for very "
-            "large files."
+            "payload, or write a smaller initial file and extend it with patch in "
+            "smaller edits, or split the file."
         )
     if not isinstance(args["content"], str):
         return tool_error(

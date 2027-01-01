@@ -36,7 +36,10 @@ def test_window_scaling_is_cap_and_floor():
     mid = budget_for_context_window(128_000)
     assert (mid.result_tokens, mid.turn_tokens) == (1280, 6400)
     large = budget_for_context_window(200_000)
-    assert (large.result_tokens, large.turn_tokens) == (2000, 8000)
+    assert large.result_tokens >= mid.result_tokens and large.turn_tokens >= mid.turn_tokens
+    huge = budget_for_context_window(1_000_000)
+    # Large windows (>=128K) lift the cap ceiling to 8K result / 24K turn tokens.
+    assert (huge.result_tokens, huge.turn_tokens) == (8_000, 24_000)
     assert budget_for_context_window(None) is DEFAULT_BUDGET
 
 

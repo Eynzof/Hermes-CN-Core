@@ -124,7 +124,7 @@ def test_hard_calls_cannot_undercut_soft_calls_and_bad_values_fall_back():
         {"soft_calls": 6, "hard_calls": 2, "search_repeat_limit": "x", "enabled": "yes"})
     assert budget.soft_calls == 6 and budget.hard_calls == 6
     assert budget.search_repeat_limit == ExplorationBudget().search_repeat_limit
-    assert budget.enabled is True  # a non-bool string keeps the default
+    assert budget.enabled is False  # a non-bool string keeps the (advisory-off) default
     assert ExplorationBudget.from_mapping(None) == ExplorationBudget()
 
 
@@ -144,13 +144,15 @@ def _agent(tracker):
     return SimpleNamespace(_exploration_tracker=tracker)
 
 
-def test_executor_gate_appends_the_notice_to_the_live_result():
+def test_executor_gate_attaches_the_notice_inside_json_result():
+    import json
     from agent.exploration_budget import exploration_gate as _exploration_gate
 
     agent = _agent(_tracker(soft_calls=1, hard_calls=3))
     first = _exploration_gate(agent, "read_file", {"path": "pkg/a.py"}, '{"content": "x"}')
-    assert first.startswith('{"content": "x"}')
-    assert first.endswith(
+    payload = json.loads(first)
+    assert payload["content"] == "x"
+    assert payload["_exploration_notice"] == (
         "[exploration budget] 1 read/search calls since the last edit. Stop exploring: edit the file "
         "you already found (patch/write_file), then run the narrowest test. The budget resets after an "
         "edit — search_files pauses at 3 calls."

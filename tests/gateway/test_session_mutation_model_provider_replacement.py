@@ -213,3 +213,81 @@ def test_removed_provider_key_is_not_sent_to_retargeted_endpoint(tmp_path):
         with daemon(root, home, env, barrier=False) as (_, desc):
             asyncio.run(run(desc))
         assert picked.bearers and all(value == 'Bearer no-key-required' for value in picked.bearers), picked.bearers
+
+
+def test_archived_chat_switch_after_restart_uses_only_new_bearer(tmp_path):
+    """[CN-fork] P-244: a real gateway restart, archived history and the first subsequent inference request."""
+    root = Path(__file__).resolve().parents[2]
+    home, user = tmp_path / 'state', tmp_path / 'user'
+    home.mkdir(mode=0o700)
+    user.mkdir()
+    env = child_env()
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
+               XDG_CONFIG_HOME=str(user / '.config'), HERMES_GATEWAY_LOCK_DIR=str(home / 'locks'),
+               PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
+    (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
+        name: {'id': name, 'name': name, 'limit': {'context': 100000, 'output': 4000}}
+        for name in ('original', 'switched')}}}))
+
+    def configure(name, model, url, key):
+        cfg = {'gateway': {'multiplex_profiles': False}, 'model': {'provider': name, 'default': model},
+               'providers': {name: {'base_url': url, 'api_mode': 'chat_completions', 'api_key': key,
+                                    'models': {model: {'context_length': 100000}}}},
+               'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}
+        (home / 'config.yaml').write_text(json.dumps(cfg))
+
+    async def run(desc, sid=None):
+        async with websocket(home, desc) as ws:
+            async def call(method, **params):
+                reply = await rpc(ws, method, **params)
+                assert 'result' in reply, reply
+                return reply['result']
+
+            async def mutate(name, op, payload):
+                before = await call('session.resume', session_id=sid)
+                return await call('session.mutate', session_id=sid, request_id=name, operation=op, payload=payload,
+                                  expected_revision=before['revision'], expected_generation=before['execution_generation'])
+
+            async def turn(text):
+                info = await call('session.info', session_id=sid)
+                receipt = await call('prompt.submit', session_id=sid, input_id=text, text=text,
+                                     expected_route=info['route']['token'])
+
+                async def terminal():
+                    result = await call('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])
+                    return result['status'] == 'terminal'
+
+                await async_wait_until(terminal, timeout=30, what='the provider turn to settle')
+                return await call('session.resume', session_id=sid)
+
+            if sid is None:
+                sid = (await call('session.create', source='gui', request_id='start', toolsets=[]))['session_id']
+                await turn('BEFORE_ARCHIVE')
+                assert (await mutate('archive', 'archive', {'archived': True}))['archived'] is True
+                return sid
+            restored = await call('session.resume', session_id=sid)
+            assert restored['info']['archived'] is True
+            assert (await mutate('unarchive', 'archive', {'archived': False}))['archived'] is False
+            await turn('NO_CREDENTIAL')
+            events = await call('session.events.since', session_id=sid, last_sequence=0,
+                                replay_epoch=restored['replay_epoch'])
+            assert 'launch_credentials_unavailable' in json.dumps(events)
+            picker = await call('model.options', session_id=sid, explicit_only=True)
+            assert any('switched' in row['models'] for row in picker['providers']), picker
+            assert 'original-key' not in json.dumps(picker) and 'new-key' not in json.dumps(picker)
+            await mutate('pick', 'model', {'model': 'switched', 'provider': 'next'})
+            result = await turn('AFTER_SWITCH')
+            assert 'RECOVERY_ACK_AFTER_SWITCH' in json.dumps(result['messages'])
+
+    with peers() as (old, url_a, new, url_b):
+        configure('previous', 'original', url_a, 'original-key')
+        with daemon(root, home, env, barrier=False) as (_, desc):
+            sid = asyncio.run(run(desc))
+        assert old.bearers == ['Bearer original-key']
+        configure('next', 'switched', url_b, 'new-key')
+        with daemon(root, home, env, barrier=False) as (_, desc):
+            asyncio.run(run(desc, sid))
+        assert old.bearers == ['Bearer original-key']
+        assert new.bearers == ['Bearer new-key']
+        assert new.requests[0]['model'] == 'switched'
+        assert 'BEFORE_ARCHIVE' in json.dumps(new.requests[0]['messages'])

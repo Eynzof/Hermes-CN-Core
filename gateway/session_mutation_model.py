@@ -40,6 +40,8 @@ def _current_route(authority, live, old):
         try:
             model, runtime = authority.runner._resolve_session_agent_runtime(
                 source=live.source, session_key=live.route, fallback=False)
+        except AuthorityRefusal:  # also a ValueError, but a revoked launch key must go through _pick_source
+            raise
         except (AuthError, ValueError) as exc:
             # A stopped local model server raises ValueError here. The session still has to be
             # able to leave that route (#146253).
@@ -49,6 +51,47 @@ def _current_route(authority, live, old):
                                   block.get('base_url') or '', '')
     return config, _Route(block.get('provider') or runtime.get('provider') or '', model or '',
                           runtime.get('base_url') or '', runtime.get('api_key') or '')
+
+
+def _pick_source(authority, live, old, payload):
+    """[CN-fork] P-244 / upstream #178605. A frozen chat may explicitly leave a revoked route.
+    Resolve the pick from the owning profile alone, never the revoked URL, key or frozen catalog.
+    The surviving secrets are for a successful rebind only, never the probe or a turn."""
+    from gateway.session_policy import bound_route_holds
+    from gateway.session_policy_credentials import recover_config_secrets
+    from hermes_cli.runtime_provider_custom import named_custom_provider_config_path
+
+    try:
+        return (*_current_route(authority, live, old), None)
+    except AuthorityRefusal as exc:
+        target = (payload.get('provider') or '').strip()
+        if (exc.reason != 'launch_credentials_unavailable' or old.ignore_user_config
+                or target.lower() in ('', 'auto', 'custom')):
+            raise
+        frozen = old.config()
+        config, model = {}, old.model
+        if old.followed_sections:
+            # A following chat can lose a launch-only slot on restart. Its profile is still live:
+            # require a valid read of the same bound route and use ordinary recovery for its secrets.
+            if not old.follows_profile or not old.credential_ref:
+                raise
+            profile = old.read_profile(authority)
+            if profile is None:
+                raise
+            config, model = old.effective(authority, profile=profile)
+            if not bound_route_holds(frozen.get('model'), frozen, config.get('model'), config):
+                raise
+        provider = (frozen.get('model') or {}).get('provider') or ''
+        entry = named_custom_provider_config_path(provider, frozen)
+        if (_provider_key_slug(target) == _provider_key_slug(provider)
+                or (entry and named_custom_provider_config_path(target, frozen) == entry)):
+            raise
+        # Re-run the reference's home, profile and endpoint checks even when the launch key is gone too.
+        remaining = recover_config_secrets(
+            authority, old, leaving=not old.follows_profile) if old.config_secret_ref else {}
+        if not getattr(remaining, 'dead_route', False) and old.credential_ref is None:
+            raise
+        return config, _Route(provider, model, '', ''), remaining
 
 
 def _repair_reset(authority, prepared, old, current, config, report):
@@ -92,13 +135,18 @@ def _resolution_detail(result, current, providers, resolution):
     return redact_switch_error(result.error_message, known).strip() or 'Check the model name, provider and credentials.'
 
 
-def _resolve_pick(authority, old, config, current, payload):
+def _resolve_pick(authority, old, config, current, payload, *, leaving=False):
     """[CN-fork] P-209: one provider, alias and transport resolver for preview and commit."""
     from gateway.route_guard.view import route_values
     from hermes_cli.config import get_compatible_custom_providers
     from hermes_cli.model_switch import switch_model
     resolution = config if old.follows_profile else _provider_resolution_config(
         authority, config, old.ignore_user_config)
+    if leaving:
+        from gateway.session_policy import bound_route_holds
+        frozen = old.config()
+        if bound_route_holds(frozen.get('model'), frozen, {'provider': payload['provider']}, resolution):
+            raise AuthorityRefusal('launch_credentials_unavailable')
     providers = get_compatible_custom_providers(resolution)
     result = switch_model(raw_input=payload['model'], current_provider=current.provider,
                           current_model=current.model, current_base_url=current.base_url,
@@ -126,10 +174,11 @@ def preview_pick(authority, ref, payload):
         return None
     with owner_scope(authority), profile_read_scope(old, authority):
         route = snapshot(authority, ref, policy=old, deferred=None)
-        config, current = _current_route(authority, live, old)
+        config, current, remaining = _pick_source(authority, live, old, payload)
         target = _reset_payload(authority, old, current, config) if reset else payload
         try:
-            values = route if 'status' in target else _resolve_pick(authority, old, config, current, target)[2]
+            values = route if 'status' in target else _resolve_pick(
+                authority, old, config, current, target, leaving=remaining is not None)[2]
         except AuthorityRefusal as exc:
             if exc.reason != 'model_resolution_failed':
                 raise
@@ -140,7 +189,7 @@ def preview_pick(authority, ref, payload):
 
 
 async def prepare_model(authority, live, payload, prepared, *, legacy_target=None):
-    from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds, route_launch_key
+    from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds
     from gateway.session_policy_credentials import recover_config_secrets
     from hermes_cli.model_switch import apply_model_selection
     # [CN-fork] P-209: a structured pick can never be a slash command.
@@ -148,13 +197,14 @@ async def prepare_model(authority, live, payload, prepared, *, legacy_target=Non
     if '--provider' in payload['model'] or any(c.isspace() for c in payload['model']):
         raise AuthorityRefusal('invalid_params', field='payload.model', detail='model id must not contain flags or whitespace')
     old = restore_policy(prepared['snapshot']['receipt']['policy'])
-    config, current = _current_route(authority, live, old)
+    config, current, remaining = _pick_source(authority, live, old, payload)
     reset = is_model_reset(payload)
     if reset:
         payload = await asyncio.to_thread(_reset_payload, authority, old, current, config)
         if 'status' in payload:
             return await asyncio.to_thread(_repair_reset, authority, prepared, old, current, config, payload)
-    resolution, result, selected = await asyncio.to_thread(_resolve_pick, authority, old, config, current, payload)
+    resolution, result, selected = await asyncio.to_thread(
+        _resolve_pick, authority, old, config, current, payload, leaving=remaining is not None)
     alias_credential = await asyncio.to_thread(_alias_credential, authority, result)
     if legacy_target is not None and selected != legacy_target:
         raise AuthorityRefusal('legacy_route_changed')
@@ -165,6 +215,11 @@ async def prepare_model(authority, live, payload, prepared, *, legacy_target=Non
     if refusal is not None:
         return refusal
     frozen = old.config()
+    if remaining is not None:
+        from gateway.session_policy_credentials import retire_dead_route
+        remaining = retire_dead_route(frozen, remaining)
+        for key in (*ROUTE_BOUND_KEYS, 'headers', 'extra_headers'):
+            frozen['model'].pop(key, None)
     # The committed selection freezes the ONE picked endpoint (its key stays a private secret).
     provider_secrets, retired, moved = ({}, (), {}) if old.follows_profile else _freeze_selected_provider(
         resolution, frozen, result.target_provider)
@@ -226,7 +281,9 @@ async def prepare_model(authority, live, payload, prepared, *, legacy_target=Non
         frozen['model'].pop('api_key_from', None)
     # Creation identity (request_json) remains immutable; runtime selection lives in the policy.
     policy = replace(old, model=result.new_model, config_json=json.dumps(frozen))
-    secrets = recover_config_secrets(authority, old) if old.config_secret_ref else {}
+    secrets = remaining
+    if secrets is None:
+        secrets = recover_config_secrets(authority, old) if old.config_secret_ref else {}
     # The picked entry's private subtree is replaced whole: a key or header its current declaration
     # withdrew must not follow it to the new endpoint.
     # An unrelated entry the pick displaced carries its own secrets to its new index.
@@ -239,19 +296,26 @@ async def prepare_model(authority, live, payload, prepared, *, legacy_target=Non
     if source:
         secrets.pop(('model', 'api_key'), None)
         secrets[source] = alias_key
-    # Re-fingerprint frozen config references because policy identity includes model.
-    # An explicit launch key belongs to the endpoint it authenticated, not to a provider name:
-    # custom -> custom on another base_url must not carry it (same route identity as config keys).
-    # Measured on resolved routes (a respelled provider on one endpoint is one route; a named entry
-    # whose base_url moved is another): the key survives only while it still authenticates the route
-    # the session runs now and the pick stays on that route.
-    key = route_launch_key(authority, old, config)
-    if key is None or not bound_route_holds(config.get('model'), config, frozen['model'], config):
+    key = _selected_launch_key(authority, old, config, frozen, leaving=remaining is not None)
+    if key is None:
         policy = replace(policy, credential_ref=None)
-        key = None
     policy = bind_launch_key(authority, prepared['snapshot']['receipt']['session_id'], policy, key,
                              config_secrets=secrets)
     return dict(prepared, policy=asdict(policy), selected_route=selected, same_route=same_route)
+
+
+def _selected_launch_key(authority, old, config, frozen, *, leaving):
+    """A launch key survives only if both the current and selected route still match its binding.
+    Check the resolved destination before reading a launch-only slot lost on restart."""
+    from gateway.session_policy import bound_route_holds, route_launch_key
+    if leaving:
+        bound = old.config()
+        if bound_route_holds(bound.get('model'), bound, frozen['model'], frozen):
+            raise AuthorityRefusal('launch_credentials_unavailable')
+        return None
+    if not old.credential_ref or not bound_route_holds(config.get('model'), config, frozen['model'], config):
+        return None
+    return route_launch_key(authority, old, config)
 
 
 def is_model_reset(payload):

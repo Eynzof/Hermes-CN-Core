@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-244 | `gateway/session_mutation_model.py`、`gateway/session_policy_credentials.py` | 旧密钥被删除、轮换或在重启后失效时，允许会话明确切换到另一家服务商。只从所属档案解析目标，清除原凭据和依赖它的备用路由，保留 P-241 错误脱敏。 | 取消归档后可保留历史并用新服务商自己的密钥继续对话。 | 移植自 [NousResearch/hermes-agent#178605](https://github.com/NousResearch/hermes-agent/pull/178605)，适配社区版切换预览和仅在启动时提供的密钥。 |
 | P-241 | `hermes_cli/model_switch.py`、`gateway/session_mutation_model.py` | 返回模型切换失败原因前，先移除实际使用的密钥和请求头值。本地会话和消息平台会话的 `session.mutate` 都能提示缺少密钥或别名匹配多个模型等具体原因。保留原错误码和延后切换的预览行为。 | 让桌面端用户知道应检查哪项设置，同时避免在响应和日志中暴露凭据。 | 可向上游提交。 |
 | P-239 | `hermes_cli/plugins*.py`、`tools_config*.py`、`web_routers/tools.py` | 工具集只读接口复用内置插件清单，按目标档案加载所需后端和工具。每次读取配置只查询一次 Nous 订阅状态，后续运行仍可正常发现全部插件。 | 解决切换档案后首次打开浏览器自动化设置时，持有全局写锁扫描全部插件并反复查询订阅导致的等待。 | 可向上游提交。 |
 | P-238 | 豆包语音服务、凭据管理、启动档案和语音配置 | 实时通话、识别和合成优先使用当前档案的 `VOLCENGINE_VOICE_API_KEY`。更换或删除密钥时清除启动档案中匹配的旧值，未设置时沿用 App ID 与 Access Token。补充资源选项，探测时区分资源未开通和凭据被拒。 | 支持火山引擎新版语音凭据，保留原计费资源默认值，避免回传服务端错误原文。 | 仅社区版 |

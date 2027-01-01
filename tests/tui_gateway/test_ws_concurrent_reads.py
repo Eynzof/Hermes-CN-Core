@@ -65,8 +65,8 @@ def rig(monkeypatch):
     return Socket(), gates, log
 
 
-def rpc(req_id, method="session.context_breakdown"):
-    return {"jsonrpc": "2.0", "id": req_id, "method": method, "params": {}}
+def rpc(req_id, method="session.context_breakdown", **params):
+    return {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
 
 
 async def settle(predicate, timeout=5.0):
@@ -174,3 +174,65 @@ async def test_a_slow_stored_read_never_holds_an_interrupt(rig, method):
         release.set()
     sock.inbound.put_nowait(None)
     await asyncio.wait_for(task, 30)
+
+
+@pytest.fixture
+def owner(monkeypatch):
+    """A socket attached to two live sessions. The dispatcher still checks ownership."""
+    class Owner:
+        authority = type("Authority", (), {"sessions": {"live": object(), "other": object()}})()
+        actor = type("Actor", (), {"profile_id": "home"})()
+        host_scoped = False
+
+        def awaits_profile_start(self, req, held=()):
+            return None
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(ws_mod, "_authority_connection", lambda *a: Owner())
+    monkeypatch.setattr(server, "_skin_home_for", lambda profile_id: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["model", "reasoning", "workspace", "editor_mcp", "edit_policy"])
+async def test_slow_pick_and_its_polls_hold_only_their_chat(rig, owner, operation):
+    """#177554. A slow policy change orders its own reads and turns without holding the socket."""
+    sock, gates, log = rig
+    gates["session.mutate"] = pick = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    for frame in (rpc("pick", "session.mutate", session_id="live", operation=operation),
+                  rpc("info", "session.info", session_id="live"),
+                  rpc("read", "session.transcript", session_id="live"),
+                  rpc("own", "prompt.submit", session_id="live"),
+                  rpc("other", "prompt.submit", session_id="other"),
+                  rpc("new", "session.create"), rpc("open", "session.resume", session_id="other")):
+        sock.inbound.put_nowait(frame)
+    try:
+        assert await settle(lambda: {"start:pick", "done:other", "done:new", "done:open"} <= set(log)), log
+        assert not {"start:info", "start:read", "start:own"}.intersection(log)
+        pick.set()
+        assert await settle(lambda: {"done:info", "done:read", "done:own"} <= set(log)), log
+    finally:
+        pick.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+    assert log.index("done:pick") < min(log.index("start:" + name) for name in ("info", "read", "own"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sid", "operation"), [("live", "rename"), ("cold", "model")])
+async def test_list_changes_and_unloaded_sessions_stay_serial(rig, owner, sid, operation):
+    sock, gates, log = rig
+    gates["session.mutate"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("change", "session.mutate", session_id=sid, operation=operation))
+    sock.inbound.put_nowait(rpc("list", "session.list"))
+    sock.inbound.put_nowait(rpc("interrupt", "session.interrupt", session_id="other"))
+    try:
+        assert await settle(lambda: {"start:change", "done:interrupt"} <= set(log)), log
+    finally:
+        release.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+    assert log.index("done:change") < log.index("start:list")

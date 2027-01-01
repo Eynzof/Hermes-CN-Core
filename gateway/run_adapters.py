@@ -32,6 +32,7 @@ from gateway.run_adapters_recovery import (
     _SecondaryConnectBatch,
     _StagedProfileAdapter,
     _adapter_unavailable_message,
+    adapter_fatal_retryable,
     adapter_has_fatal_error,
     adapter_live_status_fields,
     discount_suspended_wait,
@@ -202,6 +203,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             ok = await self._connect_adapter_bounded(adapter, platform, is_reconnect=is_reconnect, initial=initial)
         except Exception as exc:
             record_platform_connect(adapter, platform, is_reconnect=is_reconnect, ok=False, exc=exc)
+            if adapter_has_fatal_error(adapter) and not adapter_fatal_retryable(adapter):
+                return False  # a plugin can raise after reporting the terminal cause
             raise
         finally:
             connecting.discard(adapter)
@@ -279,24 +282,17 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
         Idempotent if already queued. See #80598.
         """
-        if not adapter.fatal_error_retryable:
+        if not adapter_fatal_retryable(adapter):
+            # A late expiry may supersede this instance's earlier transient failure.
+            failed = getattr(self, "_failed_platforms", {})
+            if failed.get(adapter.platform, {}).get("predecessor") is adapter:
+                del failed[adapter.platform]
             return False
         platform_config = self.config.platforms.get(adapter.platform)
         if not platform_config:
             return False
         if adapter.platform in self._failed_platforms:
-            # Already queued is exactly when the watcher may have died (supervision gave up); without
-            # this backstop nothing retries and the stranded check treats "queued" as safe.
-            # Nothing to enqueue -- but "already queued" is precisely the state in which the watcher has had
-            # time to die, and the enqueue branch below holds the ONLY call to
-            # _ensure_reconnect_watcher_running(). _spawn_supervised auto-restarts the watcher after a crash
-            # (#71758), but only _MAX_SUPERVISED_RESTARTS times in rapid succession; past that it logs
-            # "giving up restarts" and the watcher stays dead forever. _ensure_reconnect_watcher_running is
-            # the documented backstop for exactly that budget exhaustion (#70344) -- and it was unreachable
-            # for a platform already in the queue, which is the only kind of platform the watcher can have
-            # been retrying long enough to exhaust it on. The result is a silent permanent outage: nothing
-            # retries, and the stranded check in _handle_adapter_fatal_error_detached deliberately treats a
-            # queued platform as safe, so the process never restarts either (#90386).
+            # Even a queued adapter can be stranded if the watcher exhausted its restart budget (#90386).
             self._ensure_reconnect_watcher_running()
             return False
         self._failed_platforms[adapter.platform] = self._reconnect_queue_entry(
@@ -353,7 +349,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             platform = adapter.platform
             shutdown_event = getattr(self, "_shutdown_event", None)
             if (
-                adapter.fatal_error_retryable
+                adapter_fatal_retryable(adapter)
                 and platform not in self.adapters
                 and platform not in getattr(self, "_failed_platforms", {})
                 and not (shutdown_event is not None and shutdown_event.is_set())
@@ -400,12 +396,13 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         )
         # Another poller on the token: reconnect on the contention table, or park it non-retryable once exhausted.
         delay = self._token_contention_reconnect_delay(adapter.platform.value, adapter)
+        retryable = adapter_fatal_retryable(adapter)
         # relay_disabled (credential revoked by opt-out) renders "disabled", not red fatal/retrying.
         self._update_platform_runtime_status(
             adapter.platform.value,
             platform_state=(
                 "disabled" if adapter.fatal_error_code == "relay_disabled"
-                else "retrying" if adapter.fatal_error_retryable else "fatal"
+                else "retrying" if retryable else "fatal"
             ),
             error_code=adapter.fatal_error_code,
             error_message=adapter.fatal_error_message,
@@ -419,14 +416,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         self._queue_retryable_fatal_platform(adapter, delay)
         if existing is adapter:
             # Bounded by the shutdown-path timeout so this always returns to the stranded check.
-            # Queue retryable failures BEFORE any disconnect await (#80598). A half-dead transport can wedge
-            # native close() (or swallow CancelledError inside it) so the previous "disconnect then queue"
-            # order left platforms permanently deaf inside a live process even after the network recovered.
-            # Populate the queue first so the reconnect watcher always has work; teardown is best-effort
-            # after.
             await self._safe_adapter_disconnect(adapter, adapter.platform)
         if not self.adapters and not self._failed_platforms:
-            if adapter.fatal_error_retryable and self._on_all_adapters_down() == "stay_alive":
+            if retryable and self._on_all_adapters_down() == "stay_alive":
                 # No supervising service manager to revive the process (#118080): stay alive and
                 # keep serving cron / api_server / dashboard while the reconnect watcher owns
                 # recovery of the lost platform.
@@ -440,7 +432,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             if self._park_last_fatal_platform(adapter):
                 return
             self._exit_reason = adapter.fatal_error_message or "All messaging adapters disconnected"
-            if adapter.fatal_error_retryable:
+            if retryable:
                 self._exit_with_failure = True
                 logger.error("No connected messaging platforms remain. Shutting down gateway for service restart.")
             else:
@@ -885,7 +877,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     return
                 if success and not adapter_has_fatal_error(adapter):
                     await self._install_reconnected_adapter(platform, adapter)
-                elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
+                elif adapter.has_fatal_error and not adapter_fatal_retryable(adapter):
                     self._mark_platform_fatal(platform.value, adapter)
                     logger.warning(
                         "Reconnect %s: non-retryable error (%s), removing from retry queue",
@@ -897,8 +889,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     # otherwise the resource owners it constructed in __init__ (ResponseStore for
                     # APIServerAdapter, etc.) leak 2 fds each. The gateway hits the 2560-fd limit after ~12h of
                     # failed reconnects at the 300s backoff cap (#37011).
-                    await _dispose_unused_adapter(adapter)
                     del self._failed_platforms[platform]
+                    await _dispose_unused_adapter(adapter)
                 else:
                     # Retryable failures retry at the cap forever (never auto-pause). Same fd-leak dispose.
                     backoff = self._bump_reconnect_backoff(
@@ -937,8 +929,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""
         if adapter_has_fatal_error(adapter):
-            await self._safe_adapter_disconnect(adapter, platform)
-            _retryable = getattr(adapter, "fatal_error_retryable", True) is not False
+            _retryable = adapter_fatal_retryable(adapter)
             if not _retryable:
                 self._failed_platforms.pop(platform, None)  # ty: ignore[missing-attribute]
             self._update_platform_runtime_status(  # ty: ignore[missing-attribute]
@@ -946,6 +937,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 error_code=getattr(adapter, "fatal_error_code", None),
                 error_message=getattr(adapter, "fatal_error_message", None),
             )
+            await self._safe_adapter_disconnect(adapter, platform)
             return
         self._publish_primary_adapter(platform, adapter)
         self.delivery_router.adapters = self.adapters
@@ -1459,7 +1451,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):
                     await self._safe_adapter_disconnect(adapter, platform)
                 raise
-            if not success:
+            if not success or adapter_has_fatal_error(adapter):
                 if disconnected is not None:
                     disconnected.add(id(adapter))
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):

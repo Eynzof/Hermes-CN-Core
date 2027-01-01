@@ -332,3 +332,48 @@ async def test_reply_failing_during_stalled_close_keeps_the_stall_teardown(rig, 
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["branch", "model"])
+async def test_stall_warning_names_the_mutation_and_its_chat(rig, monkeypatch, caplog, operation):
+    """Both a serial change and a live chat's own pick are bounded and joined on a stall."""
+    sock, gates, started, log = rig
+    monkeypatch.setattr(ws_mod, "_WS_DISPATCH_QUEUE_MAX", 2)
+    monkeypatch.setattr(ws_mod, "_WS_READER_PARK_DEADLINE_S", 0.1)
+    gates["session.mutate"] = asyncio.Event()
+    started["session.mutate"] = hangs = asyncio.Event()
+
+    class Owner:
+        authority = SimpleNamespace(sessions={"chat-A": object()})
+        actor = SimpleNamespace(profile_id="default")
+
+        def awaits_profile_start(self, req, held):
+            return None
+
+        async def close(self):
+            log.append("authority_closed")
+
+    monkeypatch.setattr(ws_mod, "_authority_connection", lambda *a: Owner())
+    monkeypatch.setattr(server, "_skin_home_for", lambda _pid: None)
+    caplog.set_level(logging.WARNING, logger=ws_mod.__name__)
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        frame = rpc("stuck", "session.mutate")
+        frame["params"] = {"session_id": "chat-A", "operation": operation}
+        sock.inbound.put_nowait(frame)
+        await asyncio.wait_for(hangs.wait(), timeout=10)
+        for idx in range(6):
+            poll = rpc(f"poll-{idx}", "session.info")
+            poll["params"] = {"session_id": "chat-A"}
+            sock.inbound.put_nowait(poll)
+        await asyncio.wait_for(task, timeout=10)
+        assert sock.close_codes == [1011]
+        assert log.index("cancelled:stuck") < log.index("authority_closed")
+        assert "start:poll-0" not in log
+        expected = f"head_method=session.mutate operation={operation} session_id=chat-A head_id=stuck"
+        assert any(expected in r.getMessage() for r in caplog.records), caplog.text
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

@@ -209,7 +209,9 @@ async def test_startup_and_reconnect_do_not_overwrite_early_fatal_with_connected
     state = gateway_status.read_runtime_status()
     assert state is not None
     wx = state["platforms"]["weixin"]
-    assert wx["state"] != "connected", f"early fatal was overwritten to connected: {wx!r}"
+    assert wx["state"] == "fatal"
+    assert not retryable_errs and nonretryable_errs
+    assert platform not in runner._failed_platforms
     assert wx["error_code"] == "weixin_session_expired"
 
     # Scenario 2: _install_reconnected_adapter sees an already-fatal (non-retryable) adapter.

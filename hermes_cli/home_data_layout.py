@@ -42,6 +42,8 @@ SECRET_CACHE_STORES = (*SECRET_CACHE_FILES, *LEGACY_SECRET_CACHE_PATHS)
 # `hermes proxy start`'s caller token and the ``.proxy_token.<random>.tmp`` file it stages beside it
 # (hermes_cli.proxy.cli). Valid only for the proxy that wrote it, so a backup neither archives nor restores them.
 PROXY_TOKEN_FILE = "proxy_token"
+# The maintenance lock belongs to the running gateway, never to a provider's portable state.
+GATEWAY_LOCK_FILE = "gateway.lock"
 # The home's dotenv files: provider secrets, and the 1Password service-account token that
 # load_hermes_dotenv() bootstraps from (it resolves every op:// reference the account can read).
 HOME_ENV_FILES = (".env", ".op.env")

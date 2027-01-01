@@ -2686,7 +2686,7 @@ class TestImportLiveSessionDatabase:
         import hermes_cli.backup_restore as backup_restore_mod
 
         _home, live_db, zip_path = self._prepare(tmp_path, monkeypatch)
-        monkeypatch.setattr(backup_restore_mod, "_safe_restore_db", lambda src, dst: False)
+        monkeypatch.setattr(backup_restore_mod, "_safe_restore_db", lambda src, dst, **kwargs: False)
 
         assert backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True)) == 1
 

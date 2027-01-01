@@ -16,30 +16,41 @@ def root(tmp_path, monkeypatch):
     return home
 
 
-def test_policy_without_discovery_is_sorted_and_has_no_runtime_state(root):
-    from hermes_cli import backup
-    from hermes_cli.backup_contract import build_backup_data_contract
-    from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PROXY_TOKEN_FILE
+# v1 is a wire contract. Pin the values Desktop consumes independently of the producer.
+_POLICY_V1 = {
+    "schema_version": 1,
+    "excluded_dirs": sorted([
+        "hermes-agent", "__pycache__", ".git", "node_modules", "backups", "state-snapshots",
+        "checkpoints", "browser-profiles", "browser-profile", ".venv", "venv", "site-packages",
+        ".cache", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ]),
+    "excluded_root_dirs": ["installs", "models", "node", "runtimes", "tools"],
+    "excluded_backup_root_dirs": [
+        "browser_profiles", "bws_cache.enc.json", "bws_cache.json", "op_cache.json", "photon-sidecar.json",
+    ],
+    "cn_excluded_root_dirs": ["extensions", "overrides"],
+    "host_managed_root_dirs": ["lost+found", "portal-recovery"],
+    "kept_cache_subdirs": ["audio", "citations", "documents", "generated", "images", "screenshots", "videos"],
+    "sqlite_sidecar_suffixes": [
+        ".db-journal", ".db-shm", ".db-wal", ".sqlite-journal", ".sqlite-shm", ".sqlite-wal",
+        ".sqlite3-journal", ".sqlite3-shm", ".sqlite3-wal",
+    ],
+    "excluded_suffixes": [".pyc", ".pyo", ".sock", ".tmp"],
+    "excluded_names": [".backup.lock", "cron.pid", "gateway.pid", "proxy_token"],
+    "excluded_prefixes": ["state.db.pre-update-emergency-", "state.db.replaced-", "state.db.retired-wal-"],
+    "secret_files": [".anthropic_oauth.json", ".env", ".op.env", "auth.json"],
+    "credential_store_dirs": [
+        "backend_migration", "matrix/store", "mcp-tokens", "pairing", "platforms/matrix/store",
+        "platforms/pairing", "platforms/whatsapp/session", "vault", "whatsapp/session",
+    ],
+    "installation_shared_files": ["shared-state.db"],
+}
 
-    policy = build_backup_data_contract(root)
-    assert policy.pop("schema_version") == 1
-    assert all(values == sorted(set(values)) for values in policy.values())
-    assert {key: set(values) for key, values in policy.items()} == {
-        "excluded_dirs": backup._EXCLUDED_DIRS,
-        "excluded_root_dirs": backup._EXCLUDED_ROOT_DIRS,
-        "excluded_backup_root_dirs": backup._EXCLUDED_BACKUP_ROOT_DIRS,
-        "cn_excluded_root_dirs": backup._CN_EXCLUDED_ROOT_DIRS,
-        "host_managed_root_dirs": backup.HOST_MANAGED_ROOT_DIRS,
-        "kept_cache_subdirs": backup._KEPT_CACHE_SUBDIRS,
-        "sqlite_sidecar_suffixes": {ext + suffix for ext in (".db", ".sqlite", ".sqlite3")
-                                    for suffix in ("-wal", "-shm", "-journal")},
-        "excluded_suffixes": {".pyc", ".pyo", ".sock", ".tmp"},
-        "excluded_names": backup._EXCLUDED_NAMES | {PROXY_TOKEN_FILE},
-        "excluded_prefixes": set(backup._EXCLUDED_PREFIXES),
-        "secret_files": {*HOME_ENV_FILES, "auth.json", ".anthropic_oauth.json"},
-        "credential_store_dirs": set(CREDENTIAL_STORE_DIRS),
-        "installation_shared_files": {"shared-state.db"},
-    }
+
+def test_policy_without_discovery_is_sorted_and_has_no_runtime_state(root):
+    from hermes_cli.backup_contract import build_backup_data_contract
+
+    assert build_backup_data_contract(root) == _POLICY_V1
 
 
 def test_discovery_binds_each_live_home_and_reports_provider_errors(root, tmp_path, monkeypatch):
@@ -133,16 +144,80 @@ def test_discovery_does_not_walk_linked_homes(root, tmp_path):
     assert [p["name"] for p in build_backup_data_contract(root, include_runtime_discovery=True)["profiles"]] == ["default"]
 
 
-def test_profile_only_grant_cannot_read_other_profiles(root):
-    from fastapi import FastAPI
-    from hermes_cli.web_routers import ops
+@pytest.mark.parametrize("name", ["default", "work"])
+def test_native_ticket_discovers_only_its_own_profile(root, monkeypatch, name):
+    from hermes_cli import backup_keep_host
+    from plugins import memory
+    from tests.hermes_cli.native_gateway_client import native_desktop_client
 
-    app = FastAPI()
-    app.include_router(ops.router)
+    work = root / "profiles/work"
+    work.mkdir(parents=True)
+    for profile, folder in (("default", root), ("work", work)):
+        (folder / "config.yaml").write_text(f"memory: {{provider: data-{profile}}}\n")
+    client = native_desktop_client(monkeypatch, {"work": work})
+    granted = root if name == "default" else work
+    inspected = []
 
-    @app.middleware("http")
-    async def scoped(request, call_next):
-        request.state.native_http_principal = {"profile_id": str(root / "profiles/work")}
-        return await call_next(request)
+    class Provider:
+        def backup_paths(self):
+            inspected.append(get_hermes_home())
+            return []
 
-    assert TestClient(app).get("/api/ops/backup-contract").status_code == 403
+    monkeypatch.setattr(memory, "load_memory_provider", lambda name, **kwargs: Provider())
+    monkeypatch.setattr(backup_keep_host, "_bot_platforms", lambda: {
+        "chat": (get_hermes_home().name, ("CHAT_ENABLED",))})
+
+    url = "/api/ops/backup-contract"
+    response = client.get(url, params={"profile": name} if name == "work" else {})
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        **_POLICY_V1,
+        "profiles": [{"name": name, "relative_home": granted.relative_to(root).as_posix(),
+                      "memory_provider": f"data-{name}", "external_backup_paths": [], "external_backup_error": None}],
+        "bot_platforms": {"chat": {"label": granted.name, "enable_env": ["CHAT_ENABLED"]}},
+    }
+    sibling = "work" if name == "default" else "default"
+    assert client.get(url, params=[("profile", name), ("profile", sibling)]).status_code == 403
+    assert inspected == [granted]
+
+
+def test_malformed_config_discovery_leaves_recovery_to_the_next_normal_read(root):
+    from hermes_cli import web_server
+    from hermes_cli.config_backups import list_config_backups
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.config_read_errors import _CONFIG_PARSE_WARNED
+
+    config = root / "config.yaml"
+    config.write_text("memory: [\n")
+    before = _CONFIG_PARSE_WARNED.copy()
+    response = TestClient(web_server.app, base_url="http://127.0.0.1").get(
+        "/api/ops/backup-contract", headers={web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN})
+    assert response.status_code == 200
+    assert response.json()["profiles"][0]["external_backup_error"]
+    assert not (root / "backups/config").exists()
+    assert _CONFIG_PARSE_WARNED == before
+    load_user_config_effective()
+    assert [path.read_bytes() for path in list_config_backups(config, "corrupt")] == [config.read_bytes()]
+
+
+def test_effective_read_without_backup_neither_warns_nor_copies_broken_yaml(root):
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.config_read_errors import _CONFIG_PARSE_WARNED
+
+    (root / "config.yaml").write_text("memory: [\n")
+    before = _CONFIG_PARSE_WARNED.copy()
+    load_user_config_effective(backup=False)
+    assert _CONFIG_PARSE_WARNED == before
+    assert not (root / "backups/config").exists()
+
+
+def test_inspecting_config_blocks_direct_recovery_copies(root):
+    from hermes_cli.config_backend import inspecting_config
+    from hermes_cli.config_backups import backup_config
+
+    config = root / "config.yaml"
+    config.write_text("memory: [\n")
+    with inspecting_config():
+        assert backup_config(config, "corrupt") is None
+    assert not (root / "backups/config").exists()
+    assert backup_config(config, "corrupt").is_file()

@@ -33,8 +33,9 @@ from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.home_data_layout import (
-    BRIDGE_LOG_PARTS, BYTECODE_SUFFIXES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES,
-    external_lands_on_proxy_token, is_proxy_token_path, profile_home_parts)
+    BRIDGE_LOG_PARTS, BYTECODE_SUFFIXES, GATEWAY_LOCK_FILE, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS,
+    PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path,
+    profile_home_parts)
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
@@ -53,6 +54,7 @@ from hermes_cli.backup_restore import (
     _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
+    _skip_external_member,
     _validate_backup_zip,
 )
 
@@ -129,16 +131,16 @@ _CN_EXCLUDED_ROOT_DIRS = frozenset({"overrides", "extensions"})
 
 def _excluded_cache_entry(home: tuple[str, ...], *, directory: bool = False) -> bool:
     """Walk through cache/ and its kept directories, but only accept files *inside* those directories."""
-    if home[0] != "cache":
+    if home[0].casefold() != "cache":
         return False
     if len(home) == 1:
         return not directory
-    return home[1] not in _KEPT_CACHE_SUBDIRS or (len(home) == 2 and not directory)
+    return home[1].casefold() not in _KEPT_CACHE_SUBDIRS or (len(home) == 2 and not directory)
 
 
 def _in_excluded_root_dir(rel_path: Path, *, directory: bool = True) -> bool:
     """Only the installation owns CN optional components. Every profile owns its own cache."""
-    parts = rel_path.parts
+    parts = tuple(part.casefold() for part in rel_path.parts)
     home = profile_home_parts(parts)
     return (parts[0] in _CN_EXCLUDED_ROOT_DIRS or parts[0] in HOST_MANAGED_ROOT_DIRS
             or home[0] in _EXCLUDED_ROOT_DIRS or home[0] in _EXCLUDED_BACKUP_ROOT_DIRS
@@ -171,7 +173,7 @@ _EXCLUDED_PREFIXES = (
 # disconnected from the Nous portal); PID/lock/registry files reference source PIDs. Mirrors
 # ``container_boot._STALE_RUNTIME_FILES``; import filters too because older backups predate the
 # backup-side exclusions.
-_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
+_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", GATEWAY_LOCK_FILE, "processes.json"}
 
 # zipfile.open() drops Unix mode bits on extract; restore tightens these to 0600.
 # vault.key / vault.json.enc: the local credential vault (agent/vault_store.py)
@@ -266,17 +268,21 @@ def _collect_memory_provider_external_paths() -> list[Path]:
 
 def _iter_external_files(base: Path) -> list[Path]:
     """Regular files under *base* (a file or a directory), skipping symlinks, caches, and pyc."""
-    if base.is_file() and not base.is_symlink() and not is_sqlite_sidecar(base):
-        return [base]
+    if base.is_file() and not base.is_symlink():
+        return [] if base.name.casefold() == GATEWAY_LOCK_FILE or is_sqlite_sidecar(base) else [base]
     if not base.is_dir():
         return []
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = prune_backup_staging(
-            Path(dirpath), [d for d in dirnames if d not in _EXCLUDED_DIRS])
-        files.extend(fp for fp in (Path(dirpath) / f for f in filenames)
-                     if not (_is_non_regular_path(fp) or fp.name in _EXCLUDED_NAMES
-                             or fp.name.lower().endswith(_EXCLUDED_SUFFIXES) or is_sqlite_sidecar(fp)))
+            Path(dirpath), [d for d in dirnames if d.casefold() not in _EXCLUDED_DIRS])
+        for filename in filenames:
+            name = filename.casefold()
+            if name == GATEWAY_LOCK_FILE or name in _EXCLUDED_NAMES or name.endswith(_EXCLUDED_SUFFIXES):
+                continue
+            path = Path(dirpath) / filename
+            if not _is_non_regular_path(path) and not is_sqlite_sidecar(path):
+                files.append(path)
     return files
 
 
@@ -307,14 +313,14 @@ def _is_link_path(path: Path) -> bool:
 
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
-    parts = rel_path.parts
+    parts = tuple(part.casefold() for part in rel_path.parts)
     if _in_excluded_root_dir(rel_path, directory=False):
         return True
     # ``hermes-agent`` only matches at the root level; nested same-named dirs are preserved.
     if any(p in _EXCLUDED_DIRS and (p != "hermes-agent" or p == parts[0]) for p in parts):
         return True
-    name = rel_path.name
-    return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.lower().endswith(_EXCLUDED_SUFFIXES)
+    name = parts[-1]
+    return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
 def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None):
@@ -330,7 +336,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         is_root = rel_dir == Path(".")
         kept = [
             d for d in dirnames
-            if (d not in _EXCLUDED_DIRS or (d == "hermes-agent" and not is_root))
+            if (d.casefold() not in _EXCLUDED_DIRS or (d.casefold() == "hermes-agent" and not is_root))
             and not _in_excluded_root_dir(rel_dir / d)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
@@ -600,14 +606,14 @@ def _import_skipped(rel: str) -> bool:
     page-restored into the live file, and a sidecar from a different image would replay a foreign
     WAL on next open (older archives may ship these)."""
     try:
-        parts = tuple(normalize_archive_parts(rel))
+        parts = tuple(part.casefold() for part in normalize_archive_parts(rel))
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
     home = profile_home_parts(parts)
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS
             or home[0] in _PM_EXCLUDED_ROOT_DIRS or _excluded_cache_entry(home)
             or is_proxy_token_path(parts) or is_profile_staging(parts)
-            or parts[-1].lower().endswith(_SQLITE_SIDECAR_SUFFIXES))
+            or parts[-1].endswith(_SQLITE_SIDECAR_SUFFIXES))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
@@ -615,7 +621,8 @@ def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
     members are home-relative and left to the import's :class:`ExternalPlan` (declared paths, proxy tokens); the
     others are HERMES_HOME-relative after ``prefix``."""
     if member.startswith(_EXTERNAL_PREFIX):
-        return member[len(_EXTERNAL_PREFIX):], member.lower().endswith(_SQLITE_SIDECAR_SUFFIXES)
+        rel = member[len(_EXTERNAL_PREFIX):]
+        return rel, _skip_external_member(rel)
     rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
     return rel, _import_skipped(rel)
 
@@ -815,7 +822,7 @@ def _import_members(
         parts = archive_parts_or_empty(rel)
         if not parts:
             continue  # The writer reports rejected paths without reserving any home for them.
-        if len(parts) >= 3 and parts[0] == "profiles":
+        if len(parts) >= 3 and parts[0].casefold() == "profiles":
             home = hermes_root / parts[0] / parts[1]
             if home.resolve().is_relative_to(root_res):
                 homes.add(home)
@@ -843,8 +850,10 @@ def _import_external_member(
         return False
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        publish = _import_db_member if database else _extract_member_atomically
-        publish(zf, member, target, new_file_mode)
+        if database:
+            _import_db_member(zf, member, target, new_file_mode, reserve_parent=False)
+        else:
+            _extract_member_atomically(zf, member, target, new_file_mode)
         # External provider configs commonly hold credentials.
         if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
             try:

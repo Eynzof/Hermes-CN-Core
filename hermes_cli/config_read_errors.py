@@ -70,7 +70,7 @@ def format_config_parse_failure(config_path: Path, exc: Exception, *, fallback: 
 
 
 def _warn_config_parse_failure(
-    config_path: Path, exc: Exception, *, fallback: str = "defaults") -> None:
+    config_path: Path, exc: Exception, *, fallback: str = "defaults", backup: bool = True) -> None:
     """Surface a config.yaml parse failure to log and stderr (once per file signature).
     Silent fallback to ``DEFAULT_CONFIG`` drops every user override, so this must be loud.
 
@@ -78,8 +78,11 @@ def _warn_config_parse_failure(
     ``"last-known-good"`` (in-process retention of the previously loaded config — see the codex#31188 port
     in ``hermes_cli.config._load_config_impl``).
     """
+    from hermes_cli.config_backend import config_inspection_active, config_version
+    # An inspection must leave the warning and recovery copy for the next ordinary read.
+    if not backup or config_inspection_active():
+        return
     try:
-        from hermes_cli.config_backend import config_version
         sig = config_version(config_path)
         key = (str(config_path), *sig)
         _CONFIG_PARSE_FAILURES[str(config_path)] = (*_failure_version(config_path), str(exc))

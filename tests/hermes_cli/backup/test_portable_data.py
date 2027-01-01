@@ -136,10 +136,11 @@ def test_quick_snapshot_skips_sidecars_in_recursive_directories(home):
         assert live.execute("SELECT * FROM board").fetchall() == []
 
 
-def test_declared_external_store_uses_same_snapshot_and_restore(home, tmp_path, install_memory_provider):
+@pytest.mark.parametrize("filename", ["data.sqlite", "state.db"])
+def test_declared_external_store_uses_same_snapshot_and_restore(home, tmp_path, install_memory_provider, filename):
     install_memory_provider(home, ".memstore")
     (home / "config.yaml").write_text("memory:\n  provider: declaring\n")
-    db = tmp_path / ".memstore/data.sqlite"
+    db = tmp_path / ".memstore" / filename
     db.parent.mkdir()
     archive = tmp_path / "provider.zip"
     with closing(connect_tracked(db)) as live:
@@ -149,13 +150,14 @@ def test_declared_external_store_uses_same_snapshot_and_restore(home, tmp_path, 
         live.commit()
         assert backup.run_backup(Namespace(output=str(archive)))
         with zipfile.ZipFile(archive, "a") as zf:
-            assert "_external/.memstore/data.sqlite-wal" not in zf.namelist()
-            zf.writestr("_external/.memstore/data.sqlite-journal", b"foreign")
+            assert f"_external/.memstore/{filename}-wal" not in zf.namelist()
+            zf.writestr(f"_external/.memstore/{filename}-journal", b"foreign")
         live.execute("DELETE FROM notes")
         live.commit()
         assert backup.run_import(Namespace(zipfile=str(archive), force=True)) is None
         assert live.execute("SELECT * FROM notes").fetchall() == [(1,)]
     assert not Path(f"{db}-journal").exists()
+    assert not (db.parent / "gateway.lock").exists()
 
 
 def test_new_desktop_database_is_validated_before_publication(home, tmp_path):
@@ -165,3 +167,89 @@ def test_new_desktop_database_is_validated_before_publication(home, tmp_path):
         zf.writestr("desktop-ui.sqlite", b"incomplete database")
     assert backup.run_import(Namespace(zipfile=str(archive), force=True)) == 1
     assert not (home / "desktop-ui.sqlite").exists()
+
+
+@pytest.mark.parametrize("name", ["desktop-ui.sqlite", "state.db"])
+def test_transient_exclusive_lock_still_uses_the_one_step_wal_copy(home, tmp_path, monkeypatch, name):
+    """Release a real exclusive lock as soon as SQLite reports the first busy journal probe."""
+    import sqlite3
+    import threading
+
+    source = home / name
+    snapshot = tmp_path / "copy.db"
+    busy, steps = [], []
+    connect = sqlite3.connect
+    caller = threading.get_ident()
+
+    class RecordingSource(sqlite3.Connection):
+        def execute(self, statement, *args):
+            try:
+                return super().execute(statement, *args)
+            except sqlite3.OperationalError as exc:
+                busy.append(exc.sqlite_errorcode)
+                holder.close()
+                raise
+
+        def backup(self, target, **kwargs):
+            steps.append((kwargs["pages"], threading.get_ident() == caller))
+            return super().backup(target, **kwargs)
+
+    def observing_connect(database, *args, **kwargs):
+        if "mode=ro" in str(database):
+            kwargs["factory"] = RecordingSource
+        return connect(database, *args, **kwargs)
+
+    with closing(connect_tracked(source)) as holder:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        assert holder.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        holder.execute("CREATE TABLE entries(id INTEGER)")
+        holder.execute("INSERT INTO entries VALUES (1)")
+        holder.commit()
+        monkeypatch.setattr(sqlite3, "connect", observing_connect)
+        assert backup._snapshot_db(source, snapshot)
+    assert busy == [sqlite3.SQLITE_BUSY]
+    assert steps == [(-1, False)]
+    with closing(connect_tracked(snapshot)) as saved:
+        assert saved.execute("SELECT * FROM entries").fetchall() == [(1,)]
+
+
+def test_external_gateway_locks_are_never_exported_or_restored(home, tmp_path, install_memory_provider):
+    install_memory_provider(home, ".memstore")
+    (home / "config.yaml").write_text("memory: {provider: declaring}\n")
+    directory = tmp_path / ".memstore"
+    directory.mkdir()
+    lock = directory / "gateway.lock"
+    lock.write_text("local process")
+    archive = tmp_path / "external.zip"
+    assert backup.run_backup(Namespace(output=str(archive)))
+    member = "_external/.memstore/gateway.lock"
+    with zipfile.ZipFile(archive, "a") as zf:
+        assert member not in zf.namelist()
+        zf.writestr(member, b"foreign process")
+    assert backup._iter_external_files(lock) == []
+    assert backup._import_member_rel(member, "") == (".memstore/gateway.lock", True)
+    assert backup.run_import(Namespace(zipfile=str(archive), force=True)) is None
+    assert lock.read_text() == "local process"
+
+
+def test_mixed_case_runtime_trees_are_excluded_at_both_profile_roots(home, tmp_path):
+    local = ["Installs/python", "Cache/spill/x", "Profiles/work/cache/spill/y", "Profiles/work/TOOLS/bin",
+             "Profiles/.work.BACKUP-STAGING-123/config.yaml", "PROFILES/.clone.STAGING-7/data"]
+    durable = ["Cache/Images/root.jpg", "Profiles/work/CACHE/Citations/work.txt", "skills/my/Cache/spill"]
+    for name in local + durable:
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local")
+    archive = tmp_path / "case.zip"
+    assert backup.run_backup(Namespace(output=str(archive)))
+    with zipfile.ZipFile(archive, "a") as zf:
+        # Case-insensitive volumes return the spelling of the first directory created.
+        names = {member.casefold() for member in zf.namelist()}
+        assert not {name.casefold() for name in local} & names
+        assert {name.casefold() for name in durable} <= names
+        for name in local:
+            zf.writestr(name, "foreign")
+    for name in durable:
+        (home / name).unlink()
+    assert backup.run_import(Namespace(zipfile=str(archive), force=True)) is None
+    assert all((home / name).read_text() == "local" for name in local + durable)

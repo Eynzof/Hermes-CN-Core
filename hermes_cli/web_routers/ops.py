@@ -774,12 +774,13 @@ def refuse_without_config_file(what: str) -> None:
 
 @router.get("/api/ops/backup-contract")
 async def get_backup_contract(request: Request):
-    """Installation-wide policy and profile discovery require an installation-wide session."""
+    """Share the portable policy with Desktop, and scope discovery to the authenticated principal."""
     _require_token(request)
-    if getattr(request.state, "native_http_principal", None) is not None:
-        raise HTTPException(status_code=403, detail="profile_scope_mismatch")
     refuse_without_config_file("Backup")
-    return await config_scoped_to_thread(None, lambda: build_backup_data_contract(include_runtime_discovery=True))
+    grant = getattr(request.state, "native_http_principal", None)
+    granted_home = Path(grant["profile_id"]) if grant is not None else None
+    return await config_scoped_to_thread(
+        None, lambda: build_backup_data_contract(include_runtime_discovery=True, granted_home=granted_home))
 
 
 @router.post("/api/ops/backup")

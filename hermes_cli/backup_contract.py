@@ -22,12 +22,19 @@ from plugins import memory
 logger = logging.getLogger(__name__)
 
 
-def _profile_homes(root: Path) -> Iterator[tuple[str, Path]]:
-    yield "default", root
+def _profile_homes(root: Path, granted_home: Path | None = None) -> Iterator[tuple[str, Path]]:
+    """A native ticket names one canonical home. Never load plugins or configs for its siblings."""
+    if granted_home is None or granted_home == root:
+        yield "default", root
+        if granted_home is not None:
+            return
     profiles = root / "profiles"
     if backup._is_link_path(profiles) or not profiles.is_dir():
         return
-    for home in sorted(profiles.iterdir()):
+    if granted_home is not None and granted_home.parent != profiles:
+        return
+    candidates = (granted_home,) if granted_home is not None else sorted(profiles.iterdir())
+    for home in candidates:
         if (home.name != "default" and PROFILE_ID_RE.fullmatch(home.name)
                 and not backup._is_link_path(home) and named_profile_is_live(home)):
             yield home.name, home
@@ -62,8 +69,10 @@ def _profile_descriptor(root: Path, name: str, home: Path) -> dict:
     }
 
 
-def build_backup_data_contract(hermes_root: Path | None = None, *, include_runtime_discovery: bool = False) -> dict:
-    """Return the portable profile policy and, optionally, this installation's live profile inventory."""
+def build_backup_data_contract(
+    hermes_root: Path | None = None, *, include_runtime_discovery: bool = False, granted_home: Path | None = None,
+) -> dict:
+    """Static policy is shared. A native grant scopes both runtime fields to its own live home."""
     contract = {
         "schema_version": 1,
         "excluded_dirs": sorted(backup._EXCLUDED_DIRS),
@@ -84,8 +93,14 @@ def build_backup_data_contract(hermes_root: Path | None = None, *, include_runti
         return contract
     with inspecting_config():
         root = hermes_root or get_default_hermes_root()
-        contract["profiles"] = [_profile_descriptor(root, name, home) for name, home in _profile_homes(root)]
-        with bind_profile_scope(root, hydrate_secrets=False):
+        if granted_home is not None:
+            root = root.resolve()  # Native profile IDs are absolute, resolved paths.
+        contract["profiles"] = [_profile_descriptor(root, name, home)
+                                for name, home in _profile_homes(root, granted_home)]
+        if not contract["profiles"]:
+            # A named home can retire after the ticket was admitted. Never fall back to the launch home.
+            return {**contract, "bot_platforms": {}}
+        with bind_profile_scope(granted_home or root, hydrate_secrets=False):
             contract["bot_platforms"] = {
                 key: {"label": label, "enable_env": list(names)}
                 for key, (label, names) in backup_keep_host._bot_platforms().items()

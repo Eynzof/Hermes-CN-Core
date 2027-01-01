@@ -7,6 +7,7 @@ monkeypatching on web_server stays authoritative.
 
 import asyncio
 import copy
+import logging
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,7 @@ from hermes_cli.web_models import (
     ToolsetProviderSelect, ToolsetToggle)
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_routers._common import (
-    _profile_cli_args, _profile_scope, _spawn_hermes_action,
+    _config_profile_scope, _profile_cli_args, _profile_scope, _spawn_hermes_action,
     config_write_scope, log as _log, scoped_to_thread, spawn_profile_action)
 
 router = APIRouter()
@@ -234,35 +235,38 @@ def _no_models(name: str) -> dict:
 
 @router.get("/api/tools/toolsets")
 async def get_toolsets(profile: Optional[str] = None):
+    from hermes_cli.tools_config_providers import toolset_read_plugins
+
+    def _read():
+        with _config_profile_scope(profile), toolset_read_plugins() as prepare:
+            return _toolset_rows(prepare)
+
+    return await run_in_threadpool(_read)
+
+
+def _toolset_rows(prepare):
+    """Resolve the entire response in the requested home's tool registry and secret scope."""
     from hermes_cli.tools_config import (
         _CONFIG_ONLY_TOOLSETS, _get_effective_configurable_toolsets, _toolset_configuration_platform,
         _toolset_has_keys, get_nous_subscription_features, gui_toolset_label)
-    from tools.toolsets import _get_platform_tools
     from hermes_cli.platforms import platform_label
-    from tools.toolsets import resolve_toolset
+    from tools.toolsets import _get_platform_tools, resolve_toolset
     from utils import is_truthy_value
 
-    def _read():
-        with _profile_scope(profile):
-            config = load_config()
-            toolset_rows = _get_effective_configurable_toolsets()
-            target_platforms = {
-                _toolset_configuration_platform(name) for name, _, _ in toolset_rows}
-            enabled_by_platform = {
-                platform: _get_platform_tools(config, platform, include_default_mcp_servers=False)
-                for platform in target_platforms}
-            features = get_nous_subscription_features(config)
-            # Credential presence resolves through the profile's secret scope: outside this block
-            # it read the dashboard process env (another profile's keys) or fails closed.
-            configured = {name: _toolset_has_keys(name, config, features=features) for name, _, _ in toolset_rows}
-        return config, toolset_rows, enabled_by_platform, configured
-
-    config, toolset_rows, enabled_by_platform, configured = await run_in_threadpool(_read)
+    config = load_config()
+    toolset_rows = _get_effective_configurable_toolsets()
+    target_platforms = {_toolset_configuration_platform(name) for name, _, _ in toolset_rows}
+    enabled_by_platform = {
+        platform: _get_platform_tools(config, platform, include_default_mcp_servers=False)
+        for platform in target_platforms}
+    features = get_nous_subscription_features(config)
     result = []
     for name, label, desc in toolset_rows:
+        configured = _toolset_has_keys(name, config, features=features, prepare=prepare)
         try:
             tools = sorted(set(resolve_toolset(name)))
         except Exception:
+            logging.getLogger(__name__).exception("Cannot resolve toolset %s", name)
             tools = []
         target_platform = _toolset_configuration_platform(name)
         if name in _CONFIG_ONLY_TOOLSETS:
@@ -278,7 +282,7 @@ async def get_toolsets(profile: Optional[str] = None):
             "platform": target_platform,
             "platform_label": gui_toolset_label(platform_label(target_platform, target_platform)),
             "enabled": is_enabled, "available": is_enabled,
-            "configured": configured[name], "tools": tools})
+            "configured": configured, "tools": tools})
     return result
 
 
@@ -355,19 +359,19 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
         web_provider_capabilities)
     from hermes_cli.config import get_env_value
     from hermes_cli.nous_subscription import get_nous_subscription_features
-    from hermes_cli.tools_config_providers import provider_selection_keys
+    from hermes_cli.tools_config_providers import provider_selection_keys, toolset_read_plugins
 
     def _read():
-        with _profile_scope(profile):
+        with _config_profile_scope(profile), toolset_read_plugins(name):
             _require_known_toolset(name)
             config = load_config()
             cat = TOOL_CATEGORIES.get(name)
             providers = []
-            visible = _visible_providers(cat, config, force_fresh=True) if cat else []
             active_provider = None
-            if cat:
-                # Entitlement state fetched once for the whole matrix.
-                features = get_nous_subscription_features(config, force_fresh=True)
+            if cat is not None:
+                # [CN-fork] P-239: a single cache-eligible snapshot for display. Selection still refreshes.
+                features = get_nous_subscription_features(config)
+                visible = _visible_providers(cat, config, features=features)
                 for prov in visible:
                     def _env_rows(entries):
                         return [
@@ -379,7 +383,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                     env_vars = _env_rows(prov.get("env_vars", []))
                     # Same active-provider determination as the CLI picker, so the
                     # GUI highlights the provider actually written to config.
-                    is_active = _is_provider_active(prov, config, force_fresh=True)
+                    is_active = _is_provider_active(prov, config, features=features)
                     if is_active and active_provider is None:
                         active_provider = prov["name"]
                     row = {

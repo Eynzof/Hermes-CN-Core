@@ -128,19 +128,17 @@ def test_the_stt_pick_reports_the_keys_it_owns_and_what_it_wrote(client, homes):
 def test_stt_rows_tell_an_unentitled_nous_plan_from_signed_out_and_offer_xai_its_key(client, homes, monkeypatch):
     """Signing in cannot fix a plan without the feature, so the managed row says which; the xAI row
     carries XAI_API_KEY, the credential the runtime accepts beside its OAuth sign-in."""
-    from types import SimpleNamespace
-
     import hermes_cli.nous_subscription as subscription
+    from hermes_cli.nous_account import NousPortalAccountInfo
 
     monkeypatch.delenv("XAI_API_KEY", raising=False)
 
     def rows_for(source: str) -> dict:
-        account = SimpleNamespace(logged_in=True, source=source, tool_gateway_entitled_for=lambda _category: False)
-        features = SimpleNamespace(nous_auth_present=True, account_info=account)
-        monkeypatch.setattr(subscription, "get_nous_subscription_features", lambda *a, **k: features)
+        account = NousPortalAccountInfo(logged_in=True, source=source, fresh=True, paid_service_access=False)
+        monkeypatch.setattr(subscription, "get_nous_portal_account_info", lambda **kw: account)
         return {row["name"]: row for row in client.get("/api/tools/toolsets/stt/config").json()["providers"]}
 
-    rows = rows_for("account")
+    rows = rows_for("account_api")
     assert rows["Nous Subscription"]["status"] == "needs_auth"
     assert rows["Nous Subscription"]["auth_detail"] == "not_entitled"
     assert [env["key"] for env in rows["xAI"]["alt_env_vars"]] == ["XAI_API_KEY"]
@@ -182,3 +180,119 @@ def test_plugin_stt_readiness_runs_in_the_target_profiles_secret_scope(client, h
     finally:
         transcription_registry._reset_for_tests()
 
+
+
+@pytest.mark.parametrize("order", [("browser", "list"), ("list", "browser")])
+def test_cold_toolset_reads_keep_profile_providers_without_full_discovery(client, homes, monkeypatch, order):
+    """A warm launch profile must neither donate its keys nor force a second gateway plugin boot."""
+    from agent import browser_registry
+    from hermes_cli import plugins
+    from hermes_cli.plugin_identity import bundled_plugins_dir
+    from hermes_cli.web_server_profiles import _config_profile_scope
+
+    root, work = homes
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", bundled_plugins_dir)
+    (root / ".env").write_text("BROWSERBASE_API_KEY=launch-only\n", encoding="utf-8")
+    (work / ".env").write_text("FIRECRAWL_API_KEY=work-only\n", encoding="utf-8")
+    (work / "config.yaml").write_text(
+        "browser: {cloud_provider: firecrawl}\nplugins: {enabled: [worktools]}\n"
+        "platform_toolsets: {cli: [browser, worktools]}\n", encoding="utf-8")
+    # A regular user plugin can register both a toolset and a provider without declaring either.
+    (work / "plugins" / "worktools" / "__init__.py").write_text(TOOLSET_PLUGIN + """
+    ctx.register_browser_provider(WorkBrowser())
+
+from agent.browser_provider import BrowserProvider
+
+class WorkBrowser(BrowserProvider):
+    name = "work-browser"
+    def is_available(self): return True
+    def create_session(self, task_id): raise NotImplementedError
+    def close_session(self, session_id): raise NotImplementedError
+    def emergency_cleanup(self, session_id): pass
+""", encoding="utf-8")
+    plugins.discover_plugins()
+    with _config_profile_scope("work"):
+        manager = plugins.get_plugin_manager()
+    sweeps = []
+    discover = manager._discover_and_load_inner
+
+    def track_sweep():
+        sweeps.append(True)
+        discover()
+
+    monkeypatch.setattr(manager, "_discover_and_load_inner", track_sweep)
+    paths = {"list": "/api/tools/toolsets", "browser": "/api/tools/toolsets/browser/config"}
+    results = {}
+    for key in order:
+        response = client.get(paths[key], params={"profile": "work"})
+        assert response.status_code == 200, response.text
+        results[key] = response.json()
+        assert not sweeps, f"{key} booted the full plugin manager"
+
+    listing = {row["name"]: row for row in results["list"]}
+    assert listing["browser"]["enabled"] and listing["browser"]["configured"]
+    assert listing["worktools"]["enabled"]
+    assert "work_ping" in listing["worktools"]["tools"]
+    matrix = results["browser"]
+    rows = {row["name"]: row for row in matrix["providers"]}
+    assert {"Local Browser", "Lightpanda", "Nous Subscription (Browser Use cloud)", "work-browser"} <= rows.keys()
+    assert matrix["active_provider"] == "Firecrawl"
+    assert rows["Firecrawl"]["status"] == "ready"
+    assert rows["Firecrawl"]["env_vars"][0]["is_set"] is True
+    assert rows["Browserbase"]["status"] == "needs_keys"
+    assert not any(e["is_set"] for e in rows["Browserbase"]["env_vars"])
+    assert browser_registry.get_provider("work-browser") is None
+    with _config_profile_scope("work"):
+        # Browser Use is registered but intentionally only offered through the managed picker row.
+        assert browser_registry.get_provider("browser-use") is not None
+        custom = browser_registry.get_provider("work-browser")
+        assert custom is not None
+        plugins.discover_plugins()
+        assert sweeps and browser_registry.get_provider("work-browser") is custom
+
+
+@pytest.mark.parametrize("toolset", ["browser", "web", "tts", "image_gen", "video_gen", "stt"])
+def test_toolset_matrix_uses_one_subscription_snapshot(client, monkeypatch, toolset):
+    from hermes_cli import nous_subscription, tools_config
+
+    calls = []
+    lookup = nous_subscription.get_nous_subscription_features
+
+    def track(config, *, force_fresh=False):
+        calls.append(force_fresh)
+        return lookup(config, force_fresh=force_fresh)
+
+    for module in (tools_config, nous_subscription):
+        monkeypatch.setattr(module, "get_nous_subscription_features", track)
+    response = client.get(f"/api/tools/toolsets/{toolset}/config?profile=work")
+    assert response.status_code == 200, response.text
+    assert calls == [False]
+
+
+def test_browser_read_respects_disabled_backends_without_loading_unrelated_plugins(client, homes, monkeypatch):
+    from hermes_cli import plugins
+    from hermes_cli.plugin_identity import bundled_plugins_dir
+    from hermes_cli.web_server_profiles import _config_profile_scope
+
+    _root, work = homes
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", bundled_plugins_dir)
+    (work / "config.yaml").write_text(
+        "plugins: {disabled: [browser/firecrawl]}\nbrowser: {cloud_provider: local, engine: lightpanda}\n",
+        encoding="utf-8")
+    plugins.discover_plugins()
+    with _config_profile_scope("work"):
+        manager = plugins.get_plugin_manager()
+    imported = []
+    load = manager._load_directory_module
+
+    def track(manifest, **kwargs):
+        imported.append(manifest.key)
+        return load(manifest, **kwargs)
+
+    monkeypatch.setattr(manager, "_load_directory_module", track)
+    path = "/api/tools/toolsets/browser/config"
+    matrix = client.get(path, params={"profile": "work"}).json()
+    assert matrix["active_provider"] == "Lightpanda"
+    assert "Firecrawl" not in {p["name"] for p in matrix["providers"]}
+    assert "Firecrawl" in {p["name"] for p in client.get(path).json()["providers"]}
+    assert imported and all(key.startswith("browser/") for key in imported)

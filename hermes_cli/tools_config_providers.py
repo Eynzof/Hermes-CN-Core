@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib
 import logging
+from contextlib import contextmanager
 from functools import partial
 from typing import Any, Callable, Optional
 
@@ -96,6 +97,22 @@ _PLUGIN_PROVIDER_ROW_SPECS = {
     "stt": ("agent.transcription_registry", ("stt_provider", "stt_plugin_name"), {"skip_builtin": True})}
 
 
+@contextmanager
+def toolset_read_plugins(name: str | None = None):
+    """Limit implicit discovery by validation, platform defaults and provider probes to this read."""
+    from hermes_cli.plugins import get_plugin_manager
+    from hermes_cli.plugins_discovery import plugin_discovery_suppressed, suppress_plugin_discovery
+
+    if plugin_discovery_suppressed():
+        yield None
+        return
+    manager = get_plugin_manager()
+    prepare = partial(manager.prepare_toolset_plugins, frozenset(_PLUGIN_PROVIDER_ROW_SPECS))
+    with suppress_plugin_discovery():
+        prepare(name)
+        yield prepare
+
+
 def _plugin_rows_for(category: str) -> list[dict]:
     """Picker rows for the plugin-registered providers of one ``_PLUGIN_PROVIDER_ROW_SPECS`` category."""
     module, markers, kwargs = _PLUGIN_PROVIDER_ROW_SPECS[category]
@@ -143,16 +160,7 @@ def _computer_use_provider_rows() -> list[dict]:
             for name, desc in discover_computer_use_providers() if name != DEFAULT_BACKEND]
 
 
-def _visible_providers(
-    cat: dict, config: dict, *, force_fresh: bool = False, features: Optional[NousSubscriptionFeatures] = None,
-) -> list[dict]:
-    """Provider entries visible for the current auth/config state.
-    Nous-managed rows (``managed_nous_feature``) are always shown, even logged-out/unentitled, to
-    advertise the capability."""
-    from hermes_cli.tools_config import get_nous_subscription_features
-
-    if features is None:
-        features = get_nous_subscription_features(config, force_fresh=force_fresh)
+def _visible_builtin_providers(cat: dict, features: NousSubscriptionFeatures) -> list[dict]:
     acct = features.account_info
     # Pool-only users (free tool pool, no paid access) get image gen but NOT video gen — the pool doesn't
     # fund `fal-video`, so hide the managed video row rather than advertise a denial.
@@ -167,7 +175,20 @@ def _visible_providers(
         if pool_only and managed == "video_gen" and not (acct and acct.tool_gateway_entitled_for("fal-video")):
             continue
         visible.append(provider)
+    return visible
 
+
+def _visible_providers(
+    cat: dict, config: dict, *, force_fresh: bool = False, features: Optional[NousSubscriptionFeatures] = None,
+) -> list[dict]:
+    """Provider entries visible for the current auth/config state.
+    Nous-managed rows (``managed_nous_feature``) are always shown, even logged-out/unentitled, to
+    advertise the capability."""
+    from hermes_cli.tools_config import get_nous_subscription_features
+
+    if features is None:
+        features = get_nous_subscription_features(config, force_fresh=force_fresh)
+    visible = _visible_builtin_providers(cat, features)
     # Plugin-registered rows render BELOW the hardcoded rows (for web/browser they are the only real provider rows).
     builder = _PLUGIN_ROW_BUILDERS.get(cat.get("name"))
     if builder is not None:
@@ -440,12 +461,12 @@ def _has_marker(provider: dict, marker: str) -> bool:
     return marker in provider if marker == "browser_provider" else bool(provider.get(marker))
 
 
-def _managed_provider_active(provider: dict, config: dict, managed_feature: str, force_fresh: bool) -> bool:
+def _managed_provider_active(
+    provider: dict, config: dict, managed_feature: str, features: NousSubscriptionFeatures,
+) -> bool:
     """Active check for a Nous-managed row: the feature must be managed AND the category's selected
     provider must be the row's vendor or ``nous``."""
-    from hermes_cli.tools_config import get_nous_subscription_features
-
-    feature = get_nous_subscription_features(config, force_fresh=force_fresh).features.get(managed_feature)
+    feature = features.features.get(managed_feature)
     if feature is None:
         return False
     if managed_feature in ("image_gen", "video_gen"):
@@ -503,7 +524,9 @@ _ACTIVE_CHECKS: tuple[tuple[str, Callable[[dict, dict], bool]], ...] = (
     ("imagegen_backend", _imagegen_backend_active))
 
 
-def _is_provider_active(provider: dict, config: dict, *, force_fresh: bool = False) -> bool:
+def _is_provider_active(
+    provider: dict, config: dict, *, force_fresh: bool = False, features: Optional[NousSubscriptionFeatures] = None,
+) -> bool:
     """Check if a provider entry matches the currently active config."""
     managed_feature = provider.get("managed_nous_feature")
     # Managed entries fall through to the managed branch, which also checks use_gateway — otherwise a
@@ -518,7 +541,11 @@ def _is_provider_active(provider: dict, config: dict, *, force_fresh: bool = Fal
             return section == "video_gen" or not is_truthy_value(gen_cfg.get("use_gateway"), default=False)
 
     if managed_feature:
-        return _managed_provider_active(provider, config, managed_feature, force_fresh)
+        if features is None:
+            from hermes_cli.tools_config import get_nous_subscription_features
+
+            features = get_nous_subscription_features(config, force_fresh=force_fresh)
+        return _managed_provider_active(provider, config, managed_feature, features)
 
     for marker, check in _ACTIVE_CHECKS:
         if _has_marker(provider, marker):

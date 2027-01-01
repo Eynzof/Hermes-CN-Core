@@ -573,6 +573,10 @@ jobs:
             --base-version "${{ steps.meta.outputs.kernel_version }}" \
             --display-version "${{ steps.meta.outputs.runtime_version }}" \
             --commit "$(git rev-parse HEAD)" --source ci --update-mechanism external
+          # [CN-fork] P-237: Desktop transcodes HEIC natively. D-0039 gates
+          # faster-whisper and av off on Python 3.15. Exclude av explicitly so
+          # older interpreters or future marker changes cannot pull x264/x265
+          # back in via a prebuilt PyAV wheel. Source installs stay unchanged.
           pyinstaller --noconfirm \
             --name "$NAME" \
             --onedir \
@@ -580,16 +584,20 @@ jobs:
             --noupx \
             ${VERSION_FILE_ARG:-} \
             ${platform_args[@]+"${platform_args[@]}"} \
+            --exclude-module pillow_heif \
+            --exclude-module _pillow_heif \
+            --exclude-module av \
             --collect-all edge_tts \
             --additional-hooks-dir scripts/pyinstaller_hooks \
             --runtime-hook scripts/pyinstaller_hooks/runtime-components.py \
             --add-data "install-stamp.json:." \
             --add-data "tools/hindsight-wheels.json:tools" \
             --add-data "packaging/edge-tts:legal/edge-tts" \
+            --add-data "packaging/python-telegram-bot:legal/python-telegram-bot" \
+            --add-data "packaging/THIRD_PARTY_NOTICES.md:legal" \
             --collect-all faster_whisper \
             --collect-all ctranslate2 \
             --collect-all onnxruntime \
-            --collect-all av \
             --collect-all tokenizers \
             --collect-all sounddevice \
             --collect-all nemo_relay \
@@ -783,7 +791,9 @@ jobs:
             # cp -R preserves the bin/{npm,npx} symlinks into lib/node_modules.
             cp -R "$pkg/bin" "$dest/bin"
             cp -R "$pkg/lib" "$dest/lib"
+            cp "$pkg/LICENSE" "$dest/LICENSE"
           fi
+          test -f "$dest/LICENSE"
 
           mkdir -p "dist/$NAME/tui/dist"
           cp ui-tui/dist/entry.js "dist/$NAME/tui/dist/entry.js"
@@ -844,6 +854,42 @@ jobs:
 
           HERMES_HOME="$RUNNER_TEMP/hermes-acp-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" acp --check
           HERMES_HOME="$RUNNER_TEMP/hermes-tools-smoke" "./dist/$NAME/$NAME${{ matrix.ext }}" __run-script scripts/smoke_runtime_tools.py
+
+      - name: Verify frozen runtime licenses and exclusions
+        shell: bash
+        run: |
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          internal="dist/$NAME/_internal"
+          for file in telegram/__init__.py legal/THIRD_PARTY_NOTICES.md \
+                      legal/python-telegram-bot/{README.zh-CN.md,LGPL-3.0.txt,GPL-3.0.txt}; do
+            test -f "$internal/$file" || { echo "::error::Missing $internal/$file" >&2; exit 1; }
+          done
+
+          # Scan the entire staged payload, including directories and symlinks.
+          banned=$(find "dist/$NAME" \( -iname '*x265*' -o -iname '*x264*' -o -iname '*libheif*' \
+            -o -iname '*pillow_heif*' -o -iname '*pillow-heif*' \) -print -quit)
+          if [[ -n "$banned" ]]; then
+            echo "::error::Unexpected codec or wheel in frozen runtime: $banned" >&2
+            exit 1
+          fi
+
+          # A shared library can still reference a codec that is missing from disk.
+          case "${{ matrix.platform }}" in
+            darwin) inspect=(otool -L) ;;
+            linux)  inspect=(ldd) ;;
+            win32)  exit 0 ;;
+            *) exit 1 ;;
+          esac
+          find "dist/$NAME" -type f \( -iname '*.dylib' -o -iname '*.so' -o -iname '*.so.*' \
+            -o -iname '*.node' -o -iname '*.bundle' \) -print0 |
+          while IFS= read -r -d '' library; do
+            links=$("${inspect[@]}" "$library")
+            if grep -Eiq 'x26[45]' <<< "$links"; then
+              echo "::error::Forbidden codec dependency in $library" >&2
+              echo "$links" >&2
+              exit 1
+            fi
+          done
 
       - name: Normalize macOS framework layout
         if: matrix.platform == 'darwin'

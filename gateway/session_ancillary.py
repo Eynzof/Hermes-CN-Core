@@ -203,8 +203,8 @@ async def reload_skills(connection, ref, params):
 
 
 async def attach_file(connection, ref, params):
-    """Desktop's non-image attachment: stage the file for this session (its frozen launch cwd and
-    the owner profile's ``attachments/``) and hand back the ``@file:`` ref its next submit carries.
+    """Desktop's non-image attachment: reference a local directory or stage a file for
+    this session and hand back the reference its next submit carries.
     The sidecar handler looked the session up in its own table, which never holds an authority
     session, so every file drop failed with ``session not found``.
 
@@ -228,18 +228,22 @@ async def attach_file(connection, ref, params):
         raise AuthorityRefusal('permission_denied')
     # The staging helpers are bound onto the sidecar module's globals (method_ctx.bind_module).
     from tui_gateway import server
+    from tui_gateway.prompt_attachments import AttachmentReadPermissionError, file_attachment_result
     session = {'cwd': policy.cwd, 'profile_home': authority.profile_id}
 
     def stage():
         if staged_upload is not None:
             # Only the receipt is read: a supplied path/data_url never stands in for a missing upload.
-            return server._stage_browser_file_attachment(session, staged_upload, params.get('name', ''))
-        return server._stage_session_file_attachment(
-            session, raw_path=params.get('path', ''), data_url=params.get('data_url', ''),
-            name=params.get('name', ''))
-    from tui_gateway.prompt_attachments import AttachmentReadPermissionError
+            stored, uploaded = server._stage_browser_file_attachment(session, staged_upload, params.get('name', ''))
+        else:
+            stored, uploaded = server._stage_session_file_attachment(
+                session, raw_path=params.get('path', ''), data_url=params.get('data_url', ''),
+                name=params.get('name', ''))
+        ref_path = server._attachment_ref_path(session, stored)
+        return file_attachment_result(stored, uploaded, ref_path)
+
     try:
-        stored, uploaded = await asyncio.to_thread(stage)
+        return await asyncio.to_thread(stage)
     except (ValueError, OverflowError) as exc:
         raise AuthorityRefusal('invalid_params') from exc
     except AttachmentReadPermissionError as exc:
@@ -250,9 +254,6 @@ async def attach_file(connection, ref, params):
         ) from exc
     except OSError as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
-    ref_path = server._attachment_ref_path(session, stored)
-    return {'attached': True, 'name': stored.name, 'path': str(stored), 'ref_path': ref_path,
-            'ref_text': f'@file:{server._format_ref_value(ref_path)}', 'uploaded': uploaded}
 
 
 def _reachable_upload_home(connection, raw_home) -> bool:

@@ -1205,8 +1205,8 @@ def _(rid, params: dict) -> dict:
 
 @method("file.attach")
 def _(rid, params: dict) -> dict:
-    """Stage a non-image file into the session workspace; returns a workspace-relative
-    ``@file:`` ref.  ``data_url`` carries the bytes when ``path`` isn't gateway-visible."""
+    """Reference a local directory or stage a file, with inline bytes for remote files."""
+    from tui_gateway.prompt_attachments import file_attachment_result
     session, err = _sess_building(params, rid)
     if err:
         return err
@@ -1218,10 +1218,7 @@ def _(rid, params: dict) -> dict:
         stored_path, uploaded = _stage_session_file_attachment(
             session, raw_path=raw, data_url=data_url, name=name)
         ref_path = _attachment_ref_path(session, stored_path)
-        return _ok(rid, {
-            "attached": True, "name": stored_path.name, "path": str(stored_path),
-            "ref_path": ref_path, "ref_text": f"@file:{_format_ref_value(ref_path)}",
-            "uploaded": uploaded})
+        return _ok(rid, file_attachment_result(stored_path, uploaded, ref_path))
     except Exception as e:
         return _err(rid, 5028, str(e))
 

@@ -2611,7 +2611,7 @@ class LocalEnvironment(BaseEnvironment):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                 # detached-spawn: ok — owned via own_process_groups right below
-                start_new_session=True, cwd=self._spawn_cwd(),
+                start_new_session=not _IS_WINDOWS, cwd=self._spawn_cwd(),
                 pass_fds=tuple(fd for fd in (secret_fd, source_fd, restore_fd) if fd >= 0),
                 creationflags=windows_hide_flags() if _IS_WINDOWS else 0)
         except BaseException:  # a ValueError/KeyboardInterrupt from Popen strands the file too

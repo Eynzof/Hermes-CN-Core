@@ -381,6 +381,76 @@ async def test_model_refusal_redacts_before_rpc_and_keeps_preview_deferred(home,
         store.close_all_db_handles()
 
 
+_TARGET_KEY = 'opaque-target-value-8347'
+_HEADER_VALUE = 'opaque-header-value-5920'
+_RELAY = 'https://relay.example.invalid/v1'
+_ALIAS = {'model': 'picked', 'provider': 'custom', 'base_url': _RELAY}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('provider, env_name, config', [
+    ('relay', 'RELAY_API_KEY', {'providers': {'relay': {'base_url': _RELAY, 'key_env': 'RELAY_API_KEY'}}}),
+    ('relay', 'RELAY_API_KEY', {'providers': {'relay': {'base_url': _RELAY, 'api_key_env': 'RELAY_API_KEY'}}}),
+    ('', None, {'model_aliases': {'work': dict(_ALIAS, api_key=_TARGET_KEY)}}),
+    ('', 'ALIAS_API_KEY', {'model': {'aliases': {'work': dict(_ALIAS, key_env='ALIAS_API_KEY')}}}),
+    ('lmstudio', 'LM_API_KEY', {}),
+    ('deepseek', 'DEEPSEEK_API_KEY', {'providers': {'deepseek': {'extra_headers': {'X-Relay': _HEADER_VALUE}}}}),
+], ids=['key-env', 'api-key-env', 'alias-literal', 'nested-alias-env', 'built-in', 'headers-only'])
+async def test_cross_provider_refusal_hides_probe_credentials(home, monkeypatch, caplog, provider, env_name, config):
+    """The failed result carries no key. Only the validator sees what the new route actually used."""
+    current = {'provider': 'custom', 'default': 'original', 'base_url': 'http://127.0.0.1:9/v1'}
+    profile = {**config, 'model': {**current, **config.get('model', {})}}
+    (home / 'config.yaml').write_text(json.dumps(profile))
+    if env_name:
+        (home / '.env').write_text(f'{env_name}={_TARGET_KEY}\n')
+    seen = []
+
+    def reject(*args, api_key, headers, **kwargs):
+        header = (headers or {}).get('X-Relay')
+        seen.append((api_key, header))
+        if header:
+            return {'accepted': False, 'message': f'Probe rejected {api_key} and {header}'}
+        raise ValueError(f'Probe rejected {api_key}')
+
+    monkeypatch.setattr('hermes_cli.models_validate.validate_requested_model', reject)
+    store, runner, authority, owner = _owner(home)
+    _bind_resolver(runner)
+    try:
+        sid = await _launch(owner, home, 'custom', 'different-launch-key')
+        payload = {'model': 'picked', 'provider': provider} if provider else {'model': 'work'}
+        reply = await _pick(owner, authority, sid, payload)
+        assert seen == [(_TARGET_KEY, _HEADER_VALUE if provider == 'deepseek' else None)]
+        data = reply['error']['data']
+        assert data['reason'] == 'model_resolution_failed'
+        assert 'Probe rejected' in data['detail']
+        assert 'Probe rejected' in caplog.text
+        for value in (_TARGET_KEY, _HEADER_VALUE):
+            assert value not in json.dumps(reply)
+            assert value not in caplog.text
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+def test_refusal_redacts_raw_provider_and_alias_settings(home, monkeypatch):
+    """A failed lookup can mention configuration before a target route has been resolved."""
+    config = {
+        'providers': {'tuned': {'api_key': _TARGET_KEY, 'extra_headers': {'X-Relay': _HEADER_VALUE}},
+                      'other': {'extra_headers': None}},
+        'model_aliases': {'work': {'api_key': 'opaque-top-alias'}},
+        'model': {'aliases': {'nested': {'api_key': 'opaque-nested-alias'}}},
+    }
+    values = (_TARGET_KEY, _HEADER_VALUE, 'opaque-top-alias', 'opaque-nested-alias')
+    failure = ModelSwitchResult(success=False, error_message='Invalid settings ' + ' '.join(values))
+    monkeypatch.setattr('hermes_cli.model_switch.switch_model', lambda **kwargs: failure)
+    with pytest.raises(AuthorityRefusal) as refused:
+        _resolve_pick(None, SimpleNamespace(follows_profile=True), config,
+                      _Route('custom', 'original', '', ''), {'model': 'picked'})
+    assert 'Invalid settings' in refused.value.detail
+    for value in values:
+        assert value not in refused.value.detail
+
+
 def test_alias_credential_refusal_identifies_the_missing_setting_without_its_value(home, monkeypatch):
     alias = {'model': 'picked', 'api_key': 'opaque-alias-key'}
     (home / 'config.yaml').write_text(json.dumps({'model_aliases': {'work': alias}}))
@@ -390,7 +460,7 @@ def test_alias_credential_refusal_identifies_the_missing_setting_without_its_val
     with pytest.raises(AuthorityRefusal) as refused:
         _alias_credential(authority, ModelSwitchResult(success=True, resolved_via_alias='work'))
     assert refused.value.reason == 'model_resolution_failed'
-    assert 'api_key' in (refused.value.detail or '')
+    assert 'API key is missing' in (refused.value.detail or '')
     assert alias['api_key'] not in refused.value.detail
 
 

@@ -221,6 +221,7 @@ class TestResolveAliasSorting:
             current_model="claude-sonnet-4-6",
         )
         assert result.success is False
+        assert "ambiguous alias" in result.error_message.lower()
         assert "claude-opus-4-8" in result.error_message
         assert "claude-opus-4-20250514" in result.error_message
 

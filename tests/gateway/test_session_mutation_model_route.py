@@ -589,3 +589,227 @@ async def test_a_model_committed_on_a_frozen_bot_chat_holds_when_an_open_adopts_
     finally:
         await owner.close()
         store.close_all_db_handles()
+
+
+async def _archive_chat(home, *, launch=None, follow=False):
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_messages
+    from tests.gateway.test_session_resume_config_refresh import _call, _connect, _mutate, _owner_authority
+
+    store, first = await _owner_authority(home, 'first')
+    owner = _connect(first)
+    try:
+        created = await _call(owner, 'session.create', request_id='chat', source='cli' if launch else 'gui',
+                              cwd=str(home), toolsets=[], **({'follow_profile_config': True} if follow else {}),
+                              **(launch or {}))
+        sid = created['session_id']
+        seed_messages(store.persistence, sid, {'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'hi'})
+        await _mutate(owner, store, sid, 'archive', 'archive', {'archived': True})
+        return sid, conversation(store.persistence, sid)
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'removed', 'legacy', 'rotated', 'env-removed', 'env-rotated', 'model-block', 'launch', 'follow-launch',
+])
+async def test_archived_chat_can_leave_a_provider_whose_key_is_gone(home, endpoints, case, monkeypatch):
+    """[CN-fork] P-244 / upstream #178605. The archived history and unrelated fallback survive a cold switch."""
+    from gateway.session_policy import restore_policy
+    from hermes_cli.fallback_config import get_fallback_chain
+    from tests.fixtures.storage_read import conversation
+    from tests.gateway.test_session_resume_config_refresh import _call, _connect, _mutate, _owner_authority
+    from tests.waiting import async_wait_until
+
+    (a, url_a), (b, url_b) = endpoints
+    path, env = home / 'config.yaml', home / '.env'
+    old = {'base_url': url_a, 'api_key': 'key-a', 'api_mode': 'anthropic_messages'}
+    if case.startswith('env-'):
+        monkeypatch.delenv('PREVIOUS_KEY', raising=False)
+        env.write_text('PREVIOUS_KEY=key-a\n')
+        old['api_key'] = '${PREVIOUS_KEY}'
+    launch = None
+    default = {'provider': 'next', 'default': 'current'}
+    providers = {'next': {'base_url': url_b, 'api_key': 'key-b', 'api_mode': 'chat_completions'}}
+    model = {'provider': 'previous', 'default': 'original'}
+    entries = {'providers': {'previous': old}}
+    if case == 'legacy':
+        entries = {'custom_providers': [dict(old, name='previous')]}
+    elif case == 'model-block':
+        model, entries = {'provider': 'custom', 'default': 'original', **old}, {}
+    elif case in ('launch', 'follow-launch'):
+        launch = {'provider': 'previous', 'api_key': old.pop('api_key')}
+        if case == 'follow-launch':
+            # An unchanged default holds the explicit endpoint even after its entry disappears.
+            model = default
+            entries['providers'].update(providers)
+            launch.update(model='original', base_url=url_a)
+    backup = {'model': 'other', 'provider': 'custom', 'base_url': url_b, 'api_key': 'backup-token'}
+    fallback = [{'model': 'original', 'provider': 'previous'}, backup] if entries else [backup]
+    path.write_text(json.dumps({'model': model, 'fallback_providers': fallback, **entries}))
+    sid, history = await _archive_chat(home, launch=launch, follow=case == 'follow-launch')
+    if case == 'rotated':
+        providers['previous'] = dict(old, api_key='key-a2')
+    elif case.startswith('env-'):
+        # The new process no longer carries the previous owner's dotenv publication.
+        monkeypatch.delenv('PREVIOUS_KEY', raising=False)
+        env.write_text('PREVIOUS_KEY=key-a2\n' if case == 'env-rotated' else '')
+        providers['previous'] = old
+    if case == 'follow-launch':
+        fallback = [backup]  # followed fallbacks come directly from the live profile
+    path.write_text(json.dumps({'model': default, 'providers': providers, 'fallback_providers': fallback}))
+    store, cold = await _owner_authority(home, 'cold')
+    viewer = _connect(cold)
+    _bind_resolver(cold.runner)
+    seen = []
+
+    async def handle(event):
+        seen.append(_route(cold.runner, event))
+        return 'ok'
+
+    cold.runner._handle_message = handle
+    try:
+        a.received.clear()
+        b.received.clear()
+        resumed = await _call(viewer, 'session.resume', session_id=sid)
+        assert resumed['info']['archived'] is True
+        assert (await _call(viewer, 'session.info', session_id=sid))['model'] == 'original'
+        if case != 'legacy':
+            await _mutate(viewer, store, sid, 'restore', 'archive', {'archived': False})
+            assert (await _call(viewer, 'session.info', session_id=sid))['archived'] is False
+        with pytest.raises(AuthorityRefusal, match='launch_credentials_unavailable'):
+            _route(cold.runner, cold.sessions[sid])
+        stay = 'custom' if case == 'model-block' else 'custom:previous'
+        refusals = []
+        for label, blocked in [('bare', {'model': 'picked'}), ('same', {'model': 'picked', 'provider': stay})]:
+            refused = await _pick(viewer, cold, sid, blocked, label)
+            refusals.append(refused['error']['data']['reason'])
+        done = await _pick(viewer, cold, sid, {'model': 'picked', 'provider': 'next'}, 'leave')
+        assert done.get('result', {}).get('session_id') == sid, done
+        assert refusals == ['launch_credentials_unavailable'] * 2
+        assert conversation(store.persistence, sid) == history
+        if case == 'legacy':  # selection also works while the archive flag is still set
+            assert (await _call(viewer, 'session.info', session_id=sid))['archived'] is True
+            await _mutate(viewer, store, sid, 'restore', 'archive', {'archived': False})
+        switched = restore_policy(store.persistence.bindings.receipt(sid).policy)
+        cold._local_config_secrets = {}
+        assert switched.credential_ref is None
+        assert not {'key-a', 'key-b'} & set(switched.config_json.split('"'))
+        assert get_fallback_chain(switched.config(cold)) == [backup]
+        info = await _call(viewer, 'session.info', session_id=sid)
+        assert info['model'] == 'picked'
+        receipt = await _call(viewer, 'prompt.submit', session_id=sid, input_id='send', text='continue',
+                              expected_route=info['route']['token'])
+        await async_wait_until(lambda: store.persistence.admissions.get(admission_id=receipt['admission_id']).status
+                               == 'terminal', what='first turn on the new provider')
+        assert seen == [('picked', url_b, 'key-b')]
+        assert a.received == [] and set(b.received) == {'Bearer key-b'}
+    finally:
+        await viewer.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_archived_chat_with_revoked_key_still_reports_redacted_pick_errors(home, endpoints, monkeypatch, caplog):
+    """A stale source must neither obscure the target refusal nor expose its credentials in preview, RPC or logs."""
+    from tests.gateway.test_session_resume_config_refresh import _call, _connect, _owner_authority
+    (a, url_a), (b, url_b) = endpoints
+    _configure(home, 'original', url_a, 'old-launch-secret')
+    sid, _ = await _archive_chat(home)
+    a.received.clear()  # exclude the original session's catalog reads
+    (home / 'config.yaml').write_text(json.dumps({
+        'model': {'provider': 'next', 'default': 'current'},
+        'providers': {'next': {'base_url': url_b, 'api_key': _TARGET_KEY, 'extra_headers': {'X-Relay': _HEADER_VALUE}}}}))
+
+    def reject(*args, api_key, **kwargs):
+        raise ValueError(f'Probe rejected {api_key} {_HEADER_VALUE} https://example.invalid/?token=url-secret')
+
+    monkeypatch.setattr('hermes_cli.models_validate.validate_requested_model', reject)
+    store, cold = await _owner_authority(home, 'cold')
+    viewer = _connect(cold)
+    _bind_resolver(cold.runner)
+    try:
+        await _call(viewer, 'session.resume', session_id=sid)
+        stored = store.persistence.bindings.receipt(sid).policy
+        for target, hint in [('absent-provider', 'Unknown provider'), ('next', 'Probe rejected')]:
+            payload = {'model': 'picked', 'provider': target}
+            preview = await asyncio.to_thread(preview_pick, cold, SessionRef(cold.profile_id, sid), payload)
+            expected = 'custom:next' if target == 'next' else target
+            assert preview['pending'].items() >= dict(payload, provider=expected, state='queued').items()
+            assert hint not in json.dumps(preview)
+            reply = await _pick(viewer, cold, sid, payload, target)
+            data = reply['error']['data']
+            assert data['reason'] == 'model_resolution_failed' and hint in data['detail']
+            for secret in ('old-launch-secret', _TARGET_KEY, _HEADER_VALUE, 'url-secret'):
+                assert secret not in json.dumps([reply, preview]) and secret not in caplog.text
+        assert store.persistence.bindings.receipt(sid).policy == stored
+        assert a.received == [] and set(b.received) <= {f'Bearer {_TARGET_KEY}'}
+    finally:
+        await viewer.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_archived_chat_following_profile_resets_to_the_new_default(home, endpoints):
+    """A following chat reads its new profile after restart and returns there after a session pick."""
+    from tests.gateway.test_session_resume_config_refresh import _call, _connect, _mutate, _owner_authority
+
+    (a, url_a), (b, url_b) = endpoints
+    _configure(home, 'original', url_a, 'key-a')
+    sid, _ = await _archive_chat(home, follow=True)
+    (home / 'config.yaml').write_text(json.dumps({'model': {'provider': 'next', 'default': 'current'},
+        'providers': {'next': {'base_url': url_b, 'api_key': 'key-b', 'api_mode': 'chat_completions'}}}))
+    store, cold = await _owner_authority(home, 'cold')
+    viewer = _connect(cold)
+    _bind_resolver(cold.runner)
+    try:
+        a.received.clear()
+        await _call(viewer, 'session.resume', session_id=sid)
+        await _mutate(viewer, store, sid, 'unarchive', 'archive', {'archived': False})
+        assert _route(cold.runner, cold.sessions[sid]) == ('current', url_b, 'key-b')
+        await _mutate(viewer, store, sid, 'pick', 'model', {'model': 'picked', 'provider': 'next'})
+        assert _route(cold.runner, cold.sessions[sid]) == ('picked', url_b, 'key-b')
+        await _mutate(viewer, store, sid, 'reset', 'model', {'model': 'reset'})
+        assert _route(cold.runner, cold.sessions[sid]) == ('current', url_b, 'key-b')
+        assert a.received == [] and set(b.received) == {'Bearer key-b'}
+    finally:
+        await viewer.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['profile', 'endpoint', 'other-name-same-endpoint'])
+async def test_archived_chat_never_probes_an_unverified_or_unchanged_route(home, endpoints, change):
+    """Leaving a provider never waives ownership or endpoint checks, including a renamed provider."""
+    from dataclasses import asdict, replace
+    from gateway.session_mutation_model import prepare_model
+    from gateway.session_policy import restore_policy
+    from tests.gateway.test_session_resume_config_refresh import _call, _connect, _owner_authority
+
+    (a, url_a), (b, url_b) = endpoints
+    _configure(home, 'original', url_a, 'key-a')
+    sid, _ = await _archive_chat(home)
+    endpoint = url_a if change == 'other-name-same-endpoint' else url_b
+    (home / 'config.yaml').write_text(json.dumps({'model': {'provider': 'next', 'default': 'current'},
+        'providers': {'next': {'base_url': endpoint, 'api_key': 'key-b'}}}))
+    store, cold = await _owner_authority(home, 'cold')
+    viewer = _connect(cold)
+    _bind_resolver(cold.runner)
+    try:
+        await _call(viewer, 'session.resume', session_id=sid)
+        policy = restore_policy(store.persistence.bindings.receipt(sid).policy)
+        if change == 'profile':
+            policy = replace(policy, config_secret_ref=policy.config_secret_ref.replace(str(home), 'elsewhere'))
+        elif change == 'endpoint':
+            policy = replace(policy, config_json=policy.config_json.replace(url_a, url_b))
+        snapshot = {'receipt': {'session_id': sid, 'policy': asdict(policy)}}
+        a.received.clear()
+        b.received.clear()
+        with pytest.raises(AuthorityRefusal, match='launch_credentials_unavailable'):
+            await prepare_model(cold, cold.sessions[sid], {'model': 'picked', 'provider': 'next'}, {'snapshot': snapshot})
+        assert a.received == b.received == []
+    finally:
+        await viewer.close()
+        store.close_all_db_handles()

@@ -98,16 +98,16 @@ Any change to that order must be made in both
 1. Make sure `[project].version` in `pyproject.toml` is the kernel version you
    intend to package.
 2. Pick the next CN revision for that kernel version.
-3. Create and push a tag:
+3. Build and sign the platform archives and schema v2 manifests locally for
+   the exact commit and download tag. Create and push that tag:
 
    ```bash
    git tag runtime-v0.14.0-cn.1
    git push origin runtime-v0.14.0-cn.1
    ```
 
-4. The `release-runtime` workflow validates that the tag's `kernelVersion`
-   matches `pyproject.toml`, builds the platform runtimes, normalizes and
-   Developer ID signs the macOS payload, writes schema v2 manifests, signs
-   them, and publishes all assets to the GitHub Release.
+4. Upload those artifacts to a draft and publish after acceptance. Pushing a
+   tag does not start a build. For manual candidates and recovery of an
+   existing tag, see [Runtime releases](RUNTIME_RELEASES.md).
 
 Do not reuse a tag for a rebuilt runtime. Publish a new `cn.N` revision instead.

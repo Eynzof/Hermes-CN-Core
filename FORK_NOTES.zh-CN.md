@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-247 | `release-runtime.yml`、`scripts/smoke_runtime_no_respawn.py`、macOS 和 Linux 审计脚本 | 云端只接受手动候选构建和灾备恢复，优先使用 V2 签名密钥。Windows 用 psutil 检查进程。打包前检查 Mach-O 架构、动态库路径、LC_RPATH 和 GLIBC 版本要求。 | 避免重复构建覆盖本地签名产物，提前发现不兼容的二进制文件。 | CN 分支 |
 | P-244 | `gateway/session_mutation_model.py`、`gateway/session_policy_credentials.py` | 旧密钥被删除、轮换或在重启后失效时，允许会话明确切换到另一家服务商。只从所属档案解析目标，清除原凭据和依赖它的备用路由，保留 P-241 错误脱敏。 | 取消归档后可保留历史并用新服务商自己的密钥继续对话。 | 移植自 [NousResearch/hermes-agent#178605](https://github.com/NousResearch/hermes-agent/pull/178605)，适配社区版切换预览和仅在启动时提供的密钥。 |
 | P-241 | `hermes_cli/model_switch.py`、`gateway/session_mutation_model.py` | 返回模型切换失败原因前，先移除实际使用的密钥和请求头值。本地会话和消息平台会话的 `session.mutate` 都能提示缺少密钥或别名匹配多个模型等具体原因。保留原错误码和延后切换的预览行为。 | 让桌面端用户知道应检查哪项设置，同时避免在响应和日志中暴露凭据。 | 可向上游提交。 |
 | P-239 | `hermes_cli/plugins*.py`、`tools_config*.py`、`web_routers/tools.py` | 工具集只读接口复用内置插件清单，按目标档案加载所需后端和工具。每次读取配置只查询一次 Nous 订阅状态，后续运行仍可正常发现全部插件。 | 解决切换档案后首次打开浏览器自动化设置时，持有全局写锁扫描全部插件并反复查询订阅导致的等待。 | 可向上游提交。 |

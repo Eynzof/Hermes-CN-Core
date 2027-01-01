@@ -75,10 +75,11 @@ how the desktop verifies it (`signature_payload()` in `runtime.rs`).
 * Algorithm: Ed25519 (32-byte raw public key, SPKI-DER-wrapped PEM).
 * The desktop binary embeds the public key at build time via the
   `HERMES_RUNTIME_UPDATE_PUBLIC_KEY_PEM_DEFAULT` build env var.
-* The private key is held only as the `RUNTIME_SIGN_PRIVATE_KEY_PEM`
-  GitHub Actions secret — never written to disk in CI, never in source.
+* Manual builds prefer the `RUNTIME_SIGN_PRIVATE_KEY_V2_PEM` Actions secret
+  and fall back to `RUNTIME_SIGN_PRIVATE_KEY_PEM` only when V2 is absent.
+  Only preflight and manifest signing receive the selected key.
 
-### Current public key
+### Legacy public key
 
 ```
 -----BEGIN PUBLIC KEY-----
@@ -86,11 +87,8 @@ MCowBQYDK2VwAyEAqPkLQ4o67G2GMTgkQQQZXWwDBZM/4hqq5thSZSNhoC0=
 -----END PUBLIC KEY-----
 ```
 
-If you need to rotate, generate a new pair, swap both:
-
-* GitHub secret `RUNTIME_SIGN_PRIVATE_KEY_PEM` in this repo
-* Build env `HERMES_RUNTIME_UPDATE_PUBLIC_KEY_PEM_DEFAULT` in the
-  hermes-agent-cn-desktop release workflow
+Before enabling V2, confirm the target desktop release trusts the matching
+public key. The legacy secret can remain in place.
 
 macOS runtime releases also require the same Apple Developer ID signing
 secrets used by the desktop release workflow:
@@ -105,35 +103,61 @@ the old key and will reject anything signed by the new one.
 ## Cutting a release
 
 1. Pick the next CN runtime revision for the current `[project].version`; see `docs/RUNTIME_VERSIONING.md`.
-2. Tag the commit you want to ship:
+2. Build and sign all four targets locally from the same commit. Fix the
+   artifact URLs to the intended tag before signing. Push the tag for that
+   commit and attach the verified archives and manifests to a draft.
+   Pushing the tag does not trigger a cloud build.
    ```
    git tag runtime-v0.14.0-cn.1
    git push origin runtime-v0.14.0-cn.1
    ```
-3. The `release-runtime` workflow validates the tag against `pyproject.toml` and runs once per platform (Windows-x64 / macOS-arm64 / macOS-x64 / Linux-x64). The manifest signing key is required even for manual candidate builds; an unsigned build fails before packaging.
-4. Each job:
-   - Builds a self-contained executable via PyInstaller
-   - On macOS, normalizes PyInstaller-collected `.framework` directories back
-     into standard symlink framework layouts
-   - On macOS, signs the full runtime payload with Developer ID before packaging
-   - Smoke-tests it (`dashboard --help` must exit 0)
-   - Zips the dist directory as `hermes-agent-cn-runtime-<platform>-<arch>.zip`
-     and preserves symlinks for macOS artifacts
-   - Signs the manifest with `scripts/sign_runtime_manifest.py`
-5. The aggregate `release` job verifies all four archives against their signed
-   manifest hashes and checks that their version, channel and source commit
-   agree. Tag-triggered builds create a **draft** GitHub Release. They do not
-   automatically publish or change GitHub's latest release.
-6. Accept the exact final archives, then publish that draft without rebuilding.
+3. Accept the exact final archives, then publish that draft without rebuilding.
    Verify the mirror's full downloads, hashes and range responses before
    promoting the stable channel's manifest pointers. Keep the previous
    release available for rollback.
 
-For a build without creating a GitHub Release, dispatch `release-runtime` on
-the frozen source branch with `version=0.21.0-cn.18` and `channel=stable`.
-`artifact_tag` defaults to `runtime-v<version>` and may be explicitly overridden
-for an isolated test release. The signed archives and manifests are retained as
-Actions artifacts; the same bytes can subsequently be uploaded to a draft.
+### Manual candidates and disaster recovery
+
+Dispatch `release-runtime` on the source branch with `version` and `channel`.
+The default `platforms=all` builds all four targets. `daily` builds Windows
+x64 and macOS arm64. A single target builds only that platform. Candidates
+stay in Actions artifacts. `artifact_tag` defaults to `runtime-v<version>`
+and may be overridden to sign URLs for an isolated test.
+
+To recover a missing draft, dispatch from the stable branch with
+`channel=stable`, the version, and `recovery_source_sha` set to the full
+40-character commit of the existing `runtime-v<version>` tag. Leave
+`artifact_tag` at its default. Recovery always builds all four targets
+from the tag and uses the dispatch commit's binary audits. Only this mode
+creates a draft, after rechecking the tag. Publication remains manual.
+
+Each job validates the version against `pyproject.toml` and requires a
+signing key before building a self-contained executable with PyInstaller.
+On macOS it restores the standard symlink layout for `.framework` directories
+and signs the payload with Developer ID. After binary checks and smoke tests,
+the job creates `hermes-agent-cn-runtime-<platform>-<arch>.zip`, preserving
+symlinks on macOS and Linux, and signs the manifest using
+`scripts/sign_runtime_manifest.py`.
+
+For full builds the aggregate `release` job verifies all four archives against
+their signed manifest hashes and checks that their version, channel and
+source commit agree.
+
+### Binary checks before packaging
+
+Run the same checks locally against the complete staged tree. Use `arm64`
+for Apple Silicon and `x86_64` for Intel. On macOS the forbidden prefixes
+apply to both linked libraries and each slice's `LC_RPATH` search paths,
+including those used to resolve `@rpath` dependencies. The Linux check uses the Core
+checkout's ELF reader and also accepts an extracted AppImage or deb directory.
+
+```bash
+python scripts/audit_macos_deployment_targets.py dist/hermes-agent-cn-runtime-darwin-x64 \
+  --max-minimum 14.0 --required-arch x86_64 --forbid-dylib-prefix /opt/homebrew/ \
+  --forbid-dylib-prefix /usr/local/ --forbid-dylib-prefix /Users/ --output diagnostics/mac.json
+python scripts/audit_linux_glibc.py dist/hermes-agent-cn-runtime-linux-x64 \
+  --max-glibc 2.35 --output diagnostics/linux.json
+```
 
 ### Intel macOS local speech dependency
 

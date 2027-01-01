@@ -13,7 +13,6 @@ from itertools import pairwise
 import json
 import os
 import plistlib
-import re
 import shlex
 import shutil
 import subprocess
@@ -75,6 +74,14 @@ def test_runtime_dispatch_requires_signing_and_pins_artifact_tag(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "artifact_tag=runtime-v0.21.0-cn.14\n" in output.read_text(encoding="utf-8")
 
+    env["GITHUB_REF_TYPE"] = "branch"
+    env["RECOVERY_SHA"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+    subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, check=True)
+    env["RECOVERY_SHA"] = "0" * 40
+    rejected = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    assert rejected.returncode != 0 and "Recovery requires the existing stable runtime tag" in rejected.stdout
+
+    env["RECOVERY_SHA"] = ""
     env["RUNTIME_ARTIFACT_BASE_URL"] = "http://downloads.example.test"
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
     assert result.returncode != 0
@@ -871,6 +878,11 @@ def test_runtime_workflow_p0_caching_scoping_and_platform_plan():
         if "RUNTIME_SIGN_PRIVATE_KEY_PEM" in (step.get("env") or {})
     ]
     assert scoped_steps == ["Resolve runtime version + channel", "Sign manifest"]
+    for step in build["steps"]:
+        if step.get("name") in scoped_steps:
+            assert step["env"]["RUNTIME_SIGN_PRIVATE_KEY_PEM"] == (
+                "${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_V2_PEM || secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}"
+            )
 
     # Explicit uv, Intel OpenSSL, and Intel cryptography wheel caches exist.
     step_names = [step.get("name") for step in build["steps"]]
@@ -892,11 +904,57 @@ def test_runtime_workflow_p0_caching_scoping_and_platform_plan():
     upload_step = next(s for s in build["steps"] if s.get("name") == "Upload artifacts")
     assert upload_step["with"]["compression-level"] == 0
 
-    # Platform dispatch planner keeps tag pushes and recovery dispatches locked to all 4 platforms.
-    assert "plan" in workflow["jobs"]
-    plan_script = _workflow_step_script("plan", "Plan runtime build matrix")
-    assert 'if event != "workflow_dispatch" or recovery:' in plan_script
+    assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
     assert workflow["jobs"]["release"]["if"] == "needs.plan.outputs.run_release_join == 'true'"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("platforms,recovery", [
+    ("all", False), ("daily", False), ("linux-x64", False), ("win32-x64", False),
+    ("darwin-arm64", False), ("darwin-x64", False), ("darwin-x64", True),
+])
+def test_runtime_dispatch_selects_platforms_and_forces_full_recovery(tmp_path, platforms, recovery):
+    script = _workflow_step_script("plan", "Plan runtime build matrix")
+    script = script.replace("python3 -", f"{shlex.quote(sys.executable)} -", 1)
+    output = tmp_path / "plan"
+    env = {**os.environ, "GITHUB_OUTPUT": str(output), "PLATFORMS": platforms, "RECOVERY_SHA": "a" * 40 if recovery else ""}
+    subprocess.run(["bash", "-e", "-c", script], env=env, check=True)
+    result = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    targets = {f"{row['platform']}-{row['arch']}" for row in json.loads(result["matrix"])["include"]}
+    daily = {"win32-x64", "darwin-arm64"}
+    if recovery or platforms == "all":
+        assert targets == daily | {"darwin-x64", "linux-x64"}
+        assert result["run_release_join"] == "true"
+    else:
+        assert targets == (daily if platforms == "daily" else {platforms})
+        assert result["run_release_join"] == "false"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="workflow steps run in bash")
+@pytest.mark.parametrize("platform,arch", [("darwin", "x64"), ("darwin", "arm64"), ("linux", "x64")])
+def test_runtime_audits_gate_the_packaged_tree_before_zip(platform, arch):
+    steps = yaml.safe_load(_workflow_text())["jobs"]["build"]["steps"]
+    names = [step.get("name") for step in steps]
+    name = "Audit Linux GLIBC requirements" if platform == "linux" else "Record macOS binary deployment requirements"
+    assert names.index("Stage bundled Node runtime + TUI into payload") < names.index(name) < names.index("Zip artifact")
+    step = steps[names.index(name)]
+    assert step["if"] == f"matrix.platform == '{platform}'"
+    script = step["run"].replace("${{ matrix.platform }}", platform).replace("${{ matrix.arch }}", arch)
+    argv = subprocess.check_output(
+        ["bash", "-e", "-c", "python() { printf '%s\\n' \"$@\"; }\n" + script],
+        env={**os.environ, "AUDIT_ROOT": "."}, text=True,
+    ).splitlines()
+    assert argv[1] == f"dist/hermes-agent-cn-runtime-{platform}-{arch}"
+    assert argv[argv.index("--output") + 1].startswith("diagnostics/")
+    if platform == "linux":
+        assert argv[0] == "./scripts/audit_linux_glibc.py"
+        assert argv[argv.index("--max-glibc") + 1] == "2.35"
+    else:
+        assert argv[0] == "./scripts/audit_macos_deployment_targets.py"
+        assert argv[argv.index("--max-minimum") + 1] == "14.0"
+        assert argv[argv.index("--required-arch") + 1] == ("x86_64" if arch == "x64" else arch)
+        prefixes = {value for flag, value in pairwise(argv) if flag == "--forbid-dylib-prefix"}
+        assert {"/opt/homebrew/", "/usr/local/", "/Users/"} <= prefixes
 
 
 def test_runtime_workflow_freezes_telegram_sdk_and_webhooks():
@@ -1042,10 +1100,9 @@ def test_runtime_workflow_stages_optional_skills_into_frozen_payload():
     assert "$internal/optional-skills" in verify_script
 
 
-def test_runtime_drafts_generate_release_notes():
+def test_only_explicit_recovery_creates_a_verified_draft_with_notes():
     steps = yaml.safe_load(_workflow_text())["jobs"]["release"]["steps"]
-    publish = next(step for step in steps if step.get("uses", "").startswith("softprops/action-gh-release@"))
-    assert publish["with"]["draft"] is True
-    assert publish["with"].get("generate_release_notes") is True
-    recovery = next(step["run"] for step in steps if "gh release create" in step.get("run", ""))
-    assert "--generate-notes" in shlex.split(recovery)
+    assert not any(step.get("uses", "").startswith("softprops/action-gh-release@") for step in steps)
+    (recovery,) = (step for step in steps if "gh release create" in step.get("run", ""))
+    assert recovery["if"] == "github.event_name == 'workflow_dispatch' && inputs.recovery_source_sha != ''"
+    assert {"--draft", "--verify-tag", "--generate-notes", "--latest=false"} <= set(shlex.split(recovery["run"]))

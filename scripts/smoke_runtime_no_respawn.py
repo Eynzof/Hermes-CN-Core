@@ -8,6 +8,7 @@ binary may exist for a full minute. A chain is cut by renaming the binary, which
 """
 import hashlib
 import json
+import ntpath
 import os
 import socket
 import subprocess
@@ -15,7 +16,12 @@ import sys
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePath
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 SETTLE, WATCH, LIMIT = 20, 60, 25
 IDLE_EXIT = 8  # seconds; the auto-started session owner must be gone well inside SETTLE
@@ -49,20 +55,48 @@ def verify_dashboard_rendezvous(lock_dir: Path, *, port: int, pid: int) -> None:
         )
 
 
-def running(binary: Path) -> dict[int, str]:
-    """``{pid: command line}`` of the processes running *binary*."""
-    if os.name == "nt":
+def running_windows(binary: PurePath) -> dict[int, str]:
+    """Match the image path even if access to its command line is denied."""
+    found = {}
+    if psutil is None:
         query = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
                  "Where-Object { $_.ExecutablePath -eq $env:SMOKE_BINARY } | "
                  "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }")
         out = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, encoding="utf-8",
-                             errors="replace", check=True, env={**os.environ, "SMOKE_BINARY": str(binary)}).stdout
-        rows = [line.strip() for line in out.splitlines() if line.strip()]
-    else:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, encoding="utf-8",
-                             errors="replace", check=True).stdout
-        rows = [line.strip() for line in out.splitlines() if line.split(None, 1)[1:2]
-                and line.split(None, 1)[1].startswith(str(binary))]
+                             errors="replace", check=True, timeout=30, env={**os.environ, "SMOKE_BINARY": str(binary)}).stdout
+        for line in out.splitlines():
+            if line.strip():
+                pid, _, command = line.strip().partition(" ")
+                found[int(pid)] = (command or str(binary))[:300]
+        return found
+
+    target = ntpath.normcase(ntpath.normpath(binary))
+    for process in psutil.process_iter(["pid", "exe"]):
+        try:
+            info = process.info
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            continue
+        exe = info["exe"]
+        if not exe or ntpath.normcase(ntpath.normpath(exe)) != target:
+            continue
+        # Reading a command line is expensive on Windows. Even a process
+        # that exits before this diagnostic read counts toward the limit.
+        try:
+            command = process.cmdline()
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            command = None
+        found[info["pid"]] = " ".join(command or [exe])[:300]
+    return found
+
+
+def running(binary: Path) -> dict[int, str]:
+    """``{pid: command line}`` of the processes running *binary*."""
+    if os.name == "nt":
+        return running_windows(binary)
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, encoding="utf-8",
+                         errors="replace", check=True).stdout
+    rows = [line.strip() for line in out.splitlines() if line.split(None, 1)[1:2]
+            and line.split(None, 1)[1].startswith(str(binary))]
     return {int(row.split(None, 1)[0]): row.split(None, 1)[1][:300] for row in rows}
 
 

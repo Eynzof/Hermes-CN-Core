@@ -11,7 +11,7 @@ This file is the **fork-specific orientation layer** for coding agents (Claude C
   - Never merge `upstream/main` directly into `release/v1.0-stable`; upstream syncs use dedicated `chore/sync-*` PRs.
 - **Patch tracking**: Every fork-specific behavioral change uses a `[CN-fork] P-NNN` prefix and must be registered in [`FORK_NOTES.md`](./FORK_NOTES.md) (read it before touching `hermes_cli/web_server.py`, `tui_gateway/`, or `OPTIONAL_ENV_VARS`).
 - **`apps/desktop/` is NOT the CN Desktop app**: `apps/desktop/` is upstream's untouched Electron shell. The CN Tauri desktop lives in [`Eynzof/Hermes-CN-Desktop`](https://github.com/Eynzof/Hermes-CN-Desktop) (`main`).
-- **Frozen runtime packaging**: The `cn-desktop` extra in `pyproject.toml` is the source of truth for PyInstaller runtime builds (`release-runtime.yml`, triggered by `runtime-v*` tags). Frozen runtimes cannot lazy-install; any desktop-exposed backend (web, anthropic, mcp, feishu/钉钉/企微/微信, SOCKS proxy, etc.) must be pre-bundled there. Published `runtime-v*` releases auto-mirror to CNB (`sync-runtime-to-cnb.yml`).
+- **Frozen runtime packaging**: The `cn-desktop` extra in `pyproject.toml` is the source of truth for PyInstaller runtime builds. Build locally by default. `release-runtime.yml` is dispatch-only for candidates and recovery (see `docs/RUNTIME_RELEASES.md`). Frozen runtimes cannot lazy-install; any desktop-exposed backend (web, anthropic, mcp, feishu/钉钉/企微/微信, SOCKS proxy, etc.) must be pre-bundled there. Published `runtime-v*` releases auto-mirror to CNB (`sync-runtime-to-cnb.yml`).
 
 ## Dual-Repo Workflow & Verification
 

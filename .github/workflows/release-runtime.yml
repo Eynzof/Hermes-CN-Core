@@ -1,13 +1,11 @@
 # Build, sign, and stage hermes-agent-cn runtime artifacts that the
 # hermes-agent-cn-desktop client downloads on first launch.
 #
-# Trigger: push a tag matching `runtime-v*-cn.*` (e.g. `runtime-v0.14.0-cn.1`).
-# Per-platform jobs build a self-contained executable via PyInstaller,
-# zip it, sign the manifest with Ed25519, and attach all artifacts to a
-# draft GitHub Release. Promotion happens after final artifact acceptance.
+# Manual candidates and disaster recovery only. Local releases own tag pushes.
+# Only recovery_source_sha requests a draft for an existing stable tag.
 #
 # Required repository secrets:
-#   RUNTIME_SIGN_PRIVATE_KEY_PEM
+#   RUNTIME_SIGN_PRIVATE_KEY_V2_PEM (preferred) or RUNTIME_SIGN_PRIVATE_KEY_PEM
 #     The Ed25519 PEM-encoded private key. The matching public key is
 #     baked into the desktop binary via the HERMES_RUNTIME_UPDATE_PUBLIC_KEY_PEM_DEFAULT
 #     env var at build time. See docs/RUNTIME_RELEASES.md.
@@ -31,9 +29,6 @@
 name: release-runtime
 
 on:
-  push:
-    tags:
-      - "runtime-v*-cn.*"
   workflow_dispatch:
     inputs:
       version:
@@ -52,7 +47,7 @@ on:
         required: false
         type: string
       platforms:
-        description: "Platforms to build on manual dispatch (all = 4 platforms; daily = win32-x64 + darwin-arm64; tag pushes always build all 4)"
+        description: "Daily builds win32-x64 and darwin-arm64. Recovery always builds all four platforms."
         required: false
         default: all
         type: choice
@@ -62,7 +57,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: runtime-${{ inputs.version || github.ref_name }}
+  group: runtime-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
@@ -78,18 +73,14 @@ jobs:
         id: plan
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           PLATFORMS: ${{ inputs.platforms || 'all' }}
           RECOVERY_SHA: ${{ inputs.recovery_source_sha }}
         run: |
           python3 - <<'PY'
           import json, os
 
-          event = os.environ["EVENT_NAME"]
           mode = os.environ.get("PLATFORMS") or "all"
-          recovery = bool(os.environ.get("RECOVERY_SHA"))
-          # Tag pushes and recovery dispatches always build all 4 platforms.
-          if event != "workflow_dispatch" or recovery:
+          if os.environ.get("RECOVERY_SHA"):
               mode = "all"
 
           all_targets = {
@@ -117,6 +108,7 @@ jobs:
       actions: read
     env:
       RUNTIME_ARTIFACT_BASE_URL: ${{ vars.RUNTIME_ARTIFACT_BASE_URL || 'https://hot-update-download.hermesagent.org.cn' }}
+      AUDIT_ROOT: ${{ inputs.recovery_source_sha && '.runtime-audits' || '.' }}
       # Node.js LTS bundled into the frozen runtime so the desktop /chat Ink
       # TUI, embedded/external terminal, and node-based MCP/playwright/npx tools
       # work without a host Node install. Bump as new 22.x LTS patches ship.
@@ -137,21 +129,15 @@ jobs:
         id: meta
         shell: bash
         env:
-          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
+          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_V2_PEM || secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_ARTIFACT_TAG: ${{ inputs.artifact_tag }}
           RECOVERY_SHA: ${{ inputs.recovery_source_sha }}
         run: |
-          test -n "$RUNTIME_SIGN_PRIVATE_KEY_PEM" || { echo "::error::RUNTIME_SIGN_PRIVATE_KEY_PEM is required; unsigned runtime artifacts cannot be released"; exit 1; }
-          if [[ -n "$INPUT_VERSION" ]]; then
-            RUNTIME_VERSION="$INPUT_VERSION"
-            CHANNEL="$INPUT_CHANNEL"
-          else
-            # Tag is `runtime-v<kernelVersion>-cn.<revision>`; strip the prefix.
-            RUNTIME_VERSION="${GITHUB_REF_NAME#runtime-v}"
-            CHANNEL="stable"
-          fi
+          test -n "$RUNTIME_SIGN_PRIVATE_KEY_PEM" || { echo "::error::RUNTIME_SIGN_PRIVATE_KEY_V2_PEM or RUNTIME_SIGN_PRIVATE_KEY_PEM is required; unsigned runtime artifacts cannot be released"; exit 1; }
+          RUNTIME_VERSION="$INPUT_VERSION"
+          CHANNEL="$INPUT_CHANNEL"
 
           if [[ ! "$RUNTIME_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)-([a-z][a-z0-9]*)\.([1-9][0-9]*)$ ]]; then
             echo "Invalid runtime version: $RUNTIME_VERSION" >&2
@@ -950,12 +936,39 @@ jobs:
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
           scripts/sign_macos_runtime_payload.sh --skip-node-smoke "dist/$NAME"
 
+      # A recovered tag may predate the gates. Use the dispatch commit's
+      # inspectors without changing the source being packaged.
+      - name: Check out binary audits for recovery
+        if: inputs.recovery_source_sha != '' && matrix.platform != 'win32'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .runtime-audits
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/audit_macos_deployment_targets.py
+            scripts/audit_linux_glibc.py
+            scripts/bundles/glibc_floor.py
+
       - name: Record macOS binary deployment requirements
         if: matrix.platform == 'darwin'
         shell: bash
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
-          python scripts/audit_macos_deployment_targets.py "dist/$NAME" --output "diagnostics/macos-${{ matrix.arch }}-deployment-targets.json" --max-minimum 14.0
+          arch="${{ matrix.arch }}"
+          python "$AUDIT_ROOT/scripts/audit_macos_deployment_targets.py" "dist/$NAME" \
+            --output "diagnostics/macos-$arch-deployment-targets.json" --max-minimum 14.0 \
+            --required-arch "${arch/x64/x86_64}" --forbid-dylib-prefix /opt/homebrew/ \
+            --forbid-dylib-prefix /usr/local/ --forbid-dylib-prefix /Users/
+
+      - name: Audit Linux GLIBC requirements
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
+          python "$AUDIT_ROOT/scripts/audit_linux_glibc.py" "dist/$NAME" \
+            --max-glibc 2.35 --output "diagnostics/linux-${{ matrix.arch }}-glibc.json"
 
       - name: Verify frozen runtime backends
         shell: bash
@@ -1209,7 +1222,7 @@ jobs:
       - name: Sign manifest
         shell: bash
         env:
-          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
+          RUNTIME_SIGN_PRIVATE_KEY_PEM: ${{ secrets.RUNTIME_SIGN_PRIVATE_KEY_V2_PEM || secrets.RUNTIME_SIGN_PRIVATE_KEY_PEM }}
           RUNTIME_ARTIFACT_TAG: ${{ steps.meta.outputs.artifact_tag }}
         run: |
           NAME="hermes-agent-cn-runtime-${{ matrix.platform }}-${{ matrix.arch }}"
@@ -1239,11 +1252,11 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload macOS deployment report
-        if: always() && matrix.platform == 'darwin'
+      - name: Upload binary audit reports
+        if: always() && (matrix.platform == 'darwin' || matrix.platform == 'linux')
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostics-runtime-darwin-${{ matrix.arch }}
+          name: diagnostics-runtime-${{ matrix.platform }}-${{ matrix.arch }}
           path: diagnostics/
           if-no-files-found: ignore
 
@@ -1320,22 +1333,6 @@ jobs:
               assert identities == {(os.environ["RECOVERY_VERSION"], "stable", os.environ["RECOVERY_SHA"])}, "wrong recovery identity"
           print("All four signed runtime archives and manifests are complete")
           PY
-
-      - name: Create draft release
-        uses: softprops/action-gh-release@v2
-        with:
-          # When running via workflow_dispatch there is no tag — skip the
-          # release step in that case (still useful for testing the build).
-          tag_name: ${{ github.ref_name }}
-          files: |
-            dist/**/*.zip
-            dist/**/*.json
-          fail_on_unmatched_files: true
-          draft: true
-          generate_release_notes: true
-          make_latest: "false"
-          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
-        if: startsWith(github.ref, 'refs/tags/runtime-v')
 
       - name: Create recovery draft for the existing tag
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_sha != ''

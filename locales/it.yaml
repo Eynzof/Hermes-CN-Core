@@ -4051,3 +4051,18 @@ commands:
   platforms_messaging_only: "`/platforms {action}` agisce sull'adattatore di un gateway in esecuzione: invialo da una chat di messaggistica."
   backup_usage: "Uso: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] — snapshot dello stato e della configurazione di Hermes\n/backup export [profile] [-o output.tar.gz] — esporta un profilo in un archivio condivisibile\n/backup import <archive.tar.gz> [--name <name>] — importa un archivio di profilo condiviso come nuovo profilo"
   reload_usage: "Uso: /reload <mcp|skills>\n/reload mcp — Ricarica i server MCP dalla configurazione\n/reload skills — Riesamina ~/.hermes/skills/ per trovare skill installate o rimosse di recente"
+
+reasoning_adjustment:
+  changed: "Questo modello non supporta il livello di ragionamento «{requested}». È stato selezionato «{applied}»."
+  auto: "Per questo modello verrà usato il livello di ragionamento «{applied}»."
+  floor: "Questo modello richiede il ragionamento. Verrà usato il livello più basso disponibile."
+  omitted: "Questo modello non supporta il livello di ragionamento richiesto. Verrà usata la sua impostazione predefinita."
+  exhausted: "Questo modello non accetta questa impostazione di ragionamento. Scegli un altro livello o cambia modello."
+  none: "Disattivato"
+  minimal: "Minimo"
+  low: "Basso"
+  medium: "Medio"
+  high: "Alto"
+  xhigh: "Molto alto"
+  max: "Massimo"
+  ultra: "Ultra"

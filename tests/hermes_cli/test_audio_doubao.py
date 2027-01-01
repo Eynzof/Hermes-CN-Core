@@ -15,6 +15,8 @@ from starlette.testclient import TestClient
 
 from hermes_cli import web_server
 
+KEY_NAME = "VOLCENGINE_VOICE_API_KEY"
+KEY = "test-private-speech-key"
 TOKEN = "test-private-speech-value"
 APP_ID = "test-speech-app"
 API = "/api/audio/"
@@ -28,7 +30,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", False)
     monkeypatch.setattr(launch_profile_policy, "_snapshot", None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    for key in ("VOLCENGINE_VOICE_APP_ID", "VOLCENGINE_VOICE_ACCESS_TOKEN"):
+    for key in (KEY_NAME, "VOLCENGINE_VOICE_APP_ID", "VOLCENGINE_VOICE_ACCESS_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     b = tmp_path / "profiles" / "b"
     b.mkdir(parents=True)
@@ -172,6 +174,14 @@ def test_probe_opens_and_cleans_up(client, vendor):
     assert vendor.sent == [1, 100, 102, 2] and vendor.closed
 
 
+def test_live_probe_classifies_rejected_session(client, vendor, caplog):
+    vendor.events.put_nowait(_event(51, b"connect", {"code": 45000030, "message": TOKEN}))
+    reply = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": "live"})
+    assert not reply.json()["ok"] and reply.json()["detail"] == "resource_not_granted"
+    assert TOKEN not in reply.text + caplog.text
+    assert vendor.closed
+
+
 @pytest.mark.parametrize("exc, detail", [(TimeoutError(TOKEN), "timeout"), (OSError(TOKEN), "connection_failed")])
 def test_probe_sanitizes_failures(client, monkeypatch, exc, detail, caplog):
     from speech.voice.doubao import transport
@@ -272,8 +282,193 @@ def test_config_and_credential_round_trip_never_exposes_token(client):
     assert not client.get(API + "voice-live/status").json()["available"]
 
 
-def test_probe_does_not_echo_rejected_secret(client):
-    answer = client.post(API + "probe", json={"provider": "doubao", "access_token": TOKEN})
+def test_api_key_lifecycle_and_profile_isolation(client, caplog):
+    endpoint = "/api/env"
+    assert not client.get(endpoint).json()[KEY_NAME]["is_set"]
+    saved = client.put(endpoint, json={"key": KEY_NAME, "value": KEY})
+    assert saved.json()["ok"] and KEY not in saved.text
+    listed = client.get(endpoint)
+    info = listed.json()[KEY_NAME]
+    assert info["is_set"] and info["is_password"] and not info["custom"]
+    assert info["redacted_value"].startswith("«redacted:")
+    assert client.put(endpoint, json={"key": KEY_NAME, "value": info["redacted_value"]}).status_code == 400
+    status = client.get(API + "voice-live/status")
+    engine = status.json()["engines"][MODE]
+    assert engine["available"] and engine["auth_mode"] == "api_key"
+    assert client.get(API + "voice-live/status?profile=b").json()["engines"][MODE]["auth_mode"] == "app_token"
+    assert not client.get(endpoint + "?profile=b").json()[KEY_NAME]["is_set"]
+    assert client.post(endpoint + "/reveal?profile=b", json={"key": KEY_NAME}).status_code == 404
+    assert client.post(endpoint + "/reveal", json={"key": KEY_NAME}).json()["value"] == KEY
+    assert KEY not in listed.text + status.text + client.get(API + "voice-config").text + caplog.text
+    assert client.request("DELETE", endpoint, json={"key": KEY_NAME}).json()["ok"]
+    assert not client.get(endpoint).json()[KEY_NAME]["is_set"]
+    assert not client.get(API + "voice-live/status").json()["engines"][MODE]["available"]
+
+
+def test_clearing_saved_key_after_profile_activation_restores_legacy(client, monkeypatch, tmp_path):
+    from tui_gateway import launch_profile_policy
+
+    # The launch profile's .env was loaded into the process before the host served both profiles.
+    monkeypatch.setenv(KEY_NAME, KEY)
+    (tmp_path / ".env").write_text(
+        f"{KEY_NAME}={KEY}\nVOLCENGINE_VOICE_APP_ID={APP_ID}\nVOLCENGINE_VOICE_ACCESS_TOKEN={TOKEN}\n")
+    launch_profile_policy.activate_multi_profile_hosting()
+    assert client.put("/api/env?profile=b", json={"key": KEY_NAME, "value": KEY}).json()["ok"]
+    assert client.request("DELETE", "/api/env?profile=b", json={"key": KEY_NAME}).json()["ok"]
+    status = API + "voice-live/status"
+    assert client.get(status).json()["engines"][MODE]["auth_mode"] == "api_key"
+    assert client.get(status + "?profile=b").json()["engines"][MODE]["auth_mode"] == "app_token"
+    assert client.put("/api/env", json={"key": KEY_NAME, "value": "test-rotation"}).json()["ok"]
+    assert client.request("DELETE", "/api/env", json={"key": KEY_NAME}).json()["ok"]
+    assert client.get(status).json()["engines"][MODE]["auth_mode"] == "app_token"
+
+
+def test_clearing_saved_key_preserves_distinct_launch_key(client, monkeypatch, tmp_path):
+    from speech.voice.doubao import transport
+    from tui_gateway import launch_profile_policy
+
+    monkeypatch.setenv(KEY_NAME, "test-launch-key")
+    (tmp_path / ".env").write_text(f"{KEY_NAME}={KEY}\n")
+    launch_profile_policy.activate_multi_profile_hosting()
+    monkeypatch.setenv(KEY_NAME, "unrelated-process-value")
+    assert client.request("DELETE", "/api/env", json={"key": KEY_NAME}).json()["ok"]
+
+    @asynccontextmanager
+    async def dial(url, **kwargs):
+        assert kwargs["additional_headers"]["x-api-key"] == "test-launch-key"
+        yield Dialogue()
+
+    monkeypatch.setattr(transport, "_Connect", dial)
+    assert client.post(API + "probe", json={"provider": "doubao"}).json()["ok"]
+
+
+@pytest.mark.parametrize("asr, tts", [
+    ("volc.seedasr.sauc.duration", "seed-tts-2.0"),
+    ("volc.seedasr.sauc.duration", "volc.seedtts.default"),
+    ("volc.bigasr.sauc.duration", "volc.service_type.10029"),
+])
+def test_resource_options_and_profile_key_reach_vendor(client, monkeypatch, asr, tts):
+    from unittest.mock import AsyncMock
+    from speech.voice.doubao import transport
+
+    fields = client.get("/api/config/schema").json()["fields"]
+    assert "volc.speech.dialog" in fields["voice.doubao_live.resource_id"]["options"]
+    assert asr in fields["stt.doubao.resource_id"]["options"]
+    assert tts in fields["tts.doubao.resource_id"]["options"]
+    assert client.put("/api/env?profile=b", json={"key": KEY_NAME, "value": KEY}).json()["ok"]
+    assert client.post(API + "probe", json={"provider": "doubao"}).json()["detail"] == "missing_credentials"
+    config = {"stt": {"doubao": {"resource_id": asr}}, "tts": {"doubao": {"resource_id": tts}}}
+    assert client.put("/api/config?profile=b", json={"config": config}).json()["ok"]
+    sent = []
+
+    @asynccontextmanager
+    async def dial(url, **kwargs):
+        sent.append(kwargs["additional_headers"])
+        if url == transport.STT_URL:
+            server = AsyncMock()
+            server.recv.return_value = bytes.fromhex("11 90 10 00 00000002 7b7d")
+            yield server
+        else:
+            yield Dialogue()
+
+    def reply(self, request):
+        sent.append(request.headers)
+        return httpx.Response(200, text='data: {"code":0,"data":"YWI="}\n\n')
+
+    monkeypatch.setattr(transport, "_Connect", dial)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reply)
+    for capability in ("live", "stt", "tts"):
+        response = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": capability})
+        assert response.json()["ok"] and KEY not in response.text
+    assert [h["X-Api-Resource-Id"] for h in sent] == ["volc.speech.dialog", asr, tts]
+    for headers in sent:
+        assert headers["x-api-key"] == KEY
+        assert "X-Api-App-Id" not in headers and "X-Api-Access-Key" not in headers
+
+
+@pytest.mark.parametrize("capability, status, body, detail", [
+    ("live", 403, b'{"error":"[resource_id=volc.speech.dialog] requested resource not granted"}', "resource_not_granted"),
+    ("stt", 403, b'{"code":45000030}', "resource_not_granted"),
+    ("stt", 403, b"not granted", "resource_not_granted"),
+    ("live", 401, b"Unauthorized: load grant: requested grant not found in SaaS storage", "access_denied"),
+    ("stt", 401, b"not granted", "access_denied"),
+    ("stt", 403, b"<html>forbidden</html>", "access_denied"),
+    pytest.param("stt", 403, b"x" * 8192 + b"not granted", "access_denied", id="bounded-body"),
+    ("live", 500, b"not granted", "connection_failed"),
+])
+def test_ws_probe_classifies_rejection(client, monkeypatch, caplog, capability, status, body, detail):
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+    from speech.voice.doubao import transport
+
+    def refuse(url, **kwargs):
+        raise InvalidStatus(Response(status, "refused", Headers({"x-api-key": TOKEN}), body))
+
+    monkeypatch.setattr(transport, "_Connect", refuse)
+    reply = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": capability})
+    assert not reply.json()["ok"] and reply.json()["detail"] == detail
+    assert TOKEN not in reply.text + caplog.text
+    assert "<html>" not in reply.text + caplog.text
+
+
+@pytest.mark.parametrize("status, body, detail", [
+    (200, 'data: {"code":45000030,"message":"<secret>"}', "resource_not_granted"),
+    (200, 'data: {"code":"45000030"}', "resource_not_granted"),
+    (200, 'data: {"code":123,"message":"requested resource not granted"}', "resource_not_granted"),
+    (200, 'data: {"code":123,"message":"unknown"}', "connection_failed"),
+    (403, '{"error":"[resource_id=volc.seedtts.default] requested resource not granted"}', "resource_not_granted"),
+    (401, "Unauthorized", "access_denied"),
+])
+def test_tts_probe_classifies_rejection(client, monkeypatch, caplog, status, body, detail):
+    def refuse(self, request):
+        return httpx.Response(status, text=body.replace("<secret>", TOKEN) + "\n")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    reply = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": "tts"})
+    assert not reply.json()["ok"] and reply.json()["detail"] == detail
+    assert TOKEN not in reply.text + caplog.text
+
+
+def test_tts_probe_stops_reading_forbidden_response(client, monkeypatch):
+    def parts():
+        yield b"x" * 8192
+        pytest.fail("A forbidden response must only be inspected up to the error prefix")
+
+    def refuse(self, request):
+        return httpx.Response(403, content=parts())
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    reply = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": "tts"})
+    assert reply.json()["detail"] == "access_denied"
+
+
+@pytest.mark.parametrize("code, msg, detail", [
+    (45000030, "unavailable", "resource_not_granted"),
+    (42000000, "requested resource not granted", "resource_not_granted"),
+    (42000000, "unknown", "connection_failed"),
+])
+def test_stt_probe_classifies_in_band_rejection(client, monkeypatch, code, msg, detail, caplog):
+    from unittest.mock import AsyncMock
+    from speech.voice.doubao import transport
+
+    payload = json.dumps({"code": code, "message": f"{msg} {TOKEN}"}).encode()
+
+    @asynccontextmanager
+    async def dial(url, **kwargs):
+        ws = AsyncMock()
+        ws.recv.return_value = struct.pack(">BBBBI", 17, 144, 16, 0, len(payload)) + payload
+        yield ws
+
+    monkeypatch.setattr(transport, "_Connect", dial)
+    reply = client.post(API + "probe?profile=b", json={"provider": "doubao", "capability": "stt"})
+    assert not reply.json()["ok"] and reply.json()["detail"] == detail
+    assert TOKEN not in reply.text + caplog.text
+
+
+@pytest.mark.parametrize("field", ["access_token", "api_key"])
+def test_probe_does_not_echo_rejected_secret(client, field):
+    answer = client.post(API + "probe", json={"provider": "doubao", field: TOKEN})
     assert answer.status_code == 422
     assert TOKEN not in answer.text
 

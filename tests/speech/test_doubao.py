@@ -48,20 +48,78 @@ def test_invalid_frame_does_not_reflect_payload(bad):
     assert "token" not in str(exc.value)
 
 
-def test_headers_are_specific_to_each_api(monkeypatch):
+@pytest.mark.parametrize("code, msg", [(45000030, b"private"), (40000000, b"requested resource not granted private")])
+def test_sauc_error_frame_is_sanitized(code, msg):
+    from speech.voice.doubao.protocol import SpeechError, decode
+
+    payload = gzip.compress(msg)
+    frame = struct.pack(">BBBBII", 17, 240, 17, 0, code, len(payload)) + payload
+    with pytest.raises(SpeechError, match="^Doubao resource not granted$"):
+        decode(frame)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["key-only", "both"])
+def test_api_key_headers_take_precedence(monkeypatch, legacy):
     from speech.voice.doubao import transport
+
+    monkeypatch.setenv("VOLCENGINE_VOICE_API_KEY", "test-api-key")
+    monkeypatch.setenv("VOLCENGINE_VOICE_APP_ID", "test-app" if legacy else "")
+    monkeypatch.setenv("VOLCENGINE_VOICE_ACCESS_TOKEN", "test-token" if legacy else "")
+    monkeypatch.setattr(transport.uuid, "uuid4", lambda: "request")
+    assert transport.available()
+    auth = {"x-api-key": "test-api-key", "X-Api-Resource-Id": "resource"}
+    assert transport.headers("live", "resource") == {
+        **auth, "X-Api-App-Key": "PlgvMymc7f3tQnJ6", "X-Api-Connect-Id": "request",
+    }
+    assert transport.headers("stt", "resource") == {
+        **auth, "X-Api-Sequence": "-1", "X-Api-Request-Id": "request", "X-Api-Connect-Id": "request",
+    }
+    assert transport.headers("tts", "resource") == {**auth, "X-Api-Request-Id": "request"}
+
+
+@pytest.mark.parametrize("key", [" key", "key ", "key\n", "key\tvalue", "key\x7f", "密钥", " "])
+def test_invalid_api_key_never_falls_back(monkeypatch, key):
+    from speech.voice.doubao import transport
+
+    monkeypatch.setenv("VOLCENGINE_VOICE_API_KEY", key)
     monkeypatch.setenv("VOLCENGINE_VOICE_APP_ID", "test-app")
     monkeypatch.setenv("VOLCENGINE_VOICE_ACCESS_TOKEN", "test-token")
-    for mode in ("live", "stt", "tts"):
-        headers = transport.headers(mode, "resource")
-        assert headers["X-Api-Access-Key"] == "test-token"
-        assert headers["X-Api-Resource-Id"] == "resource"
-        if mode == "stt":
-            assert headers["X-Api-App-Key"] == "test-app"
-            assert headers["X-Api-Sequence"] == "-1"
-        else:
-            assert headers["X-Api-App-Id"] == "test-app"
-            assert bool(headers.get("X-Api-App-Key")) == (mode == "live")
+    with pytest.raises(ValueError, match="^Invalid Doubao credentials$"):
+        transport.headers("live", "resource")
+
+
+@pytest.mark.parametrize("app, token", [("", ""), ("test-app", ""), ("", "test-token")])
+def test_missing_credentials_names_both_options(monkeypatch, app, token):
+    from speech.voice.doubao import transport
+    from speech.voice.live_policy import MissingLiveCredential
+
+    monkeypatch.setenv("VOLCENGINE_VOICE_API_KEY", "")
+    monkeypatch.setenv("VOLCENGINE_VOICE_APP_ID", app)
+    monkeypatch.setenv("VOLCENGINE_VOICE_ACCESS_TOKEN", token)
+    assert not transport.available()
+    with pytest.raises(MissingLiveCredential, match="VOLCENGINE_VOICE_API_KEY.*or.*APP_ID.*ACCESS_TOKEN"):
+        transport.headers("stt", "resource")
+
+
+def test_headers_are_specific_to_each_api(monkeypatch):
+    from speech.voice.doubao import transport
+
+    monkeypatch.setenv("VOLCENGINE_VOICE_API_KEY", "")
+    monkeypatch.setenv("VOLCENGINE_VOICE_APP_ID", "test-app")
+    monkeypatch.setenv("VOLCENGINE_VOICE_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(transport.uuid, "uuid4", lambda: "request")
+    assert transport.available()
+    auth = {"X-Api-Access-Key": "test-token", "X-Api-Resource-Id": "resource"}
+    assert transport.headers("live", "resource") == {
+        **auth, "X-Api-App-Id": "test-app", "X-Api-App-Key": "PlgvMymc7f3tQnJ6", "X-Api-Connect-Id": "request",
+    }
+    assert transport.headers("stt", "resource") == {
+        **auth, "X-Api-App-Key": "test-app", "X-Api-Sequence": "-1",
+        "X-Api-Request-Id": "request", "X-Api-Connect-Id": "request",
+    }
+    assert transport.headers("tts", "resource") == {
+        **auth, "X-Api-App-Id": "test-app", "X-Api-Request-Id": "request",
+    }
     with pytest.raises(ValueError):
         transport.headers("live", "id\r\nextra")
 

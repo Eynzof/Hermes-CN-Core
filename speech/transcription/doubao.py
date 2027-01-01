@@ -14,7 +14,7 @@ from speech.transcription.audio import _find_ffmpeg_binary, _run_quiet
 from speech.transcription.settings import _error_result, _get_stt_section, _ok_result
 from speech.transcription.streaming import INPUT_RATE, StreamingSession
 from speech.voice.doubao import transport
-from speech.voice.doubao.protocol import SpeechError, decode, sauc_frame
+from speech.voice.doubao.protocol import Frame, SpeechError, decode, rejection, sauc_frame
 
 _PACKET_BYTES = INPUT_RATE * 2 // 5  # 200 ms of mono s16le
 
@@ -25,6 +25,13 @@ def initial_request() -> bytes:
         "audio": {"format": "pcm", "codec": "raw", "rate": INPUT_RATE, "bits": 16, "channel": 1},
         "request": {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True, "result_type": "full"},
     }, 1)
+
+
+def recognition_result(frame: Frame) -> dict:
+    data = frame.json()
+    if data.get("code") not in (None, 0, 1000, 20000000) or data.get("error"):
+        raise rejection("Doubao recognition failed", data)
+    return data
 
 
 class DoubaoSession(StreamingSession):
@@ -78,9 +85,7 @@ class DoubaoSession(StreamingSession):
     async def _receive(self, ws) -> dict:
         while True:
             frame = decode(await asyncio.wait_for(ws.recv(), timeout=60))
-            data = frame.json()
-            if data.get("code") not in (None, 0, 1000, 20000000):
-                raise SpeechError("Doubao recognition failed")
+            data = recognition_result(frame)
             result = data.get("result")
             text = result.get("text") if isinstance(result, dict) else None
             if frame.final:

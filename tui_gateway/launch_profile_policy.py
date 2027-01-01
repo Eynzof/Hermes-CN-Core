@@ -140,6 +140,19 @@ def _revoke_launch_env_write(home: str, name: str) -> None:
             _snapshot[name] = rec[2]
 
 
+def discard_saved_launch_credential(home: Path, name: str, previous: str) -> None:
+    """Drop only a matching launch-profile file copy. Never adopt live process values."""
+    if not is_process_home(home) or is_global_env(name):
+        return
+    with _lock:
+        if _snapshot is None or _snapshot.get(name) != previous:
+            return
+        if any(key == name for _, key in _source_writes):
+            return  # An external secret source owns this value and its revocation.
+        _snapshot.pop(name)
+        _snapshot_dotenv_record.pop(name, None)
+
+
 def activate_multi_profile_hosting() -> None:
     """This process now hosts a profile home other than its launch home: freeze the launch env
     and make unscoped credential reads fail closed (``get_secret`` raises instead of borrowing)."""

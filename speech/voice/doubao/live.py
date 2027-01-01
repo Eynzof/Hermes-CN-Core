@@ -23,7 +23,7 @@ from agent.voice_turn_route import voice_instructions
 from hermes_cli.config_defaults_voice import DOUBAO_LIVE
 from hermes_constants import hermes_home_key
 from speech.voice.doubao import transport
-from speech.voice.doubao.protocol import Frame, SpeechError, decode, dialog_frame
+from speech.voice.doubao.protocol import Frame, SpeechError, decode, dialog_frame, rejection
 from speech.voice.live_policy import MissingLiveCredential, greeting_text, history_brief
 from utils.env import is_truthy_value
 
@@ -78,11 +78,12 @@ def settings(voice: dict, *, speaker=None, model=None, history=None, resource=No
 
 def status(voice: dict) -> dict:
     call = settings(voice)
-    ready = transport.available()
+    auth_mode = transport.auth_mode()
+    ready = auth_mode is not None
     return {
         "available": ready, "reason": None if ready else transport.MISSING,
         "source": "Volcengine speech" if ready else None, "auth": "api_key",
-        "credentials": {"subscription": False, "api_key": ready},
+        "credentials": {"subscription": False, "api_key": ready}, "auth_mode": auth_mode,
         "model": call.model, "voice": call.speaker, "resource_id": call.resource,
         "capabilities": {"audio": AUDIO, "relay": True, "transcripts": True, "mute": True,
                          "interrupt": True, "barge_in": call.barge_in, "tools": False},
@@ -126,7 +127,7 @@ def _take_call(first: dict) -> Call:
 async def _receive(ws, session_id: str = "") -> Frame:
     frame = decode(await ws.recv())
     if frame.event in {51, 153, 599}:
-        raise SpeechError("Doubao dialogue rejected")
+        raise rejection("Doubao dialogue rejected", frame.payload)
     if not frame.event or (session_id and frame.session_id != session_id):
         raise SpeechError("Invalid Doubao dialogue event")
     return frame

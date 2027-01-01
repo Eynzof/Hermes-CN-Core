@@ -14,7 +14,7 @@ from agent.network_proxy import ProxyConfigurationError
 from hermes_cli.config_defaults_voice import DOUBAO_TTS
 from speech.command_provider import _get_provider_section
 from speech.voice.doubao import transport
-from speech.voice.doubao.protocol import SpeechError
+from speech.voice.doubao.protocol import ERROR_PREFIX, SpeechError, http_error, rejection
 
 _MAX_AUDIO = 16 * 1024 * 1024
 
@@ -47,7 +47,7 @@ def _decode_stream(response: httpx.Response) -> Iterator[bytes]:
                 return
             raise SpeechError("Empty Doubao synthesis")
         if event.get("code") != 0:
-            raise SpeechError("Doubao synthesis rejected")
+            raise rejection("Doubao synthesis rejected", event)
         if event.get("data"):
             chunk = base64.b64decode(event["data"], validate=True)
             size += len(chunk)
@@ -70,7 +70,10 @@ def synthesize(text: str, config: dict, fmt: str, *, timeout: float = 30) -> Gen
         with build_httpx_client(base_url=transport.TTS_URL, timeout=timeout) as client:
             with client.stream("POST", transport.TTS_URL, headers=auth, json=body, follow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise SpeechError(f"Doubao refused HTTP {response.status_code}")
+                    prefix = b""
+                    if response.status_code == 403:
+                        prefix = next(response.iter_bytes(chunk_size=ERROR_PREFIX), b"")
+                    raise http_error(response.status_code, prefix)
                 yield from _decode_stream(response)
     except ProxyConfigurationError:
         raise

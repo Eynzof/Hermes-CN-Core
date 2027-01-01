@@ -236,6 +236,15 @@ def validate_config_schema(plugin_id: str, schema: Mapping, settings: Mapping) -
     return warnings
 
 
+def plugin_dependency_keys(manifests: Mapping[str, PluginManifest]) -> dict[str, str]:
+    """Resolve requires_plugins by exact key first, then the first alphabetical manifest name match."""
+    by_id = {key: key for key in manifests}
+    for key in sorted(manifests):
+        if manifests[key].name:
+            by_id.setdefault(manifests[key].name, key)
+    return by_id
+
+
 def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[str]:
     """Return plugin keys in dependency order: B before A when A requires B; alphabetical ties. A cycle warns
     and falls back to alphabetical order for all; a missing dependency warns once but never removes the
@@ -245,17 +254,14 @@ def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[s
     """
     import graphlib
     keys = sorted(manifests.keys())
-    by_name: dict[str, str] = {}
-    for k in keys:
-        if manifests[k].name:
-            by_name.setdefault(manifests[k].name, k)
+    by_id = plugin_dependency_keys(manifests)
     edges: dict[str, set[str]] = {k: set() for k in keys}
     for k in keys:
         for dep in manifests[k].requires_plugins:
             dep_id = dep.get("id") if isinstance(dep, Mapping) else None
             if not dep_id:
                 continue
-            resolved = dep_id if dep_id in manifests else by_name.get(dep_id)
+            resolved = by_id.get(dep_id)
             if resolved is None:
                 logger.warning(
                     "Plugin %s requires plugin '%s' which is not enabled/"

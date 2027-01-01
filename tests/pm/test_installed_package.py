@@ -3,14 +3,45 @@
 from __future__ import annotations
 
 import os
+import sys
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Event
 
 import pytest
 
 import pm
-from pm import paths
+from pm import paths, registry
 from pm.install import ensure
 from pm.lock import Lockfile
 from tests.pm.test_pm_authority import core_env, pm_env, served
+
+
+def test_concurrent_chromium_lookup_waits_for_registration(monkeypatch):
+    """A module already in sys.modules can still be running its @register decorators."""
+    registry.get_package("chromium")  # Keep the other built-ins warm, isolate this import.
+    monkeypatch.delitem(sys.modules, "pm.packages")
+    monkeypatch.delattr(pm, "packages")
+    monkeypatch.setattr(registry, "_packages", {})
+    monkeypatch.setattr(registry, "_BUILTINS_LOADED", False, raising=False)
+    registering, resume = Event(), Event()
+    register = registry.register
+
+    def pause_chromium(cls):
+        if cls.name == "chromium":
+            registering.set()
+            assert resume.wait(15)
+        return register(cls)
+
+    monkeypatch.setattr(registry, "register", pause_chromium)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(registry.get_package, "chromium")
+        try:
+            assert registering.wait(15)
+            second = pool.submit(registry.get_package, "chromium")
+            wait([second], timeout=2)  # Let a reader bypassing the import lock finish.
+        finally:
+            resume.set()
+        assert second.result(timeout=15) is first.result(timeout=15)
 
 
 def test_installed_lookup_prefers_current_pin_then_recorded_fallback(pm_env, tmp_path, monkeypatch):

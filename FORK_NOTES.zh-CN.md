@@ -8,6 +8,7 @@
 
 | ID | 目标文件 | 做了什么 | 为什么需要 | 上游状态 |
 |---|---|---|---|---|
+| P-239 | `hermes_cli/plugins*.py`、`tools_config*.py`、`web_routers/tools.py` | 工具集只读接口复用内置插件清单，按目标档案加载所需后端和工具。每次读取配置只查询一次 Nous 订阅状态，后续运行仍可正常发现全部插件。 | 解决切换档案后首次打开浏览器自动化设置时，持有全局写锁扫描全部插件并反复查询订阅导致的等待。 | 可向上游提交。 |
 | P-238 | 豆包语音服务、凭据管理、启动档案和语音配置 | 实时通话、识别和合成优先使用当前档案的 `VOLCENGINE_VOICE_API_KEY`。更换或删除密钥时清除启动档案中匹配的旧值，未设置时沿用 App ID 与 Access Token。补充资源选项，探测时区分资源未开通和凭据被拒。 | 支持火山引擎新版语音凭据，保留原计费资源默认值，避免回传服务端错误原文。 | 仅社区版 |
 | P-237 | `release-runtime.yml`、PyInstaller 钩子、`tools/frozen_speech.py`、`hermes_cli/doctor.py`、`packaging/` | 桌面冻结包排除 pillow-heif 和 PyAV，检查文件名与动态链接中的 x264、x265。Telegram 与 Edge 朗读均可替换，doctor 显示加载来源。补齐 Node 许可和第三方声明。 | 防止预编译包带入 GPL 编码库，随包提供许可与替换说明，保留源码安装行为。 | 仅社区版 |
 | P-233 | `agent/models_dev.py`、`agent/image_routing.py`、`hermes_cli/web_routers/models.py` | `google-ai-ultra` 和 `google-account` 只复用 Google 的单模型元数据，保留 OAuth 登录和模型选择器的凭据发现逻辑。`GET /api/model/info` 按所选配置档离线解析能力。除 Nous 外，目录未命中时复用 P-091 厂商兜底，显式 `supports_vision` 优先。 | 修复桌面视觉设置无法判断 Gemini 4 和中转模型能力的问题。打开设置时不探测端点，也不占用运行时首次告警。 | CN 分支 |

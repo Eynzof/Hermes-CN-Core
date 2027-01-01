@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import copy
 import importlib.metadata
 import logging
 from dataclasses import dataclass
@@ -184,7 +185,14 @@ def scan_directory(
     return manifests
 
 
-def collect_directory_manifests(user_home: Optional[Path] = None) -> list[PluginManifest]:
+# [CN-fork] P-239: only immutable installation metadata is reusable across profile reads. A
+# normal discovery (including force reload) always reads disk and replaces the snapshot.
+_bundled_snapshot: tuple[Path, list[PluginManifest]] | None = None
+
+
+def collect_directory_manifests(
+    user_home: Optional[Path] = None, *, reuse_bundled: bool = False,
+) -> list[PluginManifest]:
     """Read directory manifests in full-discovery order (bundled top-level, bundled/platforms, user, opt-in
     project) without loading or mutating anything, so startup probes share the exact precedence/containment
     rules of the real discovery sweep. *user_home* (default: the active home) holds the user plugins."""
@@ -202,7 +210,14 @@ def collect_directory_manifests(user_home: Optional[Path] = None) -> list[Plugin
     # (``photon-platform``) stays an accepted alias through ``gate_manifest``.
     repo_plugins = _origin.get_bundled_plugins_dir()
     logger.debug("Scanning bundled plugins: %s", repo_plugins)
-    _scan("bundled (top-level)", repo_plugins, "bundled", set(BUNDLED_OWN_DISCOVERY))
+    global _bundled_snapshot
+    snapshot = _bundled_snapshot
+    if reuse_bundled and snapshot is not None and snapshot[0] == repo_plugins:
+        manifests.extend(copy.deepcopy(snapshot[1]))
+    else:
+        _scan("bundled (top-level)", repo_plugins, "bundled", set(BUNDLED_OWN_DISCOVERY))
+        # Plugins receive mutable manifest objects. Never share one across managers.
+        _bundled_snapshot = (repo_plugins, copy.deepcopy(manifests))
     user_dir = (user_home or get_hermes_home()) / "plugins"
     logger.debug("Scanning user plugins: %s", user_dir)
     _scan("user", user_dir, "user")

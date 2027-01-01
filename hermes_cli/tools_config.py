@@ -5,7 +5,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, NoReturn, Optional, Set
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Set
 
 from speech.transcription.settings import BUILTIN_STT_LABELS as _STT_LABELS
 from hermes_cli.cli_output import print_info as _print_info
@@ -26,7 +26,7 @@ from hermes_cli.tools_config_post_setup import (
     _post_setup_already_installed, _module_installed, _POST_SETUP_READY)
 from hermes_cli.tools_config_providers import (
     _plugin_image_gen_providers, _plugin_video_gen_providers, _plugin_web_search_providers, _plugin_browser_providers,
-    _plugin_tts_providers, web_provider_capabilities, _visible_providers, provider_readiness_status,
+    _plugin_tts_providers, web_provider_capabilities, _visible_builtin_providers, _visible_providers, provider_readiness_status,
     _toolset_needs_configuration_prompt, _configure_tool_category, _web_tier_matches, _is_provider_active,
     _detect_active_provider_index, IMAGEGEN_BACKENDS, _plugin_image_gen_catalog, _plugin_video_gen_catalog,
     _configure_imagegen_model, _configure_imagegen_model_for_plugin, _configure_videogen_model_for_plugin,
@@ -451,6 +451,7 @@ def _provider_env_ready(provider: dict) -> bool:
 
 def _toolset_has_keys(
     ts_key: str, config: dict | None = None, *, force_fresh: bool = False, features: Optional[NousSubscriptionFeatures] = None,
+    prepare: Callable[[str], None] | None = None,
 ) -> bool:
     """Check if a toolset's required API keys are configured."""
     if config is None:
@@ -470,6 +471,12 @@ def _toolset_has_keys(
     # Provider-aware categories first: a no-key provider (Local Browser, Edge TTS) counts as configured.
     cat = TOOL_CATEGORIES.get(ts_key)
     if cat:
+        if prepare is not None and features is not None:
+            # A single ready built-in row settles the listing. Only a negative answer needs
+            # the rest of the category's backends (for example, video on a pool-only plan).
+            if any(_provider_env_ready(p) for p in _visible_builtin_providers(cat, features)):
+                return True
+            prepare(ts_key)
         return any(_provider_env_ready(p) for p in _visible_providers(cat, config, force_fresh=force_fresh, features=features))
     return all(get_env_value(var) for var, _ in TOOLSET_ENV_REQUIREMENTS.get(ts_key, []))
 

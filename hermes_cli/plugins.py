@@ -40,7 +40,8 @@ from hermes_cli.relay_plugin_cutover import RELAY_PLUGINS_CONFIG_ENV, legacy_rel
 # Sibling modules' names are re-exported here (origin) so plugins and tests keep one import path.
 from hermes_cli.plugins_manifest import (
     _CONFIG_SCHEMA_TYPES, SUPPORTED_MANIFEST_VERSION, PluginManifest, _portable_data_namespace,
-    manifest_key, parse_manifest_file, resolve_module_origin, resolve_plugin_load_order, validate_config_schema,
+    manifest_key, parse_manifest_file, plugin_dependency_keys, resolve_module_origin, resolve_plugin_load_order,
+    validate_config_schema,
 )
 from hermes_cli.plugins_discovery import (
     ENTRY_POINTS_GROUP, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
@@ -276,6 +277,43 @@ def _resolve_hook_callback_timeout() -> float:
     return timeout
 
 
+def _toolset_candidate(
+    key: str, manifest: PluginManifest, categories: frozenset[str], *, include_tools: bool,
+) -> bool:
+    if manifest.source != "bundled":
+        return True
+    if manifest.kind == "platform":
+        # Bundled client tools use the existing deferred tools.py path, never the adapter.
+        return include_tools and bool(manifest.provides_tools)
+    return key.partition("/")[0] in categories or (include_tools and bool(manifest.provides_tools))
+
+
+def _toolset_manifests(
+    winners: dict[str, PluginManifest], categories: frozenset[str], name: str | None,
+    disabled: set[str], enabled: set[str] | None, keys: frozenset[str],
+) -> dict[str, PluginManifest]:
+    """[CN-fork] P-239: preserve discovery order and the dependencies visible to register(ctx)."""
+    # User plugins can register tools and override providers without declaring either.
+    can_override = enabled and any(m.source != "bundled" and m.kind in {"standalone", "backend", "platform"}
+                                   for m in winners.values())
+    selected = categories if can_override else categories.intersection({name})
+    candidates = {k for k, m in winners.items()
+                  if _toolset_candidate(k, m, selected, include_tools=name not in categories)}
+    if any(winners[k].requires_plugins for k in candidates):
+        # Only follow edges from admitted plugins. The normal gate below still owns registration.
+        admitted = {k: m for k, m in winners.items()
+                    if gate_manifest(m, disabled, enabled, keys).action != "placeholder"}
+        by_id = plugin_dependency_keys(admitted)
+        pending = list(candidates.intersection(admitted))
+        while pending:
+            for dep in admitted[pending.pop()].requires_plugins:
+                key = by_id.get(dep.get("id"))
+                if key is not None and key not in candidates:
+                    candidates.add(key)
+                    pending.append(key)
+    return {k: m for k, m in winners.items() if k in candidates}
+
+
 class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     """Central manager that discovers, loads, and invokes plugins."""
 
@@ -495,7 +533,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
             # ``on_plugins_reloaded`` reports previously-loaded plugins whose module was replaced or unloaded
             # so live adapters re-wire even when no newcomer appeared (#166360).
-            loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
+            # Report early toolset registrations with the rest of the first actual boot.
+            loaded_before = {k: p.module for k, p in self._plugins.items()
+                             if self._discovered and not p.error and not p.deferred}
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
             self.tree_signature = plugin_tree_signature()
             if force:
@@ -614,7 +654,35 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
 
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
-        manifests: list[PluginManifest] = self._collect_directory_manifests()
+        manifests = self._collect_directory_manifests()
+        self._load_manifests(manifests)
+        if manifests:
+            logger.info("Plugin discovery complete: %d found, %d enabled", len(self._plugins),
+                        sum(1 for p in self._plugins.values() if p.enabled))
+
+    def prepare_toolset_plugins(self, categories: frozenset[str], name: str | None) -> None:
+        """[CN-fork] P-239: populate this home's picker without booting a second gateway.
+        Caller suppresses recursive discovery. Leave _discovered false so the next runtime
+        consumer still boots normally, reusing the registrations we made through its ledger.
+        """
+        from agent.safe_worker_policy import safe_worker_enabled
+        from agent.secret_sources.registry import list_plugin_sources
+
+        if safe_worker_enabled() or env_var_enabled("HERMES_SAFE_MODE") or in_plugin_load_worker():
+            return
+        with self._discovery_lock, _plugin_home_scope(self.owner_home):
+            if self._discovered:
+                return
+            manifests = collect_directory_manifests(self.home_path, reuse_bundled=True)
+            sources = list_plugin_sources()
+            self._load_manifests(manifests, categories=categories, name=name)
+            # Don't evict a profile's hydrated secret cache on every GET.
+            if sources != list_plugin_sources():
+                self._refresh_secret_sources_after_discovery()
+
+    def _load_manifests(
+        self, manifests: list[PluginManifest], *, categories: frozenset[str] | None = None, name: str | None = None,
+    ) -> None:
         # Entry points are separate from the directory scan: the startup MCP probe must not import
         # or register them.
         # An installed directory plugin keeps its identity when its own pip dependency also ships an
@@ -636,15 +704,18 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # bundled key from another directory (resolve_manifest_winners); gate the winners, then
         # load survivors in requires_plugins order (see resolve_plugin_load_order).
         winners = resolve_manifest_winners(manifests)
-        to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, frozenset(winners))}
+        keys = frozenset(winners)
+        # A toolset read may have preceded boot. An uninstall must also remove its registrations.
+        for removed in self._plugins.keys() - keys:
+            self.unload(removed)
+        if categories is not None:
+            winners = _toolset_manifests(winners, categories, name, disabled, enabled, keys)
+        to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, keys)}
         for lookup_key in resolve_plugin_load_order(to_load):
             manifest = to_load[lookup_key]
             self._warn_python_dependencies(manifest)
             self._validate_plugin_config_schema(manifest)
             self._load_plugin(manifest)
-        if manifests:
-            logger.info("Plugin discovery complete: %d found, %d enabled", len(self._plugins),
-                        sum(1 for p in self._plugins.values() if p.enabled))
 
     def _gate_manifest(
         self, manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], keys=frozenset(),
@@ -653,6 +724,12 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         skipped (introspection-only placeholder). Returns True only for plugins that go through the
         dependency-ordered load pass."""
         verdict = gate_manifest(manifest, disabled, enabled, keys)
+        key = manifest_key(manifest)
+        previous = self._plugins.get(key)
+        if previous is not None and previous.enabled:
+            if previous.manifest == manifest and verdict.action in {"load", "load_now", "defer"}:
+                return False
+            self.unload(key)
         if manifest.kind == "platform" and verdict.action in {"load", "load_now", "defer"}:
             note_loaded_plugin_env(manifest)  # reload_env's known set, also after an in-process install
         if verdict.action == "load":
@@ -997,7 +1074,7 @@ def discover_plugins(force: bool = False) -> None:
     background discovery instead of racing a second scan."""
     from agent.safe_worker_policy import safe_worker_enabled
 
-    if safe_worker_enabled():
+    if safe_worker_enabled() or plugin_discovery_suppressed():
         return
     _join_background_discovery()
     get_plugin_manager().discover_and_load(force=force)
@@ -1086,7 +1163,7 @@ def _nowait_plugin_set(cache_field: str, live: Callable[[PluginManager], Any], p
     manager = get_plugin_manager()
     t = _background_discovery_thread
     in_flight = t is not None and t.is_alive()
-    if manager._discovered and not in_flight:
+    if plugin_discovery_suppressed() or (manager._discovered and not in_flight):
         return live(manager)
     if in_flight:
         with suppress(Exception):
@@ -1506,7 +1583,8 @@ def get_plugin_error_classification(
 def _ensure_plugins_discovered(force: bool = False) -> PluginManager:
     """Return the global manager after idempotent (or ``force``d) discovery."""
     manager = get_plugin_manager()
-    manager.discover_and_load(force=force)
+    if not plugin_discovery_suppressed():
+        manager.discover_and_load(force=force)
     return manager
 
 

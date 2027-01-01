@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType
 from typing import Any
 
@@ -15,6 +16,8 @@ _packages: dict[str, Package] = {}
 
 
 _BUILTIN_MODULES = ("pm.packages", "pm.security_packages")
+_BUILTINS_LOCK = threading.RLock()
+_BUILTINS_LOADED = False
 
 
 def _builtins_loaded() -> dict[str, Package]:
@@ -25,9 +28,14 @@ def _builtins_loaded() -> dict[str, Package]:
     cost every launch ~40ms and break the stripped payloads that ship only the
     pre-import files.
     """
-    for module in _BUILTIN_MODULES:
-        if module not in sys.modules:
-            importlib.import_module(module)
+    # [CN-fork] P-239: sys.modules already contains a module while its decorators
+    # are still running. Join any in-progress import before publishing the catalogue.
+    global _BUILTINS_LOADED
+    with _BUILTINS_LOCK:
+        if not _BUILTINS_LOADED:
+            for module in _BUILTIN_MODULES:
+                importlib.import_module(module)
+            _BUILTINS_LOADED = True
     return _packages
 
 

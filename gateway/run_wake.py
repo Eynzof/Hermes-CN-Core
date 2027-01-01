@@ -25,6 +25,8 @@ import os
 import time
 from typing import Any, Callable, Optional
 
+from gateway.run_adapters_recovery import adapter_fatal_retryable
+
 logger = logging.getLogger("gateway.run")
 
 WAKE_DEBOUNCE_SECONDS = 2.0
@@ -246,6 +248,10 @@ async def _probe_one_adapter(
     timeout: float,
 ) -> tuple[str, bool]:
     """Probe one live adapter on wake; returns ``(label, reconnected)``."""
+    has_fatal = bool(getattr(adapter, "has_fatal_error", False))
+    if has_fatal and not adapter_fatal_retryable(adapter):
+        return label, False  # a wake must not replace a permanent error with a retryable one
+
     on_wake = getattr(adapter, "on_system_wake", None)
     if callable(on_wake):
         try:
@@ -255,12 +261,6 @@ async def _probe_one_adapter(
         except (TimeoutError, OSError, RuntimeError):
             logger.debug("Adapter on_system_wake failed for %s", label, exc_info=True)
             return label, False
-
-    has_fatal = bool(getattr(adapter, "has_fatal_error", False))
-    retryable = bool(getattr(adapter, "fatal_error_retryable", True))
-    if has_fatal and not retryable:
-        # Permanent errors (revoked token, multi-instance kick) must not be kicked.
-        return label, False
 
     healthy = True
     health_fn = getattr(adapter, "check_health", None) or getattr(adapter, "health_check", None)

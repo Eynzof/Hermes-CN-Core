@@ -32,7 +32,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
-from gateway.run_adapters_recovery import adapter_has_fatal_error, adapter_live_status_fields
+from gateway.run_adapters_recovery import adapter_fatal_retryable, adapter_has_fatal_error, adapter_live_status_fields
 from gateway.run_shutdown import _log_suppressed, _send_error
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
@@ -155,7 +155,7 @@ class GatewayStartupMixin:
         """Mid-run twin of the all-fatal startup case: the last platform failed non-retryably, so park it
         and stay up degraded for local clients and cron. Return False when the gateway must stop instead
         (retryable, or another gateway owns the token/profile)."""
-        if adapter.fatal_error_retryable or is_global_startup_conflict(adapter.fatal_error_code):
+        if adapter_fatal_retryable(adapter) or is_global_startup_conflict(adapter.fatal_error_code):
             return False
         self._startup_parked_platforms = True
         # An active drain or shutdown owns the state; the drain release stamps _serving_state() itself.
@@ -1396,7 +1396,7 @@ class GatewayStartupMixin:
             _conflict = is_foreign_startup_conflict(adapter)
             if _conflict:
                 self._startup_ownership_conflict = True
-            _retryable = adapter.fatal_error_retryable and not _conflict
+            _retryable = adapter_fatal_retryable(adapter) and not _conflict
             self._update_platform_runtime_status(
                 platform.value, platform_state="retrying" if _retryable else "fatal",
                 error_code=adapter.fatal_error_code, error_message=adapter.fatal_error_message,

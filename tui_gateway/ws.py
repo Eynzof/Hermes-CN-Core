@@ -19,6 +19,7 @@ from typing import Any, Callable
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
+from persistence.core.errors import AuthorityRefusal
 from tui_gateway.event_envelope import CN_EVENT_PROTOCOL
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import serialize_frame
@@ -94,7 +95,7 @@ _WS_WRITE_TIMEOUT_S = 10.0
 # later frame and RPC reply parked behind the writer lock (#106369).
 _WS_SEND_DEADLINE_S = 30.0
 _WS_LOG_PAYLOAD_PREVIEW = 240
-# Frames read ahead of a busy dispatcher. RPCs still dispatch one at a time in arrival order, but on a
+# Frames read ahead of a busy dispatcher. The ordered lane dispatches in arrival order on a
 # per-connection task so the read loop keeps answering gateway.ping while a handler blocks (a lock held
 # by a long compaction, a GIL-heavy turn): the client's heartbeat deadline measures the transport, not
 # handler latency (#108325). A full queue parks the reader — the old serial behaviour.
@@ -102,13 +103,21 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # These handlers only project already-owned state.  They may take seconds for a large stored
 # transcript, so running them through the serial control lane turns an inexpensive interrupt or
 # control read behind them into a client timeout.  Keep the exception deliberately narrow: mutating
-# RPCs still retain arrival order, and no more than two expensive reads consume a connection.
+# RPCs retain arrival order within a chat, and no more than two expensive reads consume a connection.
 # ``session.account_usage`` waits on a provider's usage API (a plugin hook up to its deadline).
 _WS_CONCURRENT_READ_METHODS = frozenset({
     "session.context_breakdown", "session.context_inventory", "session.transcript", "session.account_usage"})
 _WS_CONCURRENT_READ_LIMIT = 2
 # Reads admitted beyond the running ones; one more parks the reader (as the serial lane did).
 _WS_WAITING_READ_LIMIT = 8
+# [CN-fork] P-246, upstream #177554. These picks change only a live chat's frozen policy.
+# Polls and turns for that chat wait behind the pick without parking the whole socket.
+_WS_CHAT_MUTATIONS = frozenset({"model", "reasoning", "workspace", "editor_mcp", "edit_policy"})
+_WS_PICK_FOLLOWERS = frozenset({
+    "prompt.submit", "shell.exec", "session.control", "session.control.read", "session.info",
+    "file.attach", "image.attach_bytes", "media.attach_bytes", "rollback.file_restore",
+    "subagent.list", "process.list", "config.get", "commands.catalog", "complete.path", "complete.slash",
+})
 # The verbs a person reaches for WHILE a turn runs: Stop, and a mid-thinking correction plus its
 # queue edits. They must never wait behind a slow handler on the same socket — a `shell.exec` that
 # runs a real command, a cold `session.resume`, a model-list refresh. Parked, the client's request
@@ -149,6 +158,25 @@ _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
 def _answers_open_request(req: Any) -> bool:
     from tui_gateway.server_requests import is_response_frame
     return isinstance(req, dict) and (req.get("method") in _WS_ANSWER_METHODS or is_response_frame(req))
+
+
+def _params(req: Any) -> dict:
+    params = req.get("params") if isinstance(req, dict) else None
+    return params if isinstance(params, dict) else {}
+
+
+def _mutation(req: Any) -> str | None:
+    operation = _params(req).get("operation") if isinstance(req, dict) and req.get("method") == "session.mutate" else None
+    return operation if isinstance(operation, str) else None
+
+
+def _follows_pick(method: str, params: dict) -> bool:
+    if method == "session.resume":
+        return params.keys().isdisjoint({"title", "latest"})
+    if method == "model.options":
+        return params.get("refresh") is not True
+    return method in _WS_PICK_FOLLOWERS
+
 
 # Per-token streaming frames (STREAMING_EVENT_TYPES) are coalesced: buffered and flushed as a batch on
 # a short timer instead of waking the loop once per token (each wakeup competes with the agent turn for
@@ -505,6 +533,7 @@ class _WSDispatchLanes:
     """One connection's dispatch lanes and their teardown.
 
     * serial lane: ``pending`` drained by ``dispatcher`` in arrival order;
+    * live chat picks and their followers: ordered per session, sharing the held lanes' bound and teardown;
     * control lane (``_WS_CONTROL_METHODS``): ``control_pending`` drained by ``control_dispatcher``, so a
       Stop / correction never waits on the serial lane's in-flight handler;
     * concurrent reads (``_WS_CONCURRENT_READ_METHODS``): bounded tasks beside the serial lane;
@@ -529,7 +558,9 @@ class _WSDispatchLanes:
         self.control_pending: asyncio.Queue = asyncio.Queue(maxsize=_WS_CONTROL_QUEUE_MAX)
         self.dispatcher: asyncio.Task | None = None
         self.control_dispatcher: asyncio.Task | None = None
-        self.active_serial_req: tuple[Any, Any] | None = None
+        self.active_serial_req: Any = None
+        self.pick_frames: dict[asyncio.Task, dict] = {}
+        self.pick_tail: dict[str, asyncio.Task] = {}
         self.active_control_req: tuple[Any, Any] | None = None
         self.concurrent_reads: set[asyncio.Task] = set()
         self.started_reads: set[asyncio.Task] = set()
@@ -601,7 +632,11 @@ class _WSDispatchLanes:
         self.dispatcher = asyncio.create_task(self._dispatch_loop())
         self.control_dispatcher = asyncio.create_task(self._dispatch_control_loop())
 
-    async def _dispatch_concurrent_read(self, req: Any) -> None:
+    async def _dispatch_concurrent_read(self, req: Any, after: asyncio.Task | None = None) -> None:
+        if after is not None:
+            await asyncio.wait({after})  # waiting for our pick must not occupy another chat's read slot
+            if self.send_failed.done():
+                return
         async with self.concurrent_read_slots:
             self.started_reads.add(asyncio.current_task())
             try:
@@ -690,19 +725,71 @@ class _WSDispatchLanes:
             method == "model.options" and isinstance(req.get("params"), dict)
             and req["params"].get("picker_usage") is True)
 
+    def _owns_chat(self, sid: str, params: dict) -> bool:
+        """Use the same authority as dispatch. Cold restores and legacy sockets stay ordered."""
+        connection = self.authority_connection
+        if connection is None:
+            return False
+        profile = params.get("profile")
+        if isinstance(profile, str) and profile:
+            try:
+                connection = connection._sibling_for(profile) or connection
+            except AuthorityRefusal:
+                return False
+        return sid in getattr(connection.authority, "sessions", {})
+
+    async def _run_pick_frame(self, req: dict, after: asyncio.Task | None) -> None:
+        try:
+            if after is not None:
+                await asyncio.wait({after})
+            if not self.send_failed.done():
+                await self.dispatch_one(req)
+        except _SendFailed:
+            self._fail()
+
+    def _finish_pick_frame(self, task: asyncio.Task) -> None:
+        self.held_room.release()
+        self.held_lanes.discard(task)
+        sid = self.pick_frames.pop(task)["params"]["session_id"]
+        if self.pick_tail.get(sid) is task:
+            del self.pick_tail[sid]
+        with contextlib.suppress(asyncio.CancelledError):
+            task.result()
+
+    async def _place_pick(self, req: Any, method: Any, sid: str) -> bool:
+        """Only known chat-local operations can leave the serial lane. A rename or branch for
+        this chat waits for its pick on the serial lane, keeping subsequent list reads behind it."""
+        after = self.pick_tail.get(sid)
+        params = _params(req)
+        pick = _mutation(req) in _WS_CHAT_MUTATIONS and self._owns_chat(sid, params)
+        if not pick and (after is None or not _follows_pick(method, params)):
+            if after is not None:
+                await asyncio.wait({after})
+            return False
+        await self.bounded_park(self.held_room.acquire(), "held_room.acquire")
+        task = asyncio.create_task(self._run_pick_frame(req, after))
+        self.pick_frames[task] = req
+        self.pick_tail[sid] = task
+        self.held_lanes.add(task)
+        task.add_done_callback(self._finish_pick_frame)
+        return True
+
     async def _dispatch_loop(self) -> None:
-        """Dispatch controls in arrival order; bounded expensive read-only projections run alongside them."""
+        """Dispatch in order, with bounded concurrent reads and live-chat picks alongside."""
         while (req := await self._next_request()) is not self.stop:
-            req_id = req.get("id") if isinstance(req, dict) else None
-            req_method = req.get("method") if isinstance(req, dict) else None
-            if self._concurrent_read(req, req_method):
-                task = asyncio.create_task(self._dispatch_concurrent_read(req))
+            method = req.get("method") if isinstance(req, dict) else None
+            sid = _params(req).get("session_id")
+            sid = sid if isinstance(sid, str) else ""
+            if self._concurrent_read(req, method):
+                task = asyncio.create_task(self._dispatch_concurrent_read(req, self.pick_tail.get(sid)))
                 self.concurrent_reads.add(task)
                 task.add_done_callback(self._finish_concurrent_read)
                 continue
             if await self._hold_for_profile_start(req):
                 continue
-            self.active_serial_req = (req_id, req_method)
+            if sid and await self._place_pick(req, method, sid):
+                continue
+            self.active_serial_req = req
             try:
                 await self.dispatch_one(req)
             finally:
@@ -777,13 +864,17 @@ class _WSDispatchLanes:
         self.lane_stalled = True
         self.disconnect_reason = "dispatch_lane_stalled"
         is_control = stage == "control_pending.put"
-        active_req = self.active_control_req if is_control else self.active_serial_req
+        oldest = self.active_serial_req or next(iter(self.pick_frames.values()), None)
+        serial_req = (oldest.get("id"), oldest.get("method")) if isinstance(oldest, dict) else None
+        operation = None if is_control else _mutation(oldest)
+        change = f" operation={operation} session_id={_params(oldest).get('session_id')}" if operation else ""
+        active_req = self.active_control_req if is_control else serial_req
         queue_depth = self.control_pending.qsize() if is_control else self.pending.qsize()
         head_id, head_method = active_req if active_req is not None else (None, None)
         _log.warning(
             "ws dispatch lane stalled peer=%s stage=%s elapsed=%.2fs queue_depth=%d "
-            "head_method=%s head_id=%s — closing",
-            self.peer, stage, elapsed, queue_depth, head_method, head_id,
+            "head_method=%s%s head_id=%s — closing",
+            self.peer, stage, elapsed, queue_depth, head_method, change, head_id,
         )
         self._fail()
         if self.transport is not None:

@@ -44,6 +44,14 @@ def adapter_has_fatal_error(adapter: Any) -> bool:
     return getattr(adapter, "has_fatal_error", False) is True
 
 
+def adapter_fatal_retryable(adapter: Any) -> bool:
+    """[CN-fork] P-246: reconnecting cannot renew an expired login, even if a plugin asks for it."""
+    code = getattr(adapter, "fatal_error_code", None)
+    if isinstance(code, str) and (code in {"session_expired", "auth_expired"} or code.endswith("_session_expired")):
+        return False
+    return bool(getattr(adapter, "fatal_error_retryable", True))
+
+
 def adapter_live_status_fields(adapter: Any) -> tuple[str, Optional[str], Optional[str]]:
     """Return ``(platform_state, error_code, error_message)`` for an adapter whose ``connect()`` succeeded.
 
@@ -199,7 +207,7 @@ class GatewaySecondaryReconnectMixin:
         """Delay before reconnecting a fatal adapter, shared by the launch profile and secondaries: 0 unless another
         poller holds its token. Past the delay table the adapter is re-marked non-retryable
         ``token_in_use_elsewhere`` so every reconnect gate parks it, and status flags it NEEDS_ATTENTION."""
-        if not adapter.fatal_error_retryable or not is_token_contention(adapter.fatal_error_code):
+        if not adapter_fatal_retryable(adapter) or not is_token_contention(adapter.fatal_error_code):
             return 0.0
         strikes = getattr(self, "_token_contention_strikes", None)
         if strikes is None:
@@ -640,7 +648,7 @@ class GatewaySecondaryReconnectMixin:
                 await self._safe_adapter_disconnect(adapter, platform)
                 hand_over_held_inbound(adapter, predecessor)
                 raise
-            return adapter, success
+            return adapter, success and not adapter_has_fatal_error(adapter)
 
     def _end_secondary_reconnect(self, profile_name: str, platform: Platform, predecessor, adapter, success) -> bool:
         """Decide whether a reconnect ends after an attempt that installed nothing, and settle ownership: it
@@ -653,7 +661,7 @@ class GatewaySecondaryReconnectMixin:
         elif success:
             return True  # connected but not installed: a newer task owns the platform, or shutdown began
         else:
-            final = getattr(adapter, "has_fatal_error", False) and not getattr(adapter, "fatal_error_retryable", True)
+            final = getattr(adapter, "has_fatal_error", False) and not adapter_fatal_retryable(adapter)
         if final and predecessor is None:
             self._disown_secondary_platform(profile_name, platform)
         return final
@@ -770,7 +778,7 @@ class GatewaySecondaryReconnectMixin:
         """Queue a cold-start reconnect: startup failures happen BEFORE ``_running`` flips True (the
         regular scheduler would drop them), so park a task and hand off once live. ``adapter`` is None
         when nothing was built at all (a platform whose creation may still heal)."""
-        if not getattr(adapter, "fatal_error_retryable", True):
+        if not adapter_fatal_retryable(adapter):
             return
         if adapter is not None and is_foreign_startup_conflict(adapter):
             # A live foreign token holder is an ownership conflict, not a blip: park it fatal.
@@ -830,7 +838,7 @@ class GatewaySecondaryReconnectMixin:
         (``_retiring_profiles``) gets none: its unserve has already popped the reconnects it cancels."""
         if (
             not self._running
-            or not getattr(adapter, "fatal_error_retryable", True)
+            or not adapter_fatal_retryable(adapter)
             or profile_name in (getattr(self, "_retiring_profiles", None) or ())
         ):
             return

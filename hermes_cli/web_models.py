@@ -558,6 +558,11 @@ class ProfileModelUpdate(BaseModel):
 class ProfileDescribeAuto(BaseModel):
     overwrite: bool = False
 
+class SkillSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clear_opt_out: StrictBool = False
+
+
 class SkillToggle(BaseModel):
     name: str
     enabled: bool

@@ -105,13 +105,18 @@ _INSTALL_LOCK_HOLDER = threading.local()
 _INSTALL_LOCK_TIMEOUT_S = 600.0
 
 
-def hub_install_lock():
+def hub_install_lock(*, sync_timeout: Optional[float] = None):
     """One profile's Skills Hub install lock (fetch through lock.json persistence), so a CLI and a
     dashboard install cannot interleave their target rmtree/move. Waits behind the running and queued
     installs; raises ``TimeoutError`` once this waiter has waited ``_INSTALL_LOCK_TIMEOUT_S`` in total."""
     from hermes_cli.auth import _file_lock
     from tools.skills_hub import _hub_dir, ensure_hub_dirs
 
+    # A local bundle sync also updates Hub provenance. Share its lock without initializing
+    # an unused Hub or waiting for a remote install prompt during a background backfill.
+    if sync_timeout is not None:
+        return _file_lock(_hub_dir() / "install.lock", _INSTALL_LOCK_HOLDER, sync_timeout,
+                          "Another skill installation is in progress.")
     ensure_hub_dirs()
     return _file_lock(_hub_dir() / "install.lock", _INSTALL_LOCK_HOLDER, _INSTALL_LOCK_TIMEOUT_S,
                       f"Waited over {int(_INSTALL_LOCK_TIMEOUT_S // 60)} minutes for other Skills Hub installs in this "

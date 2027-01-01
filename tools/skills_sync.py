@@ -24,8 +24,16 @@ for _stream in (sys.stdout, sys.stderr):
     if callable(_reconfigure):
         with suppress(ValueError, TypeError):
             _reconfigure(encoding="utf-8", errors="replace")
-from hermes_constants import get_bundled_skills_dir, get_hermes_home, get_optional_skills_dir
+from hermes_constants import (
+    get_bundled_skills_dir, get_default_hermes_root, get_hermes_home, get_optional_skills_dir,
+    mkdir_under_hermes_home, named_profile_is_live, profile_layout_name,
+)
+from hermes_scope import BoundSecrets, push_state
+from agent.memory_provider import spawn_context_thread
+from agent.runtime_scope import scope_for_profile
 from agent.skill_utils import ESSENTIAL_SKILLS, is_excluded_skill_path
+from hermes_cli.config_backend import ConfigBackendUnavailable
+from hermes_cli.profiles import _iter_named_profile_dirs
 from tools.skill_usage import read_skill_name
 from tools.skills_sync_optional import (
     _backfill_optional_provenance, _ignore_runtime_cache, _is_runtime_cache, _read_hub_install_paths,
@@ -161,7 +169,6 @@ def _read_suppressed_names() -> set:
 
 def _write_manifest(entries: dict[str, str]):
     """Atomic v2 write, preserving an existing file's mode/owner (not mkstemp's 0600)."""
-    from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(_manifest_file().parent)
     try:
         data = "".join(f"{n}:{h}\n" for n, h in sorted(entries.items()))
@@ -185,6 +192,14 @@ def _discover_bundled_skills(bundled_dir: Path) -> list[tuple[str, Path]]:
 def _compute_relative_dest(skill_dir: Path, bundled_dir: Path) -> Path:
     """Destination preserving category structure (bundled/mlops/axolotl -> skills/mlops/axolotl)."""
     return _skills_dir() / skill_dir.relative_to(bundled_dir)
+
+
+def _inside_skills_tree(path: Path) -> bool:
+    """A linked category must never redirect an upgrade into another profile."""
+    try:
+        return _skills_dir().resolve() in path.resolve().parents
+    except (OSError, RuntimeError):
+        return False
 
 
 def dir_hash(directory: Path, *, include_runtime_cache: bool = False) -> str:
@@ -389,6 +404,8 @@ def _seed_category_descriptions(bundled_dir: Path, only_dirs: Optional[set[Path]
         dest_desc = _skills_dir() / desc_md.relative_to(bundled_dir)
         if (only_dirs is not None and dest_desc.parent not in only_dirs) or dest_desc.exists():
             continue
+        if not _inside_skills_tree(dest_desc):
+            continue
         try:
             dest_desc.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(desc_md, dest_desc)
@@ -407,18 +424,88 @@ def _keep_bundled_switch_off(new_names: set[str]) -> None:
         logger.warning("Could not keep new built-in skills switched off: %s", ", ".join(sorted(new_names)), exc_info=True)
 
 
+def _opted_out(home: Path) -> bool:
+    try:
+        mode = (home / NO_BUNDLED_SKILLS_MARKER).lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError("Expected a regular .no-bundled-skills file.")
+    return True
+
+
+def _check_sync_target(home: Path) -> bool:
+    """Refuse retired or redirected targets and return the profile's current opt-out."""
+    from tools.skills_hub_install import _is_path_redirect  # health: allow PLC0415 -- keep the Hub HTTP stack off CLI startup
+
+    if profile_layout_name(home) is not None:
+        if _is_path_redirect(home.parent) or _is_path_redirect(home):
+            raise ValueError("Refusing a redirected profile directory.")
+        if not named_profile_is_live(home):
+            raise FileNotFoundError("The selected profile is no longer live.")
+    skills = home / "skills"
+    hub = skills / ".hub"
+    if any(_is_path_redirect(p) for p in (
+        skills, skills / ".bundled_manifest", hub, hub / "install.lock", hub / "lock.json",
+    )):
+        raise ValueError("Refusing a redirected skills directory or state file.")
+    return _opted_out(home)
+
+
+def sync_profile_skills(*, clear_opt_out: bool = False, background: bool = False) -> dict:
+    """Sync the bound profile. Competing startup passes skip busy installs instead of queueing."""
+    from tools.skills_hub_install import hub_install_lock  # health: allow PLC0415 -- avoid loading HTTP dependencies for single-profile seeding
+
+    home = _hermes_home()
+    _check_sync_target(home)
+    with hub_install_lock(sync_timeout=0 if background else 5):
+        opted_out = _check_sync_target(home)
+        if clear_opt_out and opted_out:
+            (home / NO_BUNDLED_SKILLS_MARKER).unlink(missing_ok=True)
+        return sync_skills(quiet=True)
+
+
+def sync_named_profile_skills() -> None:
+    """[CN-fork] P-245: one sequential pass over the live snapshot, with no external secret fetches."""
+    try:
+        homes = _iter_named_profile_dirs()
+    except OSError:
+        logger.warning("Could not list profiles for bundled skills sync", exc_info=True)
+        return
+    for home in homes:
+        try:
+            # A files-only activity. Importing the terminal backend here initializes the
+            # launch home's config before the named scope can take effect on a cold start.
+            with push_state(scope=scope_for_profile(home), home=str(home),
+                            secrets=BoundSecrets({}, str(home)), terminal=None):
+                sync_profile_skills(background=True)
+        except TimeoutError:
+            logger.debug("Skills install already in progress for profile %s", home.name)
+        except (Exception, ConfigBackendUnavailable):
+            logger.warning("Bundled skills sync skipped profile %s", home.name, exc_info=True)
+
+
+def sync_skills_for_startup() -> None:
+    """Keep the launch home's first seed synchronous. Only a root host services sibling profiles."""
+    try:
+        sync_skills(quiet=True)
+    finally:
+        if _hermes_home() == get_default_hermes_root():
+            spawn_context_thread(sync_named_profile_skills, name="named-profile-skills-sync").start()
+
+
 def sync_skills(quiet: bool = False) -> dict:
     """Sync bundled skills into ~/.hermes/skills/ using the manifest; returns the per-category
     result dict. Opted-out profiles seed ONLY ESSENTIAL_SKILLS (the system prompt always
     points at ``hermes-agent``)."""
-    essential_only = (_hermes_home() / NO_BUNDLED_SKILLS_MARKER).exists()
+    essential_only = _opted_out(_hermes_home())
     if essential_only and not quiet:
         print("  (profile opted out of bundled skills via .no-bundled-skills — seeding essential skills only)")
     bundled_dir = _get_bundled_dir()
     if not bundled_dir.exists():
         return {"copied": [], "updated": [], "skipped": 0, "user_modified": [], "cleaned": [],
                 "suppressed": [], "total_bundled": 0, "optional_provenance_backfilled": []}
-    _skills_dir().mkdir(parents=True, exist_ok=True)
+    mkdir_under_hermes_home(_skills_dir())
     bundled_skills = _discover_bundled_skills(bundled_dir)
     if essential_only:
         bundled_skills = [(name, src) for name, src in bundled_skills if name in ESSENTIAL_SKILLS]
@@ -433,6 +520,9 @@ def sync_skills(quiet: bool = False) -> dict:
             st.suppressed.append(skill_name)
             continue
         dest = _compute_relative_dest(skill_src, bundled_dir)
+        if not _inside_skills_tree(dest):
+            st.skipped += 1
+            continue
         bundled_hash = dir_hash(skill_src)
         # Recoveries run BEFORE classification so a missing dest isn't misread as user-deleted.
         _recover_orphan_backup(dest)

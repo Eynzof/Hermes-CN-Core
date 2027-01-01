@@ -587,8 +587,8 @@ def _sync_bundled_skills_quietly() -> None:
     """Seed ``~/.hermes/skills/`` with the bundled library (idempotent, milliseconds when synced).
     Failures are swallowed: skills are an enhancement, not a hard dependency."""
     with contextlib.suppress(Exception):
-        from tools.skills_sync import sync_skills
-        sync_skills(quiet=True)
+        from tools.skills_sync import sync_skills_for_startup
+        sync_skills_for_startup()
 
 
 def _resolve_use_tui(args) -> bool:

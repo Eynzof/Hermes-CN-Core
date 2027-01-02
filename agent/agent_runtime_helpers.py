@@ -3490,31 +3490,6 @@ def copy_reasoning_content_for_api(agent, source_msg: dict, api_msg: dict) -> No
     """Forward reasoning fields onto an API replay message; policy lives in ``agent.message_sanitization.apply_reasoning_content_policy``."""
     from agent.message_sanitization import apply_reasoning_content_policy
     apply_reasoning_content_policy(source_msg, api_msg, *agent._reasoning_replay_route())
-    # In finite one-shot runs, deterministically compact oversized plain-text reasoning on
-    # the wire copy (never touching persisted history or signed/encrypted reasoning_details).
-    # Identical output on every replay keeps the KV-cache prefix byte-stable (zero rewrites).
-    if (
-        api_msg.get("role") != "assistant"
-        or source_msg.get("reasoning_details")
-        or api_msg.get("reasoning_details")
-    ):
-        return
-    from agent.oneshot_footprint import agent_is_oneshot, compact_oneshot_reasoning
-    if not agent_is_oneshot(agent):
-        return
-    compacted_len: int | None = None
-    for key in ("reasoning_content", "reasoning"):
-        val = api_msg.get(key)
-        if isinstance(val, str) and val:
-            compacted = compact_oneshot_reasoning(val)
-            if compacted != val:
-                api_msg[key] = compacted
-                compacted_len = len(compacted)
-    if compacted_len is not None:
-        from agent.message_metadata import REQUEST_REASONING_TOKENS
-        stamped = api_msg.get(REQUEST_REASONING_TOKENS)
-        if isinstance(stamped, int) and stamped > 0:
-            api_msg[REQUEST_REASONING_TOKENS] = min(stamped, max(1, (compacted_len + 3) // 4))
 
 
 def reapply_reasoning_echo_for_provider(agent, api_messages: list) -> int:

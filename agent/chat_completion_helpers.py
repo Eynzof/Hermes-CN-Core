@@ -2114,10 +2114,19 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
         # MoA: agent.model is the virtual preset; use the real aggregator so Gemini keeps thought_signature.
         agg_slot = getattr(getattr(agent, "client", None), "last_aggregator_slot", None)
         sanitize_model = (agg_slot or {}).get("model") or sanitize_model
+    from agent.oneshot_footprint import (
+        agent_is_oneshot, compact_oneshot_tool_result, compact_oneshot_wire_reasoning,
+    )
+    _is_oneshot = agent_is_oneshot(agent)
     api_messages = []
     for msg in messages:
         api_msg = msg.copy()
         agent._copy_reasoning_content_for_api(msg, api_msg)
+        if _is_oneshot:
+            if api_msg.get("role") == "assistant":
+                compact_oneshot_wire_reasoning(msg, api_msg, is_latest_assistant=False)
+            elif api_msg.get("role") == "tool" and isinstance(api_msg.get("content"), str):
+                api_msg["content"] = compact_oneshot_tool_result(api_msg["content"])
         for key in _SUMMARY_FOREIGN_MESSAGE_KEYS:
             api_msg.pop(key, None)
         # Mirror of the transport's role-qualified strip: ``name`` is

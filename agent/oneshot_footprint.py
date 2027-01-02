@@ -135,24 +135,24 @@ ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE = (
 
 ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE = (
     "# Parallel tool calls\n"
-    "Batch independent reads, searches and commands into ONE response — each extra round trip "
+    "Batch independent reads, searches, edits, and commands into ONE response — each extra round trip "
     "resends the whole conversation."
 )
 
 ONESHOT_CODING_GUIDANCE = (
-    "Coding agent in this repository; work through tools, never chat.\n"
+    "Coding agent in this repo; work through tools, never chat.\n"
     "\n"
-    "Converge on the requirement: locate with search_files, read the hits you need (read_file "
-    "offset/limit), edit with patch (write_file for new files; read existing stubs first), run the narrowest test.\n"
+    "Converge from local files/tests (no external search): locate with search_files, "
+    "read hits (read_file offset/limit), edit with patch (write_file for new files; read existing stubs first), "
+    "run the narrowest test.\n"
     "\n"
     # hermes_defection.md H-1: the same instance is reused across calls by the hidden tests, so a
     # method that appends to a self.* buffer must start from a clean one — generalising the T11
     # failure (calculate() left 5 postfix tokens behind, prepare() extended them to 10).
-    "Stateful classes: a method that fills self.<buffer> resets it first (clear or assign — never "
-    "extend a previous call's), and the self-test calls the SAME instance twice (producer then "
-    "consumer). Maven: scope runs (-Dtest=Class#method, -pl module). Env vars inline; "
-    "terminal(workdir=...) over cd; no commit/push unless asked; never print secrets; cite path:line; prefer "
-    "stdlib parsers."
+    "Stateful classes: a method filling self.<buffer> resets it first (clear/assign — never "
+    "extend a previous call's), and self-test the SAME instance twice (producer then consumer). "
+    "Maven: -Dtest=Class#method -pl module. Inline env vars; terminal(workdir=...) over cd; "
+    "no commit/push unless asked; never print secrets; cite path:line; prefer stdlib parsers."
 )
 
 # Compact one-shot counterparts for the model-gated enforcement & execution-discipline blocks.
@@ -172,13 +172,14 @@ ONESHOT_EXECUTION_GUIDANCE = (
     "missing context instead of guessing."
 )
 
-# Append-only wire compaction for oversized plain-text reasoning_content in one-shot runs.
-# Deterministic per message (applied identically from the first replay onward -> zero prefix
-# rewrites, keeping KV cache intact) while preventing 10K-120K brainstorming traces from being
-# replayed verbatim across 10-25 subsequent turns.
-ONESHOT_REPLAY_REASONING_TRIGGER_CHARS = 2_400
-ONESHOT_REPLAY_REASONING_HEAD_CHARS = 300
-ONESHOT_REPLAY_REASONING_TAIL_CHARS = 900
+# Wire compaction for oversized plain-text reasoning_content in one-shot runs.
+# Keeps the latest assistant turn (age=0) verbatim so active working memory never breaks between
+# consecutive turns; compacts older turns (age>=1) deterministically once when reasoning exceeds
+# trigger_chars and savings justify re-prefilling that turn's tool_calls payload (tc_ratio).
+ONESHOT_REPLAY_REASONING_TRIGGER_CHARS = 8_000
+ONESHOT_REPLAY_REASONING_HEAD_CHARS = 400
+ONESHOT_REPLAY_REASONING_TAIL_CHARS = 1_000
+ONESHOT_REPLAY_REASONING_MIN_TC_RATIO = 0.5
 _ONESHOT_REASONING_COMPACT_MARKER = "\n[...reasoning compacted...]\n"
 
 
@@ -192,7 +193,7 @@ def compact_oneshot_reasoning(
     """Deterministically compact oversized plain-text reasoning for one-shot wire replay.
 
     Keeps the opening plan (head) and closing decisions right before tool calls (tail).
-    Pure function of *text*, so applying it on every replay keeps the prompt prefix byte-stable.
+    Pure function of *text*, so every replay at age>=1 produces identical bytes.
     """
     if not isinstance(text, str) or len(text) <= trigger_chars:
         return text
@@ -209,6 +210,104 @@ def compact_oneshot_reasoning(
     if 0 <= cut_t <= tail_chars // 3:
         tail = tail[cut_t + 1:]
     return f"{head.rstrip()}{_ONESHOT_REASONING_COMPACT_MARKER}{tail.lstrip()}"
+
+
+def _tool_call_args_chars(msg: dict[str, Any]) -> int:
+    total = 0
+    for tc in msg.get("tool_calls") or ():
+        if isinstance(tc, dict):
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    total += len(args)
+    return total
+
+
+def compact_oneshot_wire_reasoning(
+    source_msg: dict[str, Any],
+    api_msg: dict[str, Any],
+    *,
+    is_latest_assistant: bool = False,
+) -> None:
+    """Compact oversized plain-text reasoning on an aged assistant wire copy in one-shot runs.
+
+    Never touches persisted history, signed/encrypted ``reasoning_details``, or the latest
+    assistant turn (``is_latest_assistant=True``) so immediate working memory stays intact.
+    Skips compaction if the reasoning bytes freed are smaller than half of the same turn's
+    ``tool_calls`` arguments (avoids busting KV cache on large write_file turns for tiny gains).
+    """
+    if (
+        is_latest_assistant
+        or api_msg.get("role") != "assistant"
+        or source_msg.get("reasoning_details")
+        or api_msg.get("reasoning_details")
+    ):
+        return
+    tc_chars = _tool_call_args_chars(api_msg)
+    min_saved = int(tc_chars * ONESHOT_REPLAY_REASONING_MIN_TC_RATIO)
+    compacted_len: int | None = None
+    for key in ("reasoning_content", "reasoning"):
+        val = api_msg.get(key)
+        if isinstance(val, str) and len(val) > ONESHOT_REPLAY_REASONING_TRIGGER_CHARS:
+            compacted = compact_oneshot_reasoning(val)
+            if compacted != val and (len(val) - len(compacted)) >= min_saved:
+                api_msg[key] = compacted
+                compacted_len = len(compacted)
+    if compacted_len is not None:
+        from agent.message_metadata import REQUEST_REASONING_TOKENS
+        stamped = api_msg.get(REQUEST_REASONING_TOKENS)
+        if isinstance(stamped, int) and stamped > 0:
+            api_msg[REQUEST_REASONING_TOKENS] = min(stamped, max(1, (compacted_len + 3) // 4))
+
+
+_ONESHOT_FALSE_TOOL_KEYS = ("is_binary", "is_image", "not_found", "truncated")
+
+
+def compact_oneshot_tool_result(content: str) -> str:
+    """Strip zero-information default metadata fields from a JSON tool result on the wire.
+
+    Pure deterministic transform applied identically on every replay (zero prefix rewrites)
+    without altering tool return contracts or persisted session rows.
+    """
+    if not isinstance(content, str) or not content.startswith("{"):
+        return content
+    try:
+        import orjson
+        data = orjson.loads(content)
+    except Exception:
+        return content
+    if not isinstance(data, dict):
+        return content
+    changed = False
+    for key in _ONESHOT_FALSE_TOOL_KEYS:
+        if data.get(key) is False:
+            data.pop(key, None)
+            changed = True
+    if "error" in data and data["error"] is None:
+        data.pop("error", None)
+        changed = True
+    lint = data.get("lint")
+    if isinstance(lint, dict) and lint.get("status") == "ok" and not lint.get("output"):
+        data.pop("lint", None)
+        changed = True
+    if data.get("shell_mode") == "auto":
+        data.pop("shell_mode", None)
+        changed = True
+    if "elapsed_seconds" in data:
+        data.pop("elapsed_seconds", None)
+        changed = True
+    if "matches_format" in data and "matches_text" in data:
+        data.pop("matches_format", None)
+        changed = True
+    resolved_path = data.get("resolved_path")
+    files_modified = data.get("files_modified")
+    if resolved_path and isinstance(files_modified, list) and resolved_path in files_modified:
+        data.pop("resolved_path", None)
+        changed = True
+    if not changed:
+        return content
+    return orjson.dumps(data).decode("utf-8")
 
 # Short shell rules for the one-shot runtime block. Same facts as the long Windows hints in
 # agent/prompt_builder.py — keep them in sync when either changes.
@@ -253,7 +352,8 @@ def joined_delegate_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, 
 _ONESHOT_TOOL_COMPACT_SPECS: dict[str, tuple[str, dict[str, str]]] = {
     "terminal": (
         "Run a shell command (clean env; pass env vars inline; prefer workdir= over cd). "
-        "Use read_file/search_files/patch/write_file instead of cat/grep/find/sed/heredoc. "
+        "Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), "
+        "sed/awk (use patch), or echo/heredoc (use write_file). "
         "Output auto-truncates; prefer quiet flags (pytest -q, mvn.cmd -B -q). "
         "Foreground returns when done; background=true outlives the call.",
         {
@@ -294,7 +394,8 @@ _ONESHOT_TOOL_COMPACT_SPECS: dict[str, tuple[str, dict[str, str]]] = {
     ),
     "write_file": (
         "Create or completely overwrite a file (auto-creates parent dirs). "
-        "Use patch for targeted edits; read existing files before overwriting.",
+        "Existing files MUST be read with read_file first (not terminal cat) or write_file will refuse; "
+        "use patch for targeted edits.",
         {
             "path": "File path.",
             "content": "Full file content.",

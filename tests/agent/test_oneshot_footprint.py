@@ -530,70 +530,107 @@ def test_oneshot_tool_schemas_compacts_builtin_coding_tools_preserving_contract(
                     assert slim_prop.get("enum") == orig_prop["enum"]
 
 
-def test_oneshot_wire_reasoning_compaction_is_deterministic_and_scoped(monkeypatch):
-    """Oversized plain-text reasoning_content is compacted deterministically on the wire in
-    one-shot runs (zero prefix rewrites, preserving source_msg and interactive/signed paths)."""
-    from types import SimpleNamespace
-    from agent.agent_runtime_helpers import copy_reasoning_content_for_api
-    from agent.message_sanitization import ReasoningReplayRoute
+def test_oneshot_wire_reasoning_compaction_protects_latest_and_gates_roi():
+    """Oversized plain-text reasoning_content is compacted deterministically on aged turns (age>=1)
+    in one-shot runs, while keeping the latest assistant turn (age=0), short turns, signed
+    reasoning_details, and low-ROI giant write_file turns untouched."""
+    from agent.message_metadata import REQUEST_REASONING_TOKENS
     from agent.oneshot_footprint import (
         ONESHOT_REPLAY_REASONING_TRIGGER_CHARS, compact_oneshot_reasoning,
+        compact_oneshot_wire_reasoning,
     )
-    from agent.message_metadata import REQUEST_REASONING_TOKENS
 
     short = "Short plan before calling read_file."
     assert compact_oneshot_reasoning(short) == short
 
     big = (
         "Start plan: inspect parser and tests carefully.\n"
-        + ("intermediate brainstorming line that repeats details\n" * 120)
+        + ("intermediate brainstorming line that repeats details\n" * 200)
         + "Final decision: edit parser.py line 42 to clear buffer before appending."
     )
     assert len(big) > ONESHOT_REPLAY_REASONING_TRIGGER_CHARS
     compacted_1 = compact_oneshot_reasoning(big)
     compacted_2 = compact_oneshot_reasoning(big)
     assert compacted_1 == compacted_2
-    assert len(compacted_1) < 1_400
+    assert len(compacted_1) < 1_600
     assert "Start plan:" in compacted_1
     assert "Final decision: edit parser.py line 42" in compacted_1
     assert "[...reasoning compacted...]" in compacted_1
 
-    route = ReasoningReplayRoute(pad=True, carriers=frozenset({"reasoning_content"}))
     src = {
         "role": "assistant",
         "content": "",
         "reasoning_content": big,
-        REQUEST_REASONING_TOKENS: 2_000,
+        REQUEST_REASONING_TOKENS: 3_000,
     }
 
-    # One-shot session: compacted on wire copy, original dict untouched.
-    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
-    agent_one = SimpleNamespace(_reasoning_replay_route=lambda: route)
-    api_one = {"role": "assistant", "content": "", REQUEST_REASONING_TOKENS: 2_000}
-    copy_reasoning_content_for_api(agent_one, src, api_one)
-    assert api_one["reasoning_content"] == compacted_1
+    # Latest assistant turn (age=0): stays verbatim so immediate working memory never breaks.
+    api_latest = dict(src)
+    compact_oneshot_wire_reasoning(src, api_latest, is_latest_assistant=True)
+    assert api_latest["reasoning_content"] == big
+    assert api_latest[REQUEST_REASONING_TOKENS] == 3_000
+
+    # Aged assistant turn (age>=1): compacted deterministically, original dict untouched.
+    api_aged = dict(src)
+    compact_oneshot_wire_reasoning(src, api_aged, is_latest_assistant=False)
+    assert api_aged["reasoning_content"] == compacted_1
     assert src["reasoning_content"] == big
-    assert api_one[REQUEST_REASONING_TOKENS] < 500
+    assert api_aged[REQUEST_REASONING_TOKENS] < 500
 
-    # Interactive session: verbatim replay preserved.
-    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
-    agent_ctl = SimpleNamespace(_reasoning_replay_route=lambda: route)
-    api_ctl = {"role": "assistant", "content": ""}
-    copy_reasoning_content_for_api(agent_ctl, src, api_ctl)
-    assert api_ctl["reasoning_content"] == big
-
-    # Signed/encrypted reasoning_details: never compacted even in one-shot.
-    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
-    route_rd = ReasoningReplayRoute(
-        pad=False, carriers=frozenset({"reasoning_content", "reasoning_details"}),
-    )
-    agent_rd = SimpleNamespace(_reasoning_replay_route=lambda: route_rd)
-    src_rd = {
-        "role": "assistant",
-        "content": "",
-        "reasoning_content": big,
-        "reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}],
+    # Low-ROI guard: if tool_calls args are >2x larger than the reasoning freed, skip rewrite.
+    api_big_write = {
+        **src,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "x" * 25_000}}],
     }
-    api_rd = {"role": "assistant", "content": ""}
-    copy_reasoning_content_for_api(agent_rd, src_rd, api_rd)
+    compact_oneshot_wire_reasoning(src, api_big_write, is_latest_assistant=False)
+    assert api_big_write["reasoning_content"] == big
+
+    # Signed/encrypted reasoning_details: never compacted.
+    src_rd = {**src, "reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}]}
+    api_rd = dict(src)
+    compact_oneshot_wire_reasoning(src_rd, api_rd, is_latest_assistant=False)
     assert api_rd["reasoning_content"] == big
+
+
+def test_oneshot_tool_result_wire_compaction_strips_only_zero_info_defaults():
+    """compact_oneshot_tool_result trims default false/null/ok telemetry keys on JSON tool results
+    while preserving real errors, warnings, flags, and non-JSON outputs."""
+    import json
+    from agent.oneshot_footprint import compact_oneshot_tool_result
+
+    read_ok = json.dumps({
+        "content": "1|x = 1", "total_lines": 1, "file_size": 5,
+        "truncated": False, "is_binary": False, "is_image": False, "not_found": False,
+    })
+    slim_read = json.loads(compact_oneshot_tool_result(read_ok))
+    assert slim_read == {"content": "1|x = 1", "total_lines": 1, "file_size": 5}
+
+    read_trunc_img = json.dumps({
+        "content": "", "truncated": True, "is_binary": False, "is_image": True, "not_found": False,
+    })
+    slim_img = json.loads(compact_oneshot_tool_result(read_trunc_img))
+    assert slim_img == {"content": "", "truncated": True, "is_image": True}
+
+    patch_ok = json.dumps({
+        "success": True, "changed_lines": "L1 (+1/-0)",
+        "files_modified": ["/repo/a.py"], "resolved_path": "/repo/a.py",
+        "lint": {"status": "ok", "output": ""},
+    })
+    slim_patch = json.loads(compact_oneshot_tool_result(patch_ok))
+    assert slim_patch == {"success": True, "changed_lines": "L1 (+1/-0)", "files_modified": ["/repo/a.py"]}
+
+    patch_lint_err = json.dumps({
+        "success": True, "files_modified": ["/repo/a.py"], "resolved_path": "/repo/a.py",
+        "lint": {"status": "error", "output": "SyntaxError"},
+    })
+    slim_lint = json.loads(compact_oneshot_tool_result(patch_lint_err))
+    assert slim_lint["lint"] == {"status": "error", "output": "SyntaxError"}
+
+    term_ok = json.dumps({
+        "exit_code": 0, "error": None, "output": "ok", "elapsed_seconds": 0.42,
+        "shell": "bash", "shell_mode": "auto",
+    })
+    slim_term = json.loads(compact_oneshot_tool_result(term_ok))
+    assert slim_term == {"exit_code": 0, "output": "ok", "shell": "bash"}
+
+    assert compact_oneshot_tool_result("plain text output") == "plain text output"

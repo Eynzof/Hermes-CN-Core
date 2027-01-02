@@ -1466,6 +1466,16 @@ def build_api_messages(
     split = current_turn_user_idx if has_current else 0
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
 
+    from agent.oneshot_footprint import (
+        agent_is_oneshot, compact_oneshot_tool_result, compact_oneshot_wire_reasoning,
+    )
+    _is_oneshot = agent_is_oneshot(agent)
+    _last_asst_idx = (
+        max((i for i, m in enumerate(canonical_messages) if m.get("role") == "assistant"), default=-1)
+        if _is_oneshot
+        else -1
+    )
+
     api_messages = []
     for idx, msg in enumerate(canonical_messages):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
@@ -1527,6 +1537,13 @@ def build_api_messages(
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.
         agent._copy_reasoning_content_for_api(msg, api_msg)
+        if _is_oneshot:
+            if api_msg.get("role") == "assistant":
+                compact_oneshot_wire_reasoning(
+                    msg, api_msg, is_latest_assistant=(idx == _last_asst_idx),
+                )
+            elif api_msg.get("role") == "tool" and isinstance(api_msg.get("content"), str):
+                api_msg["content"] = compact_oneshot_tool_result(api_msg["content"])
         # finish_reason is rejected by strict APIs (e.g. Mistral).
         api_msg.pop("finish_reason", None)
         # Fill a *display-hidden* placeholder's wire copy — the steer/compaction

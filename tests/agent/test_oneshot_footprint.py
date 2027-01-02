@@ -530,29 +530,30 @@ def test_oneshot_tool_schemas_compacts_builtin_coding_tools_preserving_contract(
                     assert slim_prop.get("enum") == orig_prop["enum"]
 
 
-def test_oneshot_wire_reasoning_compaction_protects_latest_and_gates_roi():
-    """Oversized plain-text reasoning_content is compacted deterministically on aged turns (age>=1)
-    in one-shot runs, while keeping the latest assistant turn (age=0), short turns, signed
-    reasoning_details, and low-ROI giant write_file turns untouched."""
+def test_oneshot_wire_reasoning_compaction_is_append_only_and_high_threshold():
+    """Oversized (>8K) plain-text reasoning_content is compacted deterministically on the wire
+    in one-shot runs (append-only, zero prefix rewrites across consecutive replays), while
+    keeping <=8K turns, persisted source_msg, and signed reasoning_details untouched."""
     from agent.message_metadata import REQUEST_REASONING_TOKENS
     from agent.oneshot_footprint import (
         ONESHOT_REPLAY_REASONING_TRIGGER_CHARS, compact_oneshot_reasoning,
         compact_oneshot_wire_reasoning,
     )
 
-    short = "Short plan before calling read_file."
-    assert compact_oneshot_reasoning(short) == short
+    medium = "Medium analysis:\n" + ("detail line\n" * 400)
+    assert 4_000 < len(medium) < ONESHOT_REPLAY_REASONING_TRIGGER_CHARS
+    assert compact_oneshot_reasoning(medium) == medium
 
     big = (
         "Start plan: inspect parser and tests carefully.\n"
-        + ("intermediate brainstorming line that repeats details\n" * 200)
+        + ("intermediate brainstorming line that repeats details\n" * 220)
         + "Final decision: edit parser.py line 42 to clear buffer before appending."
     )
     assert len(big) > ONESHOT_REPLAY_REASONING_TRIGGER_CHARS
     compacted_1 = compact_oneshot_reasoning(big)
     compacted_2 = compact_oneshot_reasoning(big)
     assert compacted_1 == compacted_2
-    assert len(compacted_1) < 1_600
+    assert 2_400 <= len(compacted_1) <= 3_100
     assert "Start plan:" in compacted_1
     assert "Final decision: edit parser.py line 42" in compacted_1
     assert "[...reasoning compacted...]" in compacted_1
@@ -561,34 +562,23 @@ def test_oneshot_wire_reasoning_compaction_protects_latest_and_gates_roi():
         "role": "assistant",
         "content": "",
         "reasoning_content": big,
-        REQUEST_REASONING_TOKENS: 3_000,
+        REQUEST_REASONING_TOKENS: 3_500,
     }
 
-    # Latest assistant turn (age=0): stays verbatim so immediate working memory never breaks.
-    api_latest = dict(src)
-    compact_oneshot_wire_reasoning(src, api_latest, is_latest_assistant=True)
-    assert api_latest["reasoning_content"] == big
-    assert api_latest[REQUEST_REASONING_TOKENS] == 3_000
-
-    # Aged assistant turn (age>=1): compacted deterministically, original dict untouched.
-    api_aged = dict(src)
-    compact_oneshot_wire_reasoning(src, api_aged, is_latest_assistant=False)
-    assert api_aged["reasoning_content"] == compacted_1
+    # Consecutive replays produce identical bytes (zero prefix rewrites); source_msg untouched.
+    api_r1 = dict(src)
+    api_r2 = dict(src)
+    compact_oneshot_wire_reasoning(src, api_r1)
+    compact_oneshot_wire_reasoning(src, api_r2)
+    assert api_r1["reasoning_content"] == compacted_1
+    assert api_r2["reasoning_content"] == compacted_1
     assert src["reasoning_content"] == big
-    assert api_aged[REQUEST_REASONING_TOKENS] < 500
-
-    # Low-ROI guard: if tool_calls args are >2x larger than the reasoning freed, skip rewrite.
-    api_big_write = {
-        **src,
-        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "x" * 25_000}}],
-    }
-    compact_oneshot_wire_reasoning(src, api_big_write, is_latest_assistant=False)
-    assert api_big_write["reasoning_content"] == big
+    assert api_r1[REQUEST_REASONING_TOKENS] <= 800
 
     # Signed/encrypted reasoning_details: never compacted.
     src_rd = {**src, "reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}]}
     api_rd = dict(src)
-    compact_oneshot_wire_reasoning(src_rd, api_rd, is_latest_assistant=False)
+    compact_oneshot_wire_reasoning(src_rd, api_rd)
     assert api_rd["reasoning_content"] == big
 
 

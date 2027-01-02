@@ -2124,7 +2124,7 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
         agent._copy_reasoning_content_for_api(msg, api_msg)
         if _is_oneshot:
             if api_msg.get("role") == "assistant":
-                compact_oneshot_wire_reasoning(msg, api_msg, is_latest_assistant=False)
+                compact_oneshot_wire_reasoning(msg, api_msg)
             elif api_msg.get("role") == "tool" and isinstance(api_msg.get("content"), str):
                 api_msg["content"] = compact_oneshot_tool_result(api_msg["content"])
         for key in _SUMMARY_FOREIGN_MESSAGE_KEYS:

@@ -172,14 +172,15 @@ ONESHOT_EXECUTION_GUIDANCE = (
     "missing context instead of guessing."
 )
 
-# Wire compaction for oversized plain-text reasoning_content in one-shot runs.
-# Keeps the latest assistant turn (age=0) verbatim so active working memory never breaks between
-# consecutive turns; compacts older turns (age>=1) deterministically once when reasoning exceeds
-# trigger_chars and savings justify re-prefilling that turn's tool_calls payload (tc_ratio).
+# Append-only wire compaction for oversized plain-text reasoning_content in one-shot runs.
+# Pure deterministic function of each message's own text -> applied identically from the first
+# replay onward (zero prefix rewrites, preserving ~90% KV-cache hit rate). Only genuinely long
+# (>8K chars) reasoning traces are compacted, keeping a generous head+tail (~3K chars) so active
+# conclusions, file:line citations, and next-step plans stay intact without replaying 20K-120K
+# brainstorming transcripts across 10-25 subsequent turns.
 ONESHOT_REPLAY_REASONING_TRIGGER_CHARS = 8_000
-ONESHOT_REPLAY_REASONING_HEAD_CHARS = 400
-ONESHOT_REPLAY_REASONING_TAIL_CHARS = 1_000
-ONESHOT_REPLAY_REASONING_MIN_TC_RATIO = 0.5
+ONESHOT_REPLAY_REASONING_HEAD_CHARS = 600
+ONESHOT_REPLAY_REASONING_TAIL_CHARS = 2_400
 _ONESHOT_REASONING_COMPACT_MARKER = "\n[...reasoning compacted...]\n"
 
 
@@ -192,8 +193,8 @@ def compact_oneshot_reasoning(
 ) -> str:
     """Deterministically compact oversized plain-text reasoning for one-shot wire replay.
 
-    Keeps the opening plan (head) and closing decisions right before tool calls (tail).
-    Pure function of *text*, so every replay at age>=1 produces identical bytes.
+    Keeps the opening plan (head) and closing conclusions right before tool calls (tail).
+    Pure function of *text*, so every replay produces identical bytes (zero prefix rewrites).
     """
     if not isinstance(text, str) or len(text) <= trigger_chars:
         return text
@@ -212,46 +213,28 @@ def compact_oneshot_reasoning(
     return f"{head.rstrip()}{_ONESHOT_REASONING_COMPACT_MARKER}{tail.lstrip()}"
 
 
-def _tool_call_args_chars(msg: dict[str, Any]) -> int:
-    total = 0
-    for tc in msg.get("tool_calls") or ():
-        if isinstance(tc, dict):
-            fn = tc.get("function")
-            if isinstance(fn, dict):
-                args = fn.get("arguments")
-                if isinstance(args, str):
-                    total += len(args)
-    return total
-
-
 def compact_oneshot_wire_reasoning(
     source_msg: dict[str, Any],
     api_msg: dict[str, Any],
-    *,
-    is_latest_assistant: bool = False,
 ) -> None:
-    """Compact oversized plain-text reasoning on an aged assistant wire copy in one-shot runs.
+    """Deterministically compact oversized plain-text reasoning on an assistant wire copy.
 
-    Never touches persisted history, signed/encrypted ``reasoning_details``, or the latest
-    assistant turn (``is_latest_assistant=True``) so immediate working memory stays intact.
-    Skips compaction if the reasoning bytes freed are smaller than half of the same turn's
-    ``tool_calls`` arguments (avoids busting KV cache on large write_file turns for tiny gains).
+    Never touches persisted history or signed/encrypted ``reasoning_details``. Because the
+    transform depends only on the message's own text, the wire prefix stays append-only
+    across turns (zero KV-cache prefix rewrites).
     """
     if (
-        is_latest_assistant
-        or api_msg.get("role") != "assistant"
+        api_msg.get("role") != "assistant"
         or source_msg.get("reasoning_details")
         or api_msg.get("reasoning_details")
     ):
         return
-    tc_chars = _tool_call_args_chars(api_msg)
-    min_saved = int(tc_chars * ONESHOT_REPLAY_REASONING_MIN_TC_RATIO)
     compacted_len: int | None = None
     for key in ("reasoning_content", "reasoning"):
         val = api_msg.get(key)
         if isinstance(val, str) and len(val) > ONESHOT_REPLAY_REASONING_TRIGGER_CHARS:
             compacted = compact_oneshot_reasoning(val)
-            if compacted != val and (len(val) - len(compacted)) >= min_saved:
+            if compacted != val:
                 api_msg[key] = compacted
                 compacted_len = len(compacted)
     if compacted_len is not None:

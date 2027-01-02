@@ -1470,11 +1470,6 @@ def build_api_messages(
         agent_is_oneshot, compact_oneshot_tool_result, compact_oneshot_wire_reasoning,
     )
     _is_oneshot = agent_is_oneshot(agent)
-    _last_asst_idx = (
-        max((i for i, m in enumerate(canonical_messages) if m.get("role") == "assistant"), default=-1)
-        if _is_oneshot
-        else -1
-    )
 
     api_messages = []
     for idx, msg in enumerate(canonical_messages):
@@ -1539,9 +1534,7 @@ def build_api_messages(
         agent._copy_reasoning_content_for_api(msg, api_msg)
         if _is_oneshot:
             if api_msg.get("role") == "assistant":
-                compact_oneshot_wire_reasoning(
-                    msg, api_msg, is_latest_assistant=(idx == _last_asst_idx),
-                )
+                compact_oneshot_wire_reasoning(msg, api_msg)
             elif api_msg.get("role") == "tool" and isinstance(api_msg.get("content"), str):
                 api_msg["content"] = compact_oneshot_tool_result(api_msg["content"])
         # finish_reason is rejected by strict APIs (e.g. Mistral).

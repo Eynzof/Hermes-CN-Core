@@ -178,17 +178,21 @@ def _shot_gate_call(op: str, args: dict, timeout: float = 5.0) -> dict:
 def make_guarded_upload_file(orig_upload: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap harness upload_file(selector, path) with the host gate allowlist/work_id ledger."""
     @functools.wraps(orig_upload)
-    def guarded_upload_file(selector, path):
-        files = [path] if isinstance(path, str) else list(path)
+    def guarded_upload_file(selector, path=None, *, files=None):
+        src = files if files is not None else path
+        if src is None:
+            raise TypeError("upload_file requires path (or files=) argument")
+        path_list = [src] if isinstance(src, str) else list(src)
         work_id = "helper:" + hashlib.sha256(str(selector).encode("utf-8")).hexdigest()[:16]
         verdict = _shot_gate_call("upload_verdict", {
-            "work_id": work_id, "files": files, "mode": "input", "x_css": 0, "y_css": 0, "target_id": "",
+            "work_id": work_id, "files": path_list, "mode": "input", "x_css": 0, "y_css": 0, "target_id": "",
         })
-        if not verdict.get("ok"):
-            raise RuntimeError(verdict.get("error") or verdict.get("code") or "Host policy refused upload")
+        if not isinstance(verdict, dict) or not verdict.get("ok"):
+            err = (verdict or {}).get("error") if isinstance(verdict, dict) else None
+            raise RuntimeError(err or "Host policy refused upload (upload policy gate unavailable)")
         to_upload = list(verdict.get("files_to_upload") or [])
         if verdict.get("already_dispatched") or not to_upload:
-            return path
+            return src
         upload_id = verdict.get("upload_id")
         try:
             result = orig_upload(selector, to_upload)

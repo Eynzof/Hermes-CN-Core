@@ -27,7 +27,11 @@ class FakePageBackend:
         if method == "DOM.getNodeForLocation":
             return {"backendNodeId": 11, "nodeId": 12}
         if method == "DOM.describeNode":
-            return {"node": {"attributes": ["type", "file"]}}
+            return {"node": {"nodeName": "INPUT", "attributes": ["type", "file"]}}
+        if method == "Runtime.evaluate":
+            return {"result": {"type": "object", "subtype": "node", "objectId": "obj-fi-1"}}
+        if method == "Runtime.callFunctionOn":
+            return {"result": {"type": "boolean", "value": bool(getattr(self, "input_multiple", False))}}
         return {}
 
     def js(self, expr, target_id=None):

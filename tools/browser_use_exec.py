@@ -20,9 +20,12 @@ from tools.browser_launcher_holders import records_lock
 from tools.browser_use_contract import ContractError
 from tools.browser_use_flow import (
     apply_and_record_readback,
+    focused_supervisor_for_task,
+    pending_dialogs_for_task,
     prior_frame_for_readback,
     recovery_is_read_only,
     save_flow,
+    settle_inflight_uploads,
     write_progress_json,
 )
 from tools.browser_use_flow_budget import (
@@ -66,23 +69,56 @@ def _valid_coord_frame(frame: Any) -> bool:
             and _has_len2(frame.get("css_viewport")) and _has_len2(frame.get("orig_size")))
 
 
-def _fresh_prior_frame(flow: dict, cfg: dict) -> bool:
+def _flow_has_unknown_uploads(flow_dir: Path) -> bool:
+    from tools.browser_use_flow_io import read_json
+    data = read_json(flow_dir / "uploads.json", None)
+    if not isinstance(data, dict):
+        return False
+    return any(
+        isinstance(m, dict) and any(st in ("unknown", "in_flight") for st in m.values())
+        for m in data.values()
+    )
+
+
+def _fresh_prior_frame(flow: dict, cfg: dict, task_id: Optional[str] = None, flow_dir: Any = None) -> bool:
+    """Reusable main frame: file exists, URL unchanged, fresh enough, no pending dialog, no unknown upload."""
     f = flow.get("frame")
     if not isinstance(f, dict) or not f.get("sha256") or not f.get("path"):
         return False
     if not Path(f["path"]).is_file():
         return False
-    max_age = float(cfg.get("frame_seconds") if cfg.get("frame_seconds") is not None else 180)
-    if max_age <= 0:
+    if flow.get("last_url") and flow.get("last_url") != f.get("url"):
         return False
-    return (time.time() - float(f.get("captured_at") or 0)) <= max_age
+    max_age = float(cfg.get("frame_seconds") if cfg.get("frame_seconds") is not None else 180)
+    if max_age <= 0 or (time.time() - float(f.get("captured_at") or 0)) > max_age:
+        return False
+    if pending_dialogs_for_task(task_id):
+        return False
+    fd = Path(flow_dir) if flow_dir is not None else Path(f["path"]).parent.parent
+    return not _flow_has_unknown_uploads(fd)
 
 
-def _pin_viewport_allowed(runtime_visual: bool, cfg_browser: dict, local: bool) -> bool:
+def _routed_is_real_profile(env: Optional[dict]) -> bool:
+    if not env or not env.get("BU_CDP_URL"):
+        return False
+    try:
+        from tools.browser_launcher import get_browser
+        from tools.browser_session_real_profile import real_profile_key
+        rb = get_browser(real_profile_key())
+        return bool(rb is not None and getattr(rb, "cdp_url", None) == env.get("BU_CDP_URL"))
+    except (ImportError, KeyError, TypeError):
+        return False
+
+
+def _pin_viewport_allowed(runtime_visual: bool, cfg_browser: dict, local: bool,
+                          env: Optional[dict] = None) -> bool:
+    """Pin only on non-override, non-real-profile visual routes; never resize user-watched Chrome."""
     if not runtime_visual or local:
         return False
     override = bu._quiet(lambda: _raw_cdp_override(), "", "cdp override lookup failed")
-    return not (override or cfg_browser.get("cdp_url"))
+    if override or cfg_browser.get("cdp_url") or _routed_is_real_profile(env):
+        return False
+    return not (env and env.get("_hermes_operator_cdp_env"))
 
 
 def _raw_cdp_override() -> str:
@@ -245,6 +281,7 @@ def _resolve_route_env(code: str, session: str, task_id: Optional[str], local: b
         return {"error": tool_error("browser-harness is missing from Hermes's Python environment. "
                                    "Run `hermes update` to re-sync it.")}
     env = bu._base_subprocess_env()
+    had_operator_cdp = bu._has_cdp_env(env)
     if session:
         env["BU_NAME"] = session
     env, route_err, local_sidecar, generation = bu._route_exec_current(
@@ -267,7 +304,7 @@ def _resolve_route_env(code: str, session: str, task_id: Optional[str], local: b
     return {
         "env": env, "cmd": cmd, "local_sidecar": local_sidecar, "generation": generation,
         "private_browser": bool(private_browser), "bot_desktop": bool(local_engine),
-        "activate_mode": activate_mode, "workspace": workspace,
+        "activate_mode": activate_mode, "workspace": workspace, "had_operator_cdp": had_operator_cdp,
     }
 
 
@@ -303,12 +340,12 @@ def _route_and_spawn(*, fd: Path, flow: dict, cfg: dict, code: str, session: str
     atomic_write_json(fd / "page_state.json", page_state)
 
     guard_cfg = guard_config_from_workflow(cfg)
-    if guard_cfg["script"]:
-        inject_guard_supervisor(task_id, guard_cfg["script"])
+    inject_guard_supervisor(task_id, guard_cfg.get("script") or "")
 
     browser_cfg = bu._read_browser_cfg()
     vp = cfg.get("viewport") or {}
-    pin_vp = _pin_viewport_allowed(runtime_visual, browser_cfg, local) and bool(vp.get("width") and vp.get("height"))
+    pin_vp = (_pin_viewport_allowed(runtime_visual, browser_cfg, local, r["env"])
+              and not r.get("had_operator_cdp") and bool(vp.get("width") and vp.get("height")))
     pre_frame = copy.deepcopy(flow.get("frame"))
     coord_mode = "model" if (runtime_visual and _valid_coord_frame(pre_frame)) else "css"
 
@@ -327,7 +364,9 @@ def _route_and_spawn(*, fd: Path, flow: dict, cfg: dict, code: str, session: str
         "coordinate_mode": coord_mode, "runtime_visual": runtime_visual,
         "pin_viewport": bool(pin_vp), "viewport": {"width": vp.get("width"), "height": vp.get("height")},
         "device_scale_factor": cfg.get("device_scale_factor") or 1,
-        "capture_frame": bool(runtime_visual), "force_initial_frame": not _fresh_prior_frame(flow, cfg),
+        "capture_frame": bool(runtime_visual),
+        "force_initial_frame": not _fresh_prior_frame(flow, cfg, task_id=task_id, flow_dir=fd),
+        "pre_last_url": flow.get("last_url") or "",
         "deadline_s": inner_s, "outer_remaining_s": outer_timeout,
         "gate": None, "guard": guard_cfg, "upload_ledger": upload_ledger_on,
         "max_upload_mb": cfg.get("max_upload_mb") or 100,
@@ -335,15 +374,17 @@ def _route_and_spawn(*, fd: Path, flow: dict, cfg: dict, code: str, session: str
         "handoff": flow.get("handoff"), "recovery": flow.get("recovery"),
     }
 
+    deadline_mono = time.monotonic() + inner_s
     gate = PolicyGate(task_id=task_id or "default", local_sidecar=r["local_sidecar"], flow_dir=fd,
                       owning_home=owning_home, upload_manager=upload_mgr,
-                      remaining_timeout=lambda: inner_s)
+                      remaining_timeout=lambda: max(0.05, deadline_mono - time.monotonic()))
     gate_spec = gate.start()
     page_cfg["gate"] = gate_spec
     r["env"]["BU_POLICY_GATE"] = gate_spec
     r["env"]["BU_REARM_BLOCK"] = "1"
     atomic_write_json(bdir / f"batch-{bnum:04d}.request.json", {"page_cfg": page_cfg, "code_path": str(code_path)})
 
+    started_epoch = time.time()
     try:
         stdin_payload = _child_stdin(code_path, session, r["private_browser"], page_cfg)
         dispatched = _run_child(cmd=r["cmd"], stdin_payload=stdin_payload, env=r["env"],
@@ -357,12 +398,15 @@ def _route_and_spawn(*, fd: Path, flow: dict, cfg: dict, code: str, session: str
         "flow_dir": fd, "flow": flow, "cfg": cfg, "page_cfg": page_cfg, "model_code": code,
         "goal": goal, "save": save, "task_id": task_id, "session_id": session_id,
         "session": session, "workspace": r["workspace"], "pre_frame": pre_frame,
-        "pre_url": page_state["url"], "runtime_visual": runtime_visual,
+        "pre_url": page_state["url"], "pre_last_url": flow.get("last_url") or "",
+        "runtime_visual": runtime_visual, "upload_mgr": upload_mgr,
+        "batch_started_epoch": started_epoch,
         "local_sidecar": r["local_sidecar"], "readback_changed_pre": readback_changed_pre,
         "proc": dispatched.get("proc"), "timed_out": bool(dispatched.get("timed_out")),
         "extra_fields": bu._take_real_profile_note(route_key),
     }
     if dispatched.get("launch_error"):
+        settle_inflight_uploads(fd, manager=upload_mgr)
         return tool_error(f"Failed to launch browser-use CLI: {dispatched['launch_error']}")
     job["stdout_raw"] = (dispatched.get("proc").stdout if dispatched.get("proc") is not None else "") or ""
     return post_process_batch(job)
@@ -383,6 +427,7 @@ def _run_child(*, cmd, stdin_payload: str, env: dict, timeout: int, task_id: Opt
 
     def dispatch() -> dict:
         bu._attach_vault_supervisor(env, task_id)
+        focused_supervisor_for_task(task_id)
         with bu._driven_daemons_lock:
             bu._driven_daemons[daemon_identity(env)] = hermes_home_key()
         owning = schedule(lambda: bu._own_harness_daemon_until_owned(env), bu._OWN_DURING_CALL_S)

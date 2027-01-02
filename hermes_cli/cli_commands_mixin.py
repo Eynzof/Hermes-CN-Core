@@ -282,12 +282,12 @@ def _launch_default_cdp_browser(port: int):
     return None
 
 
-def _browser_connect(cli, cdp_url: str) -> None:
+def _browser_connect(cli, cdp_url: str) -> bool:
     """/browser connect [url] — validate the CDP URL, find or launch a debug browser, then
-    point the browser tools at it (BROWSER_CDP_URL) and tell the model."""
+    point the browser tools at it (BROWSER_CDP_URL) and tell the model. Returns success bool."""
     normalized = _normalize_cdp_url(cdp_url)
     if normalized is None:
-        return
+        return False
     cdp_url, port = normalized
     # Clear any existing browser sessions so the next tool call uses the new backend
     _probe("tools.browser_session_lifecycle", "cleanup_all_browsers", None)
@@ -306,7 +306,8 @@ def _browser_connect(cli, cdp_url: str) -> None:
     else:
         print(f"   {_t('browser.port_unreachable', port=port, url=cdp_url)}")
     if not found:
-        return _say_block(_t("browser.not_connected"))
+        _say_block(_t("browser.not_connected"))
+        return False
     os.environ["BROWSER_CDP_URL"] = found
     # Eagerly start the CDP supervisor so pending_dialogs + frame_tree show up in the next snapshot.
     _probe("tools.browser_session_cdp", "ensure_cdp_supervisor", None, "default")
@@ -323,6 +324,7 @@ def _browser_connect(cli, cdp_url: str) -> None:
             "profile, not the user's main everyday browser. It is still user-visible and may contain "
             "pages, logged-in sessions, or cookies in that debug profile, so avoid destructive actions, "
             "closing tabs, or navigating away unless the user's task calls for it.]")
+    return True
 
 
 def _browser_disconnect(cli) -> None:

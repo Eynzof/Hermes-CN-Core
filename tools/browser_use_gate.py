@@ -57,8 +57,8 @@ def _op_url_verdict(args: dict, ctx: SimpleNamespace) -> dict:
 
 
 def _get_supervisor(task_id: Optional[str]):
-    from tools import browser_supervisor as bsup
-    return bsup.SUPERVISOR_REGISTRY.get(task_id or "default")
+    from tools.browser_use_flow import focused_supervisor_for_task
+    return focused_supervisor_for_task(task_id)
 
 
 def _op_dialog_status(args: dict, ctx: SimpleNamespace) -> dict:

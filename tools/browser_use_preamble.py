@@ -82,12 +82,17 @@ class PbBatchRuntime:
         self.report_complete = False
         self.exit_code = 0
         self.skipped_uploads = 0
+        self.skipped_already_dispatched = 0
         self.current_url_override = None
         self.measured_geometry = {}
         self.pin_applied = False
         self.guard_injected = False
+        self.pre_batch_url = ""
+        self.readback_values = {}
+        self._geom_target_key = None
 
         ps = self.page_state()
+        self.readback_values = dict(ps.get("readback") or {})
         reserved = {
             "budget": ps.get("budget"), "frame_sha256": ps.get("frame_sha256"),
             "url": ps.get("url"), "viewport": ps.get("viewport"), "progress": ps.get("progress"),
@@ -115,6 +120,7 @@ class PbBatchRuntime:
             "waits": self.waits,
             "requests_made": self.requests_made,
             "dispatch_records": list(self.dispatch_records),
+            "dispatch_params": [{"op": r.get("op"), **r["params"]} for r in self.dispatch_records if isinstance(r.get("params"), dict)],
             "readback_accepted": list(self.readback_accepted),
             "early_readbacks": self.early_readbacks,
             "todo_request": self.todo_request,
@@ -137,6 +143,8 @@ class PbBatchRuntime:
             "frame_captured": self.frame_captured,
             "frame_error": self.frame_error,
             "skipped_uploads": self.skipped_uploads,
+            "skipped_already_dispatched": self.skipped_already_dispatched,
+            "pre_batch_url": self.pre_batch_url,
         }
 
     def page_state(self) -> dict:
@@ -170,14 +178,15 @@ class PbBatchRuntime:
     def check_viewport_unchanged(self) -> None:
         prev = self.cfg.get("prev_frame") or {}
         css = prev.get("css_viewport")
-        if not css or len(css) != 2 or not callable(self.js):
+        if not css or len(css) != 2:
             return
+        self.ensure_target_pin()
         try:
-            g = self.js(GEOM_EXPR)
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-            g = None
+            g = self.js(GEOM_EXPR) if callable(self.js) else None
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            raise PbRefused("viewport_changed", "Could not read viewport before coordinate action; inspect a fresh screenshot") from exc
         if not isinstance(g, dict) or not _pb_is_num(g.get("width")) or not _pb_is_num(g.get("height")):
-            return
+            raise PbRefused("viewport_changed", "Viewport geometry unavailable; inspect a fresh screenshot before using coordinates")
         self.measured_geometry = {**g}
         if abs(g["width"] - css[0]) > 1.0 or abs(g["height"] - css[1]) > 1.0:
             raise PbRefused("viewport_changed", "Viewport changed; inspect a fresh screenshot before using coordinates")
@@ -203,8 +212,10 @@ class PbBatchRuntime:
                             (resp or {}).get("error") or "Policy gate refused the request")
         return resp
 
-    def dispatch_action(self, op: str, fn, params_audit: dict | None = None, count_command: bool = False):
+    def dispatch_action(self, op: str, fn, params_audit: dict | None = None, count_command: bool = False,
+                        after_ok=None):
         self.check_deadline()
+        self.check_guard_block()  # pre-existing escape-hatch guard marker -> refuse BEFORE record
         rec: dict[str, Any] = {"op": op, "ok": None}
         if params_audit is not None:
             rec["params"] = params_audit
@@ -212,10 +223,21 @@ class PbBatchRuntime:
         self.flush_partial()
         try:
             res = fn()
-        except BaseException:
+            rec["ok"] = True
+            rec["effect"] = "none"
+            if after_ok is not None:
+                after_ok()
+        except PbRefused as exc:
+            # Explicit refusal (e.g. page guard preventDefault): no uncertain in-flight outcome.
+            rec["ok"] = False
+            rec["effect"] = "none"
+            rec["error_code"] = exc.code
             self.flush_partial()
             raise
-        rec["ok"] = True
+        except BaseException:
+            # Non-refusal exception inside fn(): CDP side effect may be unconfirmed (ok stays None).
+            self.flush_partial()
+            raise
         if count_command:
             self.finish_command(op)
         self.flush_partial()
@@ -233,16 +255,19 @@ class PbBatchRuntime:
 
     def record_refusal(self, exc: PbRefused) -> None:
         self.refusals.append({"code": exc.code, "commands": self.commands})
-
-    def record_confirmed_gate_action(self, op: str) -> None:
-        self.dispatch_records.append({"op": op, "ok": True})
-        self.finish_command(op)
         self.flush_partial()
 
     def mark_checkpoint(self) -> None:
         self.checkpoint = True
         self.needs_view_flag = True
         self.exit_code = 0
+
+    def ensure_target_pin(self) -> None:
+        if not self.cfg.get("pin_viewport"):
+            return
+        tk = self._pin_target_key()
+        if tk and self._geom_target_key and tk != self._geom_target_key:
+            self.ensure_geometry()
 
     def ensure_geometry(self) -> None:
         """Pin on first attach or target change only; never mask external viewport drift mid-task."""
@@ -251,12 +276,15 @@ class PbBatchRuntime:
             g = self.js(GEOM_EXPR) if callable(self.js) else None
             if isinstance(g, dict):
                 self.measured_geometry = g
+                if not self.pre_batch_url and g.get("url"):
+                    self.pre_batch_url = str(g["url"])
         except (OSError, RuntimeError, ValueError, TypeError):
             _pb_log.debug("initial geometry read failed", exc_info=True)
+        target_key = self._pin_target_key()
+        self._geom_target_key = target_key
         if not (self.cfg.get("pin_viewport") and callable(self.cdp) and vp.get("width") and vp.get("height")):
             return
         w, h = int(vp["width"]), int(vp["height"])
-        target_key = self._pin_target_key()
         pin_path = _os.path.join(self.cfg["flow_dir"], "pin_state.json") if self.cfg.get("flow_dir") else ""
         prior_pin = _pb_read_json(pin_path, {}) if pin_path else {}
         already_on_target = isinstance(prior_pin, dict) and prior_pin.get("target_key") == target_key
@@ -340,7 +368,7 @@ class PbBatchRuntime:
         import traceback as _tb
         code_path = self.cfg.get("code_path")
         frames = [f for f in _tb.extract_tb(exc.__traceback__) if f.filename == code_path]
-        lines = [f"{f.filename}:{f.lineno}: {f.line or ''}".strip() for f in frames[-3:]]
+        lines = [f"{_os.path.basename(f.filename)}:{f.lineno}: {f.line or ''}".strip() for f in frames[-3:]]
         return "\n".join(lines)[:1200]
 
     def flush_partial(self) -> None:
@@ -355,7 +383,7 @@ class PbBatchRuntime:
     def _check_residual_guard_block(self) -> None:
         if not ((self.cfg.get("guard") or {}).get("script")) or not callable(self.js):
             return
-        if self.deadline_hit or self.checkpoint or self.uncaught_refused is not None:
+        if self.deadline_hit or self.uncaught_refused is not None:
             return
         expr = "(() => { const b = window.__hermesBlockedAction || ''; if (b) window.__hermesBlockedAction = ''; return b; })()"
         try:
@@ -364,12 +392,25 @@ class PbBatchRuntime:
             return
         if isinstance(val, str) and val:
             exc = PbRefused("host_policy_refused", "Host policy refused a page action")
-            self.record_refusal(exc)
+            self.uncaught_refused = exc.code
             self.error_code = exc.code
-            if self.commands == 0:
-                self.uncaught_refused = exc.code
-                self.exit_code = 1
-                self.error = exc.message
+            self.error = exc.message
+            self.exit_code = 1
+            self.record_refusal(exc)
+
+    def _url_drifted_since_prev_frame(self) -> bool:
+        prev = self.cfg.get("prev_frame") or {}
+        prev_url = prev.get("url") or ""
+        if not prev_url:
+            return False
+        try:
+            u = self.js("location.href") if callable(self.js) else None
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return True  # cannot confirm URL unchanged -> capture fresh frame rather than reuse blind
+        if isinstance(u, str) and u:
+            self.current_url_override = u
+            return u != prev_url
+        return False
 
     def finish_and_flush(self) -> None:
         self.report_complete = True
@@ -378,8 +419,10 @@ class PbBatchRuntime:
         except (OSError, KeyError, TypeError, ValueError):
             _pb_log.debug("ctx persist failed", exc_info=True)
         need_frame = bool(self.cfg.get("capture_frame", True)) and (
-            self.commands > 0 or self.checkpoint or self.needs_view_flag or self.cfg.get("force_initial_frame"))
+            self.commands > 0 or self.checkpoint or self.needs_view_flag
+            or self.cfg.get("force_initial_frame") or self._url_drifted_since_prev_frame())
         if need_frame:
+            self.ensure_target_pin()
             try:
                 pb_capture_main_frame(self)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:

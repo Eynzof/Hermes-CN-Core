@@ -25,8 +25,8 @@ class PbCtx(_MutableMapping):
             text = _json.dumps(data, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
             raise ValueError("page.ctx values must be JSON-serializable without NaN") from None
-        if len(text) > 16384:
-            raise ValueError("page.ctx exceeds 16384 JSON characters")
+        if len(text.encode("utf-8")) > 16384:
+            raise ValueError("page.ctx exceeds 16384 UTF-8 JSON bytes (16 KiB)")
 
     def __getitem__(self, key):
         if key in self._data:

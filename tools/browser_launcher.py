@@ -222,9 +222,9 @@ def _resolve_headed(headed: Optional[bool], env: dict) -> bool:
     return _has_display(env) or not sys.platform.startswith("linux")
 
 
-def _configured_chromium_args() -> list[str]:
+def _configured_chromium_args(packaged: bool = True) -> list[str]:
     from tools.browser_session_cloud import chromium_args
-    return chromium_args()
+    return chromium_args(include_visual_window_size=packaged)
 
 
 def build_chromium_argv(executable: str, user_data_dir: str, *, packaged: bool, headed: bool,
@@ -241,7 +241,7 @@ def build_chromium_argv(executable: str, user_data_dir: str, *, packaged: bool, 
             argv += _MACOS_PACKAGED_ONLY_FLAGS
     if not headed:
         argv.append("--headless=new")
-    configured = _configured_chromium_args()
+    configured = _configured_chromium_args(packaged=packaged)
     if sandbox_bypass and needs_chromium_sandbox_bypass():
         argv += [flag for flag in CHROMIUM_SANDBOX_BYPASS_ARGS if flag not in configured]
     argv += [str(a) for a in extra_args]

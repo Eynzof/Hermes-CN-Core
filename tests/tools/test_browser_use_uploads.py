@@ -208,15 +208,19 @@ def test_single_file_input_memory_and_pixel_invalidation(roots_home, tmp_path):
     d1 = mgr.done({"upload_id": v1["upload_id"], "ok": True, "multiple": False})
     assert d1["ok"] is True
 
-    # Same fingerprint second multi-file upload refused before dispatch.
-    v2 = mgr.verdict({"work_id": "w1", "files": [str(f1), str(f2)], "mode": "input", "x_css": 50, "y_css": 60, "target_id": "t"})
+    # Same control under a NEW work_id with >1 remaining files refused before dispatch by single_input.
+    v2 = mgr.verdict({"work_id": "w1-retry", "files": [str(f1), str(f2)], "mode": "input", "x_css": 50, "y_css": 60, "target_id": "t"})
     assert v2["ok"] is False and v2["code"] == "single_file_input"
+
+    # Same already-dispatched work_id is skipped as already_dispatched before single_file_input (§4.9(c) order).
+    v_dup = mgr.verdict({"work_id": "w1", "files": [str(f1), str(f2)], "mode": "input", "x_css": 50, "y_css": 60, "target_id": "t"})
+    assert v_dup.get("ok") is True and v_dup.get("already_dispatched") is True
 
     # Pixel change invalidates single_input memory.
     flow2 = load_flow(fd)
     flow2["frame"]["pixel_sha256"] = "p2-changed"
     save_flow(fd, flow2)
-    v3 = mgr.verdict({"work_id": "w1", "files": [str(f1), str(f2)], "mode": "input", "x_css": 50, "y_css": 60, "target_id": "t"})
+    v3 = mgr.verdict({"work_id": "w3-new", "files": [str(f1), str(f2)], "mode": "input", "x_css": 50, "y_css": 60, "target_id": "t"})
     assert v3["ok"] is True
 
 

@@ -44,10 +44,9 @@ def _scan_flows(owning_home: Any, *, session_id: Optional[str], task_id: Optiona
     if not root.is_dir():
         return []
     try:
-        paths = list(root.glob("*/flow.json"))[:MAX_SCAN_FLOWS]
+        paths = sorted(root.glob("*/flow.json"), key=_safe_mtime, reverse=True)[:MAX_SCAN_FLOWS]
     except OSError:
         return []
-    paths.sort(key=_safe_mtime, reverse=True)
 
     out = []
     seen_dirs = set()
@@ -188,6 +187,8 @@ def reconcile_recovery(owning_home: Any = None, session_id: Optional[str] = None
     def predicate(fd: Path, f: dict) -> bool:
         if recovery_is_read_only(fd, f) or f.get("freeze_reason") == "recovery":
             return True
+        if (fd / "uploads_needs_attention.json").exists():
+            return True  # corrupt-ledger needs_attention marker cleared by explicit host reconcile
         if has_wid and task_id is not None:
             return True
         if has_wid and _flow_has_upload_work(fd, clear_upload_work):
@@ -208,6 +209,12 @@ def reconcile_recovery(owning_home: Any = None, session_id: Optional[str] = None
             flow["freeze_reason"] = ""
         flow["recovery"] = {"state": "resolved", "at": time.time()}
         flow.pop("recovery_reason", None)
+        marker = current_fd / "uploads_needs_attention.json"
+        if marker.exists() and not has_wid:
+            try:
+                marker.unlink()
+            except OSError:
+                logger.debug("uploads marker unlink failed during reconcile", exc_info=True)
         cleared = _clear_unknown_work(current_fd, clear_upload_work) if has_wid else 0
         base = "Reconciled browser recovery state (recovery.json resolved)."
         if has_wid:

@@ -89,8 +89,10 @@ def _local_connect(cli, rest: str) -> None:
         _mixin()._browser_connect(cli, url)
         return
     try:
-        with connection_attempt(url):
-            _mixin()._browser_connect(cli, url)
+        with connection_attempt(url, task_id=getattr(cli, "session_id", None)) as att:
+            ok = _mixin()._browser_connect(cli, url)
+            if ok is False:
+                att.fail("browser connect failed (see CLI output for reason)")
     except ConnectionGuardRefused as exc:
         _say_messages([str(exc)])
 
@@ -113,16 +115,10 @@ BROWSER_SUBCOMMANDS = {
     "rearm": local_rearm,
 }
 
-BROWSER_EXTRA_USAGE = {
-    "resume": "resume       Clear a handoff freeze on the browser host (optional --task-id, --session, --all)",
-    "reconcile": "reconcile    Clear recovery read-only freeze (optional --task-id, --work-id, --all)",
-    "rearm": "rearm        Reset latched connection guard state (optional endpoint URL)",
-}
+BROWSER_USAGE_SUBS = ("connect", "disconnect", "status", "resume", "reconcile", "rearm")
 
 
 def browser_usage_lines(t) -> list[str]:
-    """Usage text for ``/browser`` reusing existing locale keys (no new catalog keys)."""
-    head = t("browser.usage").replace("status", "status|resume|reconcile|rearm", 1)
-    rows = [f"   {t(f'browser.usage_{sub}')}" for sub in ("connect", "disconnect", "status")]
-    rows.extend(f"   {BROWSER_EXTRA_USAGE[sub]}" for sub in ("resume", "reconcile", "rearm"))
-    return [head, "", *rows]
+    """Localized usage text for ``/browser`` (all six subcommands have catalog keys in every locale)."""
+    rows = [f"   {t(f'browser.usage_{sub}')}" for sub in BROWSER_USAGE_SUBS]
+    return [t("browser.usage"), "", *rows]

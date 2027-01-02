@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from cli import HermesCLI
+from hermes_cli.cli_commands_session_tools import _t
 
 
 class _Conn:
@@ -28,8 +29,6 @@ def _cli(monkeypatch, conn):
 
 
 def test_gateway_slash_resume_reconcile_rearm_forward_params_without_status_fallthrough(monkeypatch, capsys):
-    from hermes_cli.cli_commands_session_tools import _t
-
     conn = _Conn()
     cli = _cli(monkeypatch, conn)
     assert cli.process_command("/browser resume --task-id t-1 --session bsess") is True
@@ -74,4 +73,6 @@ def test_browser_usage_includes_new_subcommands(monkeypatch, capsys):
     cli.process_command("/browser unknownsub")
     out = capsys.readouterr().out
     assert "resume" in out and "reconcile" in out and "connect" in out
+    assert _t("browser.usage_resume").startswith("resume") and _t("browser.usage_reconcile").startswith("reconcile")
+    assert "usage_resume" not in _t("browser.usage_resume")
     assert [c for c in conn.calls if c[0] == "browser.manage"] == []

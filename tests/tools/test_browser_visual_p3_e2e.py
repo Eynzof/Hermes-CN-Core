@@ -119,8 +119,11 @@ def test_real_upload_ledger_allowlist_unknown_and_single_input(e2e, tmp_path):
     up_bad, _ = payload_of_e2e(e2e.call({"code": f"page.upload({mx:.2f}, {my:.2f}, {[str(outside)]!r}, 'inv-bad')"}))
     assert up_bad["receipt"].get("error_code") == "unapproved_file", up_bad
 
-    # Second multi-file upload under fresh work_id to same non-multiple input blocked by single_file_input memory.
-    up_multi2, _ = payload_of_e2e(e2e.call({"code": f"page.upload({mx:.2f}, {my:.2f}, {[str(f1), str(f2)]!r}, 'inv-multi')"}))
+    # Plan §6.3 #17: only a successful MULTI-file upload to a multiple=false input memorizes single_input;
+    # a later multi-file upload to the same control under a fresh work_id is refused before dispatch.
+    up_first_multi, _ = payload_of_e2e(e2e.call({"code": f"page.upload({mx:.2f}, {my:.2f}, {[str(f1), str(f2)]!r}, 'inv-m1')"}))
+    assert up_first_multi["receipt"]["status"] == "completed", up_first_multi
+    up_multi2, _ = payload_of_e2e(e2e.call({"code": f"page.upload({mx:.2f}, {my:.2f}, {[str(f1), str(f2)]!r}, 'inv-m2')"}))
     assert up_multi2["receipt"].get("error_code") == "single_file_input", up_multi2
 
     from tools.browser_use_flow_io import atomic_write_json, read_json

@@ -197,7 +197,7 @@ def _browser_connect(rid, params: dict) -> dict:
         return _browser_connect_impl(rid, params)
     url = str(params.get("url") or DEFAULT_BROWSER_CDP_URL)
     try:
-        with connection_attempt(url) as att:
+        with connection_attempt(url, task_id=params.get("task_id") or params.get("session_id")) as att:
             resp = _browser_connect_impl(rid, params)
             if _connect_resp_failed(resp):
                 att.fail(_connect_resp_error(resp))

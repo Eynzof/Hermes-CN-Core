@@ -132,7 +132,7 @@ class UploadLedgerManager:
         atomic_write_json(self.flow_dir / "uploads_needs_attention.json",
                           {"reason": reason, "at": time.time()})
 
-    def _load_ledger(self, *, settle_inflight: bool = True) -> tuple[Optional[dict], Optional[dict]]:
+    def _load_ledger(self, *, settle_inflight: bool = True, settle_all: bool = False) -> tuple[Optional[dict], Optional[dict]]:
         marker = self.flow_dir / "uploads_needs_attention.json"
         if marker.exists():
             return None, _path_refusal("upload_ledger_attention", "Upload ledger is marked needs_attention; run host /browser reconcile")
@@ -149,9 +149,10 @@ class UploadLedgerManager:
             return None, _path_refusal("upload_ledger_attention", "Upload ledger shape invalid; marked needs_attention for host reconcile")
         changed = False
         if settle_inflight:
+            active_nks = {nk for e in self._inflight.values() for nk in (e.get("norm_keys") or [])}
             for mapping in data.values():
                 for k in list(mapping):
-                    if mapping[k] == "in_flight":
+                    if mapping[k] == "in_flight" and (settle_all or k not in active_nks):
                         mapping[k] = "unknown"
                         changed = True
             if changed:
@@ -179,6 +180,12 @@ class UploadLedgerManager:
             if err:
                 return err
             return {"ok": True, "ledger": data}
+
+    def settle_all(self) -> None:
+        """Host batch-end settlement under manager lock: every leftover in_flight -> unknown."""
+        with self._lock:
+            self._inflight.clear()
+            _data, _err = self._load_ledger(settle_inflight=True, settle_all=True)
 
     def _target_info(self, args: dict) -> tuple[list, str, Optional[str]]:
         flow = load_flow(self.flow_dir)
@@ -235,17 +242,18 @@ class UploadLedgerManager:
             data, l_err = self._load_ledger(settle_inflight=True)
             if l_err is not None or data is None:
                 return l_err or _path_refusal("upload_ledger_attention", "Ledger unavailable")
-            if self._single_input_blocked(sig, pixel_sha, url_key, len(resolved_items)):
-                return _path_refusal("single_file_input", SINGLE_FILE_MESSAGE)
 
             mapping = data.get(work_id) or {}
             for nk, _real in resolved_items:
                 if mapping.get(nk) in ("unknown", "in_flight"):
                     return _path_refusal("upload_effect_unknown", UNKNOWN_UPLOAD_MESSAGE)
 
+            # Plan order §4.9(c): dedup skip (step 4) runs BEFORE single_file_input precheck (step 5).
             remaining = [(nk, real) for nk, real in resolved_items if mapping.get(nk) != "dispatched"]
             if not remaining:
                 return {"ok": True, "already_dispatched": True, "files_to_upload": [], "upload_id": None}
+            if self._single_input_blocked(sig, pixel_sha, url_key, len(remaining)):
+                return _path_refusal("single_file_input", SINGLE_FILE_MESSAGE)
 
             target_map = data.setdefault(work_id, {})
             for nk, _real in remaining:
@@ -285,16 +293,43 @@ class UploadLedgerManager:
             except OSError:
                 return _path_refusal("upload_ledger_write_failed", "Could not persist upload completion state")
 
-            if ok and args.get("multiple") is False:
+            if ok and int(entry.get("count") or 0) > 1 and args.get("multiple") is False:
                 ug = read_json(self.flow_dir / "upload_guard.json", {}) or {}
                 if not isinstance(ug, dict):
                     ug = {}
                 ug["single_input"] = {
                     "sig": entry["sig"], "pixel_sha256": entry["pixel_sha256"],
-                    "url_key": entry["url_key"], "at": time.time(),
+                    "url_key": entry["url_key"], "pixel_baseline_pending": True, "at": time.time(),
                 }
                 try:
                     atomic_write_json(self.flow_dir / "upload_guard.json", ug)
                 except OSError:
                     logger.debug("single_input memory write failed", exc_info=True)
             return {"ok": True, "state": ("dispatched" if ok else "unknown"), "count": len(entry["norm_keys"])}
+
+
+def invalidate_single_input_on_clicks(flow_dir: Any, report: dict) -> None:
+    """Clear single_input memory when a different control was clicked (§4.9(c)4 clear rules)."""
+    ug_path = Path(flow_dir) / "upload_guard.json"
+    if not ug_path.exists():
+        return
+    ug = read_json(ug_path, None)
+    if not isinstance(ug, dict) or not isinstance(ug.get("single_input"), dict):
+        return
+    stored = ug["single_input"]
+    sig = stored.get("sig") if isinstance(stored.get("sig"), list) else []
+    if len(sig) < 4:
+        return
+    sx, sy = sig[2], sig[3]
+    for rec in report.get("dispatch_records") or []:
+        if not isinstance(rec, dict) or rec.get("op") not in ("click", "clear_and_type") or rec.get("ok") is False:
+            continue
+        p = rec.get("params") or {}
+        try:
+            x, y = round(float(p["x_css"])), round(float(p["y_css"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(x - sx) > 5 or abs(y - sy) > 5:
+            ug["single_input"] = None
+            atomic_write_json(ug_path, ug)
+            return

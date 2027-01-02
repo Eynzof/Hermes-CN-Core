@@ -109,7 +109,7 @@ def write_handoff(flow_dir: Any, flow: dict, before_url: str, after_url: str, fr
     return {"before_url": b_red, "after_url": a_red, "verification": "pending"}
 
 
-def mark_recovery(flow_dir: Any, flow: dict, reason: str) -> None:
+def mark_recovery(flow_dir: Any, flow: dict, reason: str, upload_manager: Any = None) -> None:
     rec = {"state": "read_only", "reason": redact_text(reason)[:500], "at": time.time()}
     atomic_write_json(Path(flow_dir) / "recovery.json", rec)
     flow["recovery"] = rec
@@ -117,7 +117,7 @@ def mark_recovery(flow_dir: Any, flow: dict, reason: str) -> None:
     flow["recovery_reason"] = rec["reason"]
     if flow.get("freeze_reason") != "handoff":
         flow["freeze_reason"] = "recovery"
-    settle_inflight_uploads(flow_dir)
+    settle_inflight_uploads(flow_dir, manager=upload_manager)
 
 
 def recovery_is_read_only(flow_dir: Any, flow: Optional[dict] = None) -> bool:
@@ -127,7 +127,13 @@ def recovery_is_read_only(flow_dir: Any, flow: Optional[dict] = None) -> bool:
     return bool(isinstance(rec, dict) and rec.get("state") == "read_only")
 
 
-def settle_inflight_uploads(flow_dir: Any) -> None:
+def settle_inflight_uploads(flow_dir: Any, manager: Any = None) -> None:
+    if manager is not None and hasattr(manager, "settle_all"):
+        try:
+            manager.settle_all()
+            return
+        except (OSError, ValueError):
+            logger.debug("upload manager settle_all failed; falling back to file settle", exc_info=True)
     path = Path(flow_dir) / "uploads.json"
     if not path.exists():
         return
@@ -146,10 +152,26 @@ def settle_inflight_uploads(flow_dir: Any) -> None:
         atomic_write_json(path, data)
 
 
+def focused_supervisor_for_task(task_id: Optional[str]):
+    """Return task supervisor, ensuring its page session/bridge follows the driven tab browser_exec uses."""
+    from tools import browser_supervisor as bsup
+    sup = bsup.SUPERVISOR_REGISTRY.get(task_id or "default")
+    if sup is None:
+        return None
+    driven = getattr(sup, "_driven_target_id", None)
+    if driven and driven != getattr(sup, "_hermes_dialog_focused_tid", None):
+        try:
+            res = sup.focus_page("", timeout=5.0)
+            if isinstance(res, dict) and res.get("ok"):
+                sup._hermes_dialog_focused_tid = driven
+        except (AttributeError, RuntimeError, OSError, TypeError, ValueError):
+            logger.debug("supervisor focus on driven tab failed", exc_info=True)
+    return sup
+
+
 def pending_dialogs_for_task(task_id: Optional[str]) -> list[dict]:
     try:
-        from tools import browser_supervisor as bsup
-        sup = bsup.SUPERVISOR_REGISTRY.get(task_id or "default")
+        sup = focused_supervisor_for_task(task_id)
         if sup is None:
             return []
         snap = sup.snapshot()

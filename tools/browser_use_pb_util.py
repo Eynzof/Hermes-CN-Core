@@ -204,8 +204,8 @@ def _v_fields(pspec, val):
         if not isinstance(item, (list, tuple)) or len(item) != 3:
             _pb_bad("each field must be (x, y, text)")
         x, y, text = item
-        _v_num({"min": 0, "max": 8192}, x)
-        _v_num({"min": 0, "max": 8192}, y)
+        _v_num({"min": 0, "max": 16384}, x)
+        _v_num({"min": 0, "max": 16384}, y)
         _v_str({"max_len": 16000}, text)
         out.append((x, y, text))
     return out
@@ -321,7 +321,7 @@ def _pb_spec_help(spec: dict, topic: str, coordinate_mode: str = "model", visual
     if topic == "ctx":
         return (
             "page.ctx: MutableMapping persisted to <flow_dir>/ctx.json in bootstrap finally.\n"
-            "Limits: <=128 model-owned keys and <=16384 JSON chars; values must be JSON-serializable without NaN.\n"
+            "Limits: <=128 model-owned keys and <=16 KiB (16384 UTF-8 JSON bytes); values must be JSON-serializable without NaN.\n"
             "Keys cannot be deleted (del/pop/clear/popitem raise PermissionError). Reserved read-only keys: "
             "budget, frame_sha256, url, viewport, progress, handoff, recovery.\n"
             "Honest limit: normal exit, Checkpoint, caught/uncaught Python exceptions and sys.exit() persist ctx in finally; "

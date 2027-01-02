@@ -32,8 +32,8 @@ _TEXT = "Text to type (<=16000 chars)."
 SPEC: dict[str, dict[str, Any]] = {
     "click": {
         "params": {
-            "x": {"type": "num", "min": 0, "max": 8192},
-            "y": {"type": "num", "min": 0, "max": 8192},
+            "x": {"type": "num", "min": 0, "max": 16384},
+            "y": {"type": "num", "min": 0, "max": 16384},
             "button": {"type": "str", "enum": ["left", "right", "middle"], "default": "left"},
             "count": {"type": "int", "min": 1, "max": 3, "default": 1},
         },
@@ -53,8 +53,8 @@ SPEC: dict[str, dict[str, Any]] = {
     },
     "clear_and_type": {
         "params": {
-            "x": {"type": "num", "min": 0, "max": 8192},
-            "y": {"type": "num", "min": 0, "max": 8192},
+            "x": {"type": "num", "min": 0, "max": 16384},
+            "y": {"type": "num", "min": 0, "max": 16384},
             "text": {"type": "str", "max_len": 16000},
             "temporary": {"type": "bool", "default": False},
         },
@@ -80,8 +80,8 @@ SPEC: dict[str, dict[str, Any]] = {
     },
     "scroll": {
         "params": {
-            "x": {"type": "num", "min": 0, "max": 8192},
-            "y": {"type": "num", "min": 0, "max": 8192},
+            "x": {"type": "num", "min": 0, "max": 16384},
+            "y": {"type": "num", "min": 0, "max": 16384},
             "dy": {"type": "num", "default": 0},
             "dx": {"type": "num", "default": 0},
         },
@@ -91,10 +91,10 @@ SPEC: dict[str, dict[str, Any]] = {
     },
     "drag": {
         "params": {
-            "x": {"type": "num", "min": 0, "max": 8192},
-            "y": {"type": "num", "min": 0, "max": 8192},
-            "to_x": {"type": "num", "min": 0, "max": 8192},
-            "to_y": {"type": "num", "min": 0, "max": 8192},
+            "x": {"type": "num", "min": 0, "max": 16384},
+            "y": {"type": "num", "min": 0, "max": 16384},
+            "to_x": {"type": "num", "min": 0, "max": 16384},
+            "to_y": {"type": "num", "min": 0, "max": 16384},
         },
         "required": ["x", "y", "to_x", "to_y"],
         "kw_only": [],
@@ -121,19 +121,19 @@ SPEC: dict[str, dict[str, Any]] = {
         },
         "required": [],
         "kw_only": ["accept", "prompt_text", "dialog_id"],
-        "doc": "Handle native JS dialogs via host supervisor. action='status' (read-only list of pending_dialogs); action='accept' or 'dismiss' (or action='respond' with explicit boolean accept=True/False). accept=True may include prompt_text (<=4000 chars). Never accept beforeunload unless user asked to leave.",
+        "doc": "Handle native JS dialogs via host supervisor. action='status' (read-only list of pending_dialogs); accept=True or accept=False (explicit bool, optionally with action='respond') or action='accept'/'dismiss' maps to supervisor accept/dismiss. accept=True may include prompt_text (<=4000 chars). Never accept beforeunload unless user asked to leave.",
     },
     "upload": {
         "params": {
-            "x": {"type": "num", "min": 0, "max": 8192},
-            "y": {"type": "num", "min": 0, "max": 8192},
+            "x": {"type": "num", "min": 0, "max": 16384},
+            "y": {"type": "num", "min": 0, "max": 16384},
             "files": {"type": "str_list", "max_items": 20},
             "work_id": {"type": "str", "min_len": 1, "max_len": 160, "non_blank": True},
             "mode": {"type": "str", "enum": ["input", "drop"], "default": "input"},
         },
         "required": ["x", "y", "files", "work_id"],
         "kw_only": ["mode"],
-        "doc": f"Upload 1..20 files to the file input at point (x, y) under work_id (1..160 chars). {_COORD} mode='input' supported; when upload_ledger is enabled the host checks allowed roots and dedup ledger first, only host-local browser filesystems are accepted, and unknown-effect uploads are blocked until host reconcile.",
+        "doc": f"Upload 1..20 files to the file input (or its label) at point (x, y) under work_id (1..160 chars). {_COORD} Only mode='input' is supported in P3 (mode='drop' is refused unsupported_upload_mode). When upload_ledger is enabled the host checks allowed roots and dedup ledger first, only host-local browser filesystems are accepted, and unknown-effect uploads are blocked until host reconcile.",
     },
     "readback": {
         "params": {"values": {"type": "readback"}},

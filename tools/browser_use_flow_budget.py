@@ -141,7 +141,7 @@ def record_progress(flow: dict, *, code_hash: str, commands: int, actions: dict,
     unchanged = list(st.get("unchanged") or [])
     if image_changed or url_changed:
         unchanged = []
-    elif action_set and action_set <= {"click", "scroll", "wait"} and pixel_sha256:
+    elif pixel_sha256:
         unchanged.append([code_hash, pixel_sha256])
     unchanged = unchanged[-6:]
     st["unchanged"] = unchanged
@@ -153,7 +153,7 @@ def record_progress(flow: dict, *, code_hash: str, commands: int, actions: dict,
         st["review_turns"] = int(st.get("review_turns") or 0) + 1
 
     cycle = False
-    if commands > 0 and (action_set - {"wait"}) and pixel_sha256:
+    if pixel_sha256:
         views = list(st.get("views") or []) + [pixel_sha256]
         st["views"] = views[-24:]
         cycle = st["views"].count(pixel_sha256) >= 3

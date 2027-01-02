@@ -66,5 +66,20 @@ def image_receipt_field(frame: Optional[dict], *, coordinate_mode: str = "model"
     }
 
 
+def redact_log_item(item: Any) -> Any:
+    """Redact a page.log entry while preserving its JSON type (dict stays dict, str stays str)."""
+    if isinstance(item, str):
+        return redact_text(item)
+    try:
+        s = json.dumps(item, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return redact_text(item)
+    r = redact_text(s)
+    try:
+        return json.loads(r)
+    except ValueError:
+        return r
+
+
 def build_receipt(**fields) -> dict:
     return compact_receipt(fields)

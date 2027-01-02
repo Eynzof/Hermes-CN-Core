@@ -124,21 +124,106 @@ def apply_arm_schema_overrides(arm: str, bu=None):
         _clear_tool_defs_cache()
 
 
+def _clear_cfg_caches() -> None:
+    from hermes_cli import config as hc
+    from hermes_cli import config_effective as ce
+    from model_tools import _clear_tool_defs_cache
+
+    hc._LOAD_CONFIG_CACHE.clear()
+    hc._RAW_CONFIG_CACHE.clear()
+    ce._EFFECTIVE_CACHE.clear()
+    _clear_tool_defs_cache()
+
+
+def _expected_arm_description(arm: str, bu, header: str) -> str:
+    if arm == "prns":
+        return header
+    if arm == "visual":
+        return header + bu._workflow_digest(header) + bu._HELPERS_DIGEST
+    return header + bu._HELPERS_DIGEST
+
+
+def _verify_arm_offline(arm: str, cdp: str, tmp_home: str) -> dict:
+    from hermes_cli.config import atomic_config_write, load_config, migrate_config
+    import tools.browser_use_cli as bu
+
+    expected_mode = "visual" if arm == "visual" else "classic"
+    bc = browser_config_for_arm(arm, cdp)
+    os.environ["HERMES_HOME"] = tmp_home
+    cfg_path = Path(tmp_home) / "config.yaml"
+    existing = {}
+    if cfg_path.exists():
+        import hermes_yaml as yaml
+        loaded_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))
+        existing = loaded_raw if isinstance(loaded_raw, dict) else {}
+    atomic_config_write(cfg_path, {**existing, "browser": bc})
+    _clear_cfg_caches()
+    migrate_config(interactive=False, quiet=True)
+    _clear_cfg_caches()
+    loaded = load_config()
+    assert loaded["browser"]["workflow"]["mode"] == expected_mode, (arm, loaded["browser"])
+    assert loaded["browser"].get("cdp_url") == (cdp or DEFAULT_CDP_URL) and "backend" not in loaded["browser"]
+
+    with apply_arm_schema_overrides(arm, bu):
+        ov = bu._dynamic_schema_overrides()
+        desc = ov["description"]
+        header = bu._description_header()
+        assert desc == _expected_arm_description(arm, bu, header), f"{arm} schema description mismatch"
+        assert desc.startswith(bu._HEADER_BASE) and "call final_result" not in desc
+        params = ov.get("parameters") or bu.BROWSER_EXEC_SCHEMA["parameters"]
+        assert params["required"] == ["code"]
+        props = params["properties"]
+        static_props = bu.BROWSER_EXEC_SCHEMA["parameters"]["properties"]
+        wf_keys = {"goal", "readback", "save", "save_requested", "todo", "final_result"}
+        if expected_mode == "visual":
+            assert wf_keys.issubset(props.keys()) and "parameters" in ov, f"{arm} missing visual workflow params"
+        else:
+            assert not (wf_keys & props.keys()) and not (wf_keys & static_props.keys()), (
+                f"{arm} leaked visual params into classic schema")
+    return {"mode": expected_mode, "browser": bc, "description_len": len(desc), "schema_ok": True,
+            "config_mode": loaded["browser"]["workflow"]["mode"]}
+
+
 def offline_self_check(environ: dict | None = None) -> dict:
-    """Pure offline summary of arm worktrees and configs; needs no API key and touches no home."""
+    """Offline arm/config/schema smoke check: verifies real load_config and schema overrides, no API key/CDP."""
+    import shutil
+
     env = dict(os.environ)
     if environ:
         env.update(environ)
+    env.setdefault("BUBENCH_PR_TREE", str(Path(__file__).resolve().parents[2]))
     cdp = env.get("BENCH_CDP_URL") or DEFAULT_CDP_URL
+    tmp_home = tempfile.mkdtemp(prefix="bu-selfcheck-")
+    had_home = "HERMES_HOME" in os.environ
+    old_home = os.environ.get("HERMES_HOME")
     per_arm = {}
-    for arm in CURRENT_TREE_ARMS:
-        bc = browser_config_for_arm(arm, cdp)
-        per_arm[arm] = {
-            "worktree": worktree_for_arm(arm, env),
-            "browser": bc,
-            "mode": bc["workflow"]["mode"],
-        }
-    return {**per_arm, "arms": dict(per_arm), "ok": True}
+    try:
+        for arm in CURRENT_TREE_ARMS:
+            info = _verify_arm_offline(arm, cdp, tmp_home)
+            info["worktree"] = worktree_for_arm(arm, env)
+            per_arm[arm] = info
+    finally:
+        if had_home and old_home is not None:
+            os.environ["HERMES_HOME"] = old_home
+        else:
+            os.environ.pop("HERMES_HOME", None)
+        try:
+            _clear_cfg_caches()
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+    return {**per_arm, "arms": dict(per_arm), "ok": True, "schema_verified": True, "config_verified": True}
+
+
+def _write_cell_metrics_file(env: dict, root: str, row: dict) -> str:
+    out_dir = env.get("BUBENCH_RESULTS_DIR") or os.path.join(root, "results", "cells")
+    os.makedirs(out_dir, exist_ok=True)
+    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(row.get("model") or "model"))
+    fname = f"{row['arm']}-{row['task']}-{safe_model}-{row['rep']}.metrics.json"
+    path = Path(out_dir) / fname
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(row, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return str(path)
 
 
 def _collect_flow_metrics(hh: str) -> tuple[dict, dict | None]:
@@ -256,28 +341,44 @@ def _run_cell(arm: str, task_key: str, model: str, rep: str, env: dict) -> dict:
                     tool_calls.append(fn)
 
     flow_metrics, ver_doc = _collect_flow_metrics(hh)
-    return {
+    prompt_toks = int(getattr(agent, "session_prompt_tokens", 0) or 0)
+    completion_toks = int(getattr(agent, "session_completion_tokens", 0) or 0)
+    cache_read = int(getattr(agent, "session_cache_read_tokens", 0) or 0)
+    api_calls = int(getattr(agent, "session_api_calls", 0) or 0) or len(
+        [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"])
+    row = {
         "arm": arm,
         "workflow_mode": cfg["browser"].get("workflow", {}).get("mode", "classic"),
         "workflow_metrics": flow_metrics, "verification": ver_doc,
         "task": task_key, "model": model, "rep": int(rep),
         "ok": bool(final) and _ok_oracle(final, task) and error is None,
         "wall_s": round(wall, 1),
-        "prompt_tokens": getattr(agent, "session_prompt_tokens", 0),
-        "completion_tokens": getattr(agent, "session_completion_tokens", 0),
-        "total_tokens": getattr(agent, "session_total_tokens", 0),
-        "api_calls": len([m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]),
+        "prompt_tokens": prompt_toks,
+        "completion_tokens": completion_toks,
+        "input_tokens": int(getattr(agent, "session_input_tokens", 0) or 0) or prompt_toks,
+        "output_tokens": int(getattr(agent, "session_output_tokens", 0) or 0) or completion_toks,
+        "total_tokens": int(getattr(agent, "session_total_tokens", 0) or 0),
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": int(getattr(agent, "session_cache_write_tokens", 0) or 0),
+        "cache_hit_rate": (cache_read / prompt_toks) if prompt_toks > 0 else 0.0,
+        "estimated_cost_usd": float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0),
+        "cost_status": getattr(agent, "session_cost_status", "unknown"),
+        "api_calls": api_calls,
         "tool_calls": len(tool_calls), "tool_call_names": tool_calls,
         "browser_schema_chars": schema_desc_len,
         "error": error, "final_snippet": (final or "")[-400:],
     }
+    row["cell_metrics_file"] = _write_cell_metrics_file(env, root, row)
+    return row
 
 
 def main(argv: list[str] | None = None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "--self-check":
         summary = offline_self_check()
-        print(json.dumps({"ok": True, "arms": summary["arms"]}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "schema_verified": summary["schema_verified"],
+                          "config_verified": summary["config_verified"], "arms": summary["arms"]},
+                         ensure_ascii=False))
         return 0
     if len(args) != 4:
         raise SystemExit("Usage: single_run.py <arm> <task_key> <model> <rep> | --self-check")

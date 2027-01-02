@@ -5486,7 +5486,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         tail_messages = self._assemble_tail(messages, compress_end, scan.tail_start, scan.summary_indices)
         summary, compressed, tail_messages = with_skill_safety_rule(summary, compressed, tail_messages)
         from agent.browser_history import append_compaction_state
-        summary = append_compaction_state(summary, session_id=getattr(self, "_session_id", None), messages=messages)
+        summary = append_compaction_state(summary, session_id=getattr(self, "_session_id", None), task_id=getattr(self, "_task_id", None), messages=messages)
         summary_role, merge_into_tail, force_user_leading, first_tail_visible_idx = self._summary_placement(
             compressed, tail_messages, compress_start)
         if not merge_into_tail:

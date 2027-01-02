@@ -111,3 +111,17 @@ def test_offline_self_check_and_cli_flag_without_api_key(monkeypatch, capsys, tm
     out = capsys.readouterr().out
     parsed = json.loads(out[out.index("{"):])
     assert parsed["arms"]["pr"]["mode"] == "classic" and parsed["arms"]["visual"]["mode"] == "visual"
+    assert parsed.get("schema_verified") is True
+
+    # Plan §6.4: pin classic full, header-only and visual workflow full descriptions per arm.
+    import tools.browser_use_cli as bu
+    monkeypatch.setattr(bu, "_real_profile_consented", lambda: False)
+    monkeypatch.setattr(bu, "_read_browser_cfg", lambda: {"workflow": {"mode": "classic"}})
+    classic_full = bu._description_header() + bu._HELPERS_DIGEST
+    with mod.apply_arm_schema_overrides("pr", bu):
+        assert bu._dynamic_schema_overrides()["description"] == classic_full
+    with mod.apply_arm_schema_overrides("prns", bu):
+        assert bu._dynamic_schema_overrides()["description"] == bu._description_header()
+    monkeypatch.setattr(bu, "_read_browser_cfg", lambda: {"workflow": {"mode": "visual"}})
+    vis_desc = bu._dynamic_schema_overrides()["description"]
+    assert vis_desc == bu._description_header() + bu._workflow_digest(bu._description_header()) + bu._HELPERS_DIGEST

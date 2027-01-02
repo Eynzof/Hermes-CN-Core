@@ -95,19 +95,19 @@ def inactivity_timeout(default: int) -> int:
     return browser_cfg("inactivity_timeout", default, lambda v: default if v is None else max(int(v), 30))
 
 
-def chromium_args() -> list[str]:
+def chromium_args(*, include_visual_window_size: bool = True) -> list[str]:
     """``browser.chromium_args``: extra flags appended to every packaged/shared Chromium launch."""
     def parse(value) -> list[str]:
         if isinstance(value, str):
             value = [part for part in value.replace("\n", ",").split(",")]
         return [str(v).strip() for v in (value or []) if str(v).strip()]
     args = browser_cfg("chromium_args", [], parse)
-    return _with_visual_window_size(args, browser_cfg("workflow", {}, lambda v: v if isinstance(v, dict) else {}))
+    return _with_visual_window_size(args, browser_cfg("workflow", {}, lambda v: v if isinstance(v, dict) else {}), include_visual_window_size)
 
 
-def _with_visual_window_size(args: list[str], workflow: dict) -> list[str]:
-    """Append --window-size only for visual workflow mode (classic argv byte-identical)."""
-    if str(workflow.get("mode") or "classic") != "visual":
+def _with_visual_window_size(args: list[str], workflow: dict, enabled: bool = True) -> list[str]:
+    """Append --window-size only for visual workflow mode on packaged Chromium (classic/real-profile unchanged)."""
+    if not enabled or str(workflow.get("mode") or "classic") != "visual":
         return args
     vp = workflow.get("viewport") if isinstance(workflow.get("viewport"), dict) else {}
     try:

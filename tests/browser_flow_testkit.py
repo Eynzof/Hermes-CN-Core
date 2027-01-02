@@ -103,6 +103,14 @@ def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
     if method == "DOM.getNodeForLocation":
         save_state(st)
         return {"backendNodeId": 4242, "nodeId": 77}
+    if method == "Runtime.evaluate":
+        save_state(st)
+        if st.get("no_file_input"):
+            return {"result": {"type": "object", "subtype": "null", "value": None}}
+        return {"result": {"type": "object", "subtype": "node", "objectId": "fake-file-input-obj"}}
+    if method == "Runtime.callFunctionOn":
+        save_state(st)
+        return {"result": {"type": "boolean", "value": bool(st.get("input_multiple", False))}}
     if method in ("DOM.enable", "DOM.setFileInputFiles", "DOM.describeNode", "Page.addScriptToEvaluateOnNewDocument"):
         if method == "DOM.setFileInputFiles":
             st.setdefault("uploads_set", []).append(list(params.get("files", [])))

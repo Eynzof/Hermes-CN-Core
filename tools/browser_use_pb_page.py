@@ -36,7 +36,7 @@ class PbPage(PbActionsMixin):
         if self._rt.todo_request is not None:
             prog["todo"] = self._rt.todo_request
         out = {
-            "progress": prog, "url": snap.get("url") or "",
+            "progress": prog, "url": snap.get("url") or self._rt.pre_batch_url or "",
             "viewport": dict(snap.get("viewport") or {}),
             "budget": dict(snap.get("budget") or {}),
             "frame_sha256": snap.get("frame_sha256"),
@@ -46,15 +46,26 @@ class PbPage(PbActionsMixin):
     @_strict
     def readback(self, values):
         rt = self._rt
-        current = rt.page_state().get("readback") or {}
+        current = dict(getattr(rt, "readback_values", None) or {})
         if rt.commands > 0:
             rt.early_readbacks += 1
+            rt.flush_partial()
             return {"accepted": False, "reason": "readback_after_action", "readback": current}
-        if not rt.prev_frame_sha256:
+        prev = rt.cfg.get("prev_frame") or {}
+        pre_url = rt.cfg.get("pre_last_url")
+        url_ok = True if pre_url is None else (pre_url == prev.get("url"))
+        if not rt.prev_frame_sha256 or not prev.get("path") or not url_ok:
             return {"accepted": False, "reason": "no_prior_frame", "readback": current}
-        rt.readback_accepted.append(dict(values))
         merged = {**current, **values}
-        return {"accepted": True, "readback": merged}
+        try:
+            size = len(_json.dumps(merged, ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError):
+            return {"accepted": False, "reason": "invalid_readback", "readback": current}
+        if size > 16000:
+            return {"accepted": False, "reason": "readback_ledger_too_large", "readback": current}
+        rt.readback_values = merged
+        rt.readback_accepted.append(dict(values))
+        return {"accepted": True, "readback": dict(merged)}
 
     @_strict
     def log(self, value):
@@ -91,6 +102,8 @@ class PbPage(PbActionsMixin):
 
     @_strict
     def help(self, topic=""):
-        self._rt.help_topics.append(topic or "index")
         visual = self._rt.cfg.get("runtime_visual", self._rt.coordinate_mode == "model")
-        return _pb_spec_help(self._spec, topic, self._rt.coordinate_mode, visual)
+        text = _pb_spec_help(self._spec, topic, self._rt.coordinate_mode, visual)
+        # Store full printed help text so host can restore any part lost to stdout truncation.
+        self._rt.help_topics.append(text)
+        return text

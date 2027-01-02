@@ -56,12 +56,15 @@ def _ensure_dir(p: Path) -> None:
             logger.debug("connect-guard chmod skipped", exc_info=True)
 
 
-def _latch_needs_attention(entry_dir: Path, reason: str, home: Any = None) -> None:
+def _latch_needs_attention(entry_dir: Path, reason: str, home: Any = None, task_id: Any = None) -> None:
     from agent.redact import redact_sensitive_text
-    atomic_write_json(Path(entry_dir) / "state.json", {
+    doc = {
         "state": "needs_attention", "reason": redact_sensitive_text(str(reason), force=True)[:300],
         "at": time.time(), "endpoint": entry_dir.name,
-    })
+    }
+    if task_id:
+        doc["task_id"] = str(task_id)
+    atomic_write_json(Path(entry_dir) / "state.json", doc)
 
 
 def _read_latched(entry_dir: Path) -> Optional[str]:
@@ -80,20 +83,22 @@ def _read_latched(entry_dir: Path) -> Optional[str]:
 class _Attempt:
     """Handle passed to `with connection_attempt(...) as att:` for non-raising failure results."""
 
-    def __init__(self, entry_dir: Path, active: bool = True):
+    def __init__(self, entry_dir: Path, active: bool = True, task_id: Optional[str] = None):
         self._entry_dir = entry_dir
         self._active = active
+        self.task_id = task_id
         self.failed = False
 
     def fail(self, reason: str) -> None:
         if not self._active:
             return
         self.failed = True
-        _latch_needs_attention(self._entry_dir, reason)
+        _latch_needs_attention(self._entry_dir, reason, task_id=self.task_id)
 
 
 @contextmanager
-def connection_attempt(endpoint: str, *, enabled: Optional[bool] = None, home: Any = None):
+def connection_attempt(endpoint: str, *, enabled: Optional[bool] = None, home: Any = None,
+                       task_id: Optional[str] = None):
     """One connection attempt per endpoint; latch needs_attention on failure/cancel/att.fail()."""
     on = connection_guard_enabled() if enabled is None else bool(enabled)
     if not on:
@@ -107,18 +112,21 @@ def connection_attempt(endpoint: str, *, enabled: Optional[bool] = None, home: A
         latched = _read_latched(entry_dir)
         if latched is not None:
             if latched == "corrupt connection guard state file":
-                _latch_needs_attention(entry_dir, latched, home)
+                _latch_needs_attention(entry_dir, latched, home, task_id=task_id)
             raise ConnectionGuardRefused(
                 f"Browser connection guard is needs_attention ({latched[:160]}); run host /browser rearm first.")
-        att = _Attempt(entry_dir)
+        att = _Attempt(entry_dir, task_id=task_id)
         try:
             yield att
         except BaseException as exc:
-            _latch_needs_attention(entry_dir, f"{type(exc).__name__}: {exc}", home)
+            _latch_needs_attention(entry_dir, f"{type(exc).__name__}: {exc}", home, task_id=task_id)
             raise
         else:
             if not att.failed:
-                atomic_write_json(entry_dir / "state.json", {"state": "ok", "at": time.time(), "endpoint": entry_dir.name})
+                doc = {"state": "ok", "at": time.time(), "endpoint": entry_dir.name}
+                if task_id:
+                    doc["task_id"] = str(task_id)
+                atomic_write_json(entry_dir / "state.json", doc)
 
 
 def rearm_connection(endpoint: Optional[str] = None, task_id: Optional[str] = None,
@@ -148,7 +156,16 @@ def rearm_connection(endpoint: Optional[str] = None, task_id: Optional[str] = No
                 all_ok = False
                 messages.append(f"Connection is still in progress for id {d.name[:12]}; try rearm after it finishes.")
                 continue
-            atomic_write_json(d / "state.json", {"state": "ok", "rearmed_at": time.time(), "endpoint": d.name})
+            data = read_json(d / "state.json", {}) or {}
+            if not endpoint and isinstance(data, dict):
+                if task_id and str(data.get("task_id") or "") != str(task_id):
+                    continue  # task_id-scoped rearm never touches other endpoints
+                if not task_id and data.get("state") != "needs_attention":
+                    continue  # bare rearm only clears latched needs_attention entries
+            doc = {"state": "ok", "rearmed_at": time.time(), "endpoint": d.name}
+            if isinstance(data, dict) and data.get("task_id"):
+                doc["task_id"] = data["task_id"]
+            atomic_write_json(d / "state.json", doc)
         rearmed += 1
         messages.append(f"Rearmed connection guard for id {d.name[:12]}.")
     if not messages:

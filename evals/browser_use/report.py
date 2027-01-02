@@ -34,9 +34,16 @@ def normalize_verification(result: dict) -> dict:
         "passed": result.get("passed_checks", sum(1 for row in checks if isinstance(row, dict) and row.get("passed") is True)),
         "total": result.get("total_checks", len(checks)),
     }
-    matched = result.get("matched", result.get("passed", result.get("passed_checks")))
-    if matched is None:
-        matched = bool(counts.get("total") and counts.get("passed") == counts.get("total"))
+    if isinstance(result.get("matched"), bool):
+        matched = result["matched"]
+    elif isinstance(result.get("passed"), bool):
+        matched = result["passed"]
+    else:
+        # Never treat integer passed_checks (e.g. 1 of 2) as a truthy boolean.
+        p, t = counts.get("passed"), counts.get("total")
+        matched = (isinstance(p, (int, float)) and isinstance(t, (int, float))
+                   and not isinstance(p, bool) and not isinstance(t, bool)
+                   and t > 0 and p == t)
     return {**result, "matched": bool(matched), "counts": counts}
 
 
@@ -74,8 +81,32 @@ def import_native_verification(output_dir, result_json) -> dict:
     return ver
 
 
+def _mean_field(rs: list[dict], key: str) -> float:
+    vals = [float(r.get(key) or 0.0) for r in rs]
+    return statistics.mean(vals) if vals else 0.0
+
+
+def _workflow_agg(rs: list[dict]) -> tuple[dict, dict, dict]:
+    totals: dict = {}
+    status_counts: dict = {}
+    ver_counts: dict = {}
+    for r in rs:
+        wm = r.get("workflow_metrics") if isinstance(r.get("workflow_metrics"), dict) else {}
+        for k, v in (wm.get("totals") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                totals[k] = totals.get(k, 0) + v
+        for sk, sv in (wm.get("status_counts") or {}).items():
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                status_counts[sk] = status_counts.get(sk, 0) + sv
+        ver = r.get("verification") if isinstance(r.get("verification"), dict) else {}
+        if ver.get("status"):
+            vs = str(ver["status"])
+            ver_counts[vs] = ver_counts.get(vs, 0) + 1
+    return totals, status_counts, ver_counts
+
+
 def summarize_arms(rows: list[dict]) -> list[dict]:
-    """Aggregate pass rate, model requests, tokens and wall time by (model, arm)."""
+    """Aggregate pass rate, model requests, tokens, wall time, workflow metrics and verification by (model, arm)."""
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows or []:
         if isinstance(r, dict):
@@ -88,6 +119,9 @@ def summarize_arms(rows: list[dict]) -> list[dict]:
         toks = [float(r.get("total_tokens") or 0) for r in rs]
         walls = sorted(float(r.get("wall_s") or 0) for r in rs)
         p95 = walls[min(len(walls) - 1, max(0, round(0.95 * (len(walls) - 1))))] if walls else 0.0
+        wf_totals, wf_status, ver_counts = _workflow_agg(rs)
+        prompt_sum = sum(float(r.get("prompt_tokens") or 0) for r in rs)
+        cache_read_sum = sum(float(r.get("cache_read_tokens") or 0) for r in rs)
         out.append({
             "model": model, "arm": arm, "n": n, "ok_count": oks,
             "pass_rate": (oks / n) if n else 0.0,
@@ -98,8 +132,36 @@ def summarize_arms(rows: list[dict]) -> list[dict]:
             "wall_s_mean": statistics.mean(walls) if walls else 0.0,
             "wall_s_median": statistics.median(walls) if walls else 0.0,
             "wall_s_p95": p95,
+            "prompt_tokens_mean": _mean_field(rs, "prompt_tokens"),
+            "completion_tokens_mean": _mean_field(rs, "completion_tokens"),
+            "cache_read_tokens_mean": _mean_field(rs, "cache_read_tokens"),
+            "cache_write_tokens_mean": _mean_field(rs, "cache_write_tokens"),
+            "cache_hit_rate": (cache_read_sum / prompt_sum) if prompt_sum > 0 else 0.0,
+            "cost_usd_mean": _mean_field(rs, "estimated_cost_usd"),
+            "workflow_totals": wf_totals,
+            "workflow_status_counts": wf_status,
+            "verification_status_counts": ver_counts,
         })
     return out
+
+
+def compare_visual_gate(summary: list[dict], model: str, base_arm: str = "pr", visual_arm: str = "visual") -> dict:
+    """Report §6.4 gate numbers for one model (caller supplies N>=3 interleaved runs to judge statistically)."""
+    by_arm = {s["arm"]: s for s in summary if s.get("model") == model}
+    base, vis = by_arm.get(base_arm), by_arm.get(visual_arm)
+    if not base or not vis:
+        return {"comparable": False, "reason": f"missing arm rows for {base_arm!r} or {visual_arm!r}"}
+    req_drop = ((base["api_calls_median"] - vis["api_calls_median"]) / base["api_calls_median"]) if base["api_calls_median"] else 0.0
+    tok_drop = ((base["tokens_median"] - vis["tokens_median"]) / base["tokens_median"]) if base["tokens_median"] else 0.0
+    pass_non_regression = vis["ok_count"] >= base["ok_count"] or vis["pass_rate"] >= base["pass_rate"]
+    wall_regression = ((vis["wall_s_mean"] - base["wall_s_mean"]) / base["wall_s_mean"]) if base["wall_s_mean"] else 0.0
+    return {
+        "comparable": True, "model": model, "n_base": base["n"], "n_visual": vis["n"],
+        "pass_non_regression": pass_non_regression,
+        "request_reduction": req_drop, "token_reduction": tok_drop,
+        "wall_time_mean_change": wall_regression,
+        "meets_reduction_gate": (req_drop >= 0.15 or tok_drop >= 0.20),
+    }
 
 
 def main(paths):

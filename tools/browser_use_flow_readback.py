@@ -60,9 +60,10 @@ def _confirm_goals(flow: dict, values: dict) -> list[str]:
         return []
 
     work_fields = {g: list(unobs.get(g) or []) for g in pending}
+    row_cells = set(flow.get("required_cells") or [])
     remaining = Counter(
         v for k, v in values.items()
-        if isinstance(v, str) and k not in pending and "." not in k
+        if isinstance(v, str) and k not in pending and k not in row_cells
     )
     unmatched = []
     for g in pending:

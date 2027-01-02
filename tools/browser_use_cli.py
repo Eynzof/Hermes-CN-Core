@@ -1040,7 +1040,7 @@ _WORKFLOW_DIGEST_TEXT = (
 
 _WORKFLOW_PARAM_PROPERTIES = {
     "goal": {
-        "type": "string",
+        "type": "string", "maxLength": 200,
         "description": "One-line goal of this batch (<=200 chars); used for readback suggestions, not completion proof.",
     },
     "readback": {
@@ -1059,14 +1059,14 @@ _WORKFLOW_PARAM_PROPERTIES = {
         "description": "Set true early only if the user explicitly asked to save; sticky for this task and reserves closeout budget, never authorizes saving.",
     },
     "todo": {
-        "type": "string",
+        "type": "string", "maxLength": 480,
         "description": "Short remaining-work note (<=480 chars; '' clears); not completion evidence.",
     },
     "final_result": {
         "type": "object", "additionalProperties": False, "required": ["status"],
         "properties": {
             "status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
-            "explanation": {"type": "string"},
+            "explanation": {"type": "string", "maxLength": 4000},
         },
         "description": "Final report {status: completed|partial|blocked, explanation?}; allowed only with code=''. Use code='' with readback to record pending required readbacks.",
     },

@@ -73,7 +73,7 @@ _ACTION_PART = r"""
     const text = label(event.target);
     if (text) {
       event.preventDefault(); event.stopImmediatePropagation();
-      window.__hermesBlockedAction = text;
+      window.__hermesBlockedAction = String(text).slice(0, 80);
     }
   };
   document.addEventListener('click', blockEvent, true);
@@ -124,12 +124,13 @@ def wrap_guard_bypass_expr(expr: str) -> str:
 
 def inject_guard_supervisor(task_id: Optional[str], script: str) -> bool:
     """Best-effort host supervisor session injection; preamble also injects on its session."""
-    if not script:
-        return False
     try:
         from tools import browser_supervisor as bsup
         sup = bsup.SUPERVISOR_REGISTRY.get(task_id or "default")
         if sup is None:
+            return False
+        sup._workflow_guard_script = script or None  # picked up by FrameTrackingMixin on new sessions
+        if not script:
             return False
         cap = bsup.SUPERVISOR_REGISTRY.capture(task_id or "default")
         cap.call("Page.addScriptToEvaluateOnNewDocument",

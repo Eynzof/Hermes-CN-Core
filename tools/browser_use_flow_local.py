@@ -5,11 +5,12 @@ Never starts a subprocess or touches the browser.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Optional
 
-from tools.browser_use_flow import write_progress_json
+from tools.browser_use_flow import update_metrics, write_progress_json
 from tools.browser_use_flow_budget import closeout_budget
-from tools.browser_use_flow_io import save_flow
+from tools.browser_use_flow_io import read_json, save_flow
 from tools.browser_use_flow_readback import readback_reminder, required_readback_list
 from tools.browser_use_flow_receipt import (
     build_receipt,
@@ -34,7 +35,7 @@ def _common_local_receipt(flow: dict, *, status: str, goal: Optional[str], runti
         viewport=viewport,
         image=image_receipt_field(frame, coordinate_mode="model" if runtime_visual else "css"),
         screenshot_reused=True,
-        screenshot_unchanged=True if runtime_visual else None,
+        screenshot_unchanged=True if (runtime_visual and frame) else None,
         budget=closeout_budget(limit, used, bool(flow.get("save_requested"))),
         todo=flow.get("todo") or "",
         **reminder,
@@ -49,6 +50,16 @@ def _handoff_public(handoff: dict) -> dict:
     }
 
 
+def _recovery_public(flow_dir: Any, flow: dict) -> Optional[dict]:
+    rec = flow.get("recovery") if isinstance(flow.get("recovery"), dict) else {}
+    if rec.get("state") != "read_only":
+        disk = read_json(Path(flow_dir) / "recovery.json", None)
+        rec = disk if isinstance(disk, dict) else rec
+    if rec.get("state") == "read_only":
+        return {"state": "read_only", "reason": redact_text(rec.get("reason") or "")[:300]}
+    return None
+
+
 def run_local_report(flow_dir: Any, flow: dict, cfg: dict, *,
                      goal: Optional[str], final_result: Optional[dict],
                      session: str, runtime_visual: bool) -> str:
@@ -60,6 +71,10 @@ def run_local_report(flow_dir: Any, flow: dict, cfg: dict, *,
         used += 1
         receipt = _common_local_receipt(flow, status="checkpoint", goal=goal,
                                         runtime_visual=runtime_visual, limit=limit, used=used)
+        rec_pub = _recovery_public(flow_dir, flow)
+        if rec_pub:
+            receipt["recovery"] = rec_pub
+        update_metrics(flow_dir, flow, {"budget_warnings": 1 if receipt.get("budget") else 0}, "checkpoint")
         save_flow(flow_dir, flow)
         write_progress_json(flow_dir, flow)
         outer = {"success": True, "exit_code": 0, "receipt": receipt}
@@ -81,6 +96,10 @@ def run_local_report(flow_dir: Any, flow: dict, cfg: dict, *,
     receipt["final_result"] = fr_obj
     if flow.get("handoff"):
         receipt["handoff"] = _handoff_public(flow["handoff"])
+    rec_pub = _recovery_public(flow_dir, flow)
+    if rec_pub:
+        receipt["recovery"] = rec_pub
+    update_metrics(flow_dir, flow, {"budget_warnings": 1 if receipt.get("budget") else 0}, out_status)
     save_flow(flow_dir, flow)
     write_progress_json(flow_dir, flow)
     outer = {"success": True, "exit_code": 0, "receipt": receipt}
@@ -109,13 +128,11 @@ def _resolved_final_values(flow: dict, final_result: dict, req_missing: list, li
     out_status = fr_status
 
     if flow.get("handoff"):
-        if fr_status == "completed":
-            out_status = "completed"
         return out_status, fr_obj
 
-    if fr_status == "completed" and req_missing and limit > 0 and used >= limit:
-        out_status = "partial"
-        note = f"Unconfirmed required readbacks: {', '.join(req_missing[:32])}."
+    if req_missing and (fr_status == "partial" or (fr_status == "completed" and limit > 0 and used >= limit)):
+        note = f"Unconfirmed required readbacks: {', '.join(redact_text(c) for c in req_missing[:32])}."
         full_ex = f"{note} {explanation}".strip()
+        out_status = "partial"
         fr_obj = {"status": "partial", "explanation": redact_text(full_ex)}
     return out_status, fr_obj

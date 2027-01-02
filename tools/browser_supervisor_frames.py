@@ -50,6 +50,11 @@ class FrameTrackingMixin:
     async def _enable_page_domains(self, session_id: Optional[str], *, timeout: float) -> None:
         """Page.enable + Runtime.enable + nested auto-attach on one session."""
         await self._cdp("Page.enable", session_id=session_id, timeout=timeout)
+        guard_script = getattr(self, "_workflow_guard_script", None)
+        if guard_script:
+            await self._cdp("Page.addScriptToEvaluateOnNewDocument",
+                            {"source": guard_script, "runImmediately": True},
+                            session_id=session_id, timeout=timeout)
         await self._cdp("Runtime.enable", session_id=session_id, timeout=timeout)
         await self._cdp("Target.setAutoAttach", _AUTO_ATTACH_PARAMS, session_id=session_id, timeout=timeout)
 

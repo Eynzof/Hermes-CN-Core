@@ -20,11 +20,14 @@ def host_chromium_exe() -> str | None:
 
     candidates = []
     if sys.platform == "win32":
+        bases = []
         for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
             base = os.environ.get(env_name, "").strip()
-            if not base:
-                continue
-            b = Path(base)
+            if base:
+                bases.append(Path(base))
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files").strip()
+        bases.append(Path(pf).parent / "Program Files (x86)")
+        for b in bases:
             candidates.extend([
                 b / "Google" / "Chrome" / "Application" / "chrome.exe",
                 b / "Chromium" / "Application" / "chrome.exe",
@@ -87,11 +90,20 @@ DEFAULT_PAGE_HTML = """<!doctype html>
 class E2EFixtureState:
     def __init__(self):
         self.records: list[dict] = []
+        self.gets: list[str] = []
         self.lock = threading.Lock()
 
     def add(self, item):
         with self.lock:
             self.records.append(item)
+
+    def add_get(self, path: str) -> None:
+        with self.lock:
+            self.gets.append(path)
+
+    def get_snapshot(self) -> list[str]:
+        with self.lock:
+            return list(self.gets)
 
     def snapshot(self):
         with self.lock:
@@ -112,6 +124,7 @@ def make_handler(state: E2EFixtureState, pages: dict[str, bytes] | None = None):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            state.add_get(path)
             if path in extra_pages:
                 body = extra_pages[path]
             elif path == "/saved":

@@ -9,7 +9,7 @@ Usage:
     #     --user-data-dir="$TMPDIR/bubench-chrome" --no-first-run --disable-gpu about:blank
     BUBENCH_BASE_TREE=... BUBENCH_PR_TREE=... BENCH_CDP_URL=http://127.0.0.1:9333 \
         python3 orchestrate.py [--tasks tasks/hard.json] [--models m1,m2] \
-                               [--arms base,pr,prns] [--reps 3]
+                               [--arms pr,visual] [--reps 3]
 """
 
 import argparse
@@ -25,10 +25,11 @@ PY = sys.executable
 ENV = {**os.environ}
 ENV["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + ENV.get("PATH", "")
 
-parser = argparse.ArgumentParser()
+parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("--tasks", default=os.path.join(ROOT, "tasks", "hard.json"))
 parser.add_argument("--models", default="anthropic/claude-opus-4.8,moonshotai/kimi-k3")
-parser.add_argument("--arms", default="base,pr,prns")
+parser.add_argument("--arms", default="pr,visual",
+                    help="comma-separated arms (pr,prns,visual,classic_explicit; historical base needs BUBENCH_BASE_TREE)")
 parser.add_argument("--reps", type=int, default=3)
 parser.add_argument("--results", default=os.path.join(ROOT, "results", "results.jsonl"))
 parser.add_argument("--run-timeout", type=int, default=1200)
@@ -45,9 +46,10 @@ if os.path.exists(args.results):
     for line in open(args.results, encoding="utf-8"):
         try:
             r = json.loads(line)
-            done.add((r["arm"], r["task"], r["model"], r["rep"]))
-        except Exception:
-            pass
+            if r.get("error") != "no-result":
+                done.add((r["arm"], r["task"], r["model"], r["rep"]))
+        except (ValueError, KeyError, TypeError):
+            continue
 
 
 def reset_browser_state():

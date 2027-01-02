@@ -448,3 +448,152 @@ def test_oneshot_prompt_round_three_diet_is_measured_and_pinned(monkeypatch, tmp
     # discipline block adds 673 chars of contract-first/no-self-confirming-test rules (2,946 total).
     assert ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE in full
     assert len(full) <= 3_000, f"one-shot coding prompt is {len(full)} chars:\n{full}"
+
+
+def test_oneshot_model_gated_guidance_is_compact_for_deepseek_and_gpt(monkeypatch, tmp_path):
+    """DeepSeek/GPT models match BOTH tool-use enforcement and execution-discipline gates;
+    one-shot runs must receive the compact one-shot variants while interactive keeps the full XML."""
+    from agent import prompt_builder as pb
+    from agent import system_prompt as sp
+    from agent.oneshot_footprint import (
+        ONESHOT_EXECUTION_GUIDANCE, ONESHOT_TOOL_USE_ENFORCEMENT_GUIDANCE,
+    )
+
+    workspace = _code_workspace(tmp_path)
+    monkeypatch.setattr(sp, "resolve_context_cwd", lambda: workspace)
+    monkeypatch.setattr(sp, "_agent_skills_dir", lambda _agent: tmp_path / "empty_skills")
+
+    for model in ("deepseek-v4.1-flash", "gpt-5.4"):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        agent_one = _prompt_agent(
+            platform="cli", model=model, provider="custom", _environment_probe=False,
+            _tool_use_enforcement="auto", _execution_guidance="auto",
+            valid_tool_names=["terminal", "read_file", "write_file", "patch", "search_files"],
+        )
+        full_one = "\n\n".join(p for p in sp.build_system_prompt_parts(agent_one).values() if p)
+        assert ONESHOT_TOOL_USE_ENFORCEMENT_GUIDANCE in full_one
+        assert ONESHOT_EXECUTION_GUIDANCE in full_one
+        assert "<external_state_verification>" not in full_one
+        assert pb.TOOL_USE_ENFORCEMENT_GUIDANCE not in full_one
+        assert len(full_one) <= 3_400, f"one-shot {model} prompt bloated to {len(full_one)} chars"
+
+        monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+        agent_ctl = _prompt_agent(
+            platform="cli", model=model, provider="custom", _environment_probe=False,
+            _tool_use_enforcement="auto", _execution_guidance="auto",
+            valid_tool_names=["terminal", "read_file", "write_file", "patch", "search_files"],
+        )
+        full_ctl = "\n\n".join(p for p in sp.build_system_prompt_parts(agent_ctl).values() if p)
+        assert pb.TOOL_USE_ENFORCEMENT_GUIDANCE in full_ctl
+        assert "<external_state_verification>" in full_ctl
+
+
+def test_oneshot_tool_schemas_compacts_builtin_coding_tools_preserving_contract():
+    """oneshot_tool_schemas trims verbose descriptions on built-in tools without dropping any
+    parameter keys, types, enums, or required fields."""
+    import json
+    from agent.oneshot_footprint import oneshot_tool_schemas
+    from tools.file_tools import PATCH_SCHEMA, READ_FILE_SCHEMA, SEARCH_FILES_SCHEMA, WRITE_FILE_SCHEMA
+    from tools.process_registry import PROCESS_SCHEMA
+    from tools.terminal_tool import _build_dynamic_terminal_description
+    from tools.terminal_tool_schema import TERMINAL_SCHEMA
+    from tools.todo_tool import TODO_SCHEMA
+    from tools.web_tools import WEB_EXTRACT_SCHEMA, WEB_SEARCH_SCHEMA
+
+    dyn_term = {**TERMINAL_SCHEMA, **_build_dynamic_terminal_description()}
+    raw = [
+        {"type": "function", "function": sc}
+        for sc in (
+            PROCESS_SCHEMA, dyn_term, TODO_SCHEMA, SEARCH_FILES_SCHEMA,
+            READ_FILE_SCHEMA, PATCH_SCHEMA, WRITE_FILE_SCHEMA,
+            WEB_EXTRACT_SCHEMA, WEB_SEARCH_SCHEMA,
+        )
+    ]
+    slim = oneshot_tool_schemas(raw)
+    assert len(slim) == len(raw)
+    raw_len = len(json.dumps(raw, ensure_ascii=False))
+    slim_len = len(json.dumps(slim, ensure_ascii=False))
+    assert slim_len < 8_000, f"slim 9-tool schema budget exceeded: {slim_len} chars"
+    assert raw_len - slim_len >= 6_000
+
+    for orig, out in zip(raw, slim):
+        ofn, sfn = orig["function"], out["function"]
+        name = ofn["name"]
+        assert sfn["name"] == name
+        assert sfn["parameters"].get("required") == ofn["parameters"].get("required")
+        if name != "terminal":
+            assert set(sfn["parameters"]["properties"]) == set(ofn["parameters"]["properties"])
+            for k, orig_prop in ofn["parameters"]["properties"].items():
+                slim_prop = sfn["parameters"]["properties"][k]
+                assert slim_prop.get("type") == orig_prop.get("type")
+                if "enum" in orig_prop:
+                    assert slim_prop.get("enum") == orig_prop["enum"]
+
+
+def test_oneshot_wire_reasoning_compaction_is_deterministic_and_scoped(monkeypatch):
+    """Oversized plain-text reasoning_content is compacted deterministically on the wire in
+    one-shot runs (zero prefix rewrites, preserving source_msg and interactive/signed paths)."""
+    from types import SimpleNamespace
+    from agent.agent_runtime_helpers import copy_reasoning_content_for_api
+    from agent.message_sanitization import ReasoningReplayRoute
+    from agent.oneshot_footprint import (
+        ONESHOT_REPLAY_REASONING_TRIGGER_CHARS, compact_oneshot_reasoning,
+    )
+    from agent.message_metadata import REQUEST_REASONING_TOKENS
+
+    short = "Short plan before calling read_file."
+    assert compact_oneshot_reasoning(short) == short
+
+    big = (
+        "Start plan: inspect parser and tests carefully.\n"
+        + ("intermediate brainstorming line that repeats details\n" * 120)
+        + "Final decision: edit parser.py line 42 to clear buffer before appending."
+    )
+    assert len(big) > ONESHOT_REPLAY_REASONING_TRIGGER_CHARS
+    compacted_1 = compact_oneshot_reasoning(big)
+    compacted_2 = compact_oneshot_reasoning(big)
+    assert compacted_1 == compacted_2
+    assert len(compacted_1) < 1_400
+    assert "Start plan:" in compacted_1
+    assert "Final decision: edit parser.py line 42" in compacted_1
+    assert "[...reasoning compacted...]" in compacted_1
+
+    route = ReasoningReplayRoute(pad=True, carriers=frozenset({"reasoning_content"}))
+    src = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": big,
+        REQUEST_REASONING_TOKENS: 2_000,
+    }
+
+    # One-shot session: compacted on wire copy, original dict untouched.
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    agent_one = SimpleNamespace(_reasoning_replay_route=lambda: route)
+    api_one = {"role": "assistant", "content": "", REQUEST_REASONING_TOKENS: 2_000}
+    copy_reasoning_content_for_api(agent_one, src, api_one)
+    assert api_one["reasoning_content"] == compacted_1
+    assert src["reasoning_content"] == big
+    assert api_one[REQUEST_REASONING_TOKENS] < 500
+
+    # Interactive session: verbatim replay preserved.
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    agent_ctl = SimpleNamespace(_reasoning_replay_route=lambda: route)
+    api_ctl = {"role": "assistant", "content": ""}
+    copy_reasoning_content_for_api(agent_ctl, src, api_ctl)
+    assert api_ctl["reasoning_content"] == big
+
+    # Signed/encrypted reasoning_details: never compacted even in one-shot.
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    route_rd = ReasoningReplayRoute(
+        pad=False, carriers=frozenset({"reasoning_content", "reasoning_details"}),
+    )
+    agent_rd = SimpleNamespace(_reasoning_replay_route=lambda: route_rd)
+    src_rd = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": big,
+        "reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}],
+    }
+    api_rd = {"role": "assistant", "content": ""}
+    copy_reasoning_content_for_api(agent_rd, src_rd, api_rd)
+    assert api_rd["reasoning_content"] == big

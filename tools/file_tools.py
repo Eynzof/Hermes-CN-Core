@@ -810,14 +810,19 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
             or _check_approval_required_write(paths, task_id))
 
 
-def _edit_warnings(paths: list[str], path_to_resolved: dict, task_id: str) -> list[str]:
+def _edit_warnings(
+    paths: list[str], path_to_resolved: dict, task_id: str, *, allow_partial: bool = False,
+) -> list[str]:
     """One pre-edit warning per path, in priority order: cross-agent registry
     (names the sibling subagent) > per-task staleness > workspace divergence
     (relative path resolving outside the terminal's cwd — the worktree-cwd bug)."""
     warnings: list[str] = []
     for p in paths:
         r = path_to_resolved.get(p)
-        w = (file_state.check_stale(task_id, r) if r else None) or _check_file_staleness(p, task_id)
+        w = (
+            (file_state.check_stale(task_id, r, allow_partial=allow_partial) if r else None)
+            or _check_file_staleness(p, task_id)
+        )
         if not w and r:
             w = _path_resolution_warning(p, Path(r), task_id)
         if w:
@@ -1062,7 +1067,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
-            stale_warnings = _edit_warnings(_paths_to_check, _path_to_resolved, task_id)
+            stale_warnings = _edit_warnings(_paths_to_check, _path_to_resolved, task_id, allow_partial=True)
             file_ops = _get_file_ops(task_id)
             # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
             # every baseline check it stats the host path, so a sandbox path carries nothing.

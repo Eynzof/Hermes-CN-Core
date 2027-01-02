@@ -127,9 +127,11 @@ class FileStateRegistry:
             _evict_oldest(self._last_writer, _MAX_GLOBAL_WRITERS)
             self._stamp(task_id, resolved, mtime, now, False)
 
-    def check_stale(self, task_id: str, resolved: str) -> Optional[str]:
+    def check_stale(self, task_id: str, resolved: str, *, allow_partial: bool = False) -> Optional[str]:
         """Model-facing warning if this write would be stale, else ``None``. Severity
-        order: sibling wrote after our read > mtime drift / partial read > never read."""
+        order: sibling wrote after our read > mtime drift / partial read > never read.
+        Pass ``allow_partial=True`` for targeted edits (``patch``) where a paginated
+        read of the target region is expected and safe."""
         if _disabled():
             return None
         with self._state_lock:
@@ -166,7 +168,7 @@ class FileStateRegistry:
                     f"{resolved} was modified since you last read it "
                     "on disk (external edit or unrecorded writer). "
                     "Re-read the file before writing.")
-            if partial:
+            if partial and not allow_partial:
                 return (
                     f"{resolved} was last read with offset/limit pagination "
                     "(partial view). Read the remaining pages, or use patch, "
@@ -236,8 +238,8 @@ def note_write(task_id: str, resolved_or_path: str | Path) -> None:
     _registry.note_write(task_id, str(resolved_or_path))
 
 
-def check_stale(task_id: str, resolved_or_path: str | Path) -> Optional[str]:
-    return _registry.check_stale(task_id, str(resolved_or_path))
+def check_stale(task_id: str, resolved_or_path: str | Path, *, allow_partial: bool = False) -> Optional[str]:
+    return _registry.check_stale(task_id, str(resolved_or_path), allow_partial=allow_partial)
 
 
 def lock_path(resolved_or_path: str | Path):

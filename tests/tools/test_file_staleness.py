@@ -348,6 +348,24 @@ class TestPatchStaleness(unittest.TestCase):
         ))
         self.assertNotIn("_warning", result)
 
+    @patch("tools.file_tools._get_file_ops")
+    def test_patch_no_warning_after_paginated_read(self, mock_ops):
+        """Targeted patch after a paginated read_file(offset/limit) should not emit a
+        misleading 'partial view ... or use patch, before overwriting it' warning."""
+        fake_ops = _make_fake_ops("2| original line\n", 200)
+        fake_ops.read_file.return_value = _FakeReadResult(
+            content="2| original line\n", total_lines=200, file_size=4000,
+        )
+        mock_ops.return_value = fake_ops
+        read_file_tool(self._tmpfile, offset=2, limit=20, task_id="p3")
+
+        result = orjson.loads(patch_tool(
+            mode="replace", path=self._tmpfile,
+            old_string="original", new_string="patched",
+            task_id="p3",
+        ))
+        self.assertNotIn("_warning", result)
+
 
 # ---------------------------------------------------------------------------
 # Unit test for the helper

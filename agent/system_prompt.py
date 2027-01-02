@@ -654,7 +654,8 @@ def _guidance_parts(agent: Any) -> list[str]:
     # A one-shot run pays for the prompt once and ends: it gets the compact forms of the two
     # universal blocks (same rules, no examples) — the interactive prompt keeps the long ones.
     from agent.oneshot_footprint import (
-        ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE, ONESHOT_TASK_COMPLETION_GUIDANCE,
+        ONESHOT_EXECUTION_GUIDANCE, ONESHOT_PARALLEL_TOOL_CALL_GUIDANCE,
+        ONESHOT_TASK_COMPLETION_GUIDANCE, ONESHOT_TOOL_USE_ENFORCEMENT_GUIDANCE,
         ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE, agent_is_oneshot,
     )
     _oneshot = agent_is_oneshot(agent)
@@ -680,12 +681,15 @@ def _guidance_parts(agent: Any) -> list[str]:
     # model-name substrings.  Execution guidance is an independent gate so
     # DeepSeek/Kimi/Qwen-class models get it even with enforcement off.
     if _model_gate(agent._tool_use_enforcement, agent.model, TOOL_USE_ENFORCEMENT_MODELS):
-        parts.append(TOOL_USE_ENFORCEMENT_GUIDANCE)
+        parts.append(ONESHOT_TOOL_USE_ENFORCEMENT_GUIDANCE if _oneshot else TOOL_USE_ENFORCEMENT_GUIDANCE)
         if any(g in (agent.model or "").lower() for g in ("gemini", "gemma")):
             parts.append(GOOGLE_MODEL_OPERATIONAL_GUIDANCE)
     if _model_gate(getattr(agent, "_execution_guidance", "auto"), agent.model, EXECUTION_GUIDANCE_MODELS):
-        from agent.prompt_builder import execution_guidance_text
-        parts.append(execution_guidance_text(reachable_tool_names(agent)))
+        if _oneshot:
+            parts.append(ONESHOT_EXECUTION_GUIDANCE)
+        else:
+            from agent.prompt_builder import execution_guidance_text
+            parts.append(execution_guidance_text(reachable_tool_names(agent)))
     return parts
 
 

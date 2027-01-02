@@ -143,7 +143,7 @@ ONESHOT_CODING_GUIDANCE = (
     "Coding agent in this repository; work through tools, never chat.\n"
     "\n"
     "Converge on the requirement: locate with search_files, read the hits you need (read_file "
-    "offset/limit), edit with patch (write_file for a new file), run the narrowest test.\n"
+    "offset/limit), edit with patch (write_file for new files; read existing stubs first), run the narrowest test.\n"
     "\n"
     # hermes_defection.md H-1: the same instance is reused across calls by the hidden tests, so a
     # method that appends to a self.* buffer must start from a clean one — generalising the T11
@@ -154,6 +154,61 @@ ONESHOT_CODING_GUIDANCE = (
     "terminal(workdir=...) over cd; no commit/push unless asked; never print secrets; cite path:line; prefer "
     "stdlib parsers."
 )
+
+# Compact one-shot counterparts for the model-gated enforcement & execution-discipline blocks.
+# Real DeepSeek/GPT/Qwen/Gemini runs matched BOTH gates and paid ~4.7K chars of interactive XML
+# rules duplicating ONESHOT_TASK_COMPLETION_GUIDANCE / ONESHOT_VERIFICATION_DISCIPLINE_GUIDANCE.
+ONESHOT_TOOL_USE_ENFORCEMENT_GUIDANCE = (
+    "# Tool-use enforcement\n"
+    "Call tools directly — never describe actions instead of executing them or claim outputs "
+    "you did not observe in this session."
+)
+
+ONESHOT_EXECUTION_GUIDANCE = (
+    "# Execution discipline\n"
+    "Act autonomously without asking clarifying questions; read files/state before acting, "
+    "verify final state with real tool output (and re-check counts/totals when responses report "
+    "them), preserve required identifiers/URLs/codes verbatim, and surface real blockers or "
+    "missing context instead of guessing."
+)
+
+# Append-only wire compaction for oversized plain-text reasoning_content in one-shot runs.
+# Deterministic per message (applied identically from the first replay onward -> zero prefix
+# rewrites, keeping KV cache intact) while preventing 10K-120K brainstorming traces from being
+# replayed verbatim across 10-25 subsequent turns.
+ONESHOT_REPLAY_REASONING_TRIGGER_CHARS = 2_400
+ONESHOT_REPLAY_REASONING_HEAD_CHARS = 300
+ONESHOT_REPLAY_REASONING_TAIL_CHARS = 900
+_ONESHOT_REASONING_COMPACT_MARKER = "\n[...reasoning compacted...]\n"
+
+
+def compact_oneshot_reasoning(
+    text: str,
+    *,
+    trigger_chars: int = ONESHOT_REPLAY_REASONING_TRIGGER_CHARS,
+    head_chars: int = ONESHOT_REPLAY_REASONING_HEAD_CHARS,
+    tail_chars: int = ONESHOT_REPLAY_REASONING_TAIL_CHARS,
+) -> str:
+    """Deterministically compact oversized plain-text reasoning for one-shot wire replay.
+
+    Keeps the opening plan (head) and closing decisions right before tool calls (tail).
+    Pure function of *text*, so applying it on every replay keeps the prompt prefix byte-stable.
+    """
+    if not isinstance(text, str) or len(text) <= trigger_chars:
+        return text
+    if head_chars + tail_chars + len(_ONESHOT_REASONING_COMPACT_MARKER) >= len(text):
+        return text
+    head = text[:head_chars]
+    cut_h = max(head.rfind("\n"), head.rfind(" "))
+    if cut_h >= head_chars // 2:
+        head = head[:cut_h]
+    tail = text[-tail_chars:]
+    cut_t = tail.find("\n")
+    if cut_t < 0 or cut_t > tail_chars // 3:
+        cut_t = tail.find(" ")
+    if 0 <= cut_t <= tail_chars // 3:
+        tail = tail[cut_t + 1:]
+    return f"{head.rstrip()}{_ONESHOT_REASONING_COMPACT_MARKER}{tail.lstrip()}"
 
 # Short shell rules for the one-shot runtime block. Same facts as the long Windows hints in
 # agent/prompt_builder.py — keep them in sync when either changes.
@@ -195,13 +250,156 @@ def joined_delegate_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, 
     ]
 
 
+_ONESHOT_TOOL_COMPACT_SPECS: dict[str, tuple[str, dict[str, str]]] = {
+    "terminal": (
+        "Run a shell command (clean env; pass env vars inline; prefer workdir= over cd). "
+        "Use read_file/search_files/patch/write_file instead of cat/grep/find/sed/heredoc. "
+        "Output auto-truncates; prefer quiet flags (pytest -q, mvn.cmd -B -q). "
+        "Foreground returns when done; background=true outlives the call.",
+        {
+            "command": "Command to run.",
+            "shell": "Shell: auto (default), bash, or pwsh.",
+            "workdir": "Working directory (preferred over cd).",
+            "timeout": "Timeout in seconds (default 180).",
+            "background": "Run in background and return session_id for process_manage.",
+        },
+    ),
+    "process_manage": (
+        "Manage background terminal sessions. list: active sessions; poll: recent output/status; "
+        "log: full log (offset/limit); wait: block until done/timeout/pattern; kill: terminate; "
+        "write: raw stdin (no newline); submit: write + Enter (use for commands/REPLs); close: EOF; "
+        "handoff: release session.",
+        {
+            "action": "Action to perform.",
+            "session_id": "Session ID or unique prefix (required except list).",
+            "data": "Text for write/submit.",
+            "timeout": "Wait timeout in seconds.",
+            "pattern": "Regex to wait for (wait action).",
+            "inactivity_timeout": "Fail wait if silent for N seconds.",
+            "block": "Wait until process exits (wait action).",
+            "output_path": "Save wait output to file path.",
+            "offset": "Start line offset (log action).",
+            "acknowledge": "Skip completion notification.",
+            "limit": "Max log lines.",
+        },
+    ),
+    "read_file": (
+        "Read a text file with 'N| ' 1-indexed line prefixes (omit prefixes in patch old_string). "
+        "Use offset/limit to page large files; read before write_file on existing files.",
+        {
+            "path": "File path.",
+            "offset": "1-indexed start line (default 1).",
+            "limit": "Max lines to read (default 500).",
+        },
+    ),
+    "write_file": (
+        "Create or completely overwrite a file (auto-creates parent dirs). "
+        "Use patch for targeted edits; read existing files before overwriting.",
+        {
+            "path": "File path.",
+            "content": "Full file content.",
+        },
+    ),
+    "patch": (
+        "Targeted find-and-replace edit. Copy exact old_string from read_file without 'N| ' prefixes "
+        "(must be unique unless replace_all=true; include surrounding context lines). "
+        "Fuzzy-recovers minor whitespace drift and auto-runs syntax checks.",
+        {
+            "path": "File path to edit.",
+            "old_string": "Exact text to replace (unique unless replace_all=true).",
+            "new_string": "Replacement text (must differ; '' deletes).",
+            "replace_all": "Replace all occurrences (default false).",
+        },
+    ),
+    "search_files": (
+        "Ripgrep-backed content search (target='content') or file finder (target='files').",
+        {
+            "pattern": "Regex for content search, or glob for target='files'.",
+            "target": "'content' (default) or 'files'.",
+            "path": "Directory or file to search (default '.').",
+            "file_glob": "Filename glob filter, e.g. '*.py'.",
+            "limit": "Max results (default 50).",
+            "offset": "Pagination offset.",
+            "order": "Sort order (path/mtime).",
+            "output_mode": "content, files_only, or count.",
+            "context": "Context lines around matches.",
+        },
+    ),
+    "todo_list": (
+        "Track multi-step task progress. Omit todos to read; provide todos to replace/merge.",
+        {
+            "todos": "List of {id, content, status (pending|in_progress|completed|cancelled)} items.",
+            "merge": "Merge by id instead of replacing (default false).",
+            "auto_fix": "Auto-complete extra in_progress items (default true).",
+        },
+    ),
+    "web_search": (
+        "Search the web and return titles, URLs, and snippets.",
+        {
+            "query": "Search query.",
+            "limit": "Max results (default 5).",
+        },
+    ),
+    "web_extract": (
+        "Fetch and extract readable text from one or more URLs.",
+        {
+            "urls": "List of URLs to fetch.",
+            "char_limit": "Max characters per page.",
+        },
+    ),
+}
+
+
+def _oneshot_compact_tool_function(function: dict[str, Any]) -> dict[str, Any]:
+    """Slim a built-in tool schema for one-shot runs while keeping all parameter keys/types/enums intact."""
+    name = function.get("name")
+    spec = _ONESHOT_TOOL_COMPACT_SPECS.get(name) if isinstance(name, str) else None
+    if spec is None:
+        return function
+    compact_desc, prop_descs = spec
+    params = function.get("parameters")
+    if not isinstance(params, dict):
+        return {**function, "description": compact_desc}
+    props = params.get("properties")
+    if not isinstance(props, dict):
+        return {**function, "description": compact_desc}
+    new_props: dict[str, Any] = {}
+    for key, schema in props.items():
+        if isinstance(schema, dict) and key in prop_descs:
+            slim = {**schema, "description": prop_descs[key]}
+            # todo_list's nested items schema carries verbose interactive descriptions; compact them in-place.
+            if name == "todo_list" and key == "todos" and isinstance(slim.get("items"), dict):
+                item_props = slim["items"].get("properties")
+                if isinstance(item_props, dict):
+                    compact_items = {
+                        ik: ({k: v for k, v in iv.items() if k != "description"} if isinstance(iv, dict) else iv)
+                        for ik, iv in item_props.items()
+                    }
+                    slim["items"] = {**slim["items"], "properties": compact_items}
+            new_props[key] = slim
+        else:
+            new_props[key] = schema
+    # Preserve V4A patch description additions when OpenAI-family mains layer `mode`/`patch` onto patch.
+    final_desc = compact_desc
+    if name == "patch" and "patch" in new_props:
+        final_desc = compact_desc + " Also accepts mode='patch' with a V4A unified patch."
+    return {**function, "description": final_desc, "parameters": {**params, "properties": new_props}}
+
+
 def oneshot_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """*tools* as a one-shot session carries them: joined ``delegate_task`` plus the slim
-    ``terminal`` schema (core coding params only — daemon/PTY params stay accepted via compat_args)."""
+    """*tools* as a one-shot session carries them: joined ``delegate_task``, the slim
+    ``terminal`` schema (core coding params only — daemon/PTY params stay accepted via compat_args),
+    and concise one-shot descriptions for built-in coding tools (interactive schemas stay untouched)."""
     from tools.terminal_tool import oneshot_terminal_function
     tools = joined_delegate_tool_schemas(tools)
-    return [
-        {**tool, "function": oneshot_terminal_function(tool["function"])}
-        if (tool.get("function") or {}).get("name") == "terminal" else tool
-        for tool in tools
-    ]
+    out: list[dict[str, Any]] = []
+    for tool in tools:
+        fn = tool.get("function")
+        if not isinstance(fn, dict):
+            out.append(tool)
+            continue
+        if fn.get("name") == "terminal":
+            fn = oneshot_terminal_function(fn)
+        fn = _oneshot_compact_tool_function(fn)
+        out.append({**tool, "function": fn})
+    return out

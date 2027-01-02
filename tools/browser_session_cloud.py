@@ -101,7 +101,22 @@ def chromium_args() -> list[str]:
         if isinstance(value, str):
             value = [part for part in value.replace("\n", ",").split(",")]
         return [str(v).strip() for v in (value or []) if str(v).strip()]
-    return browser_cfg("chromium_args", [], parse)
+    args = browser_cfg("chromium_args", [], parse)
+    return _with_visual_window_size(args, browser_cfg("workflow", {}, lambda v: v if isinstance(v, dict) else {}))
+
+
+def _with_visual_window_size(args: list[str], workflow: dict) -> list[str]:
+    """Append --window-size only for visual workflow mode (classic argv byte-identical)."""
+    if str(workflow.get("mode") or "classic") != "visual":
+        return args
+    vp = workflow.get("viewport") if isinstance(workflow.get("viewport"), dict) else {}
+    try:
+        w, h = int(vp.get("width") or 0), int(vp.get("height") or 0)
+    except (TypeError, ValueError):
+        return args
+    if w <= 0 or h <= 0 or any(str(a).startswith("--window-size") for a in args):
+        return args
+    return [*args, f"--window-size={w},{h}"]
 
 
 def executable_path() -> str:

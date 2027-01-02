@@ -163,8 +163,11 @@ def assemble_api_request(
     # place; persisted history is untouched.
     from agent.context_compressor import evict_stale_outbound_tool_images
     from agent.image_eviction_policy import outbound_retired_image_ids
+    from agent.browser_history import apply_browser_history_for_agent
 
-    evict_stale_outbound_tool_images(api_messages, outbound_retired_image_ids(agent))
+    retired_ids = outbound_retired_image_ids(agent)
+    evict_stale_outbound_tool_images(api_messages, retired_ids)
+    apply_browser_history_for_agent(agent, api_messages, retired_ids)
 
     # One-time repeated-heal notice goes out via the status/warning callback, NEVER
     # appended to messages: the cached prompt prefix stays byte-identical.

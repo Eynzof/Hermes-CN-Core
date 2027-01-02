@@ -6,6 +6,7 @@ import os
 from urllib.parse import urlparse
 
 from hermes_cli.browser_connect import DEFAULT_BROWSER_CDP_URL
+from hermes_cli.cli_browser_commands import parse_browser_action_options
 from hermes_cli.cli_commands_session_tools import _say_block, _t
 
 
@@ -35,12 +36,27 @@ def gateway_browser(cli, connection, word: str, rest: str) -> None:
             return
         params["url"] = normalized[0]
         print(f"   {_t('browser.checking', url=params['url'])}")
+    if word in {"resume", "reconcile", "rearm"}:
+        opts = parse_browser_action_options(rest)
+        for k in ("task_id", "session"):
+            if opts.get(k):
+                params[k] = opts[k]
+        if word == "reconcile" and opts.get("work_id"):
+            params["work_id"] = opts["work_id"]
+        if opts.get("all_matching"):
+            params["all_matching"] = True
+        if word == "rearm" and opts.get("url"):
+            params["url"] = opts["url"]
     try:
         result = connection.call("browser.manage", **params) or {}
     except GatewayClientError as exc:
         return _say_block(f"   ⚠ {exc}")
     for message in result.get("messages") or ():
         print(f"   {message}")
+    if word in {"resume", "reconcile", "rearm"}:
+        # Recovery verbs mutate gateway-host flow/guard state and report via messages;
+        # never fall through to the status text block.
+        return
     if word == "disconnect":
         return _say_block(_t("browser.disconnected"), f"   {_t('browser.reverted')}")
     if word == "connect":

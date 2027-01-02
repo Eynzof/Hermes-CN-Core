@@ -544,6 +544,9 @@ class BrowserAction(WireEnum):
     status = "status"
     connect = "connect"
     disconnect = "disconnect"
+    resume = "resume"
+    reconcile = "reconcile"
+    rearm = "rearm"
 
 
 class BrowserManageParams(Params):
@@ -551,6 +554,10 @@ class BrowserManageParams(Params):
     url: str | None = None
     session_id: str | None = None
     profile: str | None = None
+    task_id: str | None = None
+    session: str | None = None
+    work_id: str | None = None
+    all_matching: bool | None = None
 
 
 class BrowserManageResult(Result):
@@ -560,4 +567,7 @@ class BrowserManageResult(Result):
 
 
 method("browser.manage", params=BrowserManageParams, result=BrowserManageResult,
-       doc="Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect.")
+       doc=("Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. "
+            "Host-only browser workflow recovery verbs ``resume`` (handoff freeze), ``reconcile`` "
+            "(recovery read-only freeze, optional ``work_id`` upload clear), and ``rearm`` (connection "
+            "guard latch) never run inside model tool dispatch."))

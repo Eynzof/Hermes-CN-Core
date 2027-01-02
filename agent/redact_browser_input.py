@@ -18,8 +18,8 @@ import ast
 import re
 
 # helper -> position of its typed value when passed positionally
-_TYPING_CALLS = {"fill_input": 1, "type_text": 0}
-_TYPING_CALL_RE = re.compile(r"\b(?:fill_input|type_text)\s*\(|insertText")
+_TYPING_CALLS = {"fill_input": 1, "type_text": 0, "clear_and_type": 2}
+_TYPING_CALL_RE = re.compile(r"\b(?:fill_input|type_text|clear_and_type|fill_texts)\s*\(|insertText")
 _MASK = "'***'"
 # el.value = "value" (JS), the generic way a snippet sets an input; never a == / === comparison
 _VALUE_ASSIGN = re.compile(r"\.value\s*=(?!=)\s*")
@@ -158,6 +158,7 @@ class _TypedValues(ast.NodeVisitor):
         self.out: list[tuple[int, int, str]] = []
         self._followed: set[str] = set()
         self._dict_followed: set[str] = set()  # params = {**params} rebinds a name to itself
+        self._fields_followed: set[str] = set()
 
     def _strings(self, expr: ast.AST) -> None:
         """Mask each string constant in *expr* (an f-string whole); a name has its bound values masked."""
@@ -182,9 +183,43 @@ class _TypedValues(ast.NodeVisitor):
             for bound in self.bindings.get(expr.id, ()):
                 self._dict_text(bound)
 
+    def _fields_text(self, expr: ast.AST) -> None:
+        """Mask text positions (index 2 or dict 'text') of a fill_texts field list, by literal or name."""
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            for item in expr.elts:
+                if isinstance(item, (ast.List, ast.Tuple)):
+                    self._strings(item.elts[2] if len(item.elts) >= 3 else item)
+                elif isinstance(item, ast.Dict):
+                    self._dict_text(item)
+                else:
+                    self._strings(item)
+            return
+        if isinstance(expr, ast.Name):
+            bound_list = self.bindings.get(expr.id, ())
+            if bound_list and expr.id not in self._fields_followed:
+                self._fields_followed.add(expr.id)
+                for bound in bound_list:
+                    self._fields_text(bound)
+                return
+        self._strings(expr)
+
+    def _visit_fill_texts(self, node: ast.Call) -> None:
+        for i, arg in enumerate(node.args):
+            if i == 0 or isinstance(arg, ast.Starred):
+                self._fields_text(arg)
+        for kw in node.keywords:
+            if kw.arg == "fields":
+                self._fields_text(kw.value)
+            elif kw.arg is None:
+                self._strings(kw.value)
+
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name == "fill_texts":
+            self._visit_fill_texts(node)
+            self.generic_visit(node)
+            return
         if name in _TYPING_CALLS:
             pos = _TYPING_CALLS[name]
             for i, arg in enumerate(node.args):

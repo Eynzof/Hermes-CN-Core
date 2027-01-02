@@ -260,7 +260,7 @@
     },
     {
       "name": "browser.manage",
-      "summary": "Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect.",
+      "summary": "Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. Host-only browser workflow recovery verbs ``resume`` (handoff freeze), ``reconcile`` (recovery read-only freeze, optional ``work_id`` upload clear), and ``rearm`` (connection guard latch) never run inside model tool dispatch.",
       "params": [
         {
           "name": "params",
@@ -7616,7 +7616,10 @@
         "enum": [
           "status",
           "connect",
-          "disconnect"
+          "disconnect",
+          "resume",
+          "reconcile",
+          "rearm"
         ],
         "title": "BrowserAction",
         "type": "string"
@@ -7663,6 +7666,54 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Task Id"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Work Id"
+          },
+          "all_matching": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "All Matching"
           }
         },
         "title": "BrowserManageParams",

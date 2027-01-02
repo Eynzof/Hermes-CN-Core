@@ -650,6 +650,29 @@ browser:
   # the terminal reaches); set false to refuse private URLs instead.
   # auto_local_for_private_urls: true
 
+  # Optional visual batch workflow for browser_exec (default: classic = legacy schema
+  # and behavior byte-identical). All workflow.* options below take effect ONLY when
+  # mode is set to "visual" (opt-in). There are no HERMES_* env switches for these.
+  # workflow:
+  #   mode: classic              # classic | visual
+  #   viewport: {width: 1280, height: 720}  # width/height 0 disables CDP viewport pinning
+  #   device_scale_factor: 1
+  #   image_edge: 1024           # model image longest edge (0 = original pixels)
+  #   frame_seconds: 180         # max age of a reusable main frame for idle batches
+  #   attach_unchanged_image: false  # omit duplicate pixels when screenshot_unchanged
+  #   history_images: 3          # target retained browser frames at eviction boundaries
+  #   history_window_mode: eviction_aligned  # eviction_aligned (cache-safe) | rolling_window
+  #   batch_timeout_s: 120       # internal batch deadline inside timeout_s
+  #   max_requests: 0            # browser batch budget (0 = disabled)
+  #   require_final_result: false  # add non-blocking hint to report final_result
+  #   upload_allowed_roots: []   # extra host roots allowed for page.upload
+  #   max_upload_mb: 100
+  #   upload_ledger: false       # host allowlist + work_id upload ledger (visual only)
+  #   connection_guard: false    # new-connection admission latch only (visual only)
+  #   guard:
+  #     forbidden_labels: []     # e.g. ["提交", "删除"] exact trimmed button labels
+  #     preserve_prefilled: false
+
 # =============================================================================
 # Exploration Budget (converge from search/read to edit-and-test)
 # =============================================================================

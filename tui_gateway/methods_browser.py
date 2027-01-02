@@ -92,7 +92,7 @@ def _reap_profile_browsers() -> None:
     cleanup_profile_browsers(hermes_home_key())
 
 
-def _browser_connect(rid, params: dict) -> dict:
+def _browser_connect_impl(rid, params: dict) -> dict:
     import platform
     from hermes_cli.browser_connect import DEFAULT_BROWSER_CDP_URL
     from tools.browser_session_cdp import set_live_cdp_override
@@ -168,6 +168,78 @@ def _browser_disconnect(rid) -> dict:
     set_live_cdp_override(None)
     reap()
     return _ok(rid, {"connected": False})
+
+
+def _connect_resp_failed(resp: dict) -> bool:
+    if resp.get("error"):
+        return True
+    res = resp.get("result")
+    return isinstance(res, dict) and res.get("connected") is False
+
+
+def _connect_resp_error(resp: dict) -> str:
+    err = resp.get("error")
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])
+    res = resp.get("result")
+    if isinstance(res, dict) and res.get("messages"):
+        return "; ".join(str(m) for m in res["messages"][:3])
+    return "browser connection attempt failed"
+
+
+def _browser_connect(rid, params: dict) -> dict:
+    """Connection guard wraps only new connect attempts when opted in (default off -> direct)."""
+    from tools.browser_use_connection_guard import (
+        ConnectionGuardRefused, connection_attempt, connection_guard_enabled)
+    from hermes_cli.browser_connect import DEFAULT_BROWSER_CDP_URL
+
+    if not connection_guard_enabled():
+        return _browser_connect_impl(rid, params)
+    url = str(params.get("url") or DEFAULT_BROWSER_CDP_URL)
+    try:
+        with connection_attempt(url) as att:
+            resp = _browser_connect_impl(rid, params)
+            if _connect_resp_failed(resp):
+                att.fail(_connect_resp_error(resp))
+            return resp
+    except ConnectionGuardRefused as exc:
+        return _err(rid, 5031, str(exc))
+
+
+def browser_manage_extra(rid, action, params: dict) -> dict:
+    """Host-only browser.manage verbs: resume, reconcile, rearm (unknown -> 4015)."""
+    from hermes_constants import get_hermes_home
+
+    for key in ("task_id", "session", "work_id"):
+        val = params.get(key)
+        if val is not None and not isinstance(val, str):
+            return _err(rid, 4015, f"{key} must be a string")
+
+    if action in ("resume", "reconcile"):
+        from tools.browser_use_flow_recovery import reconcile_recovery, resume_handoff
+
+        common = {
+            "owning_home": str(get_hermes_home()),
+            "session_id": params.get("session_id"),
+            "task_id": params.get("task_id"),
+            "session": params.get("session"),
+            "all_matching": bool(params.get("all_matching")),
+        }
+        if action == "resume":
+            out = resume_handoff(**common)
+        else:
+            out = reconcile_recovery(clear_upload_work=params.get("work_id"), **common)
+        return _ok(rid, {"connected": bool(_resolve_browser_cdp_url()),
+                         "messages": list(out.get("messages") or [])})
+
+    if action == "rearm":
+        from tools.browser_use_connection_guard import rearm_connection
+
+        out = rearm_connection(endpoint=params.get("url"), task_id=params.get("task_id"))
+        return _ok(rid, {"connected": bool(_resolve_browser_cdp_url()),
+                         "messages": list(out.get("messages") or [])})
+
+    return _err(rid, 4015, f"unknown action: {action}")
 
 
 def register(server) -> None:

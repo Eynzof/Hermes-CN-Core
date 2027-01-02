@@ -4174,8 +4174,12 @@ export interface BrowserManageParams {
   url?: string | null
   session_id?: string | null
   profile?: string | null
+  task_id?: string | null
+  session?: string | null
+  work_id?: string | null
+  all_matching?: boolean | null
 }
-export type BrowserAction = 'status' | 'connect' | 'disconnect'
+export type BrowserAction = 'status' | 'connect' | 'disconnect' | 'resume' | 'reconcile' | 'rearm'
 export interface BrowserManageResult {
   connected: boolean
   url?: string | null
@@ -6411,7 +6415,7 @@ export interface RpcMethods {
   'bot_relay.reply': { params: BotRelayReplyParams; result: OkResult }
   /** Replace this gateway's view of agents on other connections; answers the accepted row count. */
   'bot_relay.roster.sync': { params: BotRelayRosterSyncParams; result: BotRelayRosterSyncResult }
-  /** Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. */
+  /** Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. Host-only browser workflow recovery verbs ``resume`` (handoff freeze), ``reconcile`` (recovery read-only freeze, optional ``work_id`` upload clear), and ``rearm`` (connection guard latch) never run inside model tool dispatch. */
   'browser.manage': { params: BrowserManageParams; result: BrowserManageResult }
   /** Lock one answer of a batch clarify request (editable until every question is locked). */
   'clarify.lock': { params: ClarifyLockParams; result: ClarifyLockResult }

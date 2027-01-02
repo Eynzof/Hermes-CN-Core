@@ -597,8 +597,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         register_vault_redaction_value(value)
 
     try:
+        from tools.browser_use_guard import wrap_guard_bypass_expr
         fill_result = _eval_js_secret(
-            effective_task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce)
+            effective_task_id, wrap_guard_bypass_expr(build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
         )
     except Exception as exc:  # health: allow BLE001 -- any CDP failure becomes a typed result; its text is scrubbed of the secret
         return json.dumps(

@@ -785,22 +785,50 @@ def _take_real_profile_note(route_key: str) -> dict:
     return {"real_profile_unavailable": _real_profile_fallback[route_key]}
 
 
-def _no_code_error(code: str) -> Optional[str]:
+def _no_code_error(code: str, allow_blank: bool = False) -> Optional[str]:
+    if allow_blank:
+        return None
     if not code or not code.strip():
         return ("No code provided. Pass Python that uses the pre-imported helpers, e.g. "
                 "new_tab(\"https://example.com\") then print(page_info()).")
     return None
 
 
+def _workflow_cfg() -> dict:
+    from tools.browser_use_flow_io import merge_workflow_cfg
+    return merge_workflow_cfg(_read_browser_cfg().get("workflow"))
+
+
+def _run_visual_exec(code, session, timeout_s, task_id, local, goal, readback, save,
+                     save_requested, todo, final_result, session_id):
+    from tools.browser_use_exec import run_visual_exec
+    return run_visual_exec(
+        code=code, session=session, timeout_s=timeout_s, task_id=task_id, local=local,
+        goal=goal, readback=readback, save=save, save_requested=save_requested,
+        todo=todo, final_result=final_result, session_id=session_id)
+
+
+def _visual_or_classic_preflight(code: str, session: str, timeout_s: int, task_id: Optional[str],
+                                 local: bool, wf: dict):
+    from tools.hosted_tool_policy import hosted_tool_refusal
+    from tools.registry import tool_error
+    if _workflow_cfg().get("mode") == "visual":
+        return _run_visual_exec(code, session, timeout_s, task_id, local,
+                                wf.get("goal"), wf.get("readback"), bool(wf.get("save")),
+                                bool(wf.get("save_requested")), wf.get("todo"),
+                                wf.get("final_result"), wf.get("session_id"))
+    refusal = hosted_tool_refusal("browser_exec") or _no_code_error(code)
+    return tool_error(refusal) if refusal else None
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
-                 task_id: Optional[str] = None, local: bool = False):
+                 task_id: Optional[str] = None, local: bool = False, **workflow_kwargs):
     """Run Python code through the browser-use CLI, and return its output"""
     from agent.redact import redact_sensitive_text
-    from tools.hosted_tool_policy import hosted_tool_refusal
     from tools.registry import tool_error, tool_result
-    # A direct (non-dispatch) entry meets the same allowlist, before any setup.
-    if refusal := hosted_tool_refusal("browser_exec") or _no_code_error(code):
-        return tool_error(refusal)
+    early = _visual_or_classic_preflight(code, session, timeout_s, task_id, local, workflow_kwargs)
+    if early is not None:
+        return early
 
     # The verdict is carried into the route, never re-derived: the predicate resolves DNS, so a second
     # evaluation could relax the floor and still pick the cloud for a rebinding host.
@@ -992,13 +1020,71 @@ def _description_header() -> str:
     return _HEADER_BASE + _HEADER_TEXT_ONLY
 
 
+_WORKFLOW_DIGEST_VISUAL = (
+    "\n\nWORKFLOW (visual): One call runs one Python program, then the host returns ONE fresh viewport screenshot. "
+    "Coordinates are pixels of that image. Use page.* (page.help() lists calls; page.help('click') shows one). "
+    "Call page.checkpoint() after navigation, scroll, pickers or search results before reusing coordinates. "
+    "Failures stop the batch and keep completed actions: never replay an uncertain action. "
+    "Pass readback only for values verified in the PREVIOUS screenshot. "
+    "Pass save=True only for a requested save batch, then end and do not reopen the draft. "
+    "Report completion with code='' and final_result={'status':'completed'|'partial'|'blocked'} on browser_exec (not a separate tool)."
+)
+
+_WORKFLOW_DIGEST_TEXT = (
+    "\n\nWORKFLOW: Automatic viewport screenshots are not available on this route. "
+    "Work text-first inside code with page.* helpers, page_info(), js(), inspect_compact() and locators; "
+    "readback entries must come from values already seen in prior tool results, never planned inputs. "
+    "Pass save=True only for a requested save. "
+    "To report completion pass code='' and final_result={'status':...} to browser_exec (not a separate tool)."
+)
+
+_WORKFLOW_PARAM_PROPERTIES = {
+    "goal": {
+        "type": "string",
+        "description": "One-line goal of this batch (<=200 chars); used for readback suggestions, not completion proof.",
+    },
+    "readback": {
+        "type": "object",
+        "additionalProperties": {
+            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+        },
+        "description": "Values verified in the PREVIOUS screenshot ({label: str|[str]}); requires a prior frame; recorded before this batch runs.",
+    },
+    "save": {
+        "type": "boolean", "default": False,
+        "description": "Set true only on a batch performing the user-requested save; enables same-site handoff freeze when visual screenshots are active. Never saves by itself.",
+    },
+    "save_requested": {
+        "type": "boolean", "default": False,
+        "description": "Set true early only if the user explicitly asked to save; sticky for this task and reserves closeout budget, never authorizes saving.",
+    },
+    "todo": {
+        "type": "string",
+        "description": "Short remaining-work note (<=480 chars; '' clears); not completion evidence.",
+    },
+    "final_result": {
+        "type": "object", "additionalProperties": False, "required": ["status"],
+        "properties": {
+            "status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
+            "explanation": {"type": "string"},
+        },
+        "description": "Final report {status: completed|partial|blocked, explanation?}; allowed only with code=''. Use code='' with readback to record pending required readbacks.",
+    },
+}
+
+
 def _dynamic_schema_overrides() -> dict:
-    overrides: dict = {"description": _description_header() + _HELPERS_DIGEST}
-    # ``local`` exists ONLY when the user consented to real-profile browsing — everyone
-    # else's schema carries zero extra surface. The caller memoizes on config.yaml mtime,
-    # so toggling consent applies next session, not mid-chat.
-    if _real_profile_consented():
-        props = dict(BROWSER_EXEC_SCHEMA["parameters"]["properties"])
+    return _schema_overrides()
+
+
+def _schema_overrides() -> dict:
+    header = _description_header()
+    visual = _workflow_cfg().get("mode") == "visual"
+    digest = _workflow_digest(header) if visual else ""
+    overrides: dict = {"description": header + digest + _HELPERS_DIGEST}
+    has_local = _real_profile_consented()
+    props = dict(BROWSER_EXEC_SCHEMA["parameters"]["properties"])
+    if has_local:
         props["local"] = {
             "type": "boolean", "default": False,
             "description": ("Drive the user's own local browser (a Hermes-managed copy of their real "
@@ -1006,8 +1092,15 @@ def _dynamic_schema_overrides() -> dict:
                             "cloud browser backend. Use when the user asks to act as themselves — their "
                             "accounts, their sessions. No-op when the backend is already local. Default false."),
         }
+    if visual:
+        props.update(_WORKFLOW_PARAM_PROPERTIES)
+    if visual or has_local:
         overrides["parameters"] = {**BROWSER_EXEC_SCHEMA["parameters"], "properties": props}
     return overrides
+
+
+def _workflow_digest(header: str) -> str:
+    return _WORKFLOW_DIGEST_VISUAL if header == _HEADER_BASE + _HEADER_VISION else _WORKFLOW_DIGEST_TEXT
 
 
 BROWSER_EXEC_SCHEMA = {
@@ -1051,6 +1144,11 @@ def _handle_browser_exec(args: dict, **kw):
             code=args.get("code", ""), session=args.get("session", "") or "",
             timeout_s=args.get("timeout_s", _DEFAULT_TIMEOUT_S), task_id=kw.get("task_id"),
             local=bool(args.get("local", False)),
+            goal=args.get("goal"), readback=args.get("readback"),
+            save=bool(args.get("save", False)),
+            save_requested=bool(args.get("save_requested", False)),
+            todo=args.get("todo"), final_result=args.get("final_result"),
+            session_id=kw.get("session_id"),
         ), lambda: browser_backend_name(local_engine=_exec_local_engine.get()))
     finally:
         _exec_local_engine.reset(token)

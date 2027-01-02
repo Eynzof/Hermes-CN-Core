@@ -1215,7 +1215,7 @@ def _(rid, params: dict) -> dict:
         return _browser_disconnect(rid)
     if action == "connect":
         return _browser_connect(rid, params)
-    return _err(rid, 4015, f"unknown action: {action}")
+    return browser_manage_extra(rid, action, params)
 
 
 @_scoped_rpc("config.show", 5030)

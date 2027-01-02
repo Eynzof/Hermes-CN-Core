@@ -1,199 +1,291 @@
-"""One benchmark cell: task x arm x model x rep.
+"""One benchmark cell: task x arm x model x rep (repaired for post-v52 single browser_exec).
 
 Usage:
     python3 single_run.py <arm> <task_key> <model> <rep>
+    python3 single_run.py --self-check        # offline arm/config/schema smoke check (no API key, no CDP)
 
 Arms:
-    base  - built-in ``browser_*`` toolset (twelve tools), pinned tree $BUBENCH_BASE_TREE
-    pr    - Browser Use CLI mode (single ``browser_exec`` tool), pinned tree $BUBENCH_PR_TREE
-    prns  - same as pr but with the schema description stripped to the header only
-            (isolates the value of the helpers digest in the tool description)
+    pr               classic browser_exec (explicit browser.workflow.mode=classic)
+    prns             same as pr, with schema description stripped to _description_header() only
+                     (ablation isolating _HELPERS_DIGEST via _dynamic_schema_overrides)
+    visual           browser_exec visual workflow (browser.workflow.mode=visual) on BUBENCH_PR_TREE
+    classic_explicit alias of pr kept for explicit classic-vs-classic parity checks
+    base             historical pre-v52 built-in browser_* toolset: ONLY runs when BUBENCH_BASE_TREE
+                     explicitly points at a non-stub historical checkout (never silently degrades on
+                     post-v52 trees where built-in browser_* were removed).
 
 Environment:
     BUBENCH_ROOT       workspace dir (default: dir containing this script)
-    BUBENCH_BASE_TREE  checkout used for the ``base`` arm (e.g. a merge-base worktree)
-    BUBENCH_PR_TREE    checkout used for the ``pr``/``prns`` arms
+    BUBENCH_BASE_TREE  checkout used for historical ``base`` arm only
+    BUBENCH_PR_TREE    checkout used for pr/prns/visual arms
     BUBENCH_TASKS      tasks json (default: $BUBENCH_ROOT/tasks/hard.json)
-    BENCH_CDP_URL      CDP endpoint both arms drive (default http://127.0.0.1:9333)
-    OPENROUTER_API_KEY provider credential for the runs
-
-The run gets a throwaway HERMES_HOME so no local config leaks in, and the
-web-fetch credential env vars are stripped so every arm must actually drive
-the browser (no web_extract shortcuts).
+    BENCH_CDP_URL      CDP endpoint for this process (default http://127.0.0.1:9333; sharing one
+                       BENCH_CDP_URL across parallel arms makes them contend for one Chrome — pass a
+                       distinct port per arm when running arms concurrently).
 
 Prints one line: ``RESULT_JSON:{...}`` consumed by orchestrate.py.
 """
 
+from __future__ import annotations
+
+import contextlib
 import json
 import os
 import re
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-ARM, TASK_KEY, MODEL, REP = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-
-ROOT = os.environ.get("BUBENCH_ROOT", os.path.dirname(os.path.abspath(__file__)))
-BASE_TREE = os.environ["BUBENCH_BASE_TREE"]
-PR_TREE = os.environ["BUBENCH_PR_TREE"]
-WT = {"base": BASE_TREE, "pr": PR_TREE, "prns": PR_TREE}[ARM]
-
-TASKS_PATH = os.environ.get("BUBENCH_TASKS", os.path.join(ROOT, "tasks", "hard.json"))
-TASKS = json.load(open(TASKS_PATH, encoding="utf-8"))
-task = TASKS[TASK_KEY]
-
-home = tempfile.mkdtemp(prefix=f"buhome-{ARM}-")
-hh = os.path.join(home, ".hermes")
-os.makedirs(os.path.join(hh, "logs"), exist_ok=True)
-cdp = os.environ.get("BENCH_CDP_URL", "http://127.0.0.1:9333")
-browser_cfg = (
-    {"cloud_provider": "local", "cdp_url": cdp}
-    if ARM == "base"
-    else {"backend": "browser-use"}
-)
-cfg = {
-    "model": {"provider": "openrouter", "default": MODEL},
-    "browser": browser_cfg,
-    "display": {"quiet": True},
-}
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-import hermes_yaml as yaml
-
-with open(os.path.join(hh, "config.yaml"), "w", encoding="utf-8") as f:
-    yaml.safe_dump(cfg, f)
-os.environ["HERMES_HOME"] = hh
-# Strip web-fetch shortcuts: every arm must drive the browser.
-os.environ.pop("BROWSER_USE_API_KEY", None)
-for k in ("FIRECRAWL_API_KEY", "NOUS_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY"):
-    os.environ.pop(k, None)
-os.environ["BU_CDP_URL"] = cdp
-os.environ["PATH"] = (
-    os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
-)
-
-sys.path.insert(0, WT)
-import logging
-
-logging.disable(logging.CRITICAL)
-
-import run_agent
-
-_loaded = os.path.normcase(os.path.normpath(run_agent.__file__))
-_want = os.path.normcase(os.path.normpath(WT))
-assert _loaded.startswith(_want), f"wrong tree: {run_agent.__file__}"
-
-if ARM == "prns":
-    # Strip the helpers digest from the schema: header-only description.
-    import tools.browser_use_cli as bu
-
-    bu._skill_text_fetched = True
-    bu._skill_text_cache = None
-    bu.BROWSER_EXEC_SCHEMA["description"] = bu._description_header()
-
-from run_agent import AIAgent
-
-# Provider resolution: default openrouter (original battery), but allow the
-# Nous-subscription path on boxes without an OpenRouter key. Credentials are
-# resolved through the product's own auth state, never printed.
-_or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-if _or_key:
-    _agent_auth = dict(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=_or_key,
-        provider="openrouter",
-    )
-else:
-    # Resolved by the orchestrator BEFORE HERMES_HOME is redirected to the
-    # throwaway home (auth state lives in the real profile). Never printed.
-    _tok = os.environ.get("BUBENCH_NOUS_TOKEN", "").strip()
-    if not _tok:
-        raise SystemExit("no OPENROUTER_API_KEY and no Nous auth available")
-    _agent_auth = dict(
-        base_url=os.environ.get("BUBENCH_NOUS_BASE_URL", "https://inference-api.nousresearch.com/v1"),
-        api_key=_tok,
-        provider="nous",
-    )
-
-agent = AIAgent(
-    **_agent_auth,
-    model=MODEL,
-    max_iterations=30,
-    quiet_mode=True,
-    skip_context_files=True,
-    skip_memory=True,
-    # NB: "terminal" must be present for the pr arms — since #81958's terminal
-    # gate, browser_exec is stripped from sessions whose toolsets exclude
-    # terminal. Both arms get the same toolsets for parity; audit
-    # tool_call_names in the results for terminal-tool bypasses (curl etc.).
-    enabled_toolsets=["browser", "terminal"],
-    save_trajectories=False,
-)
-
-schema_desc_len = 0
-try:
-    from model_tools import get_tool_definitions
-
-    for t in get_tool_definitions(agent.enabled_toolsets):
-        if t["function"]["name"].startswith("browser"):
-            schema_desc_len += len(json.dumps(t["function"]))
-except Exception:
-    pass
-
-t0 = time.time()
-error = None
-final = ""
-messages = []
-try:
-    result = agent.run_conversation(task["prompt"])
-    final = (
-        (result.get("final_response") or "")
-        if isinstance(result, dict)
-        else str(result)
-    )
-    messages = result.get("messages", []) if isinstance(result, dict) else []
-except Exception as e:
-    error = f"{type(e).__name__}: {e}"
-    messages = getattr(agent, "messages", []) or []
-wall = time.time() - t0
-
-tool_calls = []
-for m in messages:
-    if isinstance(m, dict) and m.get("role") == "assistant":
-        for tc in m.get("tool_calls") or []:
-            fn = (
-                (tc.get("function") or {}).get("name") if isinstance(tc, dict) else None
-            )
-            if fn:
-                tool_calls.append(fn)
+DEFAULT_CDP_URL = "http://127.0.0.1:9333"
+CURRENT_TREE_ARMS = ("pr", "prns", "visual", "classic_explicit")
 
 
-def _ok(text: str) -> bool:
+def _is_frozen_browser_stub(browser_tool_path: Path) -> bool:
+    try:
+        text = browser_tool_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return ("Frozen old-updater compatibility stub" in text
+            or "warm_agent_browser_npx_cache" in text
+            or not text.strip())
+
+
+def worktree_for_arm(arm: str, environ: dict | None = None) -> str:
+    """Checkout path for *arm*; fails fast for historical base on a post-v52 tree."""
+    env = os.environ if environ is None else environ
+    if arm == "base":
+        base = (env.get("BUBENCH_BASE_TREE") or "").strip()
+        if not base:
+            raise ValueError("arm 'base' requires explicit BUBENCH_BASE_TREE pointing to a pre-v52 checkout "
+                             "with built-in browser_* tools; current core trees no longer ship them")
+        bt = Path(base) / "tools" / "browser_tool.py"
+        if not bt.is_file() or _is_frozen_browser_stub(bt):
+            raise ValueError(f"arm 'base' checkout {base} has the frozen post-v52 browser_tool.py stub, "
+                             "not built-in browser_* tools; refusing to run an empty control arm")
+        return base
+    if arm not in CURRENT_TREE_ARMS:
+        raise ValueError(f"Unknown browser benchmark arm {arm!r}; expected one of {CURRENT_TREE_ARMS + ('base',)}")
+    pr_tree = (env.get("BUBENCH_PR_TREE") or "").strip()
+    if not pr_tree:
+        raise ValueError(f"arm {arm!r} requires BUBENCH_PR_TREE (checkout containing browser_exec)")
+    return pr_tree
+
+
+def browser_config_for_arm(arm: str, cdp_url: str) -> dict:
+    """Valid v52+ browser config section for an arm (never uses removed browser.backend)."""
+    if arm not in CURRENT_TREE_ARMS and arm != "base":
+        raise ValueError(f"Unknown browser benchmark arm {arm!r}")
+    mode = "visual" if arm == "visual" else "classic"
+    cfg = {
+        "cdp_url": cdp_url or DEFAULT_CDP_URL,
+        "workflow": {"mode": mode},
+    }
+    if arm == "base":
+        cfg.pop("workflow", None)  # historical pre-v52 trees predate browser.workflow
+    return cfg
+
+
+def _schema_wrapper_for_prns(bu):
+    orig = bu._dynamic_schema_overrides
+
+    def prns_overrides():
+        return {**orig(), "description": bu._description_header()}
+
+    return orig, prns_overrides
+
+
+@contextlib.contextmanager
+def apply_arm_schema_overrides(arm: str, bu=None):
+    """Apply per-arm schema mutation where model_tools actually reads it; restore on exit."""
+    if bu is None:
+        import tools.browser_use_cli as bu
+    if arm != "prns":
+        yield bu
+        return
+
+    from tools.registry import registry
+    orig_fn, wrapper = _schema_wrapper_for_prns(bu)
+    entry = registry.get_entry("browser_exec")
+    old_entry_dyn = getattr(entry, "dynamic_schema_overrides", None) if entry is not None else None
+
+    from model_tools import _clear_tool_defs_cache
+
+    bu._dynamic_schema_overrides = wrapper
+    if entry is not None:
+        entry.dynamic_schema_overrides = wrapper
+    try:
+        _clear_tool_defs_cache()
+        yield bu
+    finally:
+        bu._dynamic_schema_overrides = orig_fn
+        if entry is not None:
+            entry.dynamic_schema_overrides = old_entry_dyn
+        _clear_tool_defs_cache()
+
+
+def offline_self_check(environ: dict | None = None) -> dict:
+    """Pure offline summary of arm worktrees and configs; needs no API key and touches no home."""
+    env = dict(os.environ)
+    if environ:
+        env.update(environ)
+    cdp = env.get("BENCH_CDP_URL") or DEFAULT_CDP_URL
+    per_arm = {}
+    for arm in CURRENT_TREE_ARMS:
+        bc = browser_config_for_arm(arm, cdp)
+        per_arm[arm] = {
+            "worktree": worktree_for_arm(arm, env),
+            "browser": bc,
+            "mode": bc["workflow"]["mode"],
+        }
+    return {**per_arm, "arms": dict(per_arm), "ok": True}
+
+
+def _collect_flow_metrics(hh: str) -> tuple[dict, dict | None]:
+    root = Path(hh) / "cache" / "browser-use" / "flows"
+    totals: dict = {}
+    status_counts: dict = {}
+    last_ver = None
+    if not root.is_dir():
+        return {}, None
+    for metrics_file in root.glob("*/metrics.json"):
+        try:
+            data = json.loads(metrics_file.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for k, v in (data.get("totals") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "status_counts":
+                totals[k] = totals.get(k, 0) + v
+        for sk, sv in (data.get("status_counts") or {}).items():
+            status_counts[sk] = status_counts.get(sk, 0) + (sv if isinstance(sv, int) else 0)
+    for ver_file in sorted(root.glob("*/verification.json")):
+        try:
+            ver = json.loads(ver_file.read_text(encoding="utf-8-sig"))
+            if isinstance(ver, dict):
+                last_ver = ver
+        except (OSError, ValueError):
+            continue
+    return {"totals": totals, "status_counts": status_counts}, last_ver
+
+
+def _ok_oracle(text: str, task: dict) -> bool:
     if task.get("oracle_all"):
-        return all(
-            re.search(re.escape(x), text, re.IGNORECASE) for x in task["oracle_all"]
+        return all(re.search(re.escape(x), text, re.IGNORECASE) for x in task["oracle_all"])
+    return any(re.search(re.escape(x), text, re.IGNORECASE) for x in task.get("oracle_any", []))
+
+
+def _run_cell(arm: str, task_key: str, model: str, rep: str, env: dict) -> dict:
+    # Validate arm/tree BEFORE touching home or importing agent modules (fail fast).
+    wt = worktree_for_arm(arm, env)
+    root = env.get("BUBENCH_ROOT", os.path.dirname(os.path.abspath(__file__)))
+    tasks_path = env.get("BUBENCH_TASKS", os.path.join(root, "tasks", "hard.json"))
+    with open(tasks_path, encoding="utf-8") as f:
+        tasks = json.load(f)
+    task = tasks[task_key]
+
+    home = tempfile.mkdtemp(prefix=f"buhome-{arm}-")
+    hh = os.path.join(home, ".hermes")
+    os.makedirs(os.path.join(hh, "logs"), exist_ok=True)
+    cdp = env.get("BENCH_CDP_URL", DEFAULT_CDP_URL)
+    cfg = {
+        "model": {"provider": "openrouter", "default": model},
+        "browser": browser_config_for_arm(arm, cdp),
+        "display": {"quiet": True},
+    }
+    import hermes_yaml as yaml
+    with open(os.path.join(hh, "config.yaml"), "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f)
+    os.environ["HERMES_HOME"] = hh
+    for k in ("BROWSER_USE_API_KEY", "FIRECRAWL_API_KEY", "NOUS_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY"):
+        os.environ.pop(k, None)
+    os.environ["BU_CDP_URL"] = cdp
+    os.environ["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
+
+    sys.path.insert(0, wt)
+    import logging
+    logging.disable(logging.CRITICAL)
+    import run_agent
+    _loaded = os.path.normcase(os.path.normpath(run_agent.__file__))
+    _want = os.path.normcase(os.path.normpath(wt))
+    assert _loaded.startswith(_want), f"wrong tree: {run_agent.__file__} (wanted {wt})"
+
+    from run_agent import AIAgent
+    _or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if _or_key:
+        agent_auth = {"base_url": "https://openrouter.ai/api/v1", "api_key": _or_key, "provider": "openrouter"}
+    else:
+        tok = os.environ.get("BUBENCH_NOUS_TOKEN", "").strip()
+        if not tok:
+            raise SystemExit("no OPENROUTER_API_KEY and no Nous auth available")
+        agent_auth = {
+            "base_url": os.environ.get("BUBENCH_NOUS_BASE_URL", "https://inference-api.nousresearch.com/v1"),
+            "api_key": tok, "provider": "nous",
+        }
+
+    t0 = time.time()
+    error = None
+    final = ""
+    messages = []
+    with apply_arm_schema_overrides(arm):
+        agent = AIAgent(
+            **agent_auth, model=model, max_iterations=30, quiet_mode=True,
+            skip_context_files=True, skip_memory=True,
+            enabled_toolsets=["browser", "terminal"], save_trajectories=False,
         )
-    return any(
-        re.search(re.escape(x), text, re.IGNORECASE) for x in task.get("oracle_any", [])
-    )
+        schema_desc_len = sum(
+            len(json.dumps(t["function"]))
+            for t in (agent.tools or []) if t.get("function", {}).get("name", "").startswith("browser")
+        )
+        try:
+            result = agent.run_conversation(task["prompt"])
+            final = (result.get("final_response") or "") if isinstance(result, dict) else str(result)
+            messages = result.get("messages", []) if isinstance(result, dict) else []
+        except Exception as exc:  # health: allow BLE001 -- benchmark cell records agent failure in result JSON
+            error = f"{type(exc).__name__}: {exc}"
+            messages = getattr(agent, "messages", []) or []
+
+    wall = time.time() - t0
+    tool_calls = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}).get("name") if isinstance(tc, dict) else None
+                if fn:
+                    tool_calls.append(fn)
+
+    flow_metrics, ver_doc = _collect_flow_metrics(hh)
+    return {
+        "arm": arm,
+        "workflow_mode": cfg["browser"].get("workflow", {}).get("mode", "classic"),
+        "workflow_metrics": flow_metrics, "verification": ver_doc,
+        "task": task_key, "model": model, "rep": int(rep),
+        "ok": bool(final) and _ok_oracle(final, task) and error is None,
+        "wall_s": round(wall, 1),
+        "prompt_tokens": getattr(agent, "session_prompt_tokens", 0),
+        "completion_tokens": getattr(agent, "session_completion_tokens", 0),
+        "total_tokens": getattr(agent, "session_total_tokens", 0),
+        "api_calls": len([m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]),
+        "tool_calls": len(tool_calls), "tool_call_names": tool_calls,
+        "browser_schema_chars": schema_desc_len,
+        "error": error, "final_snippet": (final or "")[-400:],
+    }
 
 
-out = {
-    "arm": ARM,
-    "task": TASK_KEY,
-    "model": MODEL,
-    "rep": int(REP),
-    "ok": bool(final) and _ok(final) and error is None,
-    "wall_s": round(wall, 1),
-    "prompt_tokens": getattr(agent, "session_prompt_tokens", 0),
-    "completion_tokens": getattr(agent, "session_completion_tokens", 0),
-    "total_tokens": getattr(agent, "session_total_tokens", 0),
-    "api_calls": len([
-        m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
-    ]),
-    "tool_calls": len(tool_calls),
-    "tool_call_names": tool_calls,
-    "browser_schema_chars": schema_desc_len,
-    "error": error,
-    "final_snippet": (final or "")[-400:],
-}
-print("RESULT_JSON:" + json.dumps(out, ensure_ascii=False))
+def main(argv: list[str] | None = None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "--self-check":
+        summary = offline_self_check()
+        print(json.dumps({"ok": True, "arms": summary["arms"]}, ensure_ascii=False))
+        return 0
+    if len(args) != 4:
+        raise SystemExit("Usage: single_run.py <arm> <task_key> <model> <rep> | --self-check")
+    arm, task_key, model, rep = args
+    out = _run_cell(arm, task_key, model, rep, os.environ)
+    print("RESULT_JSON:" + json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main() or 0)

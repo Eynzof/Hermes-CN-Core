@@ -40,6 +40,7 @@ from hermes_cli.browser_connect import (
     DEFAULT_BROWSER_CDP_URL, discover_local_cdp_url, find_free_debug_port, is_browser_debug_ready,
     launch_chrome_debug, local_port_in_use, manual_chrome_debug_command)
 from hermes_cli.cli_browser_gateway import _normalize_cdp_url
+from hermes_cli.cli_browser_commands import BROWSER_SUBCOMMANDS as _BROWSER_SUBCOMMANDS, browser_usage_lines as _browser_usage_lines
 
 
 # Output helpers. Slash-command text is user-visible: every literal below is load-bearing.
@@ -378,15 +379,6 @@ def _browser_status() -> None:
             if engine == "lightpanda":
                 _print_lightpanda_engine_status()
     _say_block(f"   {_t('browser.status_connect_hint')}", f"   {_t('browser.status_disconnect_hint')}")
-
-
-# /browser subcommand word → handler(cli, rest); ``rest`` is the raw (case-preserved)
-# remainder of the line. Adding a subcommand is one row here plus a usage line.
-_BROWSER_SUBCOMMANDS = {
-    "connect": lambda cli, rest: _browser_connect(cli, rest or DEFAULT_BROWSER_CDP_URL),
-    "disconnect": lambda cli, rest: _browser_disconnect(cli),
-    "status": lambda cli, rest: _browser_status(),
-}
 
 
 class CLICommandsMixin(CLICommandsSessionToolsMixin):
@@ -1632,7 +1624,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
         _cp("\n" + _dim_line(_t("bundles.invoke_hint")))
 
     def _handle_browser_command(self, cmd: str):
-        """Handle /browser connect|disconnect|status — manage the live Chromium-family CDP connection."""
+        """Handle /browser connect|disconnect|status|resume|reconcile|rearm."""
         # The subcommand word is matched case-insensitively; the raw argument keeps
         # its case because a CDP URL's path segment is case-sensitive.
         parts = _command_arg(cmd).split(None, 1)
@@ -1640,9 +1632,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
         rest = parts[1].strip() if len(parts) > 1 else ""
         handler = _BROWSER_SUBCOMMANDS.get(word)
         if handler is None:
-            _say_block(
-                _t("browser.usage"), "",
-                *(f"   {_t(f'browser.usage_{sub}')}" for sub in ("connect", "disconnect", "status")))
+            _say_block(*_browser_usage_lines(_t))
             return
         from hermes_cli.gateway_side import connection_for
         if (connection := connection_for(self)) is not None:

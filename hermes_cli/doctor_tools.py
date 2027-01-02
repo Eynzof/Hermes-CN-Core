@@ -385,6 +385,33 @@ def _check_node_and_browser(should_fix: bool, f: Finding) -> None:
         check_warn("Node.js not found", "(optional; run: hermes pm install node)")
     _check_chromium(should_fix)
     _check_lightpanda()
+    _check_browser_workflow()
+
+
+def _check_browser_workflow() -> None:
+    """Read-only note for explicitly configured browser.workflow.* (silent when unset)."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        browser = load_user_config_effective().get("browser")
+        wf = browser.get("workflow") if isinstance(browser, dict) else None
+        if not isinstance(wf, dict) or not wf:
+            return
+        mode = str(wf.get("mode") or "classic")
+        if mode == "visual":
+            check_info("browser.workflow.mode: visual (visual workflow enabled; guards/ledger still opt-in)")
+            return
+        guard = wf.get("guard") if isinstance(wf.get("guard"), dict) else {}
+        non_default = (
+            wf.get("upload_ledger") is True or wf.get("connection_guard") is True
+            or bool(guard.get("forbidden_labels")) or guard.get("preserve_prefilled") is True
+            or bool(wf.get("max_requests"))
+        )
+        if non_default:
+            check_info("browser.workflow options require browser.workflow.mode: visual (current mode: classic; ignored)")
+        else:
+            check_info(f"browser.workflow.mode: {mode}")
+    except (ImportError, OSError, TypeError, ValueError, KeyError) as exc:
+        check_info(f"browser.workflow config check unavailable ({type(exc).__name__})")
 
 
 def _plural(n: int) -> str:

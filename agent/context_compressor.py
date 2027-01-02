@@ -5485,12 +5485,12 @@ Write only the summary body. Do not include any preamble or prefix."""
         compressed = self._assemble_head(messages, compress_start)
         tail_messages = self._assemble_tail(messages, compress_end, scan.tail_start, scan.summary_indices)
         summary, compressed, tail_messages = with_skill_safety_rule(summary, compressed, tail_messages)
-        summary_role, merge_into_tail, force_user_leading, first_tail_visible_idx = (
-            self._summary_placement(compressed, tail_messages, compress_start)
-        )
+        from agent.browser_history import append_compaction_state
+        summary = append_compaction_state(summary, session_id=getattr(self, "_session_id", None), messages=messages)
+        summary_role, merge_into_tail, force_user_leading, first_tail_visible_idx = self._summary_placement(
+            compressed, tail_messages, compress_start)
         if not merge_into_tail:
-            # End marker stops weak models treating the quoted summary as fresh input (#11475) or
-            # regurgitating it (#33256).
+            # End marker keeps quoted summary from reading as fresh input (#11475, #33256).
             compressed.append({
                 "role": summary_role, "content": summary + "\n\n" + _SUMMARY_END_MARKER,
                 COMPRESSED_SUMMARY_METADATA_KEY: True,

@@ -149,6 +149,23 @@ def real_profile_cdp() -> tuple[Optional[str], Optional[str]]:
         unsupported = _unsupported_reason(browser_name)
         if unsupported:
             return None, unsupported
-        return _launch(browser_name)
+        return _guarded_real_profile_launch(browser_name)
     finally:
         lock.release()
+
+
+def _guarded_real_profile_launch(browser_name: str):
+    """Wrap only fresh snapshot launches in connection admission (opt-in; default direct)."""
+    from tools.browser_use_connection_guard import (
+        ConnectionGuardRefused, connection_attempt, connection_guard_enabled)
+    if not connection_guard_enabled():
+        return _launch(browser_name)
+    ep = f"real-profile:{browser_name}"
+    try:
+        with connection_attempt(ep) as att:
+            cdp, err = _launch(browser_name)
+            if cdp is None and err:
+                att.fail(err)
+            return cdp, err
+    except ConnectionGuardRefused as exc:
+        return None, str(exc)

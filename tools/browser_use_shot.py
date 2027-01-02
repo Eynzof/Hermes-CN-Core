@@ -11,9 +11,14 @@ from Hermes and touches the harness only through the helpers module it is given.
 from __future__ import annotations
 
 import base64
+import contextlib
+import functools
+import hashlib
 import io
+import json
 import logging
 import os
+import socket
 import tempfile
 from typing import Any, Callable
 
@@ -133,18 +138,69 @@ def _activation_check(mode: str) -> Callable[[], bool]:
     return (lambda: True) if mode == ACTIVATE_ALWAYS else (lambda: False)
 
 
-def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
+def install(helpers: Any, activate: str = ACTIVATE_NEVER, upload_guard: Any = None) -> None:
     """Rebind the helpers on the ``browser_harness.helpers`` module before ``browser_harness.run`` star-imports
     them, so the agent's code, the harness's step tracer and recorder all see these. Activation is for
     browsers no human is watching (cloud): there a background tab only costs throttling and blank
     screenshots, so new tabs and hidden tabs being captured are brought to the front; on a user's own
-    Chrome the harness deliberately leaves the visible tab alone. ``activate`` is an ``ACTIVATE_*`` mode."""
+    Chrome the harness deliberately leaves the visible tab alone. ``activate`` is an ``ACTIVATE_*`` mode.
+    ``upload_guard`` is None/False in classic and non-ledger runs (behavior unchanged); when truthy, wrap
+    only the harness's own ``upload_file`` (never a user ``agent_helpers.py`` override)."""
     check = _activation_check(activate)
     if _is_harness_helper(helpers.capture_screenshot):
         helpers.capture_screenshot = make_capture_screenshot(helpers.cdp, helpers.current_tab,
                                                              activate_hidden=check)
     if activate != ACTIVATE_NEVER and _is_harness_helper(helpers.new_tab):
         helpers.new_tab = make_new_tab(helpers.new_tab, helpers.cdp, activate=check)
+    if upload_guard and _is_harness_helper(helpers.upload_file) and not getattr(helpers.upload_file, "_hermes_upload_guard", False):
+        helpers.upload_file = make_guarded_upload_file(helpers.upload_file)
+
+
+def _shot_gate_call(op: str, args: dict, timeout: float = 5.0) -> dict:
+    spec = os.environ.get("BU_POLICY_GATE", "")
+    hostport, sep, token = spec.rpartition(":")
+    host, sep2, port_s = hostport.rpartition(":")
+    if not (sep and sep2 and host == "127.0.0.1"):
+        raise RuntimeError("upload policy gate unavailable")
+    payload = (json.dumps({"v": 1, "token": token, "op": op, "args": args}) + "\n").encode("utf-8")
+    with socket.create_connection((host, int(port_s)), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        buf = b""
+        while not buf.endswith(b"\n") and len(buf) < 262144:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8"))
+
+
+def make_guarded_upload_file(orig_upload: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap harness upload_file(selector, path) with the host gate allowlist/work_id ledger."""
+    @functools.wraps(orig_upload)
+    def guarded_upload_file(selector, path):
+        files = [path] if isinstance(path, str) else list(path)
+        work_id = "helper:" + hashlib.sha256(str(selector).encode("utf-8")).hexdigest()[:16]
+        verdict = _shot_gate_call("upload_verdict", {
+            "work_id": work_id, "files": files, "mode": "input", "x_css": 0, "y_css": 0, "target_id": "",
+        })
+        if not verdict.get("ok"):
+            raise RuntimeError(verdict.get("error") or verdict.get("code") or "Host policy refused upload")
+        to_upload = list(verdict.get("files_to_upload") or [])
+        if verdict.get("already_dispatched") or not to_upload:
+            return path
+        upload_id = verdict.get("upload_id")
+        try:
+            result = orig_upload(selector, to_upload)
+        except Exception:  # health: allow BLE001 -- record uncertain upload outcome then re-raise
+            with contextlib.suppress(Exception):
+                _shot_gate_call("upload_done", {"upload_id": upload_id, "ok": False})
+            raise
+        _shot_gate_call("upload_done", {"upload_id": upload_id, "ok": True, "multiple": None})
+        return result
+
+    guarded_upload_file._hermes_upload_guard = True  # type: ignore[attr-defined]
+    return guarded_upload_file
 
 
 _HARNESS_MODULE_ARGS = ["-m", "browser_harness.run"]
@@ -156,12 +212,15 @@ import browser_harness.helpers
 shot.install(browser_harness.helpers, activate={activate!r})
 runpy.run_module('browser_harness.run', run_name='__main__', alter_sys=True)
 """
+_LAUNCHER_UPLOAD_GUARD = _LAUNCHER.replace("activate={activate!r})", "activate={activate!r}, upload_guard=True)")
 
 
-def harness_command(cmd: list[str], activate: str) -> list[str]:
+def harness_command(cmd: list[str], activate: str, upload_guard: bool = False) -> list[str]:
     """``python -m browser_harness.run`` as a launcher that installs these helpers first. The model's code
     still arrives untouched on stdin (no preamble shifting its traceback line numbers). This file is loaded
-    by path: the harness interpreter has no Hermes checkout on sys.path."""
+    by path: the harness interpreter has no Hermes checkout on sys.path. ``upload_guard=False`` (default)
+    produces the exact classic launcher."""
     if cmd[1:] != _HARNESS_MODULE_ARGS:
         return cmd
-    return [cmd[0], "-c", _LAUNCHER.format(path=os.path.abspath(__file__), activate=activate)]
+    template = _LAUNCHER_UPLOAD_GUARD if upload_guard else _LAUNCHER
+    return [cmd[0], "-c", template.format(path=os.path.abspath(__file__), activate=activate)]

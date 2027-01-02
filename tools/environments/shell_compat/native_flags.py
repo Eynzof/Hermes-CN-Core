@@ -142,30 +142,49 @@ _MAX_WALK_DEPTH = 16
 Edit = tuple[int, int, str]
 
 
+def _path_stem(candidate: str) -> Optional[str]:
+    """Reduce a command-word spelling to its lowercase tool stem."""
+    text = candidate.strip().strip("'\"")
+    if not text:
+        return None
+    component = text.replace("\\", "/").rsplit("/", 1)[-1]
+    if component.lower().endswith(".exe"):
+        component = component[:-4]
+    stem = component.lower()
+    return stem or None
+
+
+def _looks_like_windows_path(raw: str) -> bool:
+    """True for ``C:\\...`` / ``C:/...`` / UNC / Git-Bash drive spellings."""
+    text = raw.strip().strip("'\"")
+    return bool(re.match(r"^(?:[A-Za-z]:[\\/]|\\\\|/[A-Za-z][\\/])", text))
+
+
 def _tool_name(raw: str, literal: Optional[str]) -> Optional[str]:
     """Normalize a command word to its lowercase tool stem.
 
     ``literal`` is the quote-removed value (``None`` when the word carries
     expansions); when unavailable the raw spelling is used.  Directory
-    components and a trailing ``.exe`` are dropped so
-    ``C:/Windows/System32/msiexec.exe`` resolves to ``msiexec``.  An UNQUOTED
-    backslash path (``C:\\Windows\\System32\\msiexec.exe``) loses its
-    backslashes in ``literal`` (bash reads them as escapes), so the raw
-    spelling is tried as well; a stem still carrying a drive colon is not a
-    tool name.
+    components (both ``/`` and ``\\`` separators) and a trailing ``.exe`` are
+    dropped so ``C:/Windows/System32/msiexec.exe`` and
+    ``C:\\Windows\\System32\\msiexec.exe`` both resolve to ``msiexec``.
+
+    An unquoted Windows path loses its backslash separators when the shell
+    escape-decodes it (``C:\\Windows\\System32\\tasklist.exe`` becomes the
+    literal ``C:WindowsSystem32tasklist.exe``), so for Windows path spellings
+    the raw spelling wins.  Everywhere else the decoded literal wins, which
+    keeps quote/escape tricks such as ``r""eboot`` resolving to ``reboot``.
     """
-    for candidate in (literal, raw):
-        if not candidate:
-            continue
-        text = candidate
-        if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-            text = text[1:-1]
-        stem = text.replace("\\", "/").rsplit("/", 1)[-1]
-        if stem.lower().endswith(".exe"):
-            stem = stem[:-4]
-        if stem and ":" not in stem:
-            return stem.lower()
-    return None
+    if literal is None:
+        return _path_stem(raw)
+    literal_stem = _path_stem(literal)
+    if _looks_like_windows_path(raw):
+        raw_stem = _path_stem(raw)
+        if raw_stem is not None:
+            return raw_stem
+    if literal_stem is not None:
+        return literal_stem
+    return _path_stem(raw)
 
 
 #: Reserved words that the tolerant parser tiles as a COMMAND word wrapping

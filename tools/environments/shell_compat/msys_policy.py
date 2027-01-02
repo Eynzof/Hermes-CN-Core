@@ -12,9 +12,7 @@ command (``MSYS_NO_PATHCONV=1`` + ``MSYS2_ARG_CONV_EXCL=*``), which fixed the
 slash-switch tools but broke POSIX path arguments held in shell variables for
 every other native program.  This module decides *per command* whether the
 command invokes one of the known slash-flag native tools
-(:data:`~tools.environments.shell_compat.native_flags._NATIVE_SLASH_TOOLS`),
-or an unlisted native ``.exe`` / ``...\Windows\...`` program spelled with a
-single-slash switch.
+(:data:`~tools.environments.shell_compat.native_flags._NATIVE_SLASH_TOOLS`).
 
 Detection runs over the lossless tolerant shell IR
 (:mod:`tools.environments.shell_compat.parser`) so quoting, pipelines, command
@@ -22,12 +20,19 @@ lists, compound bodies, command substitutions and runtime-reparsed embedded
 scripts (``bash -c '...'``) are all understood — never a raw regex.  Simple
 executable wrappers (``env``, ``timeout``, ``nohup``, ...) and conditional
 keywords (``if``/``while``/``do``) are unwrapped before the command word is
-classified, and the tool name may be a full path with an optional ``.exe``.
+classified, and the tool name may be a full path (both ``/`` and ``\\``
+separators) with an optional ``.exe``.
+
+A conservative fallback covers native executables missing from the curated
+table: when the command word is an explicit Windows executable (``*.exe`` or a
+path under ``C:\\Windows\\...``) and any argument is a bare single-slash switch
+(``/FO``, ``/F``, ``/user:...``; no second ``/``), conversion is disabled too.
+Quoted words (``python "/d/x/y"``) never trigger the fallback.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Optional
 
 from agent.re_compat import re
 
@@ -46,13 +51,6 @@ __all__ = [
 
 #: Recursion bound for the tolerant-IR walk (pathological nesting).
 _MAX_WALK_DEPTH = 16
-
-#: One single-slash Windows switch: ``/FO``, ``/c``, ``/TN:name``.  A second
-#: ``/`` after the leading one would make the word a POSIX path, not a switch.
-_SINGLE_SLASH_SWITCH_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_-]*(?::[^/]*)?$")
-
-#: An absolute path inside a Windows installation tree (``C:\\Windows\\...``).
-_WINDOWS_DIR_RE = re.compile(r"^[A-Za-z]:/windows/", re.IGNORECASE)
 
 #: Wrapper command words whose operand is the real command.  ``watch`` is
 #: excluded: its operand is a quoted script, parsed into an EmbeddedScriptNode
@@ -75,13 +73,43 @@ _UNWRAP_WRAPPERS = frozenset(
 )
 
 
+#: A bare single-slash switch: ``/FO``, ``/F``, ``/user:me``, ``/c:...``.  A
+#: second ``/`` (``/d/x/y``) or quotes/escapes make it path-like instead.
+_SINGLE_SLASH_SWITCH_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_-]*(?::[^/]*)?$")
+
+#: An explicit Windows system path spelling (``C:\Windows\...`` or the Git-Bash
+#: ``/c/Windows/...`` spelling).
+_WINDOWS_PATH_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/]|/[A-Za-z][\\/])Windows(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_explicit_windows_executable(raw: str) -> bool:
+    """True when *raw* names an explicit Windows executable (``*.exe`` / System32)."""
+    text = raw.strip().strip("'\"")
+    if not text:
+        return False
+    if text.lower().endswith(".exe"):
+        return True
+    return _WINDOWS_PATH_RE.match(text) is not None
+
+
+def _is_bare_single_slash_switch(word: object, source: str) -> bool:
+    """True when *word* is an unquoted argument spelled like ``/FO``."""
+    raw = source[word.span.start : word.span.end]
+    if not raw.startswith("/"):
+        return False
+    if getattr(word, "literal_value", None) != raw:
+        # Quoted (``"/FO"``) or escape-bearing words are not bare switches.
+        return False
+    return _SINGLE_SLASH_SWITCH_RE.match(raw) is not None
+
+
 def _unwrap_command(
     words: list[object], source: str
-) -> Optional[tuple[str, list[object]]]:
-    """Return ``(name, command_words)`` after keywords/wrappers, else ``None``.
-
-    ``command_words`` starts at the real command word: ``[tool, *arguments]``.
-    """
+) -> Optional[tuple[object, list[object]]]:
+    """Return ``(command_word, arguments)`` after keywords/wrappers."""
     from .nested_shells import _skip_wrapper_prefix
 
     current = list(words)
@@ -99,54 +127,41 @@ def _unwrap_command(
             continue
         if name in _UNWRAP_WRAPPERS and rest:
             index = _skip_wrapper_prefix(name, rest, source)
-            if index is None:
+            if index is None or index >= len(rest):
                 return None
             current = rest[index:]
             continue
-        return name, current
+        return head, rest
     return None
 
 
-def _word_text(word: object, source: str) -> Optional[str]:
-    """Literal-ish spelling of one word for flag classification (quotes removed)."""
-    raw = source[word.span.start : word.span.end]
-    text = raw.strip()
-    if not text:
+def _unwrap_command_word(words: list[object], source: str) -> Optional[str]:
+    """Return the final command name after keywords/wrappers, else ``None``."""
+    resolved = _unwrap_command(words, source)
+    if resolved is None:
         return None
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-        text = text[1:-1]
-    return text or None
-
-
-def _unlisted_slash_tool(command_words: list[object], source: str) -> bool:
-    """True for an UNLISTED native ``.exe`` / ``...\\Windows\\...`` tool run with a ``/flag``.
-
-    Keeps the per-command opt-out working for native Windows tools missing
-    from :data:`_NATIVE_SLASH_TOOLS`: the command word ends in ``.exe`` or is
-    an absolute path under a Windows directory, and an argument is spelled
-    like a single-slash switch (no second ``/``, so POSIX paths never match).
-    """
-    text = _word_text(command_words[0], source)
-    if not text:
-        return False
-    normalized = text.replace("\\", "/")
-    if not (normalized.lower().endswith(".exe") or _WINDOWS_DIR_RE.match(normalized)):
-        return False
-    for word in command_words[1:]:
-        arg = _word_text(word, source)
-        if arg is not None and _SINGLE_SLASH_SWITCH_RE.match(arg):
-            return True
-    return False
+    head, _arguments = resolved
+    raw = source[head.span.start : head.span.end]
+    return _tool_name(raw, getattr(head, "literal_value", None))
 
 
 def _command_uses_slash_tool(words: list[object], source: str) -> Optional[str]:
-    unwrapped = _unwrap_command(words, source)
-    if unwrapped is None:
+    resolved = _unwrap_command(words, source)
+    if resolved is None:
         return None
-    name, command_words = unwrapped
+    head, arguments = resolved
+    raw = source[head.span.start : head.span.end]
+    name = _tool_name(raw, getattr(head, "literal_value", None))
+    if name is None:
+        return None
     if name in _NATIVE_SLASH_TOOLS:
         return name
-    if _unlisted_slash_tool(command_words, source):
+    # Conservative fallback: an explicit Windows executable handed a bare
+    # single-slash switch needs conversion off even when its name is absent
+    # from the curated table.
+    if _is_explicit_windows_executable(raw) and any(
+        _is_bare_single_slash_switch(argument, source) for argument in arguments
+    ):
         return name
     return None
 

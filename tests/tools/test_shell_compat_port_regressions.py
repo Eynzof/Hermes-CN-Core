@@ -56,6 +56,12 @@ class TestDoubledSlashFlagRepair:
         assert result.command.rstrip().endswith(" /a x.msi")
         assert result.command.rstrip().split(" ")[0].lower().endswith("msiexec.exe")
 
+    def test_unc_path_command_word_resolves_to_the_tool_stem(self) -> None:
+        result = _fix(r"\\server\share\msiexec.exe //a x.msi")
+        assert result.native_flag_fixes == ("//a",)
+        assert result.command.rstrip().endswith(" /a x.msi")
+        assert result.command.rstrip().split(" ")[0].lower().endswith("msiexec.exe")
+
     @pytest.mark.parametrize(
         "command",
         [

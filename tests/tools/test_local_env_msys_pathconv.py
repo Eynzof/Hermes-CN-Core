@@ -47,6 +47,11 @@ NATIVE_SLASH_COMMANDS = [
     "C:\\Windows\\System32\\customtool.exe /FO CSV",
     "tool.exe /flag:value",
     "C:\\Windows\\System32\\customtool /FO CSV",
+    # Git-Bash spellings of a Windows system path and UNC paths to known tools.
+    "/c/Windows/System32/customtool /FO CSV",
+    "/c/Windows/System32/customtool.exe /FO CSV",
+    "\\\\server\\share\\tasklist /FO CSV",
+    "\\\\server\\share\\customtool.exe /FO CSV",
 ]
 
 ORDINARY_COMMANDS = [
@@ -64,6 +69,9 @@ ORDINARY_COMMANDS = [
     # A POSIX path has a second slash: not a switch, so no opt-out.
     "python.exe /c/Users/x",
     "tool.exe /tmp/x",
+    # A quoted switch is not a bare switch, so the .exe fallback stays off.
+    'customtool.exe "/FO"',
+    "customtool.exe '/FO'",
     # No single-slash switch argument.
     "python script.py /flag",
     "tool.exe --flag value",

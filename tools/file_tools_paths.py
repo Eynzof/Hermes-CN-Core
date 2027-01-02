@@ -388,24 +388,30 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
     ``None`` for absolute paths, an unknown root, or a path under the root.
     SSH compares in the remote namespace, as ``_resolve_path_for_task`` resolved it."""
     try:
+        container_paths = _uses_container_paths(task_id)
         if _terminal_env_type_for_task(task_id) == "ssh":
             if filepath.startswith("~") or posixpath.isabs(filepath):
                 return None
             root = _resolve_ssh_path(".", task_id)
         else:
-            if Path(_expand_tilde(filepath, task_id)).is_absolute():
+            expanded = _expand_tilde(filepath, task_id)
+            if (posixpath.isabs(expanded) if container_paths else Path(expanded).is_absolute()):
                 return None
             workspace_root = _authoritative_workspace_root(task_id)
             if not workspace_root:
                 return None
-            if _uses_container_paths(task_id):
-                root = _normalize_without_host_deref(Path(_expand_tilde(workspace_root, task_id)))
+            if container_paths:
+                root = _normalize_without_host_deref(_expand_tilde(workspace_root, task_id))
             else:
                 root = Path(_expand_tilde(workspace_root)).resolve()
-        if resolved.is_relative_to(root):
+        if container_paths:
+            res = _normalize_without_host_deref(str(resolved).replace("\\", "/"))
+        else:
+            res = Path(str(resolved))
+        if res.is_relative_to(root):
             return None
         return (
-            f"Relative path '{filepath}' resolved to '{resolved}', which is "
+            f"Relative path '{filepath}' resolved to '{res}', which is "
             f"OUTSIDE the active workspace ('{root}'). The edit will land in "
             f"a different directory than the terminal's cwd. If this is not "
             f"intended (e.g. a git-worktree session writing into the main "

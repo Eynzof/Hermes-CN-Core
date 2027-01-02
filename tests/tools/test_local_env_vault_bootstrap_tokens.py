@@ -55,7 +55,6 @@ def test_launch_home_credentialed_children_keep_the_token(monkeypatch, tmp_path)
     """A gateway Hermes starts for its own home and a ``key_cmd`` helper (``op read``) authenticate
     to the vault themselves, so they keep the token, also when the process env (systemd, Docker -e)
     holds it. A routed profile's child never gets the launch home's token."""
-    import shlex
     import sys
 
     from agent.command_token_source import _mint
@@ -75,5 +74,7 @@ def test_launch_home_credentialed_children_keep_the_token(monkeypatch, tmp_path)
     assert observe_child(own, VAULT_TOKENS) == {k: "fake-" + k for k in VAULT_TOKENS}
     assert observe_child(routed, VAULT_TOKENS) == dict.fromkeys(VAULT_TOKENS)
     assert observe_child(scoped, VAULT_TOKENS) == dict.fromkeys(VAULT_TOKENS)
-    key_cmd = shlex.join([sys.executable, "-c", "import os; print(os.environ['OP_SERVICE_ACCOUNT_TOKEN'])"])
+    helper = tmp_path / "vault_probe.py"
+    helper.write_text('import os; print(os.environ["OP_SERVICE_ACCOUNT_TOKEN"])', encoding="utf-8")
+    key_cmd = f'"{sys.executable}" "{helper}"'
     assert _mint(key_cmd, "probe")[0] == "fake-OP_SERVICE_ACCOUNT_TOKEN"

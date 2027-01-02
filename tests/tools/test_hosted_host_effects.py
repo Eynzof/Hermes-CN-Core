@@ -139,7 +139,7 @@ def test_a_hosted_write_is_not_judged_by_this_hosts_skill_locks(provider, host_d
     writes = [call.command for call in provider.calls if call.op == "execute" and call.sandbox == c._identity(A)
               and ("sandbox copy" in call.stdin or "c2FuZGJveCBjb3B5" in call.stdin)]
     for path in paths:
-        assert any(path in command for command in writes), f"write_file never reached the sandbox at {path}"
+        assert any(path.replace("\\", "/") in command for command in writes), f"write_file never reached the sandbox at {path}"
     assert not (skill / "notes.txt").exists()
 
 

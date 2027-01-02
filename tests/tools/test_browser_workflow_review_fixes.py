@@ -805,20 +805,21 @@ def test_guarded_upload_file_accepts_keyword_files(tmp_path, monkeypatch):
         gate.close()
 
 
-def test_build_chromium_argv_only_adds_visual_window_size_on_packaged():
+def test_build_chromium_argv_only_adds_visual_window_size_on_packaged(monkeypatch, tmp_path):
     import tools.browser_launcher as bl
+    import tools.browser_session_cloud as bsc
 
-    orig_cfg = bl._configured_chromium_args
-    try:
-        def fake_cfg(*a, **k):
-            return ["--window-size=1280,720"] if k.get("packaged", True) else []
-        bl._configured_chromium_args = fake_cfg
-        nonpack = bl.build_chromium_argv("chrome.exe", "/tmp/udd", packaged=False, headed=True,
-                                         sandbox_bypass=False, extra_args=())
-        pack = bl.build_chromium_argv("chrome.exe", "/tmp/udd", packaged=True, headed=True,
-                                      sandbox_bypass=False, extra_args=())
-    finally:
-        bl._configured_chromium_args = orig_cfg
+    def fake_cfg(key, default=None, parse=None):
+        if key == "workflow":
+            return {"mode": "visual", "viewport": {"width": 1280, "height": 720}}
+        return []
+
+    monkeypatch.setattr(bsc, "browser_cfg", fake_cfg)
+    udd = str(tmp_path / "udd")
+    nonpack = bl.build_chromium_argv("chrome.exe", udd, packaged=False, headed=True,
+                                     sandbox_bypass=False, extra_args=())
+    pack = bl.build_chromium_argv("chrome.exe", udd, packaged=True, headed=True,
+                                  sandbox_bypass=False, extra_args=())
     assert not any(a.startswith("--window-size") for a in nonpack), nonpack
     assert "--window-size=1280,720" in pack
 
@@ -948,3 +949,59 @@ def test_compare_visual_gate_reduction_math():
     out = rep.compare_visual_gate(summary, "m")
     assert out["comparable"] and out["meets_reduction_gate"] and out["pass_non_regression"], out
     assert abs(out["request_reduction"] - 0.20) < 1e-9, out
+
+
+def _fake_frame_rt(tmp_path, cdp_impl):
+    import time
+    from types import SimpleNamespace
+
+    cfg = {
+        "frame_base": str(tmp_path / "frame-0001.orig"),
+        "frame_meta_path": str(tmp_path / "frame-0001.json"),
+        "viewport": {"width": 1280, "height": 720},
+        "activate_for_capture": True,
+    }
+    return SimpleNamespace(
+        cfg=cfg, cdp=cdp_impl, js=lambda expr: {"width": 1280, "height": 720, "dpr": 1, "url": "http://x/"},
+        helpers={"current_tab": lambda: {"targetId": "tab-1"}},
+        deadline=time.monotonic() + 60, pin_applied=False, measured_geometry={},
+        frame_captured=False, frame_meta={}, frame_error=None,
+    )
+
+
+def test_pb_frame_capture_retries_and_activates_owned_tab(tmp_path):
+    import base64
+
+    from tools.browser_use_pb_frame import pb_capture_main_frame
+
+    seen = []
+
+    def fake_cdp(method, **kw):
+        seen.append((method, kw))
+        if method == "Target.activateTarget":
+            return {}
+        assert method == "Page.captureScreenshot"
+        if sum(1 for m, _ in seen if m == "Page.captureScreenshot") < 3:
+            raise RuntimeError("{'code': -32000, 'message': 'Not attached to an active page'}")
+        return {"data": base64.b64encode(b"fake-png-bytes").decode("ascii")}
+
+    rt = _fake_frame_rt(tmp_path, fake_cdp)
+    pb_capture_main_frame(rt)
+    assert rt.frame_captured is True and rt.frame_error is None
+    assert Path(rt.frame_meta["path"]).read_bytes() == b"fake-png-bytes"
+    assert any(m == "Target.activateTarget" and p.get("targetId") == "tab-1" for m, p in seen)
+
+
+def test_pb_frame_capture_failure_records_error_without_file(tmp_path):
+    from tools.browser_use_pb_frame import pb_capture_main_frame
+
+    def fail_cdp(method, **kw):
+        if method == "Target.activateTarget":
+            return {}
+        raise TimeoutError("timed out")
+
+    rt = _fake_frame_rt(tmp_path, fail_cdp)
+    pb_capture_main_frame(rt)
+    assert rt.frame_captured is False
+    assert (rt.frame_error or "").startswith("screenshot capture failed:")
+    assert not list(tmp_path.glob("*.orig.*"))

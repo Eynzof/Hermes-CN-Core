@@ -5,6 +5,7 @@ scope both keep their local meaning."""
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 
 import pytest
@@ -24,6 +25,8 @@ def host_paths(monkeypatch, tmp_path):
     home.mkdir()
     cwd.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    if os.name == "nt":
+        monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.chdir(cwd)
     return str(home), str(cwd)
 
@@ -80,7 +83,7 @@ def test_local_terminal_cwd_tilde_still_expands_to_this_hosts_home(monkeypatch, 
 
     host_home, _ = host_paths
     monkeypatch.setenv("TERMINAL_CWD", "~")
-    assert _resolve_config_cwd("docker", False) == (host_home, None)
+    assert _resolve_config_cwd("local", False) == (host_home, None)
 
 
 def test_local_relative_path_still_anchors_on_the_process_cwd(monkeypatch, host_paths):

@@ -222,9 +222,26 @@ def _resolve_headed(headed: Optional[bool], env: dict) -> bool:
     return _has_display(env) or not sys.platform.startswith("linux")
 
 
-def _configured_chromium_args(packaged: bool = True) -> list[str]:
+def _configured_chromium_args() -> list[str]:
     from tools.browser_session_cloud import chromium_args
-    return chromium_args(include_visual_window_size=packaged)
+    return chromium_args()
+
+
+def _visual_window_size_args(existing: list[str], extra_args=()) -> list[str]:
+    """Workflow viewport ``--window-size`` for packaged visual Chromium only (never real-profile/dock)."""
+    from tools.browser_session_cloud import browser_cfg
+    wf = browser_cfg("workflow", {}, lambda v: v if isinstance(v, dict) else {})
+    if str(wf.get("mode") or "classic") != "visual":
+        return []
+    vp = wf.get("viewport") if isinstance(wf.get("viewport"), dict) else {}
+    flags = [*existing, *(str(a) for a in (extra_args or ()))]
+    if any(str(a).startswith("--window-size") for a in flags):
+        return []
+    try:
+        w, h = int(vp.get("width") or 0), int(vp.get("height") or 0)
+    except (TypeError, ValueError):
+        return []
+    return [f"--window-size={w},{h}"] if w > 0 and h > 0 else []
 
 
 def build_chromium_argv(executable: str, user_data_dir: str, *, packaged: bool, headed: bool,
@@ -241,10 +258,12 @@ def build_chromium_argv(executable: str, user_data_dir: str, *, packaged: bool, 
             argv += _MACOS_PACKAGED_ONLY_FLAGS
     if not headed:
         argv.append("--headless=new")
-    configured = _configured_chromium_args(packaged=packaged)
+    configured = _configured_chromium_args()
     if sandbox_bypass and needs_chromium_sandbox_bypass():
         argv += [flag for flag in CHROMIUM_SANDBOX_BYPASS_ARGS if flag not in configured]
     argv += [str(a) for a in extra_args]
+    if packaged:
+        argv += _visual_window_size_args(configured, extra_args)
     argv += configured
     argv.append("about:blank")
     return argv
